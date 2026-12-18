@@ -15,13 +15,12 @@
  * in a bounded child process, so a blocking open fails instead of hanging.
  *
  * Isolation: every file sits under the test's own mkdtempSync directory,
- * removed in afterEach. The FIFO child gets its environment from
- * `hostSafeChildEnv`.
+ * removed in afterEach. Bounded FIFO cases use `runInFakeHome` and verify
+ * the child's observed home before checking its output.
  *
  * SPDX-License-Identifier: MIT
  */
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
-import { spawnSync } from 'node:child_process'
 import * as fs from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -49,9 +48,9 @@ import { DEFAULT_PERSONA_CONFIG_FS, MAX_RELOAD_FILE_BYTES, configReadFailurePred
 import { personaPromptFilePath } from '../src/persona-identity.ts'
 import { FACT_UNKNOWN } from '../src/reload-plan.ts'
 import { makeMultiPersonaConfig, type PersonaSpec, type SupportedPersonaConfig } from './test-helpers/persona-config.ts'
-import { BOT_TOKEN_PREFIX, assertNoLeak, fakeToken, writtenFile } from './test-helpers/credentials.ts'
-import { makeFifo, mkfifoAvailable } from './test-helpers/fifo.ts'
-import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
+import { BOT_TOKEN_PREFIX, LEAK_SENTINEL, assertNoLeak, fakeToken, sentinelInMessage, writtenFile } from './test-helpers/credentials.ts'
+import { makeFifo, MKFIFO_TIMEOUT_MS, mkfifoAvailable } from './test-helpers/fifo.ts'
+import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
 
 // Fixed bytes: an independent pin, not derived from the production export.
 const FIXED_TAG = `Each message from CSCB (the Slack channel router) is delivered to this session as this tag:
@@ -70,6 +69,7 @@ const FIXED_TAG = `Each message from CSCB (the Slack channel router) is delivere
 const NAME = 'Ops Bot'
 const KEY = 'ops_bot_5e2526f3'
 const SHARED_NAME = 'bot-system-prompt.md'
+const privateText = 'private operator instruction'
 const PERSONA_FILE_NAME = `bot-system-prompt.${KEY}.md`
 
 let dir: string
@@ -389,7 +389,8 @@ describe('Codex prompt preparation', () => {
     finally { rename.mockRestore() }
     expect(caught).toBeInstanceOf(PromptFileWriteError)
     expect((caught as PromptFileWriteError).path).toBe(path)
-    expect((caught as PromptFileWriteError).cause).toBe(failure)
+    expect(caught).toMatchObject({ code: 'EIO', message: 'Could not write system prompt file' })
+    expect(caught).not.toHaveProperty('cause')
     expect(personaText()).toBe('older full prompt')
     expect(fs.readdirSync(stateDir)).toEqual([PERSONA_FILE_NAME])
     assertNoLeak({ caught, persona: personaText() })
@@ -516,7 +517,8 @@ describe('openOperatorPromptFile', () => {
     ['an open throwing an Error with no code', { openFile: () => { throw new Error('no code') } }, FACT_UNKNOWN, false],
     ['an open throwing a non-object', { openFile: () => { throw 'boom' } }, FACT_UNKNOWN, false],
     ['an open throwing an object whose code getter throws', { openFile: () => { throw Object.defineProperty({}, 'code', { get: () => { throw new Error('getter') } }) } }, FACT_UNKNOWN, false],
-    ['an open throwing an unsafe code', { openFile: () => { throw { code: fakeToken(BOT_TOKEN_PREFIX) } } }, 'cannot be read', false],
+    ['an open throwing the config-only size predicate', { openFile: () => { throw errno('EFBIG') } }, FACT_UNKNOWN, false],
+    ['an open throwing an unsafe code', { openFile: () => { throw { code: fakeToken(BOT_TOKEN_PREFIX) } } }, FACT_UNKNOWN, false],
     ['a failing fstat (EIO)', { fstatFile: () => { throw errno('EIO') } }, 'cannot be read (EIO)', true],
     ['a failing fstat with no code', { fstatFile: () => { throw new Error('no code') } }, FACT_UNKNOWN, true],
     ['a regular file whose fstat reports a huge size', { fstatFile: () => ({ isFile: () => true, isDirectory: () => false, size: MAX_RELOAD_FILE_BYTES * 1024 }) }, '', true],
@@ -600,6 +602,34 @@ describe('operatorPromptFileProblem', () => {
 })
 
 describe('preparePersonaPromptFiles: reading through the opener', () => {
+  test('a pathname replaced after fstat cannot redirect the checked descriptor', () => {
+    const path = operatorFile('own.md', 'checked instructions')
+    const other = operatorFile('other.md', 'replacement instructions')
+    const config = configWith({ append_system_prompt_file: path })
+    const seam = recordingFs()
+    const io = { ...seam.io, fstatFile(fd: number) {
+      const checked = seam.io.fstatFile(fd)
+      fs.renameSync(other, path)
+      return checked
+    } }
+    expect(preparePersonaPromptFiles(config.personas[0]!, sharedOf(config), stateDir, { fs: io })).toEqual([])
+    expect(personaText()).toBe(withText('checked instructions'))
+    expect(seam.stillOpen()).toEqual([])
+  })
+
+  test.each(['claude', 'codex'] as const)('%s: an explicit path equal to the default is opened once with both warnings on failure', agent => {
+    const file = missing('role\r\none\u2028two\u2029three')
+    const config = configWith({ agent, append_system_prompt_file: file }, { append_system_prompt_file: file })
+    const seam = recordingFs()
+    const warnings = preparePersonaPromptFiles(config.personas[0]!, sharedOf(config), stateDir, { fs: seam.io })
+    expect(seam.ops).toEqual([{ op: 'open', path: file }])
+    expect(warnings).toEqual([personaPromptFileUnreadableLine(NAME, KEY, file), serverWidePromptFileUnreadableLine(file)])
+    for (const line of warnings) expect(line).toEndWith(join(dir, 'role  one two three'))
+    expect(personaText()).toBe(FIXED_TAG)
+    expect(sharedText()).toBe(FIXED_TAG)
+    assertNoLeak(warnings)
+  })
+
   test('a readable own file is opened, checked, read and closed', () => {
     const own = operatorFile('own.md', 'OWN TEXT')
     const config = configWith({ append_system_prompt_file: own }, { system_prompt_mode: 'append' })
@@ -633,39 +663,133 @@ describe('preparePersonaPromptFiles: reading through the opener', () => {
       expect(seam.stillOpen()).toEqual([])
     }
   })
+})
 
-  test.skipIf(!mkfifoAvailable())("a real FIFO with no writer as an own file: the opener refuses it, the preview's check answers not a regular file, and the preparer returns at once with the Tag Description only (child process, 10 s bound; skipped where mkfifo is unavailable)", () => {
+const childTimeoutMs = 10_000
+// Allow for FIFO creation and child termination before Bun's own deadline.
+const fifoTestTimeoutMs = MKFIFO_TIMEOUT_MS + childTimeoutMs + 5_000
+
+function runFifoCase(input: Record<string, unknown>, call: string): unknown {
+  const child = runInFakeHome({
+    home: dir, cwd: dir, stateDir, tools: [], timeoutMs: childTimeoutMs,
+    modulePath: join(import.meta.dir, '../src/bot-system-prompt.ts'),
+    input: { ...input, stateDir, configModule: join(import.meta.dir, '../src/config.ts') },
+    call: `
+      const fs = await import('node:fs')
+      const { DEFAULT_PERSONA_CONFIG_FS: io } = await import(input.configModule)
+      ${call}
+    `,
+  })
+  expect(child.observedHomedir).toBe(dir)
+  assertNoLeak(child)
+  expect(child.stdout.includes(privateText) || child.stderr.includes(privateText)).toBe(false)
+  expect(child.status).toBe(0)
+  expect(child.stderr).toBe('')
+  return JSON.parse(child.payloadStdout)
+}
+
+describe('writerless Operator Prompt Files', () => {
+  test.skipIf(!mkfifoAvailable())('the opener rejects a FIFO even when swapped in immediately before open (requires mkfifo)', () => {
     const fifo = join(dir, 'own.fifo')
     makeFifo(fifo)
-    const home = join(dir, 'home')
-    fs.mkdirSync(home)
-    const persona: PromptFilePersona = configWith({ append_system_prompt_file: fifo }, { system_prompt_mode: 'append' }).personas[0]!
-    const modulePath = join(import.meta.dir, '..', 'src', 'bot-system-prompt.ts')
-    const script = `const m = await import(${JSON.stringify(modulePath)})
-      const opened = m.openOperatorPromptFile(${JSON.stringify(fifo)})
-      const problem = m.operatorPromptFileProblem(${JSON.stringify(fifo)})
-      const lines = m.preparePersonaPromptFiles(${JSON.stringify(persona)}, { system_prompt_mode: 'none' }, ${JSON.stringify(stateDir)})
-      console.log(JSON.stringify({ opened, problem, lines }))`
-    const child = spawnSync(process.execPath, ['-e', script], {
-      timeout: 10_000,
-      encoding: 'utf-8',
-      env: hostSafeChildEnv(home, { tools: [], extras: { SLACK_STATE_DIR: join(home, 'state'), BUN_RUNTIME_TRANSPILER_CACHE_PATH: '0' } }),
+    const path = operatorFile('operator.md', privateText)
+    const result = runFifoCase({ fifo, path }, `
+      const direct = mod.openOperatorPromptFile(input.fifo)
+      const preview = mod.operatorPromptFileProblem(input.fifo)
+      let opened, reads = 0
+      const closes = []
+      const swapped = mod.openOperatorPromptFile(input.path, {
+        openFile(path) {
+          fs.renameSync(input.fifo, path)
+          return opened = io.openFile(path)
+        },
+        readFileFd() { reads++; throw new Error('unexpected read') },
+        closeFile(fd) { closes.push(fd); io.closeFile(fd) },
+      })
+      if (swapped.ok) io.closeFile(swapped.fd)
+      console.log(JSON.stringify({ direct, preview, swapped, reads,
+        closedOnce: opened !== undefined && closes.length === 1 && closes[0] === opened }))
+    `)
+    expect(result).toEqual({
+      direct: { ok: false, problem: OPERATOR_PROMPT_FILE_NOT_REGULAR },
+      preview: OPERATOR_PROMPT_FILE_NOT_REGULAR,
+      swapped: { ok: false, problem: OPERATOR_PROMPT_FILE_NOT_REGULAR },
+      reads: 0, closedOnce: true,
     })
-    assertNoLeak({ stdout: child.stdout, stderr: child.stderr }, 'child')
-    expect(child.signal).toBeNull()
-    expect(child.stderr).toBe('')
-    expect(JSON.parse(child.stdout.trim())).toEqual({
-      opened: { ok: false, problem: OPERATOR_PROMPT_FILE_NOT_REGULAR },
-      problem: OPERATOR_PROMPT_FILE_NOT_REGULAR,
-      lines: [personaPromptFileUnreadableLine(NAME, KEY, fifo)],
+    expect(fs.lstatSync(path).isFIFO()).toBe(true)
+  }, fifoTestTimeoutMs)
+
+  test.skipIf(!mkfifoAvailable())('a FIFO cannot redirect a checked read, stall a sibling or block startup (requires mkfifo)', () => {
+    const fifo = join(dir, 'own.fifo')
+    makeFifo(fifo)
+    const path = operatorFile('checked.md', privateText)
+    const other = operatorFile('other.md', 'healthy')
+    const config = makeMultiPersonaConfig([
+      { name: NAME, append_system_prompt_file: fifo },
+      { name: 'checked', append_system_prompt_file: path },
+      { name: 'healthy', append_system_prompt_file: other },
+    ], dir, { system_prompt_mode: 'append' })
+    // Startup reads the operator file only when its generated file is absent.
+    const startupDir = join(dir, 'startup')
+    fs.mkdirSync(startupDir)
+    const result = runFifoCase({ fifo, path, config, startupDir }, `
+      const [blocked, checked, healthy] = input.config.personas
+      const launch = (persona, overrides) =>
+        mod.preparePersonaPromptFiles(persona, input.config, input.stateDir, { fs: overrides })
+      const direct = launch(blocked)
+      let checkedFd, readFd, closedFd
+      const swapped = launch(checked, {
+        fstatFile(fd) {
+          checkedFd = fd
+          const stat = io.fstatFile(fd)
+          fs.renameSync(input.fifo, input.path)
+          return stat
+        },
+        readFileFd(fd, limit) { readFd = fd; return io.readFileFd(fd, limit) },
+        closeFile(fd) { io.closeFile(fd); closedFd = fd },
+      })
+      const sibling = launch(healthy)
+      const startup = []
+      mod.writeSharedPromptFile({ system_prompt_mode: 'append', append_system_prompt_file: input.path },
+        input.startupDir, { log: line => startup.push(line) })
+      console.log(JSON.stringify({ direct, swapped, sibling, startup,
+        checkedReadClosed: checkedFd !== undefined && readFd === checkedFd && closedFd === checkedFd }))
+    `)
+    expect(result).toEqual({
+      direct: [personaPromptFileUnreadableLine(NAME, KEY, fifo)], swapped: [], sibling: [],
+      startup: [serverWidePromptFileUnreadableLine(path)], checkedReadClosed: true,
     })
-    expect(personaText()).toBe(FIXED_TAG)
-  }, 15_000)
+    expect(fs.lstatSync(path).isFIFO()).toBe(true)
+    for (const [file, expected] of [
+      [personaPromptFilePath(stateDir, KEY), FIXED_TAG],
+      [personaPromptFilePath(stateDir, 'checked'), withText(privateText)],
+      [personaPromptFilePath(stateDir, 'healthy'), withText('healthy')],
+      [botSystemPromptPath(startupDir), FIXED_TAG],
+    ] as const) {
+      expect(fs.statSync(file).mode & 0o777).toBe(0o600)
+      expect(fs.readFileSync(file).equals(Buffer.from(expected))).toBe(true)
+    }
+  }, fifoTestTimeoutMs)
 })
 
 // ---------------------------------------------------------------------------
 // Writing both files (SR-4.1, SR-4.7)
 // ---------------------------------------------------------------------------
+
+function expectWriteFailure(call: () => void, path: string, code: string | undefined): void {
+  const logs: unknown[][] = []
+  const spies = (['error', 'warn', 'log', 'info'] as const).map(method =>
+    spyOn(console, method).mockImplementation((...args: unknown[]) => { logs.push(args) }))
+  let thrown: unknown
+  try { call() } catch (error) { thrown = error }
+  finally { for (const spy of spies) spy.mockRestore() }
+  assertNoLeak({ logs, thrown })
+  expect(JSON.stringify({ logs, thrown }).includes(privateText)).toBe(false)
+  expect(logs).toEqual([])
+  expect(thrown).toBeInstanceOf(PromptFileWriteError)
+  expect(thrown).toMatchObject({ path, code, message: 'Could not write system prompt file' })
+  expect(thrown).not.toHaveProperty('cause')
+}
 
 describe('preparePersonaPromptFiles: writing both files', () => {
   const personaPath = () => personaPromptFilePath(stateDir, KEY)
@@ -673,66 +797,91 @@ describe('preparePersonaPromptFiles: writing both files', () => {
   const noneConfig = () => configWith({}, { system_prompt_mode: 'none' })
 
   test('each call writes both files through a unique exclusive 0600 sibling, complete before rename, with no stale mode or temp leftovers', () => {
-    const config = noneConfig()
+    const config = configWith({ append_system_prompt_file: operatorFile('own.md', privateText) },
+      { system_prompt_mode: 'append', append_system_prompt_file: operatorFile('server.md', 'shared') })
+    const expected = (target: string) => withText(target === personaPath() ? privateText : 'shared')
     fs.writeFileSync(personaPath(), 'old persona', { mode: 0o644 })
     fs.writeFileSync(sharedPath(), 'old shared', { mode: 0o644 })
     const original = fs.renameSync
     const seen: { sibling: string; target: string }[] = []
+    const write = spyOn(fs, 'writeFileSync')
     const rename = spyOn(fs, 'renameSync').mockImplementation((from, to) => {
       const sibling = String(from)
       const target = String(to)
-      const earlier = seen.filter((s) => s.target === target).length
+      const earlier = seen.some(s => s.target === target)
       seen.push({ sibling, target })
       expect([personaPath(), sharedPath()]).toContain(target)
       expect(sibling).toStartWith(target + '.')
       expect(sibling).toEndWith('.tmp')
       expect(fs.statSync(sibling).mode & 0o777).toBe(0o600)
-      expect(fs.readFileSync(sibling, 'utf8')).toBe(FIXED_TAG)
+      expect(fs.readFileSync(sibling).equals(Buffer.from(expected(target)))).toBe(true)
       const old = target === sharedPath() ? 'old shared' : 'old persona'
-      expect(fs.readFileSync(target, 'utf8')).toBe(earlier === 0 ? old : FIXED_TAG)
+      expect(fs.readFileSync(target, 'utf8') === (earlier ? expected(target) : old)).toBe(true)
       original(from, to)
     })
     try {
-      preparePersonaPromptFiles(config.personas[0]!, sharedOf(config), stateDir)
-      preparePersonaPromptFiles(config.personas[0]!, sharedOf(config), stateDir)
-    } finally { rename.mockRestore() }
-    expect(seen.map((s) => s.target)).toEqual([personaPath(), sharedPath(), personaPath(), sharedPath()])
-    expect(new Set(seen.map((s) => s.sibling)).size).toBe(4)
-    for (const path of [personaPath(), sharedPath()]) expect(fs.statSync(path).mode & 0o777).toBe(0o600)
+      for (let i = 0; i < 2; i++) {
+        expect(preparePersonaPromptFiles(config.personas[0]!, sharedOf(config), stateDir)).toEqual([])
+        for (const path of [personaPath(), sharedPath()]) {
+          expect(fs.statSync(path).mode & 0o777).toBe(0o600)
+          expect(fs.readFileSync(path).equals(Buffer.from(expected(path)))).toBe(true)
+        }
+      }
+      expect(write.mock.calls.map(([file]) => String(file))).toEqual(seen.map(s => s.sibling))
+      for (const [, , options] of write.mock.calls) expect(options).toMatchObject({ flag: 'wx', mode: 0o600 })
+    } finally {
+      rename.mockRestore()
+      write.mockRestore()
+    }
+    expect(seen.map(s => s.target)).toEqual([personaPath(), sharedPath(), personaPath(), sharedPath()])
+    expect(new Set(seen.map(s => s.sibling)).size).toBe(4)
     expect(fs.readdirSync(stateDir).sort()).toEqual([PERSONA_FILE_NAME, SHARED_NAME].sort())
   })
 
   test.each([
-    ['writeFileSync', 'Persona'],
-    ['writeFileSync', 'Shared'],
-    ['renameSync', 'Persona'],
-    ['renameSync', 'Shared'],
-  ] as const)('a %s failure of the %s Prompt File throws PromptFileWriteError naming it, keeps its older file and removes its temporary sibling', (operation, which) => {
-    const config = noneConfig()
-    const failing = which === 'Shared' ? sharedPath() : personaPath()
-    fs.writeFileSync(personaPath(), 'stale persona')
-    fs.writeFileSync(sharedPath(), 'stale shared')
-    const stale = fs.readFileSync(failing, 'utf8')
+    ['writeFileSync', 'Persona'], ['renameSync', 'Persona'],
+    ['writeFileSync', 'Shared'], ['renameSync', 'Shared'],
+    ['writeFileSync', 'startup'], ['renameSync', 'startup'],
+  ] as const)('a %s failure at %s removes only the failed sibling and preserves any previous target', (operation, which) => {
+    const config = configWith({}, { system_prompt_mode: 'append', append_system_prompt_file: operatorFile('operator.md', privateText) })
+    const failing = which === 'Persona' ? personaPath() : sharedPath()
+    const other = personaPromptFilePath(stateDir, 'other')
+    const unrelated = failing + '.unrelated.tmp'
+    // Startup only writes a missing Shared Prompt File.
+    const existing = [other, unrelated, personaPath()]
+    if (which !== 'startup') existing.push(sharedPath())
+    for (const file of existing) fs.writeFileSync(file, 'stale prompt')
+    const before = fs.readdirSync(stateDir).sort()
     const original = { writeFileSync: fs.writeFileSync, renameSync: fs.renameSync }
-    const injected = errno('EIO')
+    const injected = Object.assign(new Error(`${privateText} ${sentinelInMessage('prompt-write')}`),
+      { code: 'EIO', path: LEAK_SENTINEL, cause: LEAK_SENTINEL })
+    let sibling: string | undefined
     const failed = operation === 'writeFileSync'
       ? spyOn(fs, 'writeFileSync').mockImplementation((path, data, options) => {
-        if (String(path).startsWith(failing + '.')) throw injected
-        original.writeFileSync(path, data, options)
+        if (!String(path).startsWith(failing + '.')) return original.writeFileSync(path, data, options)
+        original.writeFileSync(path, 'partial', options)
+        sibling = String(path)
+        throw injected
       })
       : spyOn(fs, 'renameSync').mockImplementation((from, to) => {
-        if (String(to) === failing) throw injected
-        original.renameSync(from, to)
+        if (String(to) !== failing) return original.renameSync(from, to)
+        sibling = String(from)
+        throw injected
       })
-    let thrown: unknown
-    try { preparePersonaPromptFiles(config.personas[0]!, sharedOf(config), stateDir) } catch (err) { thrown = err }
-    finally { failed.mockRestore() }
-    expect(thrown).toBeInstanceOf(PromptFileWriteError)
-    expect((thrown as PromptFileWriteError).path).toBe(failing)
-    expect((thrown as PromptFileWriteError).cause).toBe(injected)
-    expect(((thrown as PromptFileWriteError).cause as { code: string }).code).toBe('EIO')
-    expect(fs.readFileSync(failing, 'utf8')).toBe(stale)
-    expect(fs.readdirSync(stateDir).sort()).toEqual([PERSONA_FILE_NAME, SHARED_NAME].sort())
+    try {
+      expectWriteFailure(() => which === 'startup'
+        ? writeSharedPromptFile(sharedOf(config), stateDir)
+        : preparePersonaPromptFiles(config.personas[0]!, sharedOf(config), stateDir), failing, 'EIO')
+    } finally { failed.mockRestore() }
+    expect(sibling).toStartWith(failing + '.')
+    expect(sibling).toEndWith('.tmp')
+    expect(fs.readdirSync(stateDir).sort()).toEqual(before)
+    for (const file of existing) {
+      // Only the persona write preceding a failed shared write can have committed.
+      const expected = which === 'Shared' && file === personaPath() ? withText(privateText) : 'stale prompt'
+      expect(fs.readFileSync(file, 'utf8') === expected).toBe(true)
+    }
+    assertNoLeak(writtenFile(dir))
   })
 
   test('an existing symlink at either path is replaced without modifying its target', () => {
@@ -929,7 +1078,12 @@ describe('writeSharedPromptFile', () => {
   test('writes only the Shared Prompt File, 0600, from the shared keys', () => {
     const top = operatorFile('server.md', 'SERVER-WIDE TEXT')
     const lines: string[] = []
-    writeSharedPromptFile({ system_prompt_mode: 'append', append_system_prompt_file: top }, stateDir, { log: (line) => lines.push(line) })
+    const write = spyOn(fs, 'writeFileSync')
+    try {
+      writeSharedPromptFile({ system_prompt_mode: 'append', append_system_prompt_file: top }, stateDir, { log: line => lines.push(line) })
+      expect(write.mock.calls).toHaveLength(1)
+      expect(write.mock.calls[0]![2]).toMatchObject({ flag: 'wx', mode: 0o600 })
+    } finally { write.mockRestore() }
     expect(fs.readdirSync(stateDir)).toEqual([SHARED_NAME])
     expect(sharedText()).toBe(withText('SERVER-WIDE TEXT'))
     expect(fs.statSync(botSystemPromptPath(stateDir)).mode & 0o777).toBe(0o600)
@@ -963,15 +1117,12 @@ describe('writeSharedPromptFile', () => {
     expect(lines).toEqual([serverWidePromptFileUnreadableLine(top)])
   })
 
-  test('a failed write throws PromptFileWriteError naming the Shared Prompt File, keeping the original code', () => {
-    const injected = errno('ENOSPC')
-    let thrown: unknown
-    try {
-      writeSharedPromptFile({ system_prompt_mode: 'none' }, stateDir, { writeFile: () => { throw injected }, log: () => {} })
-    } catch (err) { thrown = err }
-    expect(thrown).toBeInstanceOf(PromptFileWriteError)
-    expect((thrown as PromptFileWriteError).path).toBe(botSystemPromptPath(stateDir))
-    expect(((thrown as PromptFileWriteError).cause as { code: string }).code).toBe('ENOSPC')
+  test('startup reports only the Shared Prompt File and safe errno from a failed write', () => {
+    const injected = Object.assign(new Error(`${privateText} ${sentinelInMessage('startup')}`),
+      { code: 'ENOSPC', cause: LEAK_SENTINEL, path: LEAK_SENTINEL })
+    expectWriteFailure(() => writeSharedPromptFile({ system_prompt_mode: 'none' }, stateDir, {
+      writeFile: () => { throw injected },
+    }), botSystemPromptPath(stateDir), 'ENOSPC')
     expect(fs.readdirSync(stateDir)).toEqual([])
   })
 })

@@ -44,9 +44,9 @@ test -f "${FIXTURES}/fmk-texts.ts" \
 # The driver resolves its state directory from SLACK_STATE_DIR; the key, the
 # Persona Prompt File, the Shared Prompt File and the Tag Description are the
 # installed package's own (fixtures/fmk-texts.ts).
-DRIVER_STATE_DIR="/tmp/test-4-state"
-rm -rf "${DRIVER_STATE_DIR}"
-mkdir -m 700 "${DRIVER_STATE_DIR}"
+STUB_BIN_DIR="/tmp/test-4-bin"
+mkdir -p "${STUB_BIN_DIR}"
+DRIVER_STATE_DIR="$(mktemp -d "${STUB_BIN_DIR}/state.XXXXXX")"
 printed() {
     CSCB_PKG_DIR="${PKG_DIR}" bun "${FIXTURES}/fmk-texts.ts" "$@" || fail "fmk-texts could not print $1"
 }
@@ -56,20 +56,18 @@ PROMPT_FILE="$(printed personaPromptFilePath "${DRIVER_STATE_DIR}" "${DRIVER_KEY
 printf -v PROMPT_FILE_Q '%q' "${PROMPT_FILE}"
 SHARED_PROMPT_FILE="$(printed botSystemPromptPath "${DRIVER_STATE_DIR}")"
 TAG_DESCRIPTION="$(printed TAG_DESCRIPTION)"
-[[ -n "${TAG_DESCRIPTION}" && "${PROMPT_FILE}" == "${DRIVER_STATE_DIR}"/* && "${PROMPT_FILE}" != "${SHARED_PROMPT_FILE}" ]] \
+[[ -n "${TAG_DESCRIPTION}" && "${PROMPT_FILE}" == "${DRIVER_STATE_DIR}/bot-system-prompt.${DRIVER_KEY}.md" && "${PROMPT_FILE}" != "${SHARED_PROMPT_FILE}" ]] \
     || fail "values: the Persona Prompt File '${PROMPT_FILE}' is not a file of its own in ${DRIVER_STATE_DIR} beside the Shared Prompt File '${SHARED_PROMPT_FILE}', or the Tag Description is empty"
 
 # --- Stub `claude` on PATH (ahead of any real claude) ---------------------
-STUB_BIN_DIR="/tmp/test-4-bin"
-mkdir -p "${STUB_BIN_DIR}"
 cp "${FIXTURES}/stub-claude.sh" "${STUB_BIN_DIR}/claude"
 chmod +x "${STUB_BIN_DIR}/claude"
 export PATH="${STUB_BIN_DIR}:${PATH}"
 
-# The stub records each launch's argument list, one line per launch, in this
-# file beside it; start from none so only this run's launches are read.
+# Start with empty launch records.
 LAUNCH_ARGS_FILE="${STUB_BIN_DIR}/stub-claude-launch-args"
-rm -f "${LAUNCH_ARGS_FILE}"
+LAUNCHES="${STUB_BIN_DIR}/stub-claude-launches.jsonl"
+rm -f "${LAUNCH_ARGS_FILE}" "${LAUNCHES}"
 
 command -v claude >/dev/null 2>&1 \
     || fail "stub claude not resolvable on PATH after install"
@@ -118,10 +116,15 @@ done
 SESSION_ID="$(sed -n 's/^DRIVER: SESSION_ID //p' /tmp/test-4-driver.out)"
 [[ "${SESSION_ID}" =~ ^[a-f0-9-]{36}$ ]] || fail "missing fresh session identity"
 
-# 4. Both launches carried `--system-prompt-snapshot off` (the template
-#    installed from a config without `fresh_system_prompt`): the stub recorded
-#    one line per launch, the fresh one then the resumed one (phase 2's
-#    `resumed` result), and each holds the two words adjacent, in that order.
+# All three launches carry the snapshot pair and replay the same persona
+# argument. Check whole elements in the JSON record, independent of quoting.
+INSTANCE="$(printed personaInstanceId "${DRIVER_KEY}")"
+jq -se --arg id "${INSTANCE}" --arg cwd "$(realpath -e -- "${DRIVER_WORKING_DIRECTORY}")" \
+    --arg path "${PROMPT_FILE}" --arg flag --append-system-prompt-file '
+    length == 3 and all(.[]; .instance_id == $id and .cwd == $cwd and
+      (.argv | map(select(startswith($flag))) == [$flag] and .[index($flag) + 1] == $path))
+' "${LAUNCHES}" > /dev/null || fail "expected fresh, resumed and held-startup launches naming only ${PROMPT_FILE}"
+
 test -f "${LAUNCH_ARGS_FILE}" \
     || fail "launch arguments: the stub recorded no launch (${LAUNCH_ARGS_FILE} is absent)"
 LAUNCH_COUNT="$(wc -l < "${LAUNCH_ARGS_FILE}")"

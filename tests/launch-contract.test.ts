@@ -9,7 +9,7 @@ import { parse } from 'smol-toml'
 import * as adSettings from '../src/ad-settings.ts'
 import { CLAUDE_PROFILE, CODEX_PROFILE, type SupportedAgent } from '../src/agent-profiles.ts'
 import { _resetRunningAgents, runningAgentOf } from '../src/running-agent.ts'
-import { _resetInFlightLaunches, killPersonaInstanceForTeardown, LAUNCH_CALL_END_RETURNED, LAUNCH_CALL_END_LAUNCH_TIMEOUT, REUSE_SWITCH_HISTORY_CLAUSE, switchDroppedArgsLine, buildSpawnParams, _setConfigDirFs, _resetConfigDirFs, _forceResumeForPersona, _forceReuseSpawnForPersona, compareRowToPersona, launchSession, setSystemPromptPreparer, launchForLiveRowSequence, setDeliveryPersonaLookup, spawnForPersona, plainSpawnOutcomeAt, reconnectMcpWithCause, readPersonaOwnRow, launchCallWindowOf, forgetLaunchCalls, ownLaunchRecordOf } from '../src/session-manager.ts'
+import { reuseSpawnForPersona, _resetInFlightLaunches, killPersonaInstanceForTeardown, LAUNCH_CALL_END_RETURNED, LAUNCH_CALL_END_LAUNCH_TIMEOUT, REUSE_SWITCH_HISTORY_CLAUSE, switchDroppedArgsLine, buildSpawnParams, _setConfigDirFs, _resetConfigDirFs, _forceResumeForPersona, _forceReuseSpawnForPersona, compareRowToPersona, launchSession, setSystemPromptPreparer, launchForLiveRowSequence, setDeliveryPersonaLookup, spawnForPersona, plainSpawnOutcomeAt, reconnectMcpWithCause, readPersonaOwnRow, launchCallWindowOf, forgetLaunchCalls, ownLaunchRecordOf } from '../src/session-manager.ts'
 import { agentSwitchFreshStartLine, LIVE_ROW_LAUNCH_RESUME, LIVE_ROW_LAUNCH_REUSE, LIVE_ROW_SEQUENCE_ENTRY_GET } from '../src/live-row-sequence.ts'
 import { renderPersonaRef, CONFIG_DIR_LABEL_PREFIX, EFFORT_LABEL_KEY, EFFORT_LABEL_PREFIX, effortLabelValue, MODEL_LABEL_KEY, MODEL_LABEL_PREFIX, modelLabelValue, PERSONA_LABEL_PREFIX, personaInstanceId, personaSpawnEnv, personaTmuxSessionName, SERVICE_LABEL, personaPromptFilePath } from '../src/persona-identity.ts'
 import { MAX_LOGGED_MESSAGE_LENGTH } from '../src/persona-connection-errors.ts'
@@ -352,7 +352,7 @@ function expectedCodexSpawn(h: RecoveryHarness, key: string, text: string, disab
   return {
     agent: 'codex', template: 'slack-channel-bot-codex', cwd: persona.working_directory,
     instance_id: `cscb_${key}`, relay_mode: 'on', tmux_session_name: `slack_bot_${key}`,
-    label: ['service=cscb', 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, `persona=${key}`,
+    label: ['service=cscb', `cscb_server=${hashLaunchText(realpathSync(h.stateDir)).slice(0, 12)}`, 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, `persona=${key}`,
       `config_dir=${hashLaunchText(folder).slice(0, 12)}`,
       ...(persona.model === undefined ? [] : [`model=${hashLaunchText(persona.model)}`]),
       ...(persona.effort === undefined ? [] : [`effort=${persona.effort}`]),
@@ -1237,7 +1237,7 @@ function expectedArgs(h: RecoveryHarness, key: string, values: StartValues): str
   return [...base.slice(0, pair), ...set, ...base.slice(pair)]
 }
 
-/** Persona `key`'s plain spawn: today's five labels in today's order, then the set Start Labels, model then effort. */
+/** Persona `key`'s plain spawn: the six common labels in today's order, then the set Start Labels, model then effort. */
 function expectedPlainSpawn(h: RecoveryHarness, key: string, values: StartValues): SpawnParams {
   const persona = requireClaudePersona(personaOf(h, key))
   return {
@@ -1253,6 +1253,7 @@ function expectedPlainSpawn(h: RecoveryHarness, key: string, values: StartValues
     allow: [expectedMemoryRule(persona.claude_config_dir ?? join(h.home, '.claude'))],
     label: [
       SERVICE_LABEL,
+      `cscb_server=${hashLaunchText(realpathSync(h.stateDir)).slice(0, 12)}`,
       'tag_prompt=1',
       REPLY_TOOL_PREALLOWED_LABEL,
       `${PERSONA_LABEL_PREFIX}${key}`,
@@ -2026,6 +2027,28 @@ describe('Reactions In Force: only a recorded Launch Call end replaces the recor
     expect(launchCallWindowOf(p)?.end).toBeUndefined()
     expect(recordOf(p)).toEqual(PRIOR)
     expect(recordOf(q)).toEqual(SIBLING_PRIOR)
+  })
+
+  test('only the replacement window commits its prompt warnings and reactions', async () => {
+    const { h, p } = lifetimeBuild()
+    const held = holdCall(h, 'spawn', p)
+    let preparations = 0
+    const warnings = () => h.errors.filter(line => line.startsWith('[test] launch warning'))
+    setSystemPromptPreparer(() => ['[test] launch warning ' + ++preparations])
+    const earlier = h.launch(p)
+    await held.entered
+    try {
+      expect(warnings()).toEqual([])
+      const replacement = replaceApplied(h, p, AFTER_REACTIONS)
+      const later = await reuseSpawnForPersona(replacement, h.config, { isStartup: false, lastRead: ENDED_READ })
+      assertNoLeak(later)
+      expect(launchCallWindowOf(p)?.end).toBe(LAUNCH_CALL_END_RETURNED)
+      expect(warnings()).toEqual(['[test] launch warning 2'])
+    } finally { held.release() }
+    expect((await earlier).action).toBe('spawned')
+    await h.settle()
+    expect(recordOf(p)).toEqual(AFTER_REACTIONS)
+    expect(warnings()).toEqual(['[test] launch warning 2'])
   })
 
   test('a call whose window is no longer P\'s latest when it returns (a stale window) records nothing', async () => {

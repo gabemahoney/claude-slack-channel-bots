@@ -58,6 +58,7 @@ import {
   buildChangePlan,
   changePlanCounts,
   DESTRUCTIVE_SETTINGS,
+  INHERITED_DEFAULTS,
   IN_PLACE_SETTINGS,
   MODE_SWITCH_SETTING,
   NEXT_LAUNCH_SETTINGS,
@@ -204,6 +205,12 @@ describe('every top-level key the loader accepts is compared', () => {
     const entryKeys = new Set<string>(PERSONA_ENTRY_KEYS)
     const defaults = PERSONA_TOP_LEVEL_KEYS.filter((key) => entryKeys.has(key))
     const inherited = NEXT_LAUNCH_SETTINGS.filter((setting) => !NEXT_LAUNCH_WITHOUT_TOP_LEVEL.includes(setting))
+    expect(NEXT_LAUNCH_SETTINGS).toEqual([
+      'claude_config_dir', 'codex_home', 'model', 'effort',
+      'append_system_prompt_file', 'system_prompt_mode', 'queued_ack_reaction', 'ack_reaction',
+      'agent', 'agent_delivery', 'busy_send_timing',
+    ])
+    expect(inherited).toEqual([...INHERITED_DEFAULTS])
     expect([...defaults].sort()).toEqual([...inherited, 'stop_hook_bootstrap'].sort())
     expect(IN_PLACE_SETTINGS).toContain('stop_hook_bootstrap')
   })
@@ -238,6 +245,7 @@ describe('every top-level key the loader accepts is compared', () => {
     port: 3200,
     session_restart_delay: 61,
     health_check_interval: 121,
+    box_admin_channel: 'C0ADMIN01',
     exit_timeout: 121,
     stop_timeout: 31,
     mcp_config_path: join(root, 'other-mcp.json'),
@@ -272,7 +280,7 @@ describe('every top-level key the loader accepts is compared', () => {
    * on and every persona present in both configurations.
    */
   function expectedSetting(key: string): ServerSettingChange {
-    if ((NEXT_LAUNCH_SETTINGS as readonly string[]).includes(key) || key === 'stop_hook_bootstrap') return { name: key, inheritedBy: [ALPHA_REF] }
+    if ((INHERITED_DEFAULTS as readonly string[]).includes(key) || key === 'stop_hook_bootstrap') return { name: key, inheritedBy: [ALPHA_REF] }
     if (key === MODE_SWITCH_SETTING) {
       // The mode the candidate's switch picks.
       const mode = channelModeOf(parse(input({ [key]: CHANGED_VALUES()[key] })))
@@ -289,7 +297,7 @@ describe('every top-level key the loader accepts is compared', () => {
     const result = plan({ [key]: CHANGED_VALUES()[key] })
 
     expect(result.settings).toEqual([expectedSetting(key)])
-    const inherited = NEXT_LAUNCH_SETTINGS.find(setting => setting === key)
+    const inherited = INHERITED_DEFAULTS.find(setting => setting === key)
     if (inherited !== undefined) {
       expect(result.nextLaunch).toEqual([{ ...ALPHA_REF, own: [], inherited: [inherited] }])
       expect(result.unchanged).toEqual([])

@@ -937,13 +937,14 @@ describe('server-wide settings keep their start-time values after a confirmed ap
   // reactions are each persona's Reactions In Force, not a server-wide
   // setting (tests/server-startup-wiring.test.ts pins their wiring).
   test('configInEffect takes the confirmed persona set and allow_invited_channels switch and keeps every other server-wide setting of the start-time config', () => {
-    const startTime = makePersonaConfig({ claude_config_dir: '/start/claude' }, '/start-base')
+    const startTime = makePersonaConfig({ claude_config_dir: '/start/claude', box_admin_channel: 'C0START01' }, '/start-base')
     const persona = startTime.personas[0]!
     // Every server-wide setting changed (the switch turned on among them), one
     // added (append_system_prompt_file) and one dropped (claude_config_dir), and the
     // persona set replaced.
     const applied = makePersonaConfig(
       {
+        box_admin_channel: 'C0APPLIED01',
         personas: [{ ...requireClaudePersona(persona), key: 'other', name: 'Other', claude_config_dir: '/applied/claude' }],
         bind: '0.0.0.0',
         port: 4200,

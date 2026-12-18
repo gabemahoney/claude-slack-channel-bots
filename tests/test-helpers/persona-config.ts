@@ -109,7 +109,7 @@ export function makePersonaConfigInput(
 /** Ordinary builders produce supported personas; raw refusal cases go through the loader. */
 export type SupportedPersonaConfig = Omit<PersonaConfig, 'personas'> & { personas: Persona[] }
 
-/** File-form entry: drop resolved metadata and keep only own reaction values.
+/** File-form entry: drop resolved metadata and keep only own prompt and reaction values.
  * The caller keeps the configuration's top-level defaults alongside it. */
 export function personaInputOf(persona: Persona): PersonaInput {
   const { key, index, agentStatus, refusal, own_settings, append_system_prompt_file, system_prompt_mode, queued_ack_reaction, ack_reaction, ...input } = persona
@@ -124,10 +124,15 @@ export function personaInputOf(persona: Persona): PersonaInput {
 
 /** Deliberate refusal fixtures go through the real parser, including its safe diagnostic. */
 export function refusedPersona(persona: Persona, declaration: 'missing' | 'invalid' = 'missing'): RefusedPersona {
-  const { key, index, own_settings, agentStatus, refusal, agent_delivery, busy_send_timing, ...raw } = requireClaudePersona(persona)
-  const config = parsePersonaConfigBytes(JSON.stringify({ personas: [{ ...raw,
-    ...(declaration === 'invalid' ? { agent_delivery: null } : {}),
-  }] }), 'refused fixture', persona.working_directory)
+  const { index, own_settings } = persona
+  const { agent_delivery, busy_send_timing, ...raw } = requireClaudePersona(personaInputOf(persona))
+  const config = parsePersonaConfigBytes(JSON.stringify({
+    ...Object.fromEntries(PERSONA_OWN_SETTING_KEYS.filter(key => !own_settings[key]).map(key => [key, persona[key]])),
+    personas: [{
+      ...raw,
+      ...(declaration === 'invalid' ? { agent_delivery: null } : {}),
+    }],
+  }), 'refused fixture', persona.working_directory)
   const parsed = config.personas[0]!
   if (isSupportedPersona(parsed)) throw new Error('fixture requires a refused persona')
   return { ...parsed, index }
@@ -164,7 +169,6 @@ export function makePersonaConfig(overrides: Partial<PersonaConfig> = {}, baseDi
     stop_timeout: 30,
     mcp_config_path: join(baseDir, 'slack-mcp.json'),
     cozempic_prescription: 'standard',
-    system_prompt_mode: 'append',
     fresh_system_prompt: true,
     resume_enabled: true,
     stop_hook_bootstrap: true,
@@ -178,6 +182,7 @@ export function makePersonaConfig(overrides: Partial<PersonaConfig> = {}, baseDi
     reply_chunk_mode: DEFAULT_REPLY_CHUNK_MODE,
     channel_mode: 'strict',
     ...overrides,
+    system_prompt_mode: overrides.system_prompt_mode ?? 'append',
   }
 }
 

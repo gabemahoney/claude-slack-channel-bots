@@ -11,7 +11,9 @@ import { join, resolve } from 'node:path'
 import { classifyAdError, describeAgentDirectorFailure, killFailedDescriptionOf } from '../src/ad-error-class.ts'
 import { adAlertThresholdMsInEffect } from '../src/ad-settings.ts'
 import {
+  AGENT_DELIVERY_FLOOR_VERSION,
   AGENT_DELIVERY_INSTALL_INSTRUCTION,
+  AGENT_DELIVERY_REQUIRED_PHRASE,
   buildBelowAgentDeliveryFloorMessage,
   FOUND_BY_RUNTIME_RECHECK,
   AD_VERSION_RECHECK_INTERVAL_MS,
@@ -106,7 +108,7 @@ import {
   makeStubResolveSystemBinary,
   type StubResolveSystemBinaryOutcome
 } from './test-helpers/agent-director-stub.ts'
-import { CODEX_BOTS_VERSION, CODEX_BOTS_LATER_PATCH, PRE_AGENT_DELIVERY_AD_VERSION, CLIENT_MIN_VERSION, DEV_PLACEHOLDER_VERSION } from './test-helpers/agent-director-versions.ts'
+import { CODEX_BOTS_VERSION, CODEX_BOTS_LATER_PATCH, PRE_AGENT_DELIVERY_AD_VERSION, INSTALL_PAIR_AD_VERSION, CLIENT_MIN_VERSION, DEV_PLACEHOLDER_VERSION } from './test-helpers/agent-director-versions.ts'
 import { LEAK_SENTINEL, assertNoLeak, sentinelInMessage, writtenFile } from './test-helpers/credentials.ts'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
 import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
@@ -394,7 +396,11 @@ describe('(hatch A3): ad-below-phase1-floor and ad-system-install-too-old, from 
       await startupGate(makeStubCreateClient({ client: makeStubClient({ binaryVersion: PRE_AGENT_DELIVERY_AD_VERSION, binaryPath: path }) }))
     } else { await runtimeRecheck({ version: PRE_AGENT_DELIVERY_AD_VERSION, path }) }
     const message = buildBelowAgentDeliveryFloorMessage({ foundVersion: PRE_AGENT_DELIVERY_AD_VERSION, binaryPath: path }, site === 'runtime' ? FOUND_BY_RUNTIME_RECHECK : undefined)
-    expect(onlyEntry(logDir, AD_BELOW_AGENT_DELIVERY_FLOOR)).toBe(oneLine(message))
+    const entry = onlyEntry(logDir, AD_BELOW_AGENT_DELIVERY_FLOOR)
+    expect(entry).toBe(oneLine(message))
+    expect(entry).toContain(`agent-director ${INSTALL_PAIR_AD_VERSION} install together`)
+    expect(entry).not.toContain(`agent-director ${AGENT_DELIVERY_FLOOR_VERSION} install together`)
+    expect(entry).toContain(AGENT_DELIVERY_REQUIRED_PHRASE)
     expect(message).toContain(AGENT_DELIVERY_INSTALL_INSTRUCTION)
     expectNoUpgradeForm(withoutAgentDeliveryRunbookSpan(message))
     const written = readFileSync(join(logDir, LOG_NAME), 'utf-8').trim().split('\n')

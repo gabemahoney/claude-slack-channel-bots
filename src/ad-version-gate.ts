@@ -139,6 +139,9 @@ export const CODEX_BOTS_REQUIRED_PHRASE =
 export const CODEX_BOTS_UPGRADE_INSTRUCTION =
   `Upgrade agent-director to ${CODEX_BOTS_FLOOR_VERSION} or later, then start CSCB again.`
 
+/** The released install pair, bound by tests to the exact agent-director client pin. */
+export const AGENT_DELIVERY_INSTALL_PAIR_VERSION = '0.21.1'
+
 /** The joint CSCB and agent-director install instructions. */
 export const AGENT_DELIVERY_RUNBOOK_DOC = 'docs/migration.md'
 export const AGENT_DELIVERY_RUNBOOK_SECTION_TITLE = 'Upgrading to per-Bot Agent Delivery'
@@ -147,9 +150,9 @@ export const AGENT_DELIVERY_RUNBOOK_SECTION_TITLE = 'Upgrading to per-Bot Agent 
 export const AGENT_DELIVERY_REQUIRED_PHRASE =
   `this CSCB release requires agent-director ${AGENT_DELIVERY_FLOOR_VERSION} or later for Agent Delivery`
 
-/** Shared recovery text: the two releases are installed together. */
+/** Shared recovery text: the install pair is independent of the compatibility floor. */
 export const AGENT_DELIVERY_INSTALL_INSTRUCTION =
-  `This CSCB release and agent-director ${AGENT_DELIVERY_FLOOR_VERSION} install together; ` +
+  `This CSCB release and agent-director ${AGENT_DELIVERY_INSTALL_PAIR_VERSION} install together; ` +
   `see ${AGENT_DELIVERY_RUNBOOK_DOC}, section "${AGENT_DELIVERY_RUNBOOK_SECTION_TITLE}".`
 
 /** The user doc that holds the switch-over and rollback runbooks. */

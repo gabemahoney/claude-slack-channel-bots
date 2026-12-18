@@ -67,7 +67,6 @@ import {
   durableWriteFileSync,
   DurableWriteUnsyncedError,
 } from './atomic-write.ts'
-import { operatorPromptFileProblem } from './bot-system-prompt.ts'
 import {
   type ChannelDeliveryStore,
 } from './channel-delivery.ts'
@@ -95,6 +94,7 @@ import {
   type WorkingDirectoryFs,
 } from './persona-bringup.ts'
 import { isCredentialsBroken, type PersonaBringUpState } from './persona-bringup-controller.ts'
+import { operatorPromptFileProblem } from './bot-system-prompt.ts'
 import { describeThrownValue } from './persona-connection-errors.ts'
 import {
   credentialsDigest,
@@ -274,6 +274,9 @@ export function reloadSharedAuthorityApplyFailedLine(
 export function reloadPostApplyFailedLine(description: string): string {
   return `[slack] reload: the server's post-apply work failed: ${description}`
 }
+
+/** Fixed fact-failure arguments keep filesystem errors out of the log. */
+export const OPERATOR_PROMPT_FILE_CHECK_FAILURE = ['an own append_system_prompt_file', 'file check failed'] as const
 
 /**
  * Nothing is pending any more: the configuration file and the credentials
@@ -556,14 +559,8 @@ export interface ReloadControllerDeps {
    * `checkPersonaConfigDir` against `home` and the real file system.
    */
   checkConfigDir?: (persona: Persona) => ConfigDirCheckResult
-  /**
-   * Test override: the detection tick's check of a persona's own Operator
-   * Prompt File (`ChangePlanFacts.operatorPromptFileProblem`), by its
-   * absolute path. Default `operatorPromptFileProblem` over the real file
-   * system, the opener the launch uses, so the preview and the launch decide
-   * readability the same way; production passes nothing.
-   */
-  operatorPromptFileProblem?: (path: string) => string | FactUnknown | undefined
+  /** Check a candidate's own prompt file without reading its contents. */
+  operatorPromptFileProblem?: ChangePlanFacts['operatorPromptFileProblem']
   /** The Slack client factory; bound by the work that applies a confirmed change. */
   slackClientFactory?: PersonaSlackClientFactory
   /**
@@ -1015,7 +1012,7 @@ function createPendingDetection(deps: ReloadControllerDeps, host: PendingDetecti
   const observeReview = createReviewObserver()
   const configDir = dirname(paths.config)
   const checkConfigDir = deps.checkConfigDir ?? ((persona: Persona) => checkPersonaConfigDir(persona, { home: deps.home }))
-  const checkPromptFile = deps.operatorPromptFileProblem ?? ((path: string) => operatorPromptFileProblem(path))
+  const checkPromptFile = deps.operatorPromptFileProblem ?? operatorPromptFileProblem
   let logged: LoggedPendingState = { kind: 'initial' }
   /**
    * The state the last pass derived (`'nothing'`, or the fingerprint of the
@@ -1173,30 +1170,6 @@ function createPendingDetection(deps: ReloadControllerDeps, host: PendingDetecti
   }
 
   /**
-   * One pass's check of a persona's own Operator Prompt File
-   * (`checkPromptFile`, the launch's opener), cached per path so a file is
-   * opened at most once per pass however often the plan asks. A check that
-   * throws is a fact that could not be gathered (`FACT_UNKNOWN`, logged); a
-   * `FACT_UNKNOWN` the check returns is passed through unlogged. The plan asks
-   * only for the personas it consults, so no other file is opened.
-   */
-  function promptFileProblemOf(): (path: string) => string | FactUnknown | undefined {
-    const answers = new Map<string, string | FactUnknown | undefined>()
-    return (path) => {
-      if (answers.has(path)) return answers.get(path)
-      let answer: string | FactUnknown | undefined
-      try {
-        answer = checkPromptFile(path)
-      } catch (err) {
-        noteFactFailure(`the append_system_prompt_file ${JSON.stringify(path)}`, err)
-        answer = FACT_UNKNOWN
-      }
-      answers.set(path, answer)
-      return answer
-    }
-  }
-
-  /**
    * One pass's pending state. Every credentials file is read and digested at
    * most once, and only outside dry run. The change plan decides whether any
    * credentials changed (`buildChangePlan`), from the digests of this pass's
@@ -1206,7 +1179,7 @@ function createPendingDetection(deps: ReloadControllerDeps, host: PendingDetecti
    * after it use a plan derived here too, so the apply gathers none a
    * second time.
    */
-  function derive(persist = true): PendingState {
+  function derive(promptProblems: Map<string, string | FactUnknown | undefined>, persist = true): PendingState {
     applied = host.applied()
     const read = readConfigFile(paths.config, deps.configFs)
     const configChanged = !read.ok || !read.bytes.equals(Buffer.from(applied.bytes))
@@ -1244,6 +1217,18 @@ function createPendingDetection(deps: ReloadControllerDeps, host: PendingDetecti
         realPaths.set(path, real)
       }
       return real
+    }
+
+    // Revalidation shares this tick's checks, never a previous preview's.
+    // A successful check is cached as undefined.
+    const promptProblemOf = (path: string): string | FactUnknown | undefined => {
+      let problem = promptProblems.get(path)
+      if (!promptProblems.has(path)) {
+        try { problem = checkPromptFile(path) } catch { problem = FACT_UNKNOWN }
+        promptProblems.set(path, problem)
+      }
+      if (problem === FACT_UNKNOWN) noteFactFailure(...OPERATOR_PROMPT_FILE_CHECK_FAILURE)
+      return problem
     }
 
     const entries: FingerprintCredentialsEntry[] = []
@@ -1304,7 +1289,7 @@ function createPendingDetection(deps: ReloadControllerDeps, host: PendingDetecti
       },
       addedCannotComeUp: candidate.kind === 'valid' ? addedCannotComeUp(candidate.config, readCredentials, agentFolderOf) : undefined,
       configDirProblem: changedConfigDirProblem,
-      operatorPromptFileProblem: promptFileProblemOf(),
+      operatorPromptFileProblem: promptProblemOf,
     }
     const plan = buildChangePlan(applied.config, candidate, facts)
     if (!factFailed) factFailureLatched = false
@@ -1336,7 +1321,7 @@ function createPendingDetection(deps: ReloadControllerDeps, host: PendingDetecti
       review,
       revalidate: () => {
         if (stopped) return false
-        const current = derive(false)
+        const current = derive(promptProblems, false)
         return current.binding === binding && !!review && current.review?.fingerprint === review.fingerprint && !!authority?.readable
       },
       assignments,
@@ -1572,13 +1557,14 @@ function createPendingDetection(deps: ReloadControllerDeps, host: PendingDetecti
       await host.recoverPending()
       if (stopped) return
       if (processRequest()) return
-      let state = derive()
+      const promptProblems = new Map<string, string | FactUnknown | undefined>()
+      let state = derive(promptProblems)
       if (stopped) return
       const appliedNow = await processConfirmation(state)
       // Stopped at shutdown while an apply step ran: the pass ends there.
       if (stopped) return
       // The refresh after an apply: derived again against the swapped applied state.
-      if (appliedNow || reviewAttempted) state = derive()
+      if (appliedNow || reviewAttempted) state = derive(promptProblems)
       const stateId = state.pending ? state.fingerprint : 'nothing'
       if (stateId !== derivedState) {
         // A new pending state, or nothing pending: its first file failure is logged again.

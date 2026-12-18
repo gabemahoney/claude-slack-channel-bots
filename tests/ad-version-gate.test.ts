@@ -71,6 +71,7 @@ import semver from 'semver'
 
 import { DEV_SENTINEL_VERSION } from 'agent-director'
 
+import * as adVersionGate from '../src/ad-version-gate.ts'
 import {
   AGENT_DELIVERY_FLOOR_VERSION,
   AGENT_DELIVERY_RUNBOOK_DOC,
@@ -183,6 +184,7 @@ import {
   DEV_PLACEHOLDER_VERSION,
   DEV_UNPARSEABLE_VERSION,
   MIN_CLAUDE_CODE_VERSION,
+  INSTALL_PAIR_AD_VERSION,
   OLD_AD_VERSION,
   PHASE1_RC_VERSION,
   CODEX_BOTS_VERSION,
@@ -343,13 +345,26 @@ describe('meetsPhase1Floor', () => {
 // ---------------------------------------------------------------------------
 
 describe('Agent Delivery floor comparison and messages', () => {
+  test('exports an install pair matching the exact package dependency and shared install pair, independently of the floor', () => {
+    const pkg = JSON.parse(readFileSync(join(import.meta.dir, '..', 'package.json'), 'utf-8'))
+    const dependency = pkg.dependencies['agent-director']
+    expect(semver.valid(dependency)).toBe(dependency)
+    // Read the export at assertion time so a missing export fails this case,
+    // rather than preventing the refusal and host-note cases from running.
+    const pair = Reflect.get(adVersionGate, 'AGENT_DELIVERY_INSTALL_PAIR_VERSION')
+    expect(pair).toBe(dependency)
+    expect(pair).toBe(INSTALL_PAIR_AD_VERSION)
+    expect(pair).not.toBe(AGENT_DELIVERY_FLOOR_VERSION)
+  })
+
   test('pins the release, class and joint installation section once', () => {
     expect(AGENT_DELIVERY_FLOOR_VERSION).toBe('0.19.0')
     expect(AD_BELOW_AGENT_DELIVERY_FLOOR).toBe('ad-below-agent-delivery-floor')
     expect(AGENT_DELIVERY_RUNBOOK_DOC).toBe('docs/migration.md')
     expect(AGENT_DELIVERY_RUNBOOK_SECTION_TITLE).toBe('Upgrading to per-Bot Agent Delivery')
     expect(AGENT_DELIVERY_REQUIRED_PHRASE).toBe(`this CSCB release requires agent-director ${AGENT_DELIVERY_FLOOR_VERSION} or later for Agent Delivery`)
-    expect(AGENT_DELIVERY_INSTALL_INSTRUCTION).toBe(`This CSCB release and agent-director ${AGENT_DELIVERY_FLOOR_VERSION} install together; see ${AGENT_DELIVERY_RUNBOOK_SPAN}.`)
+    expect(AGENT_DELIVERY_INSTALL_INSTRUCTION).toBe(`This CSCB release and agent-director ${INSTALL_PAIR_AD_VERSION} install together; see ${AGENT_DELIVERY_RUNBOOK_SPAN}.`)
+    expect(AGENT_DELIVERY_INSTALL_INSTRUCTION).not.toContain(`agent-director ${AGENT_DELIVERY_FLOOR_VERSION} install together`)
     const parts = { foundVersion: PRE_AGENT_DELIVERY_AD_VERSION, binaryPath: '/test/bin/agent-director' }
     expect(buildBelowAgentDeliveryFloorMessage(parts)).toBe(
       `agent-director version ${parts.foundVersion} is below CSCB's Agent Delivery floor: ${AGENT_DELIVERY_REQUIRED_PHRASE}. Binary at ${parts.binaryPath}; found by the startup check. ${AGENT_DELIVERY_INSTALL_INSTRUCTION}`,
@@ -394,6 +409,11 @@ describe('Agent Delivery floor comparison and messages', () => {
     for (const [, pattern] of UPGRADE_FORMS) expect(withoutAgentDeliveryRunbookSpan(message)).not.toMatch(pattern)
     expect(message).toContain(AGENT_DELIVERY_INSTALL_INSTRUCTION)
     assertNoLeak(message)
+  })
+  test.each(messages)('%s: recommends the install pair while retaining the compatibility floor phrase', (_label, message) => {
+    expect(message).toContain(`agent-director ${INSTALL_PAIR_AD_VERSION} install together`)
+    expect(message).not.toContain(`agent-director ${AGENT_DELIVERY_FLOOR_VERSION} install together`)
+    expect(message).toContain(AGENT_DELIVERY_REQUIRED_PHRASE)
   })
   test.each(messages)('%s: advice outside the span, and a one-word-changed span, still fail', (_label, message) => {
     for (const mutant of [`${message} Upgrade agent-director and retry.`, message.replace('per-Bot', 'per-Agent')]) {

@@ -22,9 +22,10 @@
  * SPDX-License-Identifier: MIT
  */
 
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, spyOn, test } from 'bun:test'
 import { createHash } from 'node:crypto'
-import { mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import fs, * as fsExports from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import {
@@ -55,6 +56,8 @@ import {
 import { encodePermissionActionId, parsePermissionActionId } from '../src/permission-action-id.ts'
 import { APP_TOKEN_PREFIX, BOT_TOKEN_PREFIX, fakeToken, isTokenLike } from './test-helpers/credentials.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
+import * as identity from '../src/persona-identity.ts'
+import { callArguments, callsOf, insideMain, objectProperties, onlyCallArguments, splitTopLevel, stripComments } from './test-helpers/source-audit.ts'
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -81,6 +84,85 @@ function expectedDigest(text: string): string {
 function expectedDirHash(absPath: string): string {
   return expectedDigest(absPath).slice(0, 12)
 }
+
+describe('CSCB server identity (b.agu)', () => {
+  test('the server label key is cscb_server', () => {
+    expect(identity.CSCB_SERVER_LABEL_KEY).toBe('cscb_server')
+  })
+
+  test.each(['state', 'état-日本', 'state with spaces', 'state ', 'State/'])('hashes the exact UTF-8 canonical path (%s)', suffix => {
+    const path = join(makeTempDir(), suffix)
+    const expected = createHash('sha256').update(path, 'utf8').digest('hex').slice(0, 12)
+    expect(identity.cscbServerLabelValue(path)).toBe(expected)
+    expect(identity.cscbServerLabelValue(path)).toMatch(/^[0-9a-f]{12}$/)
+  })
+
+  test('hashing is pure: a nonexistent path needs no filesystem reads or writes', () => {
+    const root = makeTempDir()
+    const path = join(root, 'does-not-exist')
+    const expected = expectedDirHash(path)
+    // Bun exposes distinct ESM and CommonJS builtin surfaces; watch both.
+    const spies = [...new Set([fs, fsExports])].flatMap(surface => [
+      spyOn(surface, 'realpathSync'), spyOn(surface, 'statSync'), spyOn(surface, 'lstatSync'),
+      spyOn(surface, 'accessSync'), spyOn(surface, 'existsSync'), spyOn(surface, 'readFileSync'),
+      spyOn(surface, 'mkdirSync'), spyOn(surface, 'writeFileSync'),
+    ])
+    try {
+      expect(identity.cscbServerLabelValue(path)).toBe(expected)
+      for (const spy of spies) expect(spy).not.toHaveBeenCalled()
+    } finally {
+      for (const spy of spies) spy.mockRestore()
+    }
+    expect(readdirSync(root)).toEqual([])
+  })
+
+  test('different real state directories have different independently computed identities', () => {
+    const root = makeTempDir()
+    const dirs = ['a', 'b'].map(name => {
+      const path = join(root, name)
+      mkdirSync(path)
+      return realpathSync(path)
+    })
+    const values = dirs.map(path => identity.cscbServerLabelValue(path))
+    expect(values).toEqual(dirs.map(expectedDirHash))
+    expect(values[0]).not.toBe(values[1])
+  })
+
+  test('a symlink and its target share the identity after realpath canonicalization', () => {
+    const root = makeTempDir()
+    const target = join(root, 'state')
+    const alias = join(root, 'state-alias')
+    mkdirSync(target)
+    symlinkSync(target, alias)
+    const canonical = realpathSync(target)
+    expect(identity.cscbServerLabelValue(realpathSync(alias))).toBe(expectedDirHash(canonical))
+    expect(identity.cscbServerLabelValue(realpathSync(alias))).toBe(identity.cscbServerLabelValue(canonical))
+    // Canonicalization belongs to the caller, never hidden in the pure hash.
+    expect(identity.cscbServerLabelValue(alias)).toBe(expectedDirHash(alias))
+    expect(identity.cscbServerLabelValue(alias)).not.toBe(identity.cscbServerLabelValue(canonical))
+  })
+
+  test('startup hashes the real state directory once, before the sweep, and supplies that identity to both consumers', () => {
+    const code = stripComments(readFileSync(join(import.meta.dir, '../src/server.ts'), 'utf8'))
+    const hashCalls = callsOf(code, 'cscbServerLabelValue')
+    expect(hashCalls).toHaveLength(1)
+    const hashAt = hashCalls[0]!
+    expect(insideMain(code, hashAt)).toBe(true)
+    expect(onlyCallArguments(code, 'cscbServerLabelValue').trim()).toBe('realpathSync(STATE_DIR)')
+    const binding = /const\s+(\w+)\s*=\s*$/.exec(code.slice(0, hashAt))?.[1]
+    expect(binding).toBeDefined()
+    const mkdirAt = callsOf(code, 'mkdirSync').find(at => splitTopLevel(callArguments(code, at))[0] === 'STATE_DIR')
+    expect(mkdirAt).toBeDefined()
+    expect(mkdirAt!).toBeLessThan(hashAt)
+    expect(onlyCallArguments(code, 'setCscbServerLabelValue').trim()).toBe(binding!)
+    const setAt = callsOf(code, 'setCscbServerLabelValue')[0]!
+    expect(setAt).toBeGreaterThan(hashAt)
+    expect(insideMain(code, setAt)).toBe(true)
+    expect(setAt).toBeLessThan(callsOf(code, 'reconcileOrphans')[0]!)
+    const poller = objectProperties(onlyCallArguments(code, 'startPermissionPoller'))
+    expect(poller.get('serverLabelValue')).toBe(binding!)
+  })
+})
 
 /** Exactly 40 in-form characters: the longest name that is its own key. */
 const FORTY_IN_FORM = 'release_coordinator_for_platform_team_01'
@@ -285,12 +367,22 @@ describe('personaPromptFilePath', () => {
   // A state dir that exists nowhere: the helper is string work only.
   const stateDir = '/nonexistent-state-dir-for-test'
 
-  test.each(['ops_bot', 'ops_bot_5e2526f3', 'e84c538e', personaKey('Z'.repeat(200))])(
-    'key %p gives <state dir>/bot-system-prompt.<key>.md',
-    (key) => {
-      expect(personaPromptFilePath(stateDir, key)).toBe(`${stateDir}/bot-system-prompt.${key}.md`)
-    },
-  )
+  test.each([
+    ['ops_bot', 'ops_bot'],
+    ['Ops Bot', 'ops_bot_5e2526f3'],
+    ['!!!', 'e84c538e'],
+    ['Release Coordinator For The Platform Team', 'release_coordinator_for_the_platform_tea_14d20503'],
+    ['Z'.repeat(200), 'z'.repeat(40) + '_d64527ab'],
+  ])('the prompt path keeps the full key for %p regardless of what exists', (name, expectedKey) => {
+    const key = personaKey(name)
+    const filename = `bot-system-prompt.${expectedKey}.md`
+    expect(personaPromptFilePath(stateDir, key)).toBe(join(stateDir, filename))
+    const state = makeTempDir()
+    const path = join(state, filename)
+    expect(personaPromptFilePath(state, key)).toBe(path)
+    mkdirSync(path)
+    expect(personaPromptFilePath(state, key)).toBe(path)
+  })
 
   test('the path depends only on the key: the same key gives the same file, keys that prefix one another stay apart', () => {
     expect(personaPromptFilePath(stateDir, 'dev')).toBe(personaPromptFilePath(stateDir, 'dev'))
@@ -300,11 +392,13 @@ describe('personaPromptFilePath', () => {
   test.each([
     ['a traversal', '../escape'],
     ['a path separator', 'a/b'],
+    ['a hyphen', 'a-b'],
+    ['a newline', 'a\nb'],
     ['an upper-case key', 'OpsBot'],
     ['the empty key', ''],
     ['a key longer than PERSONA_KEY_MAX_LENGTH', 'a'.repeat(PERSONA_KEY_MAX_LENGTH + 1)],
   ])('throws for %s, a key failing PERSONA_KEY_RE', (_label, key) => {
-    expect(() => personaPromptFilePath(stateDir, key)).toThrow('personaPromptFilePath: not a persona key')
+    expect(() => personaPromptFilePath(stateDir, key)).toThrow('Invalid persona key')
   })
 })
 

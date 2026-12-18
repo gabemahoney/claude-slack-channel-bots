@@ -2,7 +2,7 @@ import { ownRowRetryReadGoes, ownRowRetryReadScope, runWithOwnRowRecoveryScope }
 import { qualifyOwnRowRead, launchStartQualified, OwnRowSettleCancelled, cancelOwnRowSettles, cancelAllOwnRowSettles, beginOwnRowRead, openOwnRowReads, closeOwnRowReads, quiesceOwnRowReads, claimOwnRowReadService, onOwnRowReadCancelled, type OwnRowReadOwnership } from './own-row-settle.ts'
 import { captureOwnRowObservation, setOwnRowObservationLatch, type OwnRowObservation as OwnRowLatchObservation } from './own-row-observation.ts'
 import { prepareLaunchedBusySendTiming, type BusySendTimingAttempt } from './busy-send-timing.ts'
-import { submissionUnconfirmedFactsOf, type SubmissionUnconfirmedFacts } from './ad-error-class.ts'
+import { deliveryPermissionHoldOf, submissionUnconfirmedFactsOf, type SubmissionUnconfirmedFacts } from './ad-error-class.ts'
 import {
   ROW_AGENT_DIFFERENT,
   ROW_AGENT_MATCH,
@@ -21,7 +21,7 @@ import {
   watchRunningAgentRows, _resetRunningAgents, type RunningAgent, type RunningAgentRowObservation,
 } from './running-agent.ts'
 import type { AdInputHoldReading, AdInputHoldStore } from './ad-input-holds.ts'
-import { buildAdInputHoldNotice, buildAdInputOutcomeLine, buildAdInputHoldClearedLine } from './ad-input-notices.ts'
+import { buildAdInputHoldNotice, buildAdInputOutcomeLine, buildAdInputHoldClearedLine, buildDeliveryPermissionHoldLine } from './ad-input-notices.ts'
 /**
  * session-manager.ts — Library-backed startup orchestration for CSCB.
  *
@@ -251,8 +251,10 @@ import { buildAdInputHoldNotice, buildAdInputOutcomeLine, buildAdInputHoldCleare
  * The start sweep (`reconcileOrphans`,
  *) makes one `list` of every `service=cscb` row in every state; a
  * list failure records `orphan-cleanup-list-failed` and the sweep does
- * nothing more. It enriches applied own rows with Full Row `get` reads.
- * Over the whole list, before any kill, it applies the shared
+ * nothing more. Foreign server rows and unlabelled rows naming an
+ * unconfigured persona are kept without reads or effects; pre-persona
+ * rows retain their existing cleanup. Over the admitted rows, before any
+ * kill, it applies the shared
  * own-row read's act step to each row whose id is a key's own, so a
  * configured persona whose own row carries `provenance_conflict` or reads
  * `pending` with no launch start latches (once per episode, after a restart
@@ -261,7 +263,7 @@ import { buildAdInputHoldNotice, buildAdInputOutcomeLine, buildAdInputHoldCleare
  * every row labelled with it are then left unkilled for the whole pass,
  * whatever else the sweep would decide for them.
  * Next, in one write before the first kill, it records as retired the key
- * of every listed row labelled with a persona absent from the applied
+ * of every admitted row labelled with a persona absent from the applied
  * configuration, with the cause `absent-at-start`;
  * a failed write leaves the file as it was while the store holds those keys
  * in memory, and the sweep goes on. That batch record precedes every kill.
@@ -443,6 +445,7 @@ import { buildAdInputHoldNotice, buildAdInputOutcomeLine, buildAdInputHoldCleare
 import { ENTER_DELAY_MS, TYPED_RECONNECT_CONFIRM_MS, TYPED_RECONNECT_POLL_MS } from './delivery-constants.ts'
 import { REPLY_TOOL_PREALLOWED_LABEL } from './reply-reminder.ts'
 import type { DeliveryLifecycle, ReconnectInput } from './delivery-lifecycle.ts'
+import { DeliveryBudgetWait } from './delivery-call-budget.ts'
 import { deliveryTextWasRefused, mayScheduleMcpReconnect, ownsMcpReconnect, retireProfileSkippedReconnect, type McpReconnectOwnership } from './delivery-engine.ts'
 import {
   COVERED_RESUME_DEFERRED,
@@ -491,6 +494,7 @@ import { _resetReactionsInForce, forgetReactionsInForce, recordReactionsInForce 
 import { checkPersonaConfigDir, type ConfigDirCheckResult } from './persona-bringup.ts'
 import type { PersonaCheckFailure } from './persona-diagnostics.ts'
 import {
+  CSCB_SERVER_LABEL_KEY,
   CONFIG_DIR_LABEL_PREFIX,
   EFFORT_LABEL_KEY,
   MODEL_LABEL_KEY,
@@ -2976,9 +2980,10 @@ export interface OwnRowReadSite {
  *
  * [slack] <site>: <what> for <ref>: the get settled after its caller stopped — not acted on: no latch, clear or episode end
  *
- * Never throws.
+ * Cancellation catches can recheck silently after qualification already
+ * reported the stopped caller. Never throws.
  */
-function ownRowActGoes(key: string, at: OwnRowReadSite): boolean {
+function ownRowActGoes(key: string, at: OwnRowReadSite, reportStopped = true): boolean {
   if (at.readOwnership && !at.readOwnership.current()) return false
   if (!personaEligibleNow(key) || !ownRowRetryReadGoes(key)) return false
   if (at.actGoes === undefined) return true
@@ -2988,7 +2993,7 @@ function ownRowActGoes(key: string, at: OwnRowReadSite): boolean {
   } catch {
     goes = false
   }
-  if (!goes) {
+  if (!goes && reportStopped) {
     console.error(`${ownRowReadHead(key, at)}: the get settled after its caller stopped — not acted on: no latch, clear or episode end`)
   }
   return goes
@@ -3139,6 +3144,7 @@ export function getDeliveryLifecycle(): DeliveryLifecycle | undefined { return d
 
 /** Delivery reads retain row/pane classification without opening a recovery episode. */
 export async function handleDeliveryReadError(key: string, error: unknown, verb: 'get' | 'read-pane'): Promise<void> {
+  if (error instanceof DeliveryBudgetWait || error instanceof OwnRowSettleCancelled) throw error
   if (isInvalidFlagsError(error)) { await classifyWithInvalidFlagsRecheck(error); return }
   const at = { site: 'delivery engine', what: verb }
   if (verb === 'get') { applyOwnRowStatusStep(key, { thrown: error }, at); return }
@@ -3164,9 +3170,17 @@ export function applyDeliveryOwnRowRead(key: string, row: GetResult, observation
   if (!latched && row.instance_id === personaInstanceId(key)) noteTagPromptReading(key, row)
   return latched
 }
-/** Use the existing reconnect classifier for delivery call errors without
- * treating a possibly pending row as a dead session. */
+/** Diagnose known delivery holds; other errors retain reconnect handling without
+ * treating a possibly pending row as a dead session. The engine deduplicates holds. */
 export async function handleDeliveryKeyError(key: string, error: unknown, row: GetResult): Promise<void> {
+  if (error instanceof DeliveryBudgetWait || error instanceof OwnRowSettleCancelled) throw error
+  const hold = deliveryPermissionHoldOf(error)
+  if (hold) {
+    if (ownRowRetryReadGoes(key) && personaEligibleNow(key) && beginOwnRowRead(key).current()) {
+      console.error(buildDeliveryPermissionHoldLine(keyRef(key), hold))
+    }
+    return
+  }
   if (isInvalidFlagsError(error)) { await classifyWithInvalidFlagsRecheck(error); return }
   if (isAdErrorInstance(error, ErrSpawnNotInteractive) || isAdErrorInstance(error, ErrSpawnNotFound)) return
   await reconnectAnswerTo(key, latchRowStateRead(row.state), keyRef(key), error)
@@ -3231,7 +3245,9 @@ export async function readPersonaOwnRow(key: string, at: OwnRowReadSite): Promis
     at.readOwnership!.check()
     if (row?.instance_id === personaInstanceId(key) && personaEligibleNow(key)) row = await qualifyPersonaOwnRowRead(key, row, read, at)
   } catch (err) {
-    if (!runningAgentRead.current() || err instanceof OwnRowSettleCancelled || !at.readOwnership!.current()) return { kind: OWN_ROW_READ_SKIPPED }
+    if (!runningAgentRead.current() || !at.readOwnership!.current()) return { kind: OWN_ROW_READ_SKIPPED }
+    if (err instanceof OwnRowSettleCancelled && !ownRowActGoes(key, at, false)) return { kind: OWN_ROW_READ_SKIPPED }
+    if (err instanceof DeliveryBudgetWait || err instanceof OwnRowSettleCancelled) throw err
     if (oldLife && !personaEligibleNow(key)) {
       if (isAdErrorInstance(err, ErrSpawnNotFound)) noteOldLifeRowRead(personaInstanceId(key), { kind: OLD_LIFE_ROW_READ_NO_ROW }, oldLifeReadName(at))
       return isAdErrorInstance(err, ErrSpawnNotFound) ? { kind: OWN_ROW_READ_ABSENT } : { kind: OWN_ROW_READ_REFUSED, error: err }
@@ -3618,7 +3634,9 @@ export async function readPersonaOwnRowStatus(key: string, at: OwnRowReadSite): 
     })
     result = await qualifyPersonaOwnRowRead(key, await read(), read, at, readSettleEvidence)
   } catch (err) {
-    if (err instanceof OwnRowSettleCancelled || !at.readOwnership!.current() || err instanceof PersonaEligibilityChanged || !personaEligibleNow(key)) return { kind: OWN_ROW_STATUS_SKIPPED }
+    if (!at.readOwnership!.current() || err instanceof PersonaEligibilityChanged || !personaEligibleNow(key)) return { kind: OWN_ROW_STATUS_SKIPPED }
+    if (err instanceof OwnRowSettleCancelled && !ownRowActGoes(key, at, false)) return { kind: OWN_ROW_STATUS_SKIPPED }
+    if (err instanceof DeliveryBudgetWait || err instanceof OwnRowSettleCancelled) throw err
     if (applyOwnRowStatusStep(key, { thrown: err }, at)) return { kind: OWN_ROW_STATUS_LATCHED, rowState: LATCH_ROW_STATE_UNREADABLE }
     return isAdErrorInstance(err, ErrSpawnNotFound)
       ? { kind: OWN_ROW_STATUS_ABSENT }
@@ -4426,7 +4444,11 @@ export async function reconnectMcpWithCause(
           const persona = configuredPersonaForDelivery(key)
           return persona ? coveredPauseStepOf(persona, fresh) : 'deferred'
         },
-        pause: () => withOutageDetection(key, undefined, 'pause', client => client.pause({ instance_id: personaInstanceId(key), only_if_waiting: true }), { client }),
+        pause: onCompleted => withOutageDetection(key, undefined, 'pause', async client => {
+          const answer = await client.pause({ instance_id: personaInstanceId(key), only_if_waiting: true })
+          onCompleted()
+          return answer
+        }, { client }),
         resume: async (finished): Promise<CoveredResumeDecision> => {
           const profile = agentProfileForRow(finished.agent)
           if (!profile || profile.recoversOwnMcpSession) return 'profile-skipped'
@@ -4467,6 +4489,8 @@ export async function reconnectMcpWithCause(
       }
       return defer()
     } catch (error) {
+      if (error instanceof DeliveryBudgetWait || error instanceof OwnRowSettleCancelled) throw error
+      if (!ownRowRetryReadGoes(key)) return { outcome: 'transient' }
       if (error instanceof PersonaEligibilityChanged || !current()) {
         retire()
         return { outcome: 'transient', retryDisabled: true }
@@ -4594,6 +4618,15 @@ export async function reconnectMcpWithCause(
     life?.clearDeferred(key)
     return { outcome: 'ok' }
   } catch (err) {
+    if (err instanceof DeliveryBudgetWait || err instanceof OwnRowSettleCancelled) {
+      // A hook-blocked text was never dispatched. Retire only its own
+      // staged intent; accepted text must survive an Enter/read retry.
+      if (textCall && current() && deliveryLifecycle === life && getInput() === input) {
+        if (!clearRecord()) return holdSubmissionInput(key, unknownInputFacts())
+        clearInput()
+      }
+      throw err
+    }
     if (err instanceof PersonaEligibilityChanged || !current()) return { outcome: 'transient' }
     const facts = submissionUnconfirmedFactsOf(err, textCall ? 'text' : 'enter')
     if (facts) {
@@ -4652,9 +4685,10 @@ async function confirmTypedReconnect(
 /**
  * `reconnectMcpWithCause`'s answer to a refused `send-keys` (`err`), by
  * class (reconnect row; see `reconnectMcpWithCause`
- * for the table). Logs its one line. Never throws.
+ * for the table). Logs its one line. Local scheduling signals propagate.
  */
 async function reconnectAnswerTo(key: string, lastRead: LatchRowState, ref: string, err: unknown): Promise<ReconnectResult> {
+  if (err instanceof DeliveryBudgetWait || err instanceof OwnRowSettleCancelled) throw err
   if (err instanceof PersonaEligibilityChanged || !ownRowRetryReadGoes(key) || !personaEligibleNow(key)) return { outcome: 'transient' }
   if (submissionUnconfirmedFactsOf(err, 'text')) return { outcome: 'input-unconfirmed', facts: submissionUnconfirmedFactsOf(err, 'text')! }
   if (isInvalidFlagsError(err)) return reconnectInvalidFlagsAnswer(key, ref, err)
@@ -7607,6 +7641,23 @@ function deferIfConfigDirUnresolvable(persona: Persona): SpawnPersonaResult | un
  */
 let _spawnHomeDir: string | undefined
 
+/** Server identity captured after startup resolves the real state directory. */
+let cscbServerLabel: string | undefined
+
+export function setCscbServerLabelValue(value: string): void {
+  cscbServerLabel = value
+}
+
+/** Test-only seam: require the next composition to bind its own identity. */
+export function _resetCscbServerLabelValue(): void {
+  cscbServerLabel = undefined
+}
+
+function requireCscbServerLabelValue(): string {
+  if (cscbServerLabel === undefined) throw new Error('CSCB server identity has not been initialized')
+  return cscbServerLabel
+}
+
 /** Test-only seam: resolve the spawn `config_dir` label against `home`. */
 export function _setSpawnHomeDir(home: string): void {
   _spawnHomeDir = home
@@ -7675,6 +7726,7 @@ export function buildSpawnParams(
     tmux_session_name: personaTmuxSessionName(key),
     label: [
       SERVICE_LABEL,
+      `${CSCB_SERVER_LABEL_KEY}=${requireCscbServerLabelValue()}`,
       'tag_prompt=1', // every plain and reuse spawn.
       REPLY_TOOL_PREALLOWED_LABEL,
       `${PERSONA_LABEL_PREFIX}${key}`,
@@ -9019,7 +9071,8 @@ interface NoTranscriptReuseOptions {
  *     its collided answer included, which each caller handles; the
  *     diagnosis's notice is not posted for it, and a later attempt makes its
  *     own diagnosis.
- * Nothing here deletes, kills or makes a plain spawn. Never throws.
+ * Nothing here deletes, kills or makes a plain spawn. Local budget waits
+ * and ownership cancellation propagate to the delivery scheduler.
  */
 async function noTranscriptReuse(
   persona: Persona,
@@ -12783,8 +12836,10 @@ interface LaunchCallOptions {
  * speculative plain spawn retains prior files and restores them on collision
  * before the caller's ladder reads its row. A preparation/restoration failure
  * is reported and stops the path
- * (`SystemPromptPreparationError`). The call goes through spawn detection
- * (`withSpawnDetection`), recording its window: a new window
+ * (`SystemPromptPreparationError`). The call goes through spawn detection (`withSpawnDetection`, with
+ * `workingDirectory`). Its synchronous admission callback prepares the
+ * prompt and updates launch records only after the scope hook succeeds;
+ * budget waits and cancellation leave those effects untouched. A new window
  * starts just before the call, on the session manager's clock (`_now`),
  * replacing the persona's earlier one, and the call forgets the persona's
  * "this launch's row" record (`thisLaunchRows`) and its record of CSCB's own
@@ -12794,18 +12849,16 @@ interface LaunchCallOptions {
  * when the call returns success or, for a launch timeout
  * (`isLaunchTimeoutError`: `ErrCallTimeout`, or `ErrTmuxUnresponsive` whose
  * description carries "the session may have been created"), when the call's
- * error reaches CSCB. Any other error leaves the window with no end. At
- * exactly those two ends the preparation's warning lines are always logged,
- * each once (a line describes the file this call prepared), and the
- * persona's Reactions In Force record is replaced with `persona`'s Effective
- * reactions (`recordReactionsInForce`) only while the call's window is still
- * the persona's latest (no later launch call, and no teardown's
- * `forgetLaunchCalls`, came after it). A prompt-preparation failure,
- * `ErrInstanceIdCollision`, CONFLICT and every other error log no line and
- * leave the record as it was, so a ladder logs each line once, from the
- * call that launched. A forced-launch seam's observer set for the persona is told how the
- * call settled (`tellForcedLaunchObserver`; none is set outside those seams).
- * The call's answer or error is passed on unchanged. Every launch call goes
+ * error reaches CSCB. Any other native call error leaves the window with no end. When an
+ * end is recorded (the call's window still the persona's latest, after the
+ * eligibility checks), the persona's Reactions In Force record is replaced
+ * from `persona` (`recordReactionsInForce`) and this call's prompt warnings
+ * are logged. A refusal, CONFLICT,
+ * `PersonaEligibilityChanged`, a failed prompt preparation, a stale window
+ * and every other error leave it as it was. A
+ * forced-launch seam's observer set for the persona is told how the call
+ * settled (`tellForcedLaunchObserver`; none is set outside those seams). The
+ * call's answer or error is passed on unchanged. Every launch call goes
  * through here: every plain spawn (`plainSpawnOutcomeAt`) and a reuse spawn
  * directly, and every `resume` through `launchPrepared` or covered recovery.
  */
@@ -12819,65 +12872,76 @@ async function launchCallWithWindow<T>(
   const { key } = persona
   if (resumeOutcomeHolds.has(key)) throw new ResumeOutcomeHeld()
   if (!isSupportedPersona(persona) || !ownRowRetryReadGoes(key) || !personaEligibleNow(key)) throw new PersonaEligibilityChanged()
+  let keptThisLaunchRow: ThisLaunchRowRecord | undefined, keptOwnLaunch: OwnLaunchRecord | undefined
+  let keptResumeObservation: ResumeConnectionObservation | undefined
+  let launchLife: DeliveryLifecycle | undefined, resumeBinding: ReturnType<DeliveryLifecycle['rowBinding']>
+  let started: LaunchCallWindowRecord | undefined
   let promptWarnings: LaunchPromptPreparation = []
   let restorePrompts: PromptFileCollision | undefined
-  try {
-    if (options.intent !== 'covered-recovery') {
-      if (options.restorePromptsOnCollision && systemPromptPreparer) {
-        restorePrompts = retainPromptFilesAtSite(key)
-      }
-      promptWarnings = systemPromptPreparer?.(persona, { verb, ...(restorePrompts ? { retainSharedCandidate: restorePrompts.prepared } : {}) }) ?? []
-    }
-    if (verb === 'spawn' && agentProfileFor(persona.agent).prepareLaunchPromptText && promptWarnings.personaPromptText === undefined) {
-      throw new Error('Launch requires prepared persona prompt text')
-    }
-  } catch (err) {
-    restorePrompts?.cancel()
-    reportSystemPromptFailureAtSite(key, err)
-    throw new SystemPromptPreparationError('system-prompt-unwritable')
-  }
-  if (!personaEligibleNow(key)) throw new PersonaEligibilityChanged()
-  // Recheck after preparation, before a window or AD budget is consumed.
-  const folder = verb === 'spawn' ? checkLaunchConfigDir(persona) : undefined
-  if (folder && !folder.ok) {
-    restorePrompts?.cancel()
-    throw new LaunchConfigDirPreparationError(persona, folder)
-  }
-  const logPromptWarnings = (): void => {
-    for (const line of promptWarnings) console.error(line)
-  }
-  deliveryLifecycle?.activate(key)
-  const keptThisLaunchRow = thisLaunchRows.get(key)
-  const keptOwnLaunch = ownLaunches.get(key)
-  const keptResumeObservation = resumeConnectionObservations.get(key)
-  thisLaunchRows.delete(key)
-  ownLaunches.delete(key)
-  const launchLife = deliveryLifecycle
-  const resumeBinding = verb === 'resume' ? launchLife?.rowBinding(key) : undefined
-  const started: LaunchCallWindowRecord = { verb, startMs: _now() }
   const launchedAgent = verb === 'spawn' ? persona.agent : resumeAgent
-  launchCallWindows.set(key, started)
-  // A later actual launch revokes the preceding resume's connection read.
-  resumeConnectionObservations.delete(key)
-  invalidateRunningAgentReads(key)
   let observedDuringCall: RunningAgentRowObservation | undefined
   let unorderableAgentEvidence = false
-  const stopObserving = watchRunningAgentRows(key, (row, predecessor) => {
-    if (!runningAgentRowFollows(row, predecessor, started.startMs)) {
-      // Equal-time provenance cannot distinguish an unseen predecessor from
-      // a replacement. Retain uncertainty when its identity conflicts.
-      const observedStart = parseLaunchStart(row.launch_started_at) ?? parseLaunchStart(row.started_at)
-      if (observedStart === started.startMs &&
-        (!predecessor || runningAgentRowOrder(row, predecessor) !== 0) &&
-        (launchedAgent === undefined || compareRowAgent(row.agent, launchedAgent).kind !== ROW_AGENT_MATCH)) {
-        unorderableAgentEvidence = true
+  let folder: ConfigDirCheckResult | undefined
+  let stopObserving: (() => void) | undefined
+  const admitted = () => {
+    if (resumeOutcomeHolds.has(key)) throw new ResumeOutcomeHeld()
+    if (!ownRowRetryReadGoes(key) || !personaEligibleNow(key)) throw new PersonaEligibilityChanged()
+    try {
+      if (options.intent !== 'covered-recovery') {
+        if (options.restorePromptsOnCollision && systemPromptPreparer) {
+          restorePrompts = retainPromptFilesAtSite(key)
+        }
+        promptWarnings = systemPromptPreparer?.(persona, { verb, ...(restorePrompts ? { retainSharedCandidate: restorePrompts.prepared } : {}) }) ?? []
       }
-      return
+      if (verb === 'spawn' && agentProfileFor(persona.agent).prepareLaunchPromptText && promptWarnings.personaPromptText === undefined) {
+        throw new Error('Launch requires prepared persona prompt text')
+      }
+    } catch (err) {
+      restorePrompts?.cancel()
+      reportSystemPromptFailureAtSite(key, err)
+      throw new SystemPromptPreparationError('system-prompt-unwritable')
     }
-    // A repeated reading of the replacement can refine its Agent (including
-    // unknown); an older launch cannot displace newer evidence already seen.
-    if (!observedDuringCall || (runningAgentRowOrder(row, observedDuringCall) ?? 0) >= 0) observedDuringCall = row
-  })
+    if (!ownRowRetryReadGoes(key) || !personaEligibleNow(key)) {
+      restorePrompts?.cancel()
+      throw new PersonaEligibilityChanged()
+    }
+    // Recheck after preparation, before recording a launch window.
+    folder = verb === 'spawn' ? checkLaunchConfigDir(persona) : undefined
+    if (folder && !folder.ok) {
+      restorePrompts?.cancel()
+      throw new LaunchConfigDirPreparationError(persona, folder)
+    }
+    deliveryLifecycle?.activate(key)
+    keptThisLaunchRow = thisLaunchRows.get(key)
+    keptOwnLaunch = ownLaunches.get(key)
+    keptResumeObservation = resumeConnectionObservations.get(key)
+    thisLaunchRows.delete(key)
+    ownLaunches.delete(key)
+    launchLife = deliveryLifecycle
+    resumeBinding = verb === 'resume' ? launchLife?.rowBinding(key) : undefined
+    const window: LaunchCallWindowRecord = { verb, startMs: _now() }
+    started = window
+    launchCallWindows.set(key, window)
+    // A later actual launch revokes the preceding resume's connection read.
+    resumeConnectionObservations.delete(key)
+    invalidateRunningAgentReads(key)
+    stopObserving = watchRunningAgentRows(key, (row, predecessor) => {
+      if (!runningAgentRowFollows(row, predecessor, window.startMs)) {
+        // Equal-time provenance cannot distinguish an unseen predecessor from
+        // a replacement. Retain uncertainty when its identity conflicts.
+        const observedStart = parseLaunchStart(row.launch_started_at) ?? parseLaunchStart(row.started_at)
+        if (observedStart === window.startMs &&
+          (!predecessor || runningAgentRowOrder(row, predecessor) !== 0) &&
+          (launchedAgent === undefined || compareRowAgent(row.agent, launchedAgent).kind !== ROW_AGENT_MATCH)) {
+          unorderableAgentEvidence = true
+        }
+        return
+      }
+      // A repeated reading of the replacement can refine its Agent (including
+      // unknown); an older launch cannot displace newer evidence already seen.
+      if (!observedDuringCall || (runningAgentRowOrder(row, observedDuringCall) ?? 0) >= 0) observedDuringCall = row
+    })
+  }
   const mayPublish = () => launchCallWindows.get(key) === started &&
     (!deliveryLifecycle || deliveryLifecycle.active(key)) && ownRowRetryReadGoes(key) && personaEligibleNow(key)
   const publishRunningAgent = (agent: RunningAgent): void => {
@@ -12895,14 +12959,10 @@ async function launchCallWithWindow<T>(
     result = await withSpawnDetection(key, persona.working_directory, verb, client => {
       if (resumeOutcomeHolds.has(key)) throw new ResumeOutcomeHeld()
       return call(client, promptWarnings, folder, () => { nativeCallInvoked = true })
-    })
+    }, { onAdmitted: admitted })
   } catch (err) {
+    if (!started || err instanceof DeliveryBudgetWait || err instanceof OwnRowSettleCancelled) throw err
     if (observedDuringCall || !isAdErrorInstance(err, ErrInstanceIdCollision)) publishRunningAgent(undefined)
-    tellForcedLaunchObserver(key, { threw: true, error: err })
-    if (isLaunchTimeoutError(err, verb)) {
-      logPromptWarnings()
-      endLaunchCallRecorded(persona, started, LAUNCH_CALL_END_LAUNCH_TIMEOUT)
-    }
     if (isAdErrorInstance(err, ErrInstanceIdCollision)) {
       restoreLaunchRecords(key, started, keptThisLaunchRow, keptOwnLaunch)
       // A colliding probe started no launch; preserve the resume it found.
@@ -12912,38 +12972,26 @@ async function launchCallWithWindow<T>(
       settlePromptFilesAtSite(key, restorePrompts)
     } else settlePromptFilesAtSite(key, nativeCallInvoked && speculativeCallMayHaveLaunched(err) ? restorePrompts?.keep : restorePrompts?.cancel)
     if (err instanceof PersonaEligibilityChanged || !ownRowRetryReadGoes(key) || !personaEligibleNow(key)) throw new PersonaEligibilityChanged()
+    tellForcedLaunchObserver(key, { threw: true, error: err })
+    if (isLaunchTimeoutError(err, verb)) endLaunchCallWindow(persona, started, LAUNCH_CALL_END_LAUNCH_TIMEOUT, promptWarnings)
     throw err
   } finally {
-    stopObserving()
+    stopObserving?.()
   }
   settlePromptFilesAtSite(key, restorePrompts?.keep)
   if (!ownRowRetryReadGoes(key) || !personaEligibleNow(key)) throw new PersonaEligibilityChanged()
   if (launchCallWindows.get(key) === started) invalidateRunningAgentReads(key)
   publishRunningAgent(launchedAgent)
   tellForcedLaunchObserver(key, { threw: false })
-  logPromptWarnings()
-  const completed = endLaunchCallRecorded(persona, started, LAUNCH_CALL_END_RETURNED)
+  const completed = endLaunchCallWindow(persona, started!, LAUNCH_CALL_END_RETURNED, promptWarnings)
   // Resume success reports a launch during this call, even if it reported in
   // before the reply. Its start is a conservative bound, never an AD timestamp
   // inferred from waiting. Only the pre-call full row supplies the binding.
   if (completed && resumeBinding && launchLife === deliveryLifecycle && result && typeof result === 'object' &&
       'instance_id' in result && result.instance_id === personaInstanceId(key) && result.instance_id === resumeBinding.instance_id) {
-    launchLife?.observeResumedLaunch(key, resumeBinding, started.startMs)
+    launchLife?.observeResumedLaunch(key, resumeBinding, started!.startMs)
   }
   return result
-}
-
-/**
- * End `started`, `persona`'s launch call's window, with `end` and replace the
- * persona's Reactions In Force record from `persona`, both only while
- * `started` is still the persona's latest window.
- */
-function endLaunchCallRecorded(persona: Persona, started: LaunchCallWindowRecord, end: LaunchCallEnd): boolean {
-  if (launchCallWindows.get(persona.key) !== started) return false
-  const completed = endLaunchCallWindow(persona.key, started, end)
-  if (end === LAUNCH_CALL_END_RETURNED && completed) launchTimingAttempts.get(completed)?.publish()
-  if (completed && ownRowRetryReadGoes(persona.key) && personaEligibleNow(persona.key)) recordReactionsInForce(persona)
-  return completed !== undefined
 }
 
 /**
@@ -13054,13 +13102,24 @@ function checkThisLaunchRowOnRead(key: string, reading: ThisLaunchRowReading, la
   }
 }
 
-/** End `started`, persona `key`'s window, now, with `end`, while it is still the persona's latest. */
-function endLaunchCallWindow(key: string, started: LaunchCallWindowRecord, end: LaunchCallEnd): LaunchCallWindowRecord | undefined {
+/** Only a recorded end commits this call's reactions and prompt warnings. */
+function endLaunchCallWindow(
+  persona: Persona,
+  started: LaunchCallWindowRecord,
+  end: LaunchCallEnd,
+  promptWarnings: readonly string[],
+): LaunchCallWindowRecord | undefined {
+  const { key } = persona
   if (launchCallWindows.get(key) !== started) return
   const completed = { ...started, endMs: _now(), end }
   const timing = launchTimingAttempts.get(started)
   if (timing) launchTimingAttempts.set(completed, timing)
   launchCallWindows.set(key, completed)
+  if (end === LAUNCH_CALL_END_RETURNED) timing?.publish()
+  recordReactionsInForce(persona)
+  for (const line of promptWarnings) {
+    try { console.error(line) } catch { /* diagnostics cannot change the launch outcome */ }
+  }
   return completed
 }
 
@@ -13090,6 +13149,12 @@ function releaseLaunch(key: string, launch: Promise<SpawnPersonaResult>): void {
     // A covered predecessor may still start its cancelled working-row wait.
     cancelledLaunchWaits.delete(key)
   }
+}
+
+/** Test-only seam: retain a launch registration independently of its owner's cleanup. */
+export function _registerLaunchForTests(key: string, launch: Promise<SpawnPersonaResult>): () => void {
+  registerLaunch(key, launch)
+  return () => releaseLaunch(key, launch)
 }
 
 
@@ -13174,13 +13239,18 @@ function afterLaunchSucceeded(
 }
 
 
+/** Drain the key's launch owners, re-reading after each settlement; never spin on a retained settled owner. */
 export async function whenLaunchSettled(key: string): Promise<void> {
-  const inFlight = inFlightLaunches.get(key)
-  if (inFlight === undefined) return
-  try {
-    await inFlight
-  } catch {
-    /* the launch's own caller handles its outcome */
+  const awaited = new Set<Promise<SpawnPersonaResult>>()
+  for (;;) {
+    const inFlight = launchRegistrations.get(key)?.filter(launch => !awaited.has(launch)).at(-1)
+    if (inFlight === undefined) return
+    awaited.add(inFlight)
+    try {
+      await inFlight
+    } catch {
+      /* the launch's own caller handles its outcome */
+    }
   }
 }
 
@@ -13913,6 +13983,7 @@ export async function reuseSpawnForPersona(
     launched = await launchCallWithWindow(persona, 'spawn', (client, preparation, folder) =>
       spawnPreparedPersona(client, persona, config, preparation, folder, true))
   } catch (err) {
+    if (err instanceof DeliveryBudgetWait || err instanceof OwnRowSettleCancelled) throw err
     const promptFailure = promptFailureResult(key, err)
     if (promptFailure) return promptFailure
     // a latch re-check's retry whose answer is definite clears
@@ -17550,6 +17621,37 @@ function absentPersonaKeysOf(rows: readonly SweepLightRow[], personasByKey: Read
   return [...keys]
 }
 
+export type StartSweepSkippedRowInput =
+  | { instanceId: string; reason: 'foreign-server' }
+  | { instanceId: string; reason: 'legacy-unconfigured-persona'; personaKey: string }
+
+/** A safe, log-only explanation of why the list row is outside this sweep. */
+export function startSweepSkippedRowLine(input: StartSweepSkippedRowInput): string {
+  const id = JSON.stringify(renderLogMessageText(input.instanceId))
+  const detail = input.reason === 'foreign-server'
+    ? `instanceId=${id}: another server's row`
+    : `instanceId=${id} persona=${JSON.stringify(renderLogMessageText(input.personaKey))}: no server label and persona not configured here`
+  return `${SWEEP_LOG_PREFIX}: skipping row ${detail} — left unread, unkilled and unrecorded`
+}
+
+/** Labels establish cleanup scope only; they never establish agent state. */
+function startSweepSkippedRowOf(
+  row: SweepLightRow,
+  serverLabelValue: string,
+  configuredByKey: ReadonlyMap<string, ConfiguredPersona>,
+): StartSweepSkippedRowInput | undefined {
+  if (Object.hasOwn(row.labels, CSCB_SERVER_LABEL_KEY)) {
+    return row.labels[CSCB_SERVER_LABEL_KEY] === serverLabelValue
+      ? undefined : { instanceId: row.instance_id, reason: 'foreign-server' }
+  }
+  const personaKey = row.labels[PERSONA_LABEL_KEY]
+  if (personaKey && !configuredByKey.has(personaKey)) {
+    return { instanceId: row.instance_id, reason: 'legacy-unconfigured-persona', personaKey }
+  }
+  // Builds predating persona labels retain their checked cleanup policy.
+  return undefined
+}
+
 
 function recordAbsentPersonaKeys(keys: readonly string[]): number {
   if (keys.length === 0) return 0
@@ -17575,7 +17677,7 @@ function recordAbsentPersonaKeys(keys: readonly string[]): number {
 /**
  * The start sweep (amended by the contract,
  *), run by `main()` before any bring-up. It deletes no row: every
- * row is read, live strays are killed with the result checked, finished rows
+ * admitted row is read, live strays are killed with the result checked, finished rows
  * are never killed, and pre-persona and absent-persona rows are kept and
  * never resumed until agent-director's `expire` removes them. In this order:
  *
@@ -17584,11 +17686,15 @@ function recordAbsentPersonaKeys(keys: readonly string[]): number {
  *      entry and returns at once: nothing is latched, recorded, cleared or
  *      killed, no findMissing run follows and no summary line is logged; the
  *      start pass goes on.
+ *      Before publishing Running Agent identity or reading a Full Row, skip
+ *      foreign server labels and unlabelled rows naming an unconfigured persona.
+ *      Count them kept and protect them from post-run gets. Pre-persona cleanup
+ *      stays unchanged.
  *   2. Applied own rows are enriched with Full Row `get` reads, supplying
  *      `cwd`, `tmux_session_name`, `launch_started_at` and `liveness_note`.
  *      Light Rows supply `instance_id`, `state`, `parent_id`, `labels` and
  *      `agent`; enrichment refreshes `state` and `agent` from `get`.
- *      The latch pass over the whole list, before any kill
+ *      The latch pass over the admitted rows, before any kill
  *      (`latchFromListedRows`): each row whose id is a key's own goes
  *      through the shared own-row read's act step at
  *      `START_SWEEP_LIST_SITE`, so a configured persona whose own row
@@ -17602,7 +17708,7 @@ function recordAbsentPersonaKeys(keys: readonly string[]): number {
  *      and the directory-broken deferral, a `cwd` or `config_dir` other
  * than the persona's included; those rows are
  *      counted in `leftForLatch`.
- *   3. One batch record, before the first kill, of the key of every listed
+ *   3. One batch record, before the first kill, of the key of every admitted
  *      row, in any state, labelled with a persona absent from
  *      `personaConfig`, with the cause `absent-at-start`
  * (`recordAbsentPersonaKeys`); the keys are
@@ -17709,8 +17815,11 @@ export async function reconcileOrphans(
     return emptySweepResult()
   }
 
+  const serverLabelValue = requireCscbServerLabelValue()
   const client = getClient()
-  const listedReads = new Map(personaConfig.personas.map(persona => [persona.key, beginRunningAgentRead(persona.key)]))
+  const configuredByKey = new Map(personaConfig.personas.map(p => [p.key, p]))
+  const listedReads = new Map(Array.from(configuredByKey.keys(), key => [key, beginRunningAgentRead(key)]))
+  const skippedRows: StartSweepSkippedRowInput[] = []
   let listed: SweepLightRow[]
   try {
     // the service label only, so every row in every state is listed.
@@ -17718,13 +17827,18 @@ export async function reconcileOrphans(
     listed = r.spawns
     let observe = false
     try { observe = !isShuttingDown() } catch { /* a stopped sweep publishes nothing */ }
-    if (observe) {
-      for (const row of listed) {
-        const ownKey = ownRowKeyOfRowId(row.instance_id)
-        if (ownKey !== undefined && (listedReads.get(ownKey)?.current() ?? true)) {
-          // A Light Row contributes identity, never legacy Full Row provenance.
-          observeRunningAgentRow(ownKey, { instance_id: row.instance_id, agent: row.agent })
-        }
+    for (const row of listed) {
+      // A rejected row cannot supply identity, even at a configured instance ID.
+      const skipped = startSweepSkippedRowOf(row, serverLabelValue, configuredByKey)
+      if (skipped !== undefined) {
+        skippedRows.push(skipped)
+        continue
+      }
+      if (!observe) continue
+      const ownKey = ownRowKeyOfRowId(row.instance_id)
+      if (ownKey !== undefined && (listedReads.get(ownKey)?.current() ?? true)) {
+        // A Light Row contributes identity, never legacy Full Row provenance.
+        observeRunningAgentRow(ownKey, { instance_id: row.instance_id, agent: row.agent })
       }
     }
   } catch (err) {
@@ -17748,25 +17862,32 @@ export async function reconcileOrphans(
   }
   const records: SweepRowRecord[] = []
 
-  const configuredByKey = new Map(personaConfig.personas.map(p => [p.key, p]))
+  if (sweepStopsAtShutdown(pass)) {
+    for (const row of listed) records.push({ row, disposition: SWEEP_ROW_KEPT })
+    return endStartSweep(pass, records, 0)
+  }
+
   const personasByKey = new Map(personaConfig.personas.filter(isSupportedPersona).map(p => [p.key, p]))
   const refusedKeys = new Set(personaConfig.personas.filter(isRefusedPersona).map(p => p.key))
   const protectedIds = new Set([
     ...[...refusedKeys].map(personaInstanceId),
     ...listed.filter(row => startSweepLatchOf(row, refusedKeys) !== undefined).map(row => row.instance_id),
   ])
+  for (const skipped of skippedRows) {
+    protectedIds.add(skipped.instanceId)
+    if (!sweepStopsAtShutdown(pass)) console.error(startSweepSkippedRowLine(skipped))
+  }
   for (const row of listed) if (protectedIds.has(row.instance_id)) records.push({ row, disposition: SWEEP_ROW_KEPT })
   const rows = await readStartSweepRows(pass, listed.filter(row => !protectedIds.has(row.instance_id)), personasByKey)
 
-  // a shutdown begun by the time the list returns means no
-  // latch, no record write and no kill; every row counts as kept.
+  // Enrichment may have awaited a shutdown: no later latch, write or kill.
   if (sweepStopsAtShutdown(pass)) {
     for (const row of rows) records.push({ row, disposition: SWEEP_ROW_KEPT })
     return endStartSweep(pass, records, 0)
   }
 
   // every latch and record decision is made over the
-  // whole list before the first kill.
+  // admitted rows before the first kill.
   const absentKeys = absentPersonaKeysOf(rows, configuredByKey)
   const latched = latchFromListedRows(rows, personasByKey, new Set(absentKeys))
   const uncertain = new Set<string>()

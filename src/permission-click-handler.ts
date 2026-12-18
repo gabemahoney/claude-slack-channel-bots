@@ -20,8 +20,8 @@
  *
  * `ErrRelayFallenBack` means the request's relay is unavailable and AD
  * refuses the verdict. The handler neither retries nor touches the session:
- * it repaints the prompt message to ask a person to check the request at
- * the session's tmux pane, which may show no prompt. Fallback alone establishes
+ * the buttonless notice directs a human to inspect and answer the request
+ * or record an outside answer through agent-director. Fallback alone establishes
  * neither an elapsed window, an answerable dialog nor session health.
  *
  * `ErrNoOpenPermissionRequest` means agent-director has no open request it
@@ -77,10 +77,11 @@ import {
 import { isSupportedPersona, type Persona } from './config.ts'
 import { withOutageDetection } from './outage-state.ts'
 import { parsePermissionActionId, type PermissionDecision } from './permission-action-id.ts'
+import { buildRelayFallenBackClickDiagnostic, RELAY_FALLEN_BACK_TEXT } from './permission-notices.ts'
 import { describeSlackCallFailure } from './persona-connection-errors.ts'
 import { classifySlackError } from './persona-destination.ts'
 import { personaInstanceId, renderPersonaRef } from './persona-identity.ts'
-import { describeAgentDirectorFailure, getLivePermission, permissionPromptCopies, permissionPromptRegistrationGuard, RELAY_FALLEN_BACK_TEXT, rememberPermissionPromptCopy } from './permission-poller.ts'
+import { describeAgentDirectorFailure, getLivePermission, permissionPromptCopies, permissionPromptRegistrationGuard, rememberPermissionPromptCopy } from './permission-poller.ts'
 import { emitTrail as defaultEmitTrail } from './permission-trail.ts'
 import { redactSlackLogText } from './slack-log-redaction.ts'
 import type {
@@ -155,14 +156,10 @@ function buildDecisionBlocks(decision: PermissionDecision): unknown[] {
 }
 
 /**
- * Diagnostic for a click AD refused because the request's relay is unavailable.
+ * message body for a click AD refused with `ErrRelayFallenBack`. The
+ * relay hook can no longer deliver the click. Strip the inert buttons and
+ * direct a human to inspect and answer or record the request through AD.
  */
-export function buildRelayFallenBackLine(instanceId: string, requestToken: string): string {
-  return `[slack] permission-click: ErrRelayFallenBack from decide for ${instanceId} ` +
-    `(request_token=${requestToken}) — relay unavailable; a person must check this request at the session's tmux pane, which may show no prompt`
-}
-
-/** Buttonless fallback rendering; a person must check the request at the pane. */
 function buildRelayFallenBackBlocks(): unknown[] {
   return [
     {
@@ -444,13 +441,12 @@ export async function handlePermissionClick(
       }
       return true
     }
-    // AD refuses the verdict because the request's relay is unavailable.
-    // Do not retry or touch the session; ask a person to check the request at
-    // its pane without assuming a prompt, timeout or session health.
+    // AD could not deliver this verdict through the relay. Do not repeat the
+    // decision or infer a dialog from it; human inspection/recording is needed.
     if (err instanceof ErrRelayFallenBack) {
       logDeps(
         deps,
-        buildRelayFallenBackLine(instanceId, requestToken),
+        buildRelayFallenBackClickDiagnostic(instanceId, requestToken),
       )
       // This refusal is not an applied verdict; later AD reconciliation may
       // still replace the fallback rendering on every known copy.

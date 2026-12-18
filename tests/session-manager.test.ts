@@ -7,9 +7,13 @@ import { BOT_MCP_URL_LABEL_KEY, botMcpUrl, botMcpUrlLabelValue } from '../src/bo
 import { botSystemPromptPath, createLaunchPromptPreparer } from '../src/bot-system-prompt.ts'
 import { personaPromptFilePath, configDirLabelValue, EFFORT_LABEL_KEY, MODEL_LABEL_KEY, PERSONA_INSTANCE_ID_PREFIX, personaInstanceId, personaKey, personaSpawnEnv, personaTmuxSessionName, PROMPT_SUGGESTION_OFF_ENV, renderPersonaRef, SERVICE_LABEL, startValueLabels, type StartLabelKey } from '../src/persona-identity.ts'
 import { refusePersona, requireSupportedPersona, refusedPersona, makeMultiPersonaConfig, makePersonaConfigInput, makeStandInPersonaConfig } from './test-helpers/persona-config.ts'
+import { createHash } from 'node:crypto'
+import { _resetCscbServerLabelValue, setCscbServerLabelValue } from '../src/session-manager.ts'
+import * as deliveryInputNotices from '../src/ad-input-notices.ts'
+import { closeOwnRowReads, openOwnRowReads } from '../src/own-row-settle.ts'
 import { confirmedPendingReads } from './test-helpers/confirmed-pending-reads.ts'
 import { createBusySendTimingStore, setBusySendTimingStore, launchedBusySendTiming } from '../src/busy-send-timing.ts'
-import { cannedListResult, errDeliveryMissing, errDeliveryUnsupported, errDialogMaybeOpen, type ConflictCase as StubConflictCase, type StubDeleteParams, type StubKillResult, type StubSpawnResult, cannedErr, cannedFindMissing, cannedGetResult, cannedKillResult, cannedListRow, cannedOk, cannedPermissionRequest, cannedSpawnResult, cannedStatusResult, errCallTimeout, errConfigMalformed, errCwdNotADirectory, errCwdNotFound, errGeneric, errInstanceIdCollision, errInternal, errInvalidFlags, errJsonlMissing, errJsonlNeverWritten, errNoSessionId, errSchemaMismatch, errSendKeysWhileRelayed, errSpawnNotFound, errSpawnNotInteractive, errSpawnNotInteractiveLeftover, errSpawnNotInteractiveNoLaunchStart, errSpawnNotResumable, errSystemInstallDisappeared, errSystemInstallNotFound, errTmuxCaptureFailed, errTmuxKillFailed, errTmuxNotAvailable, errTmuxNotAvailableDifferentServer, errTmuxNotAvailableNewRowEnded, errTmuxSendKeys, errTmuxSessionConflict, errTmuxSessionCreate, errTmuxSessionCreateStaysPending, errTmuxUnresponsive, errTmuxUnresponsiveAfterDuplicateSession, errUnknownErrorName, errUnusableName, holdFindMissing, holdSpawns, KILL_FAILED_DESCRIPTIONS, makeStubCallLog, makeStubClient, makeStubResolveSystemBinary, nonLatchingNotes, PRE_TRUST_VALUES, provenanceNote, RESTORE_SENTENCES, SAMPLE_LAUNCH_START_DEFAULT, SAMPLE_LAUNCH_START_FRACTIONAL, SAMPLE_LAUNCH_START_NONE, SAMPLE_LAUNCH_START_WHOLE, STUB_INSTANCE_ID, STUB_TMUX_SESSION_NAME, stubCallCount, UNAVAILABLE_FORMS, unavailableForms, unknownNote, UNUSABLE_NAME_FAULTS, withRestoreSentence, type CannedGetResult, type CannedResponse, type CannedRowPersona, type FindMissingRowPlacement, type PersonaGetResultOverrides, type StubClient, type StubClientOptions, type StubResolveSystemBinaryOutcome, errSpawnNotPausable as errConditionalPause } from './test-helpers/agent-director-stub.ts'
+import { cannedListResult, errDeliveryMissing, errDeliveryUnsupported, errDialogMaybeOpen, type ConflictCase as StubConflictCase, type StubDeleteParams, type StubKillResult, type StubSpawnResult, cannedErr, cannedFindMissing, cannedGetResult, cannedKillResult, cannedListRow, cannedOk, cannedPermissionRequest, cannedSpawnResult, cannedStatusResult, errCallTimeout, errConfigMalformed, errCwdNotADirectory, errCwdNotFound, errGeneric, errInstanceIdCollision, errInternal, errInvalidFlags, errJsonlMissing, errJsonlNeverWritten, errNoSessionId, errSchemaMismatch, errRelayFallenBack, errSendKeysWhileRelayed, errSpawnNotFound, errSpawnNotInteractive, errSpawnNotInteractiveLeftover, errSpawnNotInteractiveNoLaunchStart, errSpawnNotResumable, errSystemInstallDisappeared, errSystemInstallNotFound, errTmuxCaptureFailed, errTmuxKillFailed, errTmuxNotAvailable, errTmuxNotAvailableDifferentServer, errTmuxNotAvailableNewRowEnded, errTmuxSendKeys, errTmuxSessionConflict, errTmuxSessionCreate, errTmuxSessionCreateStaysPending, errTmuxUnresponsive, errTmuxUnresponsiveAfterDuplicateSession, errUnknownErrorName, errUnusableName, holdFindMissing, holdSpawns, KILL_FAILED_DESCRIPTIONS, makeStubCallLog, makeStubClient, makeStubResolveSystemBinary, nonLatchingNotes, PRE_TRUST_VALUES, provenanceNote, RESTORE_SENTENCES, SAMPLE_LAUNCH_START_DEFAULT, SAMPLE_LAUNCH_START_FRACTIONAL, SAMPLE_LAUNCH_START_NONE, SAMPLE_LAUNCH_START_WHOLE, STUB_INSTANCE_ID, STUB_TMUX_SESSION_NAME, stubCallCount, UNAVAILABLE_FORMS, unavailableForms, unknownNote, UNUSABLE_NAME_FAULTS, withRestoreSentence, type CannedGetResult, type CannedResponse, type CannedRowPersona, type FindMissingRowPlacement, type PersonaGetResultOverrides, type StubClient, type StubClientOptions, type StubResolveSystemBinaryOutcome, errSpawnNotPausable as errConditionalPause } from './test-helpers/agent-director-stub.ts'
 import { deliveryLaunchFailureNameOf, AD_ERROR_CLASS_CONFIG, AD_ERROR_CLASS_CONFLICT, AD_ERROR_CLASS_ENVIRONMENT, AD_ERROR_CLASS_UNAVAILABLE, AD_ERROR_CLASS_UNCLASSIFIED, AD_ERROR_CLASS_UNUSABLE_NAME, classifyAdError, describeAdErrorClassification, describeAdFailureForLog, describeAgentDirectorFailure, killFailedDescriptionOf, LAUNCH_TIMEOUT_FORM_CALL_TIMEOUT, LAUNCH_TIMEOUT_FORM_TMUX_UNRESPONSIVE, type AdErrorClass, type LaunchTimeoutForm } from '../src/ad-error-class.ts'
 import { OLD_LIFE_HOLD_CAUSE_APPLY_STEP_1, loadRetiredKeyStore, OLD_LIFE_HOLD_CAUSE_START_SWEEP_KILL, OLD_LIFE_HOLD_CAUSE_START_SWEEP_LISTING, OLD_LIFE_HOLD_END_FIND_MISSING_IDS, OLD_LIFE_HOLD_END_READ_ENDED, OLD_LIFE_HOLD_END_READ_MISSING, OLD_LIFE_HOLD_LOG_PREFIX, oldLifeHoldBeganLine, oldLifeHoldEndedLine, RETIRED_KEY_CAUSE_ABSENT_AT_START, RETIRED_KEY_CAUSE_REMOVED, RETIRED_KEYS_LOG_PREFIX, RETIRED_KEYS_WRITTEN, type OldLifeHold, type OldLifeHoldEndReason, createOldLifeHoldSet } from '../src/retired-keys.ts'
 import { OLD_LIFE_WAIT_SITE } from '../src/old-life-wait.ts'
@@ -515,7 +519,7 @@ import {
   type UnavailableRetryRowRead,
   type UnavailableRetryTriggerSink
 } from '../src/unavailable-retry.ts'
-import { DEV_PLACEHOLDER_VERSION, PHASE1_RC_VERSION, CODEX_BOTS_VERSION, CODEX_BOTS_LATER_PATCH, CI_AD_RUNTIME_VERSION, COVERED_AD_VERSION, PRE_AGENT_DELIVERY_AD_VERSION } from './test-helpers/agent-director-versions.ts'
+import { AGENT_DELIVERY_VERSION, AGENT_DELIVERY_LATER_PATCH, DEV_PLACEHOLDER_VERSION, PHASE1_RC_VERSION, CODEX_BOTS_VERSION, CODEX_BOTS_LATER_PATCH, CI_AD_RUNTIME_VERSION, COVERED_AD_VERSION, PRE_AGENT_DELIVERY_AD_VERSION } from './test-helpers/agent-director-versions.ts'
 import { buildTempArchiveDb, messagesSince } from './test-helpers/archive-db.ts'
 import {
   CONFLICT_CASE_ROWS,
@@ -787,12 +791,15 @@ function recordNotice(key: string, text: string, options?: PersonaNoticeOptions)
   notices.push({ key, text, options })
 }
 
+let serverLabelValue: string
 let savedEnv: NodeJS.ProcessEnv
 
 beforeEach(() => {
   _resetRunningAgents()
   savedEnv = { ...process.env }
   fixtureDir = mkdtempSync(join(tmpdir(), 'cscb-sm-'))
+  serverLabelValue = createHash('sha256').update(realpathSync(fixtureDir), 'utf8').digest('hex').slice(0, 12)
+  setCscbServerLabelValue(serverLabelValue)
 
   // the background. Cap it short, so one left on the real
 
@@ -830,6 +837,7 @@ afterEach(() => {
 
   _resetOutageState()
   _resetSpawnHomeDir()
+  _resetCscbServerLabelValue()
   _resetConfigDirFs()
   _resetNotConnectedEpisodes()
 
@@ -1080,7 +1088,8 @@ function preSetAllFlags(key: string): void {
 // ---------------------------------------------------------------------------
 //
 // Spawns are keyed by persona: `cscb_<key>`, `slack_bot_<key>`, the labels
-// `service=cscb`, `persona=<key>`, `config_dir=<12 hex of the REAL effective
+// `service=cscb`, `cscb_server=<server identity>`, `persona=<key>`,
+// `config_dir=<12 hex of the REAL effective
 // claude_config_dir>` and nothing else (no `channel` label since section 6),
 // and the env `CSCB_PERSONA` / `CLAUDE_MANAGED_CHANNEL` (the key),
 // `CSCB_CRONTABLE_PATH`, `CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false` (
@@ -1137,7 +1146,7 @@ describe('spawnForPersona: fresh spawn parameters', () => {
     expect(params.instance_id).toBe(`cscb_${key}`)
     expect(params.tmux_session_name).toBe(`slack_bot_${key}`)
     expect(params.relay_mode).toBe('on')
-    expect(params.label).toEqual(['service=cscb', 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, `persona=${key}`, configDirLabelFor(configDir)])
+    expect(params.label).toEqual(['service=cscb', `cscb_server=${serverLabelValue}`, 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, `persona=${key}`, configDirLabelFor(configDir)])
     // The interim `channel=<key>` label is no longer written ( section 6).
     expect(params.label!.some((l) => l.startsWith('channel='))).toBe(false)
     expect(params.extra_env).toEqual({
@@ -1173,6 +1182,7 @@ describe('spawnForPersona: fresh spawn parameters', () => {
     expect('CLAUDE_CONFIG_DIR' in env).toBe(false)
     expect(spawnCalls[0].label).toEqual([
       'service=cscb',
+      `cscb_server=${serverLabelValue}`,
       'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL,
       'persona=c',
       `config_dir=${personaConfigDirLabelValue(undefined, home)}`,
@@ -1393,7 +1403,7 @@ describe('spawnForPersona: persona identity', () => {
     expect(spawnCalls[0].label).toContain('persona=ops_bot')
   })
 
-  test('a persona whose key is set directly (a channel-ID stand-in) spawns byte-identically as cscb_<key>', async () => {
+  test('a directly assigned key determines the launch identity independently of its Slack channel', async () => {
     const spawnCalls: import('agent-director').SpawnParams[] = []
     installStub({ spawnCalls })
     const topLevel = fixtureSubdir('top-level')
@@ -1412,6 +1422,7 @@ describe('spawnForPersona: persona identity', () => {
     expect(params.cwd).toBe('/repo/general')
     expect(params.label).toEqual([
       'service=cscb',
+      `cscb_server=${serverLabelValue}`,
       'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL,
       'persona=c0example02',
       configDirLabelFor(topLevel),
@@ -1584,7 +1595,7 @@ describe('spawnForPersona: collision-then-act', () => {
     expect(spawnCalls).toHaveLength(2)
     // fresh spawn carries the original params (same persona labels / id)
     expect(spawnCalls[1].instance_id).toBe('cscb_c')
-    expect(spawnCalls[1].label).toEqual(['service=cscb', 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, 'persona=c', `config_dir=${personaConfigDirLabelValue(undefined, home)}`])
+    expect(spawnCalls[1].label).toEqual(['service=cscb', `cscb_server=${serverLabelValue}`, 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, 'persona=c', `config_dir=${personaConfigDirLabelValue(undefined, home)}`])
     // row was already gone — no kill and no delete of a missing row
     expect(killCalls).toHaveLength(0)
     expect(deleteCalls).toHaveLength(0)
@@ -1683,7 +1694,7 @@ describe('collision ladder: ErrInvalidFlags on resume makes one version re-check
     recoveryAfterEach()
   })
 
-  /** A persona `C` whose spawn collides with its `ended` row, so the ladder resumes it and the resume rejects with `resumeError`. */
+  /** A persona `c` whose spawn collides with its `ended` row, so the ladder resumes it and the resume rejects with `resumeError`. */
   function installEndedRowResumeRejects(resumeError: Error) {
     const calls = {
       spawnCalls: [] as import('agent-director').SpawnParams[],
@@ -2138,7 +2149,7 @@ function newLadderCalls(): LadderCalls {
 // ---------------------------------------------------------------------------
 
 describe('collision ladder: cwd guard', () => {
-  /** Persona `C` with working_directory `work` (a real temp directory by default), the seam home installed. */
+  /** Persona `c` with working_directory `work` (a real temp directory by default), the seam home installed. */
   function guardConfig(work = fixtureSubdir('work')): { cfg: PersonaConfig; work: string } {
     useSpawnHome()
     const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: work } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
@@ -2158,7 +2169,7 @@ describe('collision ladder: cwd guard', () => {
     })
   }
 
-  /** The ladder's line for a row of `C` in `elsewhere` read `state`. */
+  /** The ladder's line for a row of `c` in `elsewhere` read `state`. */
   const mismatchLine = (elsewhere: string, work: string, state: string) =>
     `spawnForPersona: ${renderPersonaRef('c', 'c')} row cwd=${elsewhere} differs from working_directory=${work} (state=${state}) — replacing the row by a reuse spawn of the same id; nothing is deleted`
 
@@ -2277,7 +2288,7 @@ const RESUME_ENTRIES = ['ended', 'missing', 'waiting (dead session)', 'working (
 type ResumeEntry = (typeof RESUME_ENTRIES)[number]
 
 /**
- * Persona `C` with a real working directory and a real per-persona
+ * Persona `c` with a real working directory and a real per-persona
  * claude_config_dir; `overrides` go to the server-wide settings.
  */
 function labelConfig(
@@ -2379,7 +2390,7 @@ describe('collision ladder: config_dir guard before resume', () => {
     } else {
       expect(result).toEqual({ key: 'c', action: 'spawned' })
       expect(calls.spawnCalls.map((call) => call.reuse_finished)).toEqual([undefined, true])
-      expect(calls.spawnCalls[1].label).toEqual(['service=cscb', 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, 'persona=c', `config_dir=${expectedLabel}`])
+      expect(calls.spawnCalls[1].label).toEqual(['service=cscb', `cscb_server=${serverLabelValue}`, 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, 'persona=c', `config_dir=${expectedLabel}`])
       expect(calls.spawnCalls[1].extra_env?.['CLAUDE_CONFIG_DIR']).toBe(configDir)
     }
     // A fresh spawn, not amnesia: no transcript diagnosis, record or notice.
@@ -2532,7 +2543,7 @@ describe('collision ladder: config_dir guard before resume', () => {
     expect(deleteCalls).toEqual([])
     expect(spawnCalls.map((call) => [call.instance_id, call.reuse_finished])).toEqual([['cscb_c', undefined], ['cscb_c', true]])
     expect(spawnCalls[1].extra_env?.['CLAUDE_CONFIG_DIR']).toBe(later)
-    expect(spawnCalls[1].label).toEqual(['service=cscb', 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, 'persona=c', configDirLabelFor(later)])
+    expect(spawnCalls[1].label).toEqual(['service=cscb', `cscb_server=${serverLabelValue}`, 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, 'persona=c', configDirLabelFor(later)])
     expect(spawnCalls[1].label).not.toContain(configDirLabelFor(earlier))
   })
 })
@@ -3162,6 +3173,7 @@ describe('next launch: the applied values at launch time (next-launch rows)', ()
     expect(second.spawnCalls[1]!.extra_env?.['CLAUDE_CONFIG_DIR']).toBe(newDir)
     expect(second.spawnCalls[1]!.label).toEqual([
       'service=cscb',
+      `cscb_server=${serverLabelValue}`,
       'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL,
       `persona=${GUARD_KEY}`,
       `config_dir=${configDirLabelValue(join(realpathSync(realParent), 'claude-config-new'))}`,
@@ -4099,7 +4111,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
 
   /** A swept row of persona `persona` (`alpha`'s directory), id `id`, listed `state`. */
   const sweptRow = (cfg: PersonaConfig, home: string, id: string, persona: string, state = 'waiting'): import('agent-director').GetResult =>
-    cannedGetResult({ instance_id: id, state, labels: { service: 'cscb', persona } }, personaOf(cfg, 'alpha'), home)
+    cannedGetResult({ instance_id: id, state, labels: { service: 'cscb', cscb_server: serverLabelValue, persona } }, personaOf(cfg, 'alpha'), home)
 
   test('kills, with no delete, exactly the live rows with an absent persona, a wrong instance ID or a wrong cwd, and a live pre-persona row; keeps every row; leaves correct rows alone', async () => {
     const { cfg, home, betaReal } = sweepConfig()
@@ -4118,7 +4130,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
       // Pre-persona (only the interim `channel` label, no `persona` label), live: killed, kept.
       cannedGetResult({ instance_id: 'cscb_legacy', labels: { service: 'cscb', channel: 'alpha' } }, alpha, home),
       // Swept: names a persona absent from the applied configuration.
-      cannedGetResult({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', persona: 'departed', channel: 'departed' } }, alpha, home),
+      cannedGetResult({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', cscb_server: serverLabelValue, persona: 'departed', channel: 'departed' } }, alpha, home),
       // Swept: right persona label, another instance ID.
       cannedGetResult({ instance_id: 'cscb_alpha_old' }, alpha, home),
       // Swept: right label and instance ID, another cwd.
@@ -4186,7 +4198,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
         // Swept: the directory-broken persona's label, another instance ID.
         cannedGetResult({ instance_id: 'cscb_delta_old', cwd: broken.rowCwd }, delta, home),
         // Swept: an absent persona.
-        cannedGetResult({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', persona: 'departed' } }, alpha, home),
+        cannedGetResult({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', cscb_server: serverLabelValue, persona: 'departed' } }, alpha, home),
         // Pre-persona (no persona label), live: killed, kept.
         cannedGetResult({ instance_id: 'cscb_legacy', labels: { service: 'cscb' } }, alpha, home),
         // Kept: a correct row for a resolvable persona.
@@ -4639,7 +4651,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
         const spawns = [
           prePersonaRow('waiting'),
           cannedGetResult({ instance_id: 'cscb_alpha_old' }, alpha, home),
-          cannedGetResult({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', persona: 'departed' } }, alpha, home),
+          cannedGetResult({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', cscb_server: serverLabelValue, persona: 'departed' } }, alpha, home),
         ]
         installStub({
           killCalls,
@@ -4688,7 +4700,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
         const legacy = prePersonaRow('waiting')
         const fullRows = [
           legacy,
-          cannedGetResult({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', persona: 'departed' } }),
+          cannedGetResult({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', cscb_server: serverLabelValue, persona: 'departed' } }),
         ]
         installStub({
           killCalls,
@@ -4870,9 +4882,9 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
   describe('one findMissing run after the kills', () => {
     /** Every row id the default (empty) findMissing result leaves live, as the post-kill line lists them. */
     const POST_KILL_ROWS: ReadonlyArray<readonly [string, (cfg: PersonaConfig) => import('agent-director').GetResult[]]> = [
-      ['a swept row only', () => [cannedGetResult({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', persona: 'departed' } })]],
+      ['a swept row only', () => [cannedGetResult({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', cscb_server: serverLabelValue, persona: 'departed' } })]],
       ['a pre-persona row only', () => [prePersonaRow('waiting')]],
-      ['a pre-persona row and a swept row', () => [prePersonaRow('waiting'), cannedGetResult({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', persona: 'departed' } })]],
+      ['a pre-persona row and a swept row', () => [prePersonaRow('waiting'), cannedGetResult({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', cscb_server: serverLabelValue, persona: 'departed' } })]],
     ]
 
     test.each(POST_KILL_ROWS.flatMap(([label, rows]) => [
@@ -4967,7 +4979,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
       const { cfg, home } = sweepConfig()
       const noLaunchStart = { state: AGENT_DIRECTOR_PENDING_STATE, launch_started_at: undefined }
       const rows = [
-        cannedGetResult({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', persona: 'departed' }, ...noLaunchStart }),
+        cannedGetResult({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', cscb_server: serverLabelValue, persona: 'departed' }, ...noLaunchStart }),
         cannedGetResult({ instance_id: 'cscb_alpha_old', ...noLaunchStart }, personaOf(cfg, 'alpha'), home),
       ]
       expect(rows.map((row) => 'launch_started_at' in row)).toEqual([false, false])
@@ -4999,8 +5011,8 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
       const fullRows = [
         prePersonaRow('ended'),
         prePersonaRow('missing'),
-        cannedGetResult({ instance_id: 'cscb_departed', state: 'ended', labels: { tag_prompt: '1', service: 'cscb', persona: 'departed' } }),
-        cannedGetResult({ instance_id: 'cscb_departed_old', state: 'missing', labels: { tag_prompt: '1', service: 'cscb', persona: 'departed' } }),
+        cannedGetResult({ instance_id: 'cscb_departed', state: 'ended', labels: { tag_prompt: '1', service: 'cscb', cscb_server: serverLabelValue, persona: 'departed' } }),
+        cannedGetResult({ instance_id: 'cscb_departed_old', state: 'missing', labels: { tag_prompt: '1', service: 'cscb', cscb_server: serverLabelValue, persona: 'departed' } }),
         cannedGetResult({ instance_id: 'cscb_alpha_old', state: 'missing' }, personaOf(cfg, 'alpha'), home),
         cannedGetResult({ cwd: fixtureSubdir('elsewhere'), state: 'ended' }, personaOf(cfg, 'gamma'), home),
         cannedGetResult({}, personaOf(cfg, 'alpha'), home),
@@ -5999,7 +6011,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
 // ---------------------------------------------------------------------------
 
 describe('collision ladder: a directory-broken persona keeps its row', () => {
-  /** Persona `C` in `workingDirectory`, the seam home installed. */
+  /** Persona `c` in `workingDirectory`, the seam home installed. */
   function brokenConfig(workingDirectory: string): PersonaConfig {
     useSpawnHome()
     return applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: workingDirectory } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
@@ -6514,7 +6526,7 @@ describe('an unresolvable claude_config_dir keeps the row and skips the launch',
       expect(await spawnForPersona(personaOf(cfg, 'c'), cfg)).toEqual({ key: 'c', action: 'spawned' })
     })
 
-    expect(first.spawnCalls[0]!.label).toEqual(['service=cscb', 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, 'persona=c', `config_dir=${expected}`])
+    expect(first.spawnCalls[0]!.label).toEqual(['service=cscb', `cscb_server=${serverLabelValue}`, 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, 'persona=c', `config_dir=${expected}`])
     expect(first.spawnCalls[0]!.extra_env?.['CLAUDE_CONFIG_DIR']).toBe(configDir)
     expect(configDirLines(errLog)).toEqual([])
 
@@ -6704,9 +6716,9 @@ describe('startupSessionManager', () => {
     // Each spawn carries its own persona's working directory and persona label.
     const byId = new Map(spawnCalls.map((p) => [p.instance_id, p]))
     expect(byId.get('cscb_alpha')!.cwd).toBe('/x/alpha')
-    expect(byId.get('cscb_alpha')!.label).toEqual(['service=cscb', 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, 'persona=alpha', expect.stringMatching(/^config_dir=/)])
+    expect(byId.get('cscb_alpha')!.label).toEqual(['service=cscb', `cscb_server=${serverLabelValue}`, 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, 'persona=alpha', expect.stringMatching(/^config_dir=/)])
     expect(byId.get('cscb_beta')!.cwd).toBe('/x/beta')
-    expect(byId.get('cscb_beta')!.label).toEqual(['service=cscb', 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, 'persona=beta', expect.stringMatching(/^config_dir=/)])
+    expect(byId.get('cscb_beta')!.label).toEqual(['service=cscb', `cscb_server=${serverLabelValue}`, 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, 'persona=beta', expect.stringMatching(/^config_dir=/)])
     // Result counts are per persona.
     expect(result.succeeded).toBe(2)
     expect(result.freshSpawned).toBe(2)
@@ -8370,7 +8382,7 @@ function useFakeNow(): FakeClock {
   return clock
 }
 
-/** One persona `C` whose wait polls every 1 ms; `overrides` go to the whole config. */
+/** One persona `c` whose wait polls every 1 ms; `overrides` go to the whole config. */
 function waitConfig(overrides: Partial<Omit<PersonaConfig, 'personas'>> = {}): PersonaConfig {
   return applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1, ...overrides }))
 }
@@ -8394,12 +8406,12 @@ function showPane(opts: StubClientOptions, pane: PaneReading): void {
   opts.readPaneResults = pane instanceof Error ? undefined : [cannedReadPaneResult(pane)]
 }
 
-/** Persona `C`'s agent-director row reading `working`, naming `transcript` (without one: no transcript). */
+/** Persona `c`'s agent-director row reading `working`, naming `transcript` (without one: no transcript). */
 function workingRowOf(cfg: PersonaConfig, transcript?: Transcript): CannedGetResult {
   return personaRow(cfg, 'c', { state: 'working', ...transcript?.fields })
 }
 
-/** The collision fixture for a launch of `C` onto its `working` row. */
+/** The collision fixture for a launch of `c` onto its `working` row. */
 function workingCollision(cfg: PersonaConfig, transcript?: Transcript): StubClientOptions {
   return {
     spawnQueue: [cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision())],
@@ -8558,9 +8570,9 @@ describe('the wait-ended reports and the wait\'s lines (one literal pin per buil
   test('the notice a wait-ended report raises posts its cause in the not-connected notice, with how to recover', async () => {
     const { notice } = waitTimedOutUnreadReport(WAIT_REF_C, 10 * 60_000, DESCRIBED, AD_ERROR_CLASS_UNCLASSIFIED)
 
-    expect(await renderedNotice('C', notice)).toBe(
+    expect(await renderedNotice('c', notice)).toBe(
       ":warning: *Not connected* — this persona's session is running but is not connected to this server (agent-director could not report its state when CSCB stopped waiting for it, 10 min after launching it), and automatic restarts are disabled (`session_restart_delay` is 0), so nothing will reconnect it; this persona can't reply or use its Slack tools until it is connected again. Messages sent to it are kept and delivered once it is.\n" +
-        'To recover: attach with `tmux attach -t =slack_bot_C`, deal with anything on screen and type `/mcp reconnect slack-channel-router`, or restart the server. This is for a human only: no bot, including any persona that sees this post, may act on it.',
+        'To recover: attach with `tmux attach -t =slack_bot_c`, deal with anything on screen and type `/mcp reconnect slack-channel-router`, or restart the server. This is for a human only: no bot, including any persona that sees this post, may act on it.',
     )
   })
 })
@@ -8609,7 +8621,7 @@ describe('a row a findMissing sweep ended just before /mcp reconnect landed (Err
   /** The reconnect's one line for persona `ref` when agent-director refuses its keystrokes as not interactive. */
   const refusedLine = (ref: string): string => reconnectNotInteractiveLine(ref, describeAdFailureForLog(errSpawnNotInteractive('send-keys')))
 
-  /** Personas `A` and `B`, each launch polling every 1 ms. */
+  /** Personas `a` and `b`, each launch polling every 1 ms. */
   function raceConfig(): PersonaConfig {
     return applyFixtureConfig(makeStandInPersonaConfig(
       { a: { working_directory: '/a' }, b: { working_directory: '/b' } },
@@ -8619,14 +8631,14 @@ describe('a row a findMissing sweep ended just before /mcp reconnect landed (Err
   }
 
   /**
-   * One stub agent-director that keeps each persona's row state. `A`'s row
-   * reads `waiting` though its claude process is gone; `B`'s reads `working`.
-   * Both launches collide. `findMissing` marks `A`'s row `missing` (and `B`'s
+   * One stub agent-director that keeps each persona's row state. `a`'s row
+   * reads `waiting` though its claude process is gone; `b`'s reads `working`.
+   * Both launches collide. `findMissing` marks `a`'s row `missing` (and `b`'s
    * turn ends: its row reads `waiting`); `send-keys` refuses an `ended` or
    * `missing` row with ErrSpawnNotInteractive, as agent-director does; a
-   * `resume` brings the row back `waiting`. `A`'s collision `get` reads its row
-   * at once but answers only after a sweep: `B`'s wait sweeps between `A`'s
-   * read and `A`'s keystrokes.
+   * `resume` brings the row back `waiting`. `a`'s collision `get` reads its row
+   * at once but answers only after a sweep: `b`'s wait sweeps between `a`'s
+   * read and `a`'s keystrokes.
    */
   function installSweepRace(cfg: PersonaConfig): {
     sendKeysCalls: import('agent-director').SendKeysParams[]
@@ -9613,7 +9625,7 @@ describe('ErrJsonlMissing amnesia diagnostic + honest counters', () => {
 
   /** Build a temp archive DB holding `count` post-spawn messages for CH. */
   function makeArchiveWithMessagesSince(startedAt: string, count: number): string {
-    const built = messagesSince(startedAt, CH, count)
+    const built = messagesSince(startedAt, 'C_WRB', count)
     archiveCleanups.push(built.cleanup)
     return built.dbPath
   }
@@ -11596,7 +11608,8 @@ interface LadderSite {
 
 /** A row for `persona` in its own directory with its current labels (`cannedGetResult` in persona form), with `overrides`. */
 function harnessRow(h: RecoveryHarness, persona: Persona, overrides: PersonaGetResultOverrides): CannedGetResult {
-  return cannedGetResult(overrides, persona, h.home)
+  const row = cannedGetResult(overrides, persona, h.home)
+  return row.labels.persona ? { ...row, labels: { ...row.labels, cscb_server: h.serverLabelValue } } : row
 }
 
 /** `persona`'s row in its own directory reading `state`, with no `config_dir` label (never resumed). */
@@ -14338,6 +14351,7 @@ describe('(hatch A2): the gets leaves alone latch no one and keep their behaviou
       getResult: harnessRow(h, persona, { state: 'check_permission', liveness_note: provenanceNote, permission_requests: [cannedPermissionRequest()] }),
     })
     const ivl = startManualPoller({
+      serverLabelValue: h.serverLabelValue,
       getClient: () => h.stub.client as unknown as ReturnType<PollerDeps['getClient']>,
       clientFor: makePersonaClients((key) => (key === p ? slack : undefined)).clientFor,
       getPersona: (key) => h.config.personas.filter(isSupportedPersona).find((candidate) => candidate.key === key),
@@ -16862,6 +16876,7 @@ describe('(hatch A2): the gets leaves alone latch no one on a pending row with n
       getResult: requested,
     })
     const ivl = startManualPoller({
+      serverLabelValue: h.serverLabelValue,
       getClient: () => h.stub.client as unknown as ReturnType<PollerDeps['getClient']>,
       clientFor: makePersonaClients((key) => (key === p ? slack : undefined)).clientFor,
       getPersona: (key) => h.config.personas.filter(isSupportedPersona).find((candidate) => candidate.key === key),
@@ -25511,7 +25526,7 @@ describe('the prompt preparation of each Launch Call: its warning lines logged a
     expect(second.filter((line) => line === lone)).toHaveLength(1)
   })
 
-  test('a teardown\'s forgetLaunchCalls while P\'s first spawn is in flight: the call\'s return still logs its lines, once each', async () => {
+  test('a teardown\'s forgetLaunchCalls while P\'s first spawn is in flight: the call\'s stale return records no warnings', async () => {
     const { h, p } = buildRecoveryCase()
     const persona = prepareCase(h, p)
     const hold = holdLaunchCall(h, 'spawn')
@@ -25524,7 +25539,7 @@ describe('the prompt preparation of each Launch Call: its warning lines logged a
     await launched
 
     expect(launchCallWindowOf(p)).toBeUndefined()
-    expect(promptWarningLines(h)).toEqual(promptWarningsOf(1))
+    expect(promptWarningLines(h)).toEqual([])
   })
 
   // A change confirmed at the ladder's first preparation, so every later
@@ -25872,6 +25887,51 @@ describe('guard: reconnect final awaited get', () => {
 describe('production delivery error effects', () => {
   afterEach(recoveryAfterEach)
 
+  const relayHolds = [
+    ['relay-fallen-back', errRelayFallenBack, 'ErrRelayFallenBack; permission relay fell back without a recorded pane answer'],
+    ['relay-held', errSendKeysWhileRelayed, 'ErrSendKeysWhileRelayed; a permission relay hook may still answer or deliver a recorded verdict'],
+  ] as const
+
+  test.each(relayHolds)('b.x8y %s logs the exact delivery diagnosis without recovery effects', async (hold, makeError, explanation) => {
+    const { h, p, b } = buildRecoveryCase()
+    const error = Object.assign(makeError(), { errDescription: sentinelInMessage('private relay description /private/request'),
+      errDetails: { request_token: 'private-request-token', tool_input: 'private queued body' } })
+    await handleDeliveryKeyError(p, error, harnessRow(h, personaOf(h.config, p), { state: 'waiting' }))
+    expect(h.stub.callCount()).toBe(0)
+    expect(h.triggers).toEqual([])
+    expect(h.latchEvents).toEqual([])
+    expect(h.notices).toEqual([])
+    expect(h.outageNotices).toEqual([])
+    expect(h.unclassifiedErrorOpen(p)).toBe(false)
+    expect([getFailureCount(p), getFailureCount(b)]).toEqual([0, 0])
+    const expected = `[slack] delivery: send-keys refused for persona=${p} — hold=${hold} name=${explanation}; queued message kept; retrying with existing backoff`
+    expect(h.errors).toEqual([expected])
+    const builder = Reflect.get(deliveryInputNotices, 'buildDeliveryPermissionHoldLine')
+    expect(typeof builder).toBe('function')
+    expect(builder(`persona=${p}`, hold)).toBe(expected)
+    expect(builder('persona=alpha\nforged', hold)).toBe(`[slack] delivery: send-keys refused for persona=alpha forged — hold=${hold} name=${explanation}; queued message kept; retrying with existing backoff`)
+    expect(h.errors.join('\n')).not.toMatch(/private-request-token|private queued body|private\/request|reconnectMcp|UNCLASSIFIED/)
+    assertNoLeak(h.captured())
+  })
+
+  test.each(relayHolds.flatMap(row => ['ineligible', 'cancelled'].map(suppression => ({ row, suppression }))))(
+    'b.x8y $row.0 preserves $suppression suppression after a diagnosed refusal', async ({ row: [hold, makeError, explanation], suppression }) => {
+      const { h, p } = buildRecoveryCase()
+      const row = harnessRow(h, personaOf(h.config, p), { state: 'waiting' })
+      await handleDeliveryKeyError(p, makeError(), row)
+      if (suppression === 'ineligible') personaService.setPersonaEligibilityQuery(() => false)
+      else closeOwnRowReads()
+      try { await handleDeliveryKeyError(p, makeError(), row) }
+      finally { openOwnRowReads() }
+      expect(h.errors).toEqual([`[slack] delivery: send-keys refused for persona=${p} — hold=${hold} name=${explanation}; queued message kept; retrying with existing backoff`])
+      expect(h.stub.callCount()).toBe(0)
+      expect(h.triggers).toEqual([])
+      expect(h.latchEvents).toEqual([])
+      expect(h.unclassifiedErrorOpen(p)).toBe(false)
+      assertNoLeak(h.captured())
+    },
+  )
+
   test.each(['key-conflict', 'key-unusable', 'pane-conflict', 'get-unusable'] as const)('%s latches its persona with the delivery reading and leaves its sibling alone', async mode => {
     const { h, p, b } = buildRecoveryCase()
     const keyCall = mode.startsWith('key')
@@ -25965,6 +26025,9 @@ describe('reconnect continuation preserves partial command input', () => {
 })
 
 describe('b.6ik reconnect call-budget refusals', () => {
+  // Composer and durable/non-durable recovery controls complement the engine
+  // scheduling matrix in budget-wait-reconnect.test.ts. Direct callers receive
+  // the same local signal that the production engine owns and schedules.
   let life: DeliveryLifecycle | undefined
   afterEach(async () => {
     setSubmissionInputServices(undefined)
@@ -25979,6 +26042,7 @@ describe('b.6ik reconnect call-budget refusals', () => {
     setDeliveryLifecycle(lifecycle)
     const row = harnessRow(h, harnessPersona(h, p), { state: 'waiting' })
     const trace: { kind: string; budget: number }[] = [], submitted: string[] = []
+    const budgetWait = new DeliveryBudgetWait(NOT_NOW_RETRY_MS[0])
     let budgetCalls = 0, refuseAt = 0, refused = 0, input = ''
     h.script({
       getFn: () => { trace.push({ kind: 'get', budget: budgetCalls }); return { ...row } },
@@ -25991,8 +26055,11 @@ describe('b.6ik reconnect call-budget refusals', () => {
     })
     const run = async () => {
       const work = scope.run(p, h.stub.client as unknown as Client, () => {
-        if (++budgetCalls === refuseAt) { refused++; throw new DeliveryBudgetWait(NOT_NOW_RETRY_MS[0]) }
+        if (++budgetCalls === refuseAt) { refused++; throw budgetWait }
       }, () => reconnectMcpWithCause(p, WAITING_READ))
+      // Observe rejection while driving the fake clock; return the original
+      // promise below so callers still assert the exact scheduling signal.
+      void work.catch(() => {})
       await clock.flush(); await clock.advance(ENTER_DELAY_MS)
       return work
     }
@@ -26009,7 +26076,7 @@ describe('b.6ik reconnect call-budget refusals', () => {
       for (const key of h.keys) disk.store.load(key)
       await installRecoverySubmissionInputServices(h, disk.store)
     }
-    return { h, p, life: lifecycle, disk, run, submitted, refused: () => refused, input: () => input,
+    return { h, p, life: lifecycle, disk, run, submitted, budgetWait, refused: () => refused, input: () => input,
       keys: () => h.stub.calls.sendKeysCalls.slice(keyStart).map(params => params.text ?? params.key),
     }
   }
@@ -26026,7 +26093,7 @@ describe('b.6ik reconnect call-budget refusals', () => {
 
   test.each([false, true].map(durable => ({ durable })))('text refusal, durable=$durable: retry types and submits the complete command', async ({ durable }) => {
     const f = await budgetCase('text', durable)
-    expect((await f.run()).outcome).toBe('transient')
+    await expect(f.run()).rejects.toBe(f.budgetWait)
     expect(f.keys()).toHaveLength(0)
     expect(f.input()).toBe('')
     expect(f.submitted).toHaveLength(0)
@@ -26064,7 +26131,7 @@ describe('b.6ik reconnect call-budget refusals', () => {
   test.each([false, true].flatMap(durable => (['Enter', 'admission', 'before-text'] as const).map(boundary => ({ durable, boundary }))))(
     '$boundary refusal, durable=$durable: retry preserves only successfully typed input', async ({ durable, boundary }) => {
       const f = await budgetCase(boundary, durable), typed = boundary === 'Enter'
-      expect((await f.run()).outcome).toBe('transient')
+      await expect(f.run()).rejects.toBe(f.budgetWait)
       expect(f.keys()).toHaveLength(typed ? 1 : 0)
       expect(f.keys()).toEqual(typed ? [RECONNECT_TEXT] : [])
       expect(f.submitted).toHaveLength(0)

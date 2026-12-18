@@ -110,7 +110,7 @@
  * is made by the package's production code for the forced call. It removes
  * no row and ends no session, before or after that call.
  */
-import { existsSync, readFileSync, realpathSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 
 if (!existsSync('/etc/cscb-ci-image')) {
@@ -313,6 +313,11 @@ async function preparePersona(context: ForcedCallContext): Promise<PreparedPerso
     'createLaunchPromptPreparer',
   )
   const stateDir = await packageFunction<() => string>(context, 'config.ts', 'resolveServerStateDir')
+  const serverDirectory = stateDir()
+  mkdirSync(serverDirectory, { recursive: true })
+  const serverLabelValue = await packageFunction<(canonicalStateDir: string) => string>(context, 'persona-identity.ts', 'cscbServerLabelValue')
+  const installServerLabel = await packageFunction<(value: string) => void>(context, 'session-manager.ts', 'setCscbServerLabelValue')
+  installServerLabel(serverLabelValue(realpathSync(serverDirectory)))
   const installPromptGate = await packageFunction<(prepare: (persona: unknown) => readonly string[]) => void>(
     context,
     'session-manager.ts',
@@ -320,7 +325,7 @@ async function preparePersona(context: ForcedCallContext): Promise<PreparedPerso
   )
   installPromptGate(createLaunchPrompt({
     appliedConfig: () => config,
-    stateDir: stateDir(),
+    stateDir: serverDirectory,
     removeLegacyReplyHooks: () => {},
     log: (line: string) => console.error(line),
   }))

@@ -226,7 +226,7 @@ describe('capstone — two-row plural projection end-to-end', () => {
     const getClient = () => sharedClient
 
     initOutageState({ getClient: getClient as unknown as () => Client, notify: () => {} })
-    const ivl = startManualPoller({ getClient, clientFor: clients.clientFor, getPersona, getPersonaConfig: () => null })
+    const ivl = startManualPoller({ serverLabelValue: '0123456789ab', getClient, clientFor: clients.clientFor, getPersona, getPersonaConfig: () => null })
 
     // -----------------------------------------------------------------
     // Tick N — two open rows produce two distinct prompts

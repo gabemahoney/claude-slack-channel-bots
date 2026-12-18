@@ -1,3 +1,4 @@
+import { buildHandoverHoldNotice, buildHandoverHoldClearedNotice, HANDOVER_HOLD_ALERT_AFTER_MS } from '../src/delivery-notices.ts'
 import { CONFLICT_NOTICE_HUMAN_ONLY_LINE, CONFLICT_NOTICE_LIST_LINE_UNSAFE_NAME, conflictNoticeText, LATCH_CASE_CONFLICTING_LABELS, LATCH_CASE_LEFTOVER, LATCH_KIND_CONFLICT, LATCH_KIND_HOLD, LATCH_RECOVERY_REASON_CLEARED_BY_HAND, LATCH_RECOVERY_REASON_RELAUNCH_NOT_REFUSED, LATCH_RECOVERY_REASON_RETRY_NOT_REFUSED, LATCH_RECOVERY_REASON_ROW_GONE, latchRecoveryReasonRowReads, latchRecoveryText, launchStartNotRecordedNoticeText, unusableNameNoticeText, type ConflictLatchCase, type LatchKind, type LatchRecoveryReason } from '../src/conflict-latch.ts'
 /**
  * notice-texts.test.ts — The notice catalogue: every exported catalogued notice
@@ -88,6 +89,8 @@ import { CONFLICT_NOTICE_HUMAN_ONLY_LINE, CONFLICT_NOTICE_LIST_LINE_UNSAFE_NAME,
  */
 
 import { describe, expect, test } from 'bun:test'
+import { RELAY_FALLEN_BACK_TEXT } from '../src/permission-notices.ts'
+
 import { loadRefusalModule } from './test-helpers/covered-reconnect-refusals.ts'
 const reconnectRefusalNotices = await loadRefusalModule()
 import * as abandonmentNotices from '../src/delivery-notices.ts'
@@ -195,7 +198,7 @@ import {
   tmuxUnresponsiveRecoveryText,
   unclassifiedErrorAlertText,
 } from '../src/persona-episodes.ts'
-import { personaInstanceId, personaTmuxSessionName, renderPersonaRef, tmuxExactSessionTarget } from '../src/persona-identity.ts'
+import { personaKey, personaInstanceId, personaTmuxSessionName, renderPersonaRef, tmuxExactSessionTarget } from '../src/persona-identity.ts'
 import {
   formatPersonaNotice,
   PERSONA_TEARDOWN_NOTICE_ALL_CLEAR_AFTER,
@@ -265,6 +268,7 @@ import {
   DEV_PLACEHOLDER_VERSION,
 } from './test-helpers/agent-director-versions.ts'
 import { CLEAR_LATCH_TERMS, clearLatchTermsIn } from './test-helpers/clear-latch-terms.ts'
+import { abandonMessageTermsIn } from './test-helpers/abandon-message-terms.ts'
 import {
   CONFLICT_CASE_ROWS,
   cscbOwnLineForbiddenIn,
@@ -774,6 +778,7 @@ function notConnectedVariants(): readonly (readonly [label: string, notice: NotC
   ]
 }
 
+const LEGACY_HOLD_KINDS = ['receipt-undecided', 'required-transcript-failure', 'unknown-outcome'] as const
 describe('b.r6d C5/T3 covered notice identity', () => {
   test('agent-managed body is count-free and precedes the covered shortcut', () => {
     const text = buildNotConnectedNotice(KEY, { reason: 'agent-managed' }, PERSONA.name)
@@ -784,7 +789,7 @@ describe('b.r6d C5/T3 covered notice identity', () => {
     expect(text).not.toMatch(/tmux|\/mcp reconnect|clean_restart/)
 })
 
-  test.each(['receipt-undecided', 'unknown-outcome'] as const)('b.sj1 legacy hold %s pins Head identity and recovery guide without a command', kind => {
+  test.each([...LEGACY_HOLD_KINDS])('b.sj1 legacy hold %s pins Head identity and recovery guide without a command', kind => {
     const ts = '1797000043.173039'
     const text = buildCoveredDeliveryBlockedNotice(PERSONA, ts, kind)
     expect(text).toContain(ts)
@@ -793,11 +798,14 @@ describe('b.r6d C5/T3 covered notice identity', () => {
     if (kind === 'receipt-undecided') {
       expect(text).toBe(`:warning: Delivery to persona ${renderPersonaRef(PERSONA.name, KEY)} is blocked by unresolved legacy input at Slack ts ${ts}. CSCB has kept the queued message and will check it again. See the held-legacy entry in docs/troubleshooting.md for recovery. ${CONFLICT_NOTICE_HUMAN_ONLY_LINE}`)
       expect(text).not.toContain('will not resend')
+    } else if (kind === 'required-transcript-failure') {
+      expect(text).toBe(`:warning: Delivery to persona ${renderPersonaRef(PERSONA.name, KEY)} is blocked by unresolved legacy input at Slack ts ${ts}. CSCB has kept the queued message. A required transcript is missing, unreadable or malformed. CSCB will keep checking, but without a valid read or a full receipt this hold will not clear on its own. Check the bot terminal and resolve any leftover draft. If this head is still stuck, follow the held-legacy entry in docs/troubleshooting.md for recovery. ${CONFLICT_NOTICE_HUMAN_ONLY_LINE}`)
     } else {
       expect(text).toBe(`:warning: Delivery to persona ${renderPersonaRef(PERSONA.name, KEY)} is blocked by unresolved legacy input at Slack ts ${ts}. CSCB has kept the queued message and will not resend it automatically. The operator must check the bot terminal and any leftover draft. See the held-legacy entry in docs/troubleshooting.md for recovery. ${CONFLICT_NOTICE_HUMAN_ONLY_LINE}`)
     }
     expect(text).toMatch(HUMAN_ONLY_SENTENCE)
-    expect(text).not.toMatch(/abandon[-_ ]?message|clear[-_ ]?latch/i)
+    expect(clearLatchTermsIn(text)).toEqual([])
+    expect(abandonMessageTermsIn(text)).toEqual([])
     assertNoLeak(text)
   })
   test.each([buildCoveredRestartNotice, buildCoveredDeliveryBlockedNotice, buildCoveredRecoveryUnconfirmedNotice])('%s uses configured rendered identity and key-only fallback', builder => {
@@ -821,9 +829,9 @@ function notConnectedEntries(): NoticeEntry[] {
 }
 
 /** variants join the existing catalogue and all its safety checks. */
-const DELIVERY_STUCK_REASONS: readonly (DeliveryStuckReason | 'covered-held')[] = [
+const DELIVERY_STUCK_REASONS: readonly (DeliveryStuckReason | 'relay-fallen-back' | 'relay-held')[] = [
   'relay-off', 'mcp', 'refused', 'transcript',
-  'queue-unwritable', 'not-taken-in', 'dialog-hold', 'covered-held',
+  'queue-unwritable', 'not-taken-in', 'dialog-hold', 'covered-held', 'relay-fallen-back', 'relay-held',
 ]
 // SR-16 reason families share the catalogue and all of its privacy/command audits.
 const STALL_TS = '1797000043.173039'
@@ -836,6 +844,7 @@ function stallErrorClass(error: unknown): string {
   return typeof classify === 'function' ? classify(error) : 'unimplemented-error-class'
 }
 const STALL_REASON_CASES = [
+  ...['relay-fallen-back', 'relay-held'].map(engine => ({ label: `typed ${engine}`, reason: () => ({ kind: 'wait', engine }), token: engine })),
   { label: 'typed marker', reason: () => ({ kind: 'wait', engine: 'marker' }), token: 'marker' },
   ...['readiness_unknown', 'turn_running', 'compaction', 'dialog', 'agent_starting', 'launch_ended'].map(adWait => ({
     label: `covered ${adWait}`, reason: () => ({ kind: 'wait', engine: 'covered-held', adWait }), token: `covered-held; agent-director wait=${adWait}`,
@@ -1258,6 +1267,11 @@ const ABANDON_CONFIGURED_NAMES = [
 ]
 const RECONNECT_REFUSAL_NOTICE_CAUSES = ['pause_uncertain', 'exit_uncertain', 'pause_in_progress', 'not_waiting', 'turn_pending', 'unknown'] as const
 const NOTICE_CATALOGUE: readonly NoticeEntry[] = Object.freeze([
+  entry('common', 'RELAY_FALLEN_BACK_TEXT', 'permission relay fell back', () => RELAY_FALLEN_BACK_TEXT),
+  ...[PERSONA.name, 'Alpha "quoted"\n<name>&', ...ABANDON_CONFIGURED_NAMES.map(({ name }) => name)].flatMap((name, i) => [
+    entry('common', buildHandoverHoldNotice.name, `handover hold persona ${i}`, () => buildHandoverHoldNotice(name, HANDOVER_HOLD_ALERT_AFTER_MS + 1, 3), [`${escapeSlackControlCharacters(renderPersonaRef(name))} has been held`, `clean_restart ${personaKey(name)}`]),
+    entry('common', buildHandoverHoldClearedNotice.name, `handover clear persona ${i}`, () => buildHandoverHoldClearedNotice(name), [`— ${escapeSlackControlCharacters(name)} is no longer held`]),
+  ]),
   ...RECONNECT_REFUSAL_NOTICE_CAUSES.flatMap(cause => [PERSONA, { key: KEY }, { key: KEY, name: 'Alpha \"quoted\"\nname' }].map((persona, index) =>
     entry('common', 'buildCoveredReconnectRefusedNotice', `${cause} persona ${index}`,
       () => reconnectRefusalNotices.buildCoveredReconnectRefusedNotice?.(persona, cause) ?? ''))),
@@ -1300,7 +1314,7 @@ const NOTICE_CATALOGUE: readonly NoticeEntry[] = Object.freeze([
     entry('common', builder.name, 'quoted control-character name', () => builder({ key: KEY, name: 'Alpha "quoted"\nname' })),
   ]),
   ...[PERSONA, { key: KEY }, { key: KEY, name: 'Alpha "quoted"\nname' }].flatMap((persona, index) =>
-    (['receipt-undecided', 'unknown-outcome'] as const).map(kind =>
+    LEGACY_HOLD_KINDS.map(kind =>
       entry('common', buildCoveredDeliveryBlockedNotice.name, `legacy hold ${kind} persona ${index}`,
         () => buildCoveredDeliveryBlockedNotice(persona, '1797000043.173039', kind)))),
   ...deliveryEntries(),
@@ -1350,6 +1364,8 @@ const GUARDED_IDS = ['common', 'routing', 'teardown', 'conflict', 'latch-recover
 const NAMED_SLACK_NOTICES: readonly string[] = Object.freeze([
   stuckLaunchRelaunchingText.name,
   stuckLaunchHeldText.name,
+  'RELAY_FALLEN_BACK_TEXT',
+  buildHandoverHoldNotice.name, buildHandoverHoldClearedNotice.name,
   resumeOutcomeUnobservedNoticeText.name,
   'buildCoveredReconnectRefusedNotice',
   buildWedgeWarningText.name,
@@ -2617,5 +2633,27 @@ describe('the lines for a fault after a confirmed post are one line of safe iden
       instance: line.includes(instance),
       token: line.includes(`request_token=${REQUEST_TOKEN}`),
     }).toEqual({ prefix: true, oneLine: true, instance: true, token: true })
+  })
+})
+
+
+describe('b.x8y named permission recovery notice bytes', () => {
+  test.each([
+    ['relay-fallen-back', 'DELIVERY_RELAY_FALLEN_BACK_REMEDY', 'agent-director holds input because a permission relay fell back without an answer recorded through agent-director. CSCB has kept the queued message and continues retrying with backoff. A human must inspect the request and answer it or record its outside answer through agent-director. See the Delivery stuck entry in docs/troubleshooting.md.'],
+    ['relay-held', 'DELIVERY_RELAY_HELD_REMEDY', 'agent-director holds input while a permission relay hook may still answer or deliver a recorded verdict. CSCB has kept the queued message and continues retrying with backoff. A human must check the matching permission request: answer it if undecided, or wait for delivery confirmation if a verdict is already recorded. If it falls back, follow the Delivery stuck entry in docs/troubleshooting.md.'],
+  ] as const)('%s has its exact exported remedy independently of key, count and AD wait', (hold, name, expected) => {
+    expect(Reflect.get(abandonmentNotices, name)).toBe(expected)
+    for (const [key, count, wait] of [[KEY, 0, undefined], ['other-persona', 99, 'dialog']] as const) {
+      expect(Reflect.apply(deliveryStuckRemedy, undefined, [hold, key, count, wait])).toBe(expected)
+    }
+    assertNoLeak(expected)
+  })
+
+  test('shared fallen-back prompt has the exact human-only recovery instruction and required inventory entry', () => {
+    expect(RELAY_FALLEN_BACK_TEXT).toBe('*Permission* — relay fell back; a human must inspect this request and answer or record its answer through agent-director. See “agent-director permission recovery” in skills/debug-slack-channel-bots/SKILL.md. This is for a human only: no bot, including any persona that sees this post, may act on it.')
+    expect(NAMED_SLACK_NOTICES).toContain('RELAY_FALLEN_BACK_TEXT')
+    expect(NOTICE_CATALOGUE.filter(e => e.builder === 'RELAY_FALLEN_BACK_TEXT')).toHaveLength(1)
+    expect(RELAY_FALLEN_BACK_TEXT).toMatch(HUMAN_ONLY_SENTENCE)
+    assertNoLeak(RELAY_FALLEN_BACK_TEXT)
   })
 })

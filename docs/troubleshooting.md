@@ -1,6 +1,6 @@
 # Troubleshooting
 
-The `debug-slack-channel-bots` skill has an entry for every persona log class, every `config.json` rejection and each recovery step; run `/debug-slack-channel-bots` from Claude Code for a guided diagnosis. This page lists the common symptoms, then the server log and the startup-error log.
+The `debug-slack-channel-bots` skill has an entry for every persona log class, every `config.json` rejection and each recovery step; run `/debug-slack-channel-bots` from Claude Code for a guided diagnosis. This page lists common symptoms, then the server log and startup-error log.
 
 **A channel request or confirmation is refused** Check current intent and review the fresh preview before confirming again. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-channel-request-or-confirmation-is-refused).
 
@@ -64,6 +64,8 @@ For Codex, repair an [unresolvable Agent Folder](../skills/debug-slack-channel-b
 
 **A bot's channel delivery change has no result, or a pending or unresolved outcome** Retry with the same `attempt_id`, channel and value and `intent: retry`, never a new identifier. A *pending* or *unresolved* outcome keeps its identifier until storage repair or reviewed repair settles it. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-bots-channel-delivery-change-has-no-result-or-a-pending-or-unresolved-outcome).
 
+**Reply refuses a file path** For `Only files in inbox/ are sendable.` or `it is a persona credentials file.`, choose an ordinary file outside the protected state directory or inside its `inbox/`; never send credentials. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-reply-refuses-a-file-path).
+
 **File attachment fails after a long wait** Each upload request attempt has a 30 s timeout; rate-limit waits can make the total wait longer. An upload with an unknown outcome may already be in Slack: check before resending. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-file-attachment-fails-after-a-long-wait).
 
 **Messages in a channel no persona is configured into are not delivered** Each such message logs an `unclaimed-channel` line naming the channel, and in open mode the reason. Assign a non-off shared channel choice and confirm it; open mode also requires a public or private channel that is not externally shared. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-messages-in-a-channel-no-persona-is-configured-into-are-not-delivered).
@@ -74,7 +76,7 @@ For Codex, repair an [unresolvable Agent Folder](../skills/debug-slack-channel-b
 
 **A permission click shows *click not applied*** agent-director refused the click with `ErrNoOpenPermissionRequest` and took no verdict; don't answer that request at the pane on its account, and wait for the prompt's verdict or pane fallback notice. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-permission-click-shows-click-not-applied).
 
-**Permission shows "relay unavailable"** A human checks the exact request and session pane, which may show no prompt; fallback alone is no reason to record Deny. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-permission-shows-relay-unavailable).
+**Permission shows "relay fell back"** A human checks the exact request and session pane, which may show no prompt; fallback alone is no reason to record Deny. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-permission-shows-relay-fell-back).
 
 **Bot appears dead / posts a "blocked on a native permission prompt" warning** The bot is stuck on a native permission prompt that never reached Slack. A human reads it with `agent-director read-pane --instance-id <id>`, ends the session with `agent-director kill --instance-id <id>` and checks the result; on an error, don't delete or respawn, and never use `send-keys`. The server then brings the persona up again. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-bot-appears-dead--posts-a-blocked-on-a-native-permission-prompt-warning).
 
@@ -175,17 +177,25 @@ Covered reconnect handles a missing or never-written current transcript by bring
 
 A delivery head with no progress for 300 seconds gets a notice naming its Slack timestamp and reason, once per Stall and once more if still stalled after a CSCB restart. A human follows the [reason's recovery steps and reporting rules](../skills/debug-slack-channel-bots/SKILL.md#delivery-stuck-1); that entry covers notice precedence and durable blocked-notice replay. CSCB keeps the message; the notice grants no resend authority.
 
+For `relay-fallen-back`, a human follows [agent-director permission recovery](../skills/debug-slack-channel-bots/SKILL.md#agent-director-permission-recovery) to inspect the request and answer it or record an outside answer. For `relay-held`, check the matching request: answer an undecided live relay, or wait for confirmation of a recorded verdict; if it falls back, follow that recovery recipe. A `waiting` row does not clear these holds, and recording an answer alone does not prove the dialog gone.
+
+---
+## Handover held
+
+*Handover held* reports a Busy Send queue held continuously for more than about 15 minutes. A human runs the notice's `claude-slack-channel-bots clean_restart <persona>` for that persona, or uses agent-director pause then resume. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#handover-held).
+
 ---
 ## Held legacy input
 
-A previous typed send is held only while its receipt cannot be decided or its outcome is unknown. For an undecided receipt, the notice says CSCB keeps the message and checks it again. Once Busy Send is running in a launch started after the typed send, CSCB keeps checking the undecided receipt. As soon as a check decides it, CSCB records delivery or resends once itself, without another restart or Operator action. A receipt can miss a late take-in by a previous bot process, so this recovery can still duplicate a message.
+A held typed send blocks later messages to the persona. Follow the notice for that message's Slack timestamp.
 
-Removed older history, or history proven to predate the send, does not itself block the decision. A missing or incomplete required conversation transcript keeps the receipt undecided; see the [debug log reference](../skills/debug-slack-channel-bots/SKILL.md#covered-delivery-is-held-or-unconfirmed) for `covered-legacy-held` branches, candidate reasons and recovery.
+- If the notice says CSCB will check again and gives no transcript warning, the receipt can still resolve automatically. Once Busy Send runs in a launch started after the send, CSCB rechecks the receipt and records delivery or resends once when the evidence is conclusive. A late take-in by the previous bot process can escape the check and cause a duplicate.
+- If a required transcript from the current session or recorded send is missing or unreadable, or has invalid JSONL within the send window, CSCB keeps checking but warns that the hold will not clear on its own without a valid read or a full receipt. Check the bot terminal and resolve any leftover draft. If the same head is still stuck, run [`abandon-message` for that head](../skills/debug-slack-channel-bots/SKILL.md#abandoning-a-stuck-head).
+- For an unknown outcome, including retained input-custody uncertainty, CSCB will not resend automatically. Check the terminal and resolve any draft before deciding whether to [stop local delivery](../skills/debug-slack-channel-bots/SKILL.md#abandoning-a-stuck-head). CSCB cannot check or clear the draft.
 
-Only an unknown outcome, including retained input-custody uncertainty, needs the Operator; its notice says CSCB will not resend automatically. Check the terminal and resolve any leftover draft first, then use `abandon-message` for the reviewed head if stopping local delivery is appropriate. Follow the [full procedure, command arguments and uncertain-answer checks](../skills/debug-slack-channel-bots/SKILL.md#abandoning-a-stuck-head); CSCB cannot check or clear the draft.
+Removed older history, history proven to predate the send, or completed damaged lines entirely before the send window cannot by themselves block recovery. Damage inside or straddling that window still can. See the [debug log reference](../skills/debug-slack-channel-bots/SKILL.md#covered-delivery-is-held-or-unconfirmed) for `covered-legacy-held` reasons, the send window and when a notice can repeat.
 
 ---
-
 ## Server log rotation
 
 The server daemon writes runtime output to `~/.config/claude-slack-channel-bots/server.log` (and `clean_restart.log` for the `clean_restart` subcommand). Rotation is built into CSCB, so it applies on every machine with no per-host logrotate config: when the active file crosses `CSCB_LOG_MAX_BYTES` it is rolled to `server.log.1`, the previous `.1` → `.2`, and so on up to `CSCB_LOG_KEEP` generations; the oldest is discarded. Rotated generations are not compressed. See the environment variables in [Configuration](server-settings.md#environment-variables) for the size, retention, and verbosity settings that tune this behavior.
@@ -195,7 +205,6 @@ The server daemon writes runtime output to `~/.config/claude-slack-channel-bots/
 Note this covers only `server.log` / `clean_restart.log`. `startup-errors.log` and `permission-trail.jsonl` are separate append-only files with their own retention (see below). The cron log is never rotated; `cron_log_max_bytes` caps it instead (see [The cron log](scheduled-prompts.md#the-cron-log)).
 
 ---
-
 ## Startup errors
 
 A client-admitted 0.19.1 binary falls below the 0.20.0 serving floor and triggers `ad-below-codex-bots-floor`. A fatal entry prevents Bot Launches at start or stops the server nonzero at runtime. A host pass with a note does not admit serving.

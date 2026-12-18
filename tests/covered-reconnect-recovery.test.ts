@@ -10,7 +10,7 @@ import { spawnSync } from 'node:child_process'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
-import { cancelWorkingRowWait, isLaunchInFlight, launchForLiveRowSequence, spawnForPersona, whenLaunchSettled } from '../src/session-manager.ts'
+import { _registerLaunchForTests, cancelWorkingRowWait, isLaunchInFlight, launchForLiveRowSequence, setPersonaEligibilityQuery, spawnForPersona, whenLaunchSettled } from '../src/session-manager.ts'
 import { createLiveRowSequenceStop } from '../src/live-row-sequence.ts'
 import { _buildReconnectSessionAdapter, _setDeliveryLifecycle } from '../src/server.ts'
 import { applyDeliveryOwnRowRead, clearNotConnectedEpisodes, readPersonaOwnRow, forgetNotConnectedEpisode, reconnectMcpWithCause, restartCapReachedNoticeText, setDeliveryPersonaLookup, startupSessionManager, launchSession, waitForWaitingAndReconnectWithCause, SPAWN_ACTION_RECONNECT_DISABLED, carriedDeadEvidenceOf, AGENT_SWITCH_WHY, MCP_URL_DIFFER_WHY, setSystemPromptPreparer } from '../src/session-manager.ts'
@@ -748,6 +748,20 @@ describe('reconnect await-boundary ownership', () => {
 })
 
 describe('covered no-transcript reuse during another launch', () => {
+  async function flushLaunches(): Promise<void> {
+    for (let turn = 0; turn < 30; turn++) await Promise.resolve()
+  }
+
+  /** Bound held-call observations and cleanup without introducing real-delay polling. */
+  async function launchStep<T>(promise: Promise<T>, stage: string): Promise<T> {
+    let result: { value: T } | { error: unknown } | undefined
+    promise.then(value => { result = { value } }, error => { result = { error } })
+    for (let batch = 0; batch < 1_000 && result === undefined; batch++) await flushLaunches()
+    if (result === undefined) throw new Error(`covered launch did not settle: ${stage}`)
+    if ('error' in result) throw result.error
+    return result.value
+  }
+
   function launchCase() {
     const h = makeRecoveryHarness({ sessionRestartDelay: 0, healthCheckInterval: 0, harnessNow: true, resumeEnabled: false })
     const key = h.keys[0]!, persona = personaOf(h, key)
@@ -799,8 +813,8 @@ describe('covered no-transcript reuse during another launch', () => {
     const cleanup = async () => {
       plain.release()
       reuse.release()
-      await Promise.allSettled([first, reconnect])
-      await s.cleanup()
+      try { await launchStep(Promise.allSettled([first, reconnect]), 'overlap cleanup') }
+      finally { await launchStep(s.cleanup(), 'composition cleanup') }
     }
     return { ...s, first, reconnect, plain, reuse, reuseEntered, cleanup }
   }
@@ -831,36 +845,64 @@ describe('covered no-transcript reuse during another launch', () => {
 
   test('reuse finishing first restores the pending launch and teardown can stop a sequence waiting on it', async () => {
     const s = overlap()
+    const stop = createLiveRowSequenceStop()
+    let entry: ReturnType<typeof s.sequence> | undefined
     try {
-      await s.reuseEntered.promise
+      await launchStep(s.reuseEntered.promise, 'reuse entered')
+      entry = s.sequence(stop)
+      await flushLaunches()
       s.reuse.release()
-      expect(await s.reconnect).toEqual({ outcome: 'ok' })
+      expect(await launchStep(s.reconnect!, 'reconnect completed')).toEqual({ outcome: 'ok' })
       expect(isLaunchInFlight(s.key)).toBe(true)
-      const stop = createLiveRowSequenceStop()
-      const entry = s.sequence(stop)
-      await s.h.clock.flush()
       stop.stop('teardown')
-      expect(await entry).toEqual({ key: s.key, action: 'not-launched', reason: 'stopped' })
+      expect(await launchStep(entry, 'sequence stopped')).toEqual({ key: s.key, action: 'not-launched', reason: 'stopped' })
       expect(s.h.stub.calls.spawnCalls).toHaveLength(2)
       expect(isLaunchInFlight(s.key)).toBe(true)
       s.plain.release()
-      expect(await s.first).toEqual({ key: s.key, action: 'spawned' })
+      expect(await launchStep(s.first, 'plain completed')).toEqual({ key: s.key, action: 'spawned' })
       expect(isLaunchInFlight(s.key)).toBe(false)
-    } finally { await s.cleanup() }
+    } finally {
+      stop.stop('teardown'); s.plain.release(); s.reuse.release()
+      try { await launchStep(Promise.allSettled([entry]), 'sequence cleanup') }
+      finally { await s.cleanup() }
+    }
   })
 
-  test('a reconnect nested in the collision ladder restores its outer launch until that launch finishes', async () => {
+  test('a reconnect nested in the collision ladder drains its outer launch before the barrier resolves', async () => {
     const s = overlap(true)
+    let drained: Promise<boolean> | undefined
     try {
-      await s.reuseEntered.promise
-      const restored = whenLaunchSettled(s.key).then(() => isLaunchInFlight(s.key))
+      await launchStep(s.reuseEntered.promise, 'nested reuse entered')
+      drained = whenLaunchSettled(s.key).then(() => isLaunchInFlight(s.key))
       s.reuse.release()
-      expect(await restored).toBe(true)
-      expect(await s.first).toEqual({ key: s.key, action: 'reconnected' })
+      expect(await launchStep(drained, 'nested drain')).toBe(false)
+      expect(await launchStep(s.first, 'outer launch')).toEqual({ key: s.key, action: 'reconnected' })
       expect(s.h.stub.calls.resumeCalls).toHaveLength(1)
       expect(s.h.reuseSpawns()).toHaveLength(1)
       expect(isLaunchInFlight(s.key)).toBe(false)
-    } finally { await s.cleanup() }
+    } finally {
+      s.plain.release(); s.reuse.release()
+      try { await launchStep(Promise.allSettled([drained]), 'nested barrier cleanup') }
+      finally { await s.cleanup() }
+    }
+  })
+
+  test.each(['fulfilled', 'rejected'] as const)('b.ckq: a %s launch left registered cannot spin the drain', async outcome => {
+    const s = launchCase()
+    const promise = outcome === 'fulfilled'
+      ? Promise.resolve({ key: s.key, action: 'spawned' as const })
+      : Promise.reject(new Error('inert retained launch rejection'))
+    const release = _registerLaunchForTests(s.key, promise)
+    try {
+      await launchStep(Promise.allSettled([promise]), 'retained promise already settled')
+      await launchStep(whenLaunchSettled(s.key), 'retained registration barrier')
+      expect(isLaunchInFlight(s.key)).toBe(true) // Only its owner may remove it.
+      expect(s.h.stub.calls.spawnCalls).toEqual([])
+      expect(s.h.stub.calls.killCalls).toEqual([])
+    } finally {
+      release()
+      await launchStep(s.cleanup(), 'retained-registration cleanup')
+    }
   })
 
   // Park adapters after the upgrade check. A new adapter started once the
@@ -1018,6 +1060,60 @@ describe('covered no-transcript reuse during another launch', () => {
 })
 
 describe('b.6hj CR1 interrupted conditional reconnect', () => {
+  test('b.r1h retains a completed pause while ineligible and resumes without pausing again', async () => {
+    const h = makeRecoveryHarness({ sessionRestartDelay: 0, healthCheckInterval: 0, harnessNow: true })
+    const key = h.keys[0]!
+    let row = personaRow(h, key, { state: 'waiting', busy_send: 'covered', session_id: 'completed-pause' })
+    const life = createDeliveryLifecycle({ clock: h.clock })
+    life.requestCoveredReconnect(key, 'original', row.session_id)
+    let eligible = true
+    const pauseRowStates: string[] = []
+    h.script({ binaryVersion: COVERED_AD_VERSION, getFn: () => row,
+      statusFn: () => cannedStatusResult({ state: row.state }),
+      pauseFn: params => {
+        expect(params.only_if_waiting).toBe(true)
+        pauseRowStates.push(row.state)
+        row = { ...row, state: 'ended' }
+        if (pauseRowStates.length === 1) eligible = false
+        // A repeated pause replays success, including on the finished row.
+        return {}
+      },
+      resumeFn: params => ({ instance_id: params.instance_id }),
+    })
+    const order = recordCallOrder(h)
+    _setDeliveryLifecycle(life); setDeliveryPersonaLookup(k => personaOf(h, k), () => h.config)
+    setPersonaEligibilityQuery(() => eligible)
+    const recovered: Awaited<ReturnType<typeof reconnectMcpWithCause>>[] = []
+    life.setReconnect(async k => { recovered.push(await reconnectMcpWithCause(k, latchRowStateRead('ended'))) })
+    try {
+      expect(await reconnectMcpWithCause(key, latchRowStateRead('waiting'))).toEqual({ outcome: 'transient' })
+      expect(order).toEqual(['get', 'get', 'pause'])
+      expect(row.state).toBe('ended')
+      expect(life.coveredReconnectRun(key)).toBeDefined()
+      expect(life.deferred(key)).toEqual({ due: false })
+      expect(h.stub.calls.resumeCalls).toEqual([])
+      order.length = 0
+      eligible = true
+      // One finite fake-clock step drives the retained lifecycle retry; no
+      // unresolved gate or polling loop can keep this test waiting forever.
+      await h.clock.advance(NOT_NOW_RETRY_MS[0])
+      expect(recovered).toEqual([{ outcome: 'ok' }])
+      expect(pauseRowStates).toEqual(['waiting'])
+      expect(order).toEqual(['get', 'get', 'get', 'resume'])
+      expect(h.stub.calls.pauseCalls).toEqual([{ instance_id: row.instance_id, only_if_waiting: true }])
+      expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: row.instance_id, delivery: personaOf(h, key).agent_delivery, send_mode: 'steer_turn' }])
+      expect(row.session_id).toBe('completed-pause')
+      expect(life.coveredReconnectRun(key)).toBeUndefined()
+      expect(life.deferred(key)).toBeUndefined()
+      expect(h.stub.calls.spawnCalls).toEqual([]); expect(h.stub.calls.killCalls).toEqual([])
+      expect(h.stub.calls.readPaneCalls).toEqual([])
+      assertNoLeak(h.captured())
+    } finally {
+      await life.stop(); _setDeliveryLifecycle(undefined); setDeliveryPersonaLookup(() => undefined)
+      setPersonaEligibilityQuery(undefined); clearNotConnectedEpisodes(); h.cleanup()
+    }
+  })
+
   test.each(['ended', 'pending'] as const)('no-transcript reuse preserves launch failure policy with the row %s', async failedState => {
     // After reconnect hands off, ordinary restart policy replaces finished
     // rows here. This also proves the covered continuation never resumes again.
@@ -1824,6 +1920,41 @@ describe('b.1w4 C counted covered-pause refusals', () => {
     expect(f.count()).toBe(2)
   })
 
+  test('b.r1h remembered pause clears prior refusals before a failed resume', async () => {
+    const f = await refusalHarness()
+    await refuse(f, 5)
+    const run = f.life.coveredReconnectRun('alpha')!
+    expect(f.count()).toBe(5); expect(f.open()).toBe(true)
+    f.setCause(undefined)
+    f.setBeforePause(key => f.hold(key))
+    expect(await f.run()).toEqual({ outcome: 'transient' })
+    expect(run.resumePending).toBe(true)
+    expect(f.h.stub.calls.pauseCalls).toHaveLength(6)
+    expect(f.h.stub.calls.resumeCalls).toEqual([])
+    // Native completion while held must not clear reporting before the
+    // current continuation regains readiness through the wrapped path.
+    expect({ count: f.count(), open: f.open(), retryDelayMs: run.retryDelayMs }).toEqual({
+      count: 5, open: true, retryDelayMs: REFUSAL_RETRY_MS.at(-1),
+    })
+    f.setBeforePause(undefined)
+    f.setResumeError(refusalResumeFailure())
+    f.release()
+    await f.advance(REFUSAL_RETRY_MS.at(-1)!)
+    expect(f.h.stub.calls.pauseCalls).toHaveLength(6)
+    expect(f.h.stub.calls.resumeCalls).toHaveLength(1)
+    expect(f.life.coveredReconnectRun('alpha')).toBe(run)
+    expect({ count: f.count(), open: f.open(), retryDelayMs: run.retryDelayMs }).toEqual({
+      count: 0, open: false, retryDelayMs: undefined,
+    })
+    // A failed resume now uses ordinary reconnect spacing, not the old
+    // refusal episode's ceiling, and still never pauses again.
+    await f.advance(REFUSAL_RETRY_MS[0] - 1)
+    expect(f.h.stub.calls.resumeCalls).toHaveLength(1)
+    await f.advance(1)
+    expect(f.h.stub.calls.resumeCalls).toHaveLength(2)
+    expect(f.h.stub.calls.pauseCalls).toHaveLength(6)
+  })
+
   test('fresh same-conversation finished evidence clears refusal state before checked resume', async () => {
     const f = await refusalHarness()
     await refuse(f, 5)
@@ -1882,6 +2013,14 @@ describe('b.1w4 C counted covered-pause refusals', () => {
       expect(f.episodes.view('alpha', REFUSAL_KIND)?.episode).toBe(episode)
       expect(f.posts).toHaveLength(2)
       expectNoRefusalRecoveryMutations(f)
+      expect(replacement.resumePending).toBeUndefined()
+      const pauses = f.h.stub.calls.pauseCalls.length
+      await f.advance(REFUSAL_RETRY_MS.at(-1)!)
+      expect(f.h.stub.calls.pauseCalls).toHaveLength(pauses + 1)
+      expect(f.h.stub.calls.pauseCalls.at(-1)).toEqual({ instance_id: fresh.instance_id, only_if_waiting: true })
+      expect(f.count()).toBe(6)
+      expect(replacement.resumePending).toBeUndefined()
+      expectNoRefusalRecoveryMutations(f)
     } finally { release(); await staleWork }
   })
 
@@ -1921,6 +2060,37 @@ describe('b.1w4 C counted covered-pause refusals', () => {
 })
 
 describe('b.1w4 :613 installed kill-failure alert guard', () => {
+  test('b.r1h retains a completed pause when an alert makes the normally returning pause not ready', async () => {
+    const f = await refusalHarness()
+    f.setCause(undefined)
+    const key = 'alpha', session = f.rows.get(key)!.session_id
+    const pauseRowStates: string[] = []
+    f.setBeforePause(k => {
+      pauseRowStates.push(f.rows.get(k)!.state)
+      if (pauseRowStates.length === 1) f.hold(k)
+    })
+    const order = recordCallOrder(f.h)
+    expect(await f.run(key)).toEqual({ outcome: 'transient' })
+    expect(order).toEqual(['get', 'get', 'pause'])
+    expect(f.rows.get(key)!.state).toBe('ended')
+    expect(f.alerts.isOpen(key)).toBe(true)
+    expect(f.life.coveredReconnectRun(key)).toBeDefined()
+    expect(f.h.stub.calls.resumeCalls).toEqual([])
+    order.length = 0
+    f.release(key)
+    await f.advance(NOT_NOW_RETRY_MS[0])
+    expect(pauseRowStates).toEqual(['waiting'])
+    // Ending the alert also runs its existing get/status recovery check.
+    expect(order).toEqual(['get', 'status', 'get', 'get', 'get', 'resume'])
+    expect(f.h.stub.calls.pauseCalls).toEqual([{ instance_id: f.rows.get(key)!.instance_id, only_if_waiting: true }])
+    expect(f.h.stub.calls.resumeCalls).toEqual([{ instance_id: f.rows.get(key)!.instance_id, delivery: personaOf(f.h, key).agent_delivery, send_mode: 'steer_turn' }])
+    expect(f.rows.get(key)).toMatchObject({ state: 'waiting', session_id: session })
+    expect(f.life.coveredReconnectRun(key)).toBeUndefined()
+    expect(f.life.deferred(key)).toBeUndefined()
+    expect(f.h.stub.calls.spawnCalls).toEqual([]); expect(f.h.stub.calls.killCalls).toEqual([])
+    expect(f.h.stub.calls.sendKeysCalls).toEqual([]); expect(f.h.stub.calls.readPaneCalls).toEqual([])
+  })
+
   test.each(['direct', 'timer'] as const)('%s entry stays transient and performs no pause/resume/keys while held; a sibling proceeds and ending the alert releases retry', async entry => {
     const f = await refusalHarness()
     for (const [key, row] of f.rows) observeRunningAgentRow(key, row)

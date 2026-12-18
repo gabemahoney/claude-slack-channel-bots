@@ -29,6 +29,7 @@ import { randomUUID } from 'node:crypto'
 import {
   DEFAULT_PERSONA_CONFIG_FS,
   configReadFailurePredicate,
+  FILE_TOO_LARGE_CODE,
   readErrnoCode,
   type Persona,
   type PersonaConfig,
@@ -62,92 +63,62 @@ function writeProtectedPrompt(path: string, content: string): void {
 // Opening an Operator Prompt File
 // ---------------------------------------------------------------------------
 
-/** The problem of an Operator Prompt File that opens but is a FIFO, directory, device or socket. */
 export const OPERATOR_PROMPT_FILE_NOT_REGULAR = 'is not a regular file'
+export type OperatorPromptFileOpen =
+  | { ok: true; fd: number }
+  | { ok: false; problem: string | FactUnknown }
 
-/**
- * An opened Operator Prompt File (its descriptor, already found to be a
- * regular file), or what is wrong with it: a predicate after the file's name
- * (`does not exist`, `cannot be read (<code>)`, `is not a regular file`), or
- * `FACT_UNKNOWN` when the failure carried no errno code.
- */
-export type OperatorPromptFileOpen = { ok: true; fd: number } | { ok: false; problem: string | FactUnknown }
-
-function closeQuietly(io: PersonaConfigFs, fd: number): void {
-  try { io.closeFile(fd) } catch { /* the descriptor is gone either way */ }
+function closeOperatorPromptFile(fd: number, io: PersonaConfigFs): void {
+  try { io.closeFile(fd) } catch { /* best-effort cleanup */ }
 }
 
-/** A thrown open or fstat failure as a problem: worded from its safe errno code, or not known without one. */
-function thrownOpenProblem(err: unknown): string | FactUnknown {
+/** Non-blocking open followed by a regular-file check on that descriptor.
+ * On success the caller owns fd and must read and close it without reopening the path. */
+export function openOperatorPromptFile(path: string, fileSystem?: Partial<PersonaConfigFs>): OperatorPromptFileOpen {
+  let io = DEFAULT_PERSONA_CONFIG_FS
+  let fd: number | undefined
+  let problem: string | FactUnknown
   try {
-    if (typeof err !== 'object' || err === null || !('code' in err)) return FACT_UNKNOWN
-    return configReadFailurePredicate(readErrnoCode(err))
-  } catch {
-    return FACT_UNKNOWN
-  }
-}
-
-/**
- * Open an Operator Prompt File read-only and non-blocking (`fs.openFile`, as
- * `DEFAULT_PERSONA_CONFIG_FS` opens), so a FIFO never waits for a writer, and
- * check with `fs.fstatFile` that it is a regular file. A non-regular file is
- * closed and answers `OPERATOR_PROMPT_FILE_NOT_REGULAR`; a failed open or
- * fstat answers `configReadFailurePredicate` of its safe errno code, or
- * `FACT_UNKNOWN` for a throw with no `code`, closing any descriptor it
- * opened. There is no size cap. Never throws. The caller closes an `ok`
- * descriptor with the same `fs.closeFile`.
- */
-export function openOperatorPromptFile(
-  path: string,
-  fileSystem: Partial<PersonaConfigFs> = DEFAULT_PERSONA_CONFIG_FS,
-): OperatorPromptFileOpen {
-  const io: PersonaConfigFs = { ...DEFAULT_PERSONA_CONFIG_FS, ...fileSystem }
-  let fd: number
-  try {
+    io = { ...DEFAULT_PERSONA_CONFIG_FS, ...fileSystem }
     fd = io.openFile(path)
-  } catch (err) {
-    return { ok: false, problem: thrownOpenProblem(err) }
-  }
-  try {
     if (io.fstatFile(fd).isFile()) return { ok: true, fd }
-    closeQuietly(io, fd)
-    return { ok: false, problem: OPERATOR_PROMPT_FILE_NOT_REGULAR }
+    problem = OPERATOR_PROMPT_FILE_NOT_REGULAR
   } catch (err) {
-    closeQuietly(io, fd)
-    return { ok: false, problem: thrownOpenProblem(err) }
+    const code = readErrnoCode(err)
+    // The config reader reserves EFBIG for its size limit. Prompt files have no such limit.
+    problem = code === undefined || code === FILE_TOO_LARGE_CODE ? FACT_UNKNOWN : configReadFailurePredicate(code)
   }
+  if (fd !== undefined) closeOperatorPromptFile(fd, io)
+  return { ok: false, problem }
 }
 
-/**
- * The reload plan's fact about an Operator Prompt File
- * (`ChangePlanFacts.operatorPromptFileProblem`): the problem
- * `openOperatorPromptFile` answers, `FACT_UNKNOWN` included, or undefined when
- * it opens as a regular file, so the preview and the launch agree on what
- * readable means. An opened descriptor is closed with `fs.closeFile` without
- * reading from it; a failed close does not change the answer. Never blocks on
- * a FIFO (the opener opens non-blocking) and never throws.
- */
-export function operatorPromptFileProblem(
-  path: string,
-  fileSystem: Partial<PersonaConfigFs> = DEFAULT_PERSONA_CONFIG_FS,
-): string | FactUnknown | undefined {
-  const io: PersonaConfigFs = { ...DEFAULT_PERSONA_CONFIG_FS, ...fileSystem }
+/** Preview checks readability without ever reading operator text. */
+export function operatorPromptFileProblem(path: string, fileSystem?: Partial<PersonaConfigFs>): string | FactUnknown | undefined {
+  let io: PersonaConfigFs
+  try { io = { ...DEFAULT_PERSONA_CONFIG_FS, ...fileSystem } } catch { return FACT_UNKNOWN }
   const opened = openOperatorPromptFile(path, io)
   if (!opened.ok) return opened.problem
-  closeQuietly(io, opened.fd)
+  closeOperatorPromptFile(opened.fd, io)
   return undefined
 }
 
-/** The whole file as UTF-8, read through the opener's descriptor; undefined when it is unreadable. */
-function readOperatorPromptFile(path: string, io: PersonaConfigFs): string | undefined {
-  const opened = openOperatorPromptFile(path, io)
-  if (!opened.ok) return undefined
+function promptLogText(text: string): string {
+  return text.replace(/[\r\n\u2028\u2029]/g, ' ')
+}
+
+/** Read the checked descriptor without the config reader's default byte limit. */
+function readOperatorPromptFile(path: string, fileSystem?: Partial<PersonaConfigFs>): string | undefined {
   try {
-    return io.readFileFd(opened.fd, Infinity).toString('utf8')
+    const io = { ...DEFAULT_PERSONA_CONFIG_FS, ...fileSystem }
+    const opened = openOperatorPromptFile(path, io)
+    if (!opened.ok) return undefined
+    try {
+      return io.readFileFd(opened.fd, Infinity).toString('utf8')
+    } finally {
+      closeOperatorPromptFile(opened.fd, io)
+    }
   } catch {
     return undefined
-  } finally {
-    closeQuietly(io, opened.fd)
   }
 }
 
@@ -157,33 +128,30 @@ function readOperatorPromptFile(path: string, io: PersonaConfigFs): string | und
 
 /** A persona's own `append_system_prompt_file` could not be read: its Persona Prompt File holds the Tag Description only. */
 export function personaPromptFileUnreadableLine(name: string, key: string, path: string): string {
-  return `[slack] system prompt: persona ${renderPersonaRef(name, key)} append_system_prompt_file not readable; its persona prompt file holds the tag description only: ${path}`
+  return promptLogText(`[slack] system prompt: persona ${renderPersonaRef(name, key)} append_system_prompt_file not readable; its persona prompt file holds the tag description only: ${path}`)
 }
 
 /** Inline instructions exceeded the whole argument's byte limit. */
 export function personaPromptFileOversizedLine(name: string, key: string, path: string): string {
-  return `[slack] system prompt: persona ${renderPersonaRef(name, key)} instructions exceed the 131072-byte launch argument limit; its persona prompt file holds the tag description only: ${path}`
+  return promptLogText(`[slack] system prompt: persona ${renderPersonaRef(name, key)} instructions exceed the 131072-byte launch argument limit; its persona prompt file holds the tag description only: ${path}`)
 }
 
 /** The server-wide `append_system_prompt_file` could not be read: the files that include it omit it. */
 export function serverWidePromptFileUnreadableLine(path: string): string {
-  return `[slack] template: append_system_prompt_file not readable, omitting flag: ${path}`
+  return promptLogText(`[slack] template: append_system_prompt_file not readable, omitting flag: ${path}`)
 }
 
 // ---------------------------------------------------------------------------
 // Writing the files
 // ---------------------------------------------------------------------------
 
-/** A prompt file could not be written: `path` names it, `cause` is the write's own error. */
+/** Never carry the filesystem error's message, temporary path or cause. */
 export class PromptFileWriteError extends Error {
-  readonly path: string
-  override readonly cause: unknown
+  readonly code: string | undefined
 
-  constructor(path: string, cause: unknown) {
-    super(`could not write the prompt file ${path}`)
-    this.name = 'PromptFileWriteError'
-    this.path = path
-    this.cause = cause
+  constructor(readonly path: string, error: unknown) {
+    super('Could not write system prompt file')
+    this.code = readErrnoCode(error)
   }
 }
 
@@ -326,13 +294,13 @@ export function capturePromptFilesForCollision(stateDir: string, key: string): P
 /**
  * The `system-prompt-unwritable` line of a failed preparation or server-start
  * write for `key`: `path=` names the file of a `PromptFileWriteError` (else
- * the Shared Prompt File), and `code=` is the redacted code of its cause
+ * the Shared Prompt File), and `code=` is its redacted error code
  * (else of `err`).
  */
 export function promptFileFailureLine(key: string, err: unknown, stateDir: string): string {
   const failed = err instanceof PromptFileWriteError
   const path = failed ? err.path : botSystemPromptPath(stateDir)
-  const code = redactSlackLogText(queueErrorCode(failed ? err.cause : err))
+  const code = redactSlackLogText(queueErrorCode(err))
   return buildDeliveryDiagnostic(SYSTEM_PROMPT_UNWRITABLE, key, `path=${JSON.stringify(path)} code=${code}`)
 }
 
@@ -355,19 +323,26 @@ export interface LaunchPromptContext {
 }
 
 /**
- * One preparation's reads of server-wide Operator Prompt Files: each distinct
- * path is read at most once, and each unreadable path gives one warning line,
+ * One preparation's Operator Prompt File reads. Each distinct
+ * path is read at most once across both scopes. Each unreadable server path gives one warning,
  * in first-read order.
  */
-function serverWideReads(io: PersonaConfigFs): { read: (path: string) => string | undefined; lines: string[] } {
+function promptReads(io: PersonaConfigFs) {
   const reads = new Map<string, string | undefined>()
   const lines: string[] = []
+  const warned = new Set<string>()
+  const readOnce = (path: string) => {
+    if (!reads.has(path)) reads.set(path, readOperatorPromptFile(path, io))
+    return reads.get(path)
+  }
   return {
-    read: (path) => {
-      if (reads.has(path)) return reads.get(path)
-      const text = readOperatorPromptFile(path, io)
-      reads.set(path, text)
-      if (text === undefined) lines.push(serverWidePromptFileUnreadableLine(path))
+    readOwn: readOnce,
+    read: (path: string) => {
+      const text = readOnce(path)
+      if (text === undefined && !warned.has(path)) {
+        warned.add(path)
+        lines.push(serverWidePromptFileUnreadableLine(path))
+      }
       return text
     },
     lines,
@@ -407,7 +382,7 @@ function checkSharedCandidateWrite(path: string, content: string, writeFile: (pa
     }
     writePromptFile(writeFile, tmp, content)
   } catch (err) {
-    throw new PromptFileWriteError(path, err instanceof PromptFileWriteError ? err.cause : err)
+    throw new PromptFileWriteError(path, err)
   } finally {
     try { fs.unlinkSync(tmp) } catch { /* no candidate remains after successful cleanup */ }
   }
@@ -451,13 +426,13 @@ export function preparePersonaPromptFiles(
 ): string[] & LaunchPromptPreparation {
   const io: PersonaConfigFs = { ...DEFAULT_PERSONA_CONFIG_FS, ...overrides.fs }
   const writeFile = overrides.writeFile ?? writeProtectedPrompt
-  const serverWide = serverWideReads(io)
+  const serverWide = promptReads(io)
   const ownLines: string[] = []
   let personaText: string | undefined
   const file = persona.append_system_prompt_file
   if (persona.system_prompt_mode === 'append' && file !== undefined) {
     if (persona.own_settings.append_system_prompt_file) {
-      personaText = readOperatorPromptFile(file, io)
+      personaText = serverWide.readOwn(file)
       if (personaText === undefined) ownLines.push(personaPromptFileUnreadableLine(persona.name, persona.key, file))
     } else {
       personaText = serverWide.read(file)
@@ -502,7 +477,7 @@ export function writeSharedPromptFile(
   const io: PersonaConfigFs = { ...DEFAULT_PERSONA_CONFIG_FS, ...overrides.fs }
   const writeFile = overrides.writeFile ?? writeProtectedPrompt
   const log = overrides.log ?? ((line: string) => console.error(line))
-  const serverWide = serverWideReads(io)
+  const serverWide = promptReads(io)
   const content = sharedPromptContent(shared, serverWide.read)
   for (const line of serverWide.lines) log(line)
   writePromptFile(writeFile, botSystemPromptPath(stateDir), content)

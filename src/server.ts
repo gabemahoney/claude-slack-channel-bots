@@ -72,14 +72,14 @@ import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/
 import { createLaunchPromptPreparer, promptFileFailureLine, writeSharedPromptFile } from './bot-system-prompt.ts'
 import { scrubProcessEnv } from './child-env.ts'
 import type { Client } from 'agent-director'
-import { createDeliveryEngines, createDeliveryLifecycle, mayScheduleMcpReconnect, ownsMcpReconnect, retireProfileSkippedReconnect, type McpReconnectOwnership, type DeliveryEngines, type DeliveryLifecycle, type DeliveryEngineEvent } from './delivery-engine.ts'
+import { createDeliveryEngines, createDeliveryLifecycle, DeliveryBudgetWait, mayScheduleMcpReconnect, ownsMcpReconnect, retireProfileSkippedReconnect, type McpReconnectOwnership, type DeliveryEngines, type DeliveryLifecycle, type DeliveryEngineEvent } from './delivery-engine.ts'
 import { createDeliveryAdScope } from './delivery-ad-scope.ts'
 import { buildCoveredDeliveryBlockedNotice, buildCoveredOrderBreakNotice } from './covered-delivery.ts'
 import { setDeliveryLifecycle, getDeliveryLifecycle, setDeliveryPersonaLookup, inspectPersonaUpgrade, isTagUpgradePending, hasNotConnectedEpisode, applyDeliveryOwnRowRead, handleDeliveryKeyError, handleDeliveryReadError, recoverDeliveryGone, refreshDeliveryTranscript } from './session-manager.ts'
 import type { WebClient } from '@slack/web-api'
 import { join, resolve } from 'path'
 import { fileURLToPath } from 'url'
-import { appendFileSync, mkdirSync, promises as fsPromises } from 'fs'
+import { appendFileSync, mkdirSync, realpathSync, promises as fsPromises } from 'fs'
 import { assertSendable as libAssertSendable } from './lib.ts'
 import {
   expandTilde,
@@ -100,7 +100,8 @@ import {
   type ServerSettings,
   MCP_SERVER_NAME,
 } from './config.ts'
-import { personaInstanceId, renderPersonaRef, resolvePersonaTarget } from './persona-identity.ts'
+import { cscbServerLabelValue, personaInstanceId, renderPersonaRef, resolvePersonaTarget } from './persona-identity.ts'
+import { setCscbServerLabelValue } from './session-manager.ts'
 import {
   applyOwnRowStatusStep,
   buildLatchRecheck,
@@ -2290,7 +2291,8 @@ export function _buildReconnectSessionAdapter(
       state = st.state
       launchStartedAt = pendingLaunchStartOf(st)
     } catch (err) {
-      if (err instanceof OwnRowSettleCancelled || !at.readOwnership!.current()) return 'transient'
+      if (!at.readOwnership!.current()) return 'transient'
+      if (err instanceof DeliveryBudgetWait || err instanceof OwnRowSettleCancelled) throw err
       // an UNUSABLE NAME answer latches the persona
       // (the own-row `status` step); nothing is typed. the
       // same step ends an old-life hold on cscb_<key> on `ErrSpawnNotFound`
@@ -3217,6 +3219,10 @@ export async function main(): Promise<void> {
   // (crontable bootstrap now happens later, inside the scheduler started after
   // Bun.serve). A duplicate start must fail fast without mutating shared state.
   checkPidConflict(PID_FILE)
+
+  // Capture one canonical state-directory identity for launches and list filters.
+  const serverLabelValue = cscbServerLabelValue(realpathSync(STATE_DIR))
+  setCscbServerLabelValue(serverLabelValue)
 
   // replay and compact every journal before Slack/HTTP admission.
   deliveryQueue = createDeliveryQueue({
@@ -4534,6 +4540,7 @@ export async function main(): Promise<void> {
     // each persona's destination through its client. It does
     // not wait for any persona: one with no client yet is skipped.
     startPermissionPoller({
+      serverLabelValue,
       isPersonaEligible: key => getAppliedPersona(key) !== undefined,
       getClient,
       clientFor,
@@ -4879,7 +4886,9 @@ export async function main(): Promise<void> {
 
   // the
   // start sweep, before any spawn. One `list` reads every
-  // `service=cscb` row in every state; then, over the whole list and before
+  // `service=cscb` row in every state; foreign server rows and unlabelled
+  // rows naming an unconfigured persona are kept without reads or effects.
+  // Over the admitted rows, before
   // any kill, the latch pass (a latched persona's own row and every row
   // labelled with it are left unkilled) and one batch record of the keys of
   // rows naming a persona absent from the applied config as retired. Each

@@ -1020,10 +1020,10 @@ leg_launch_timeouts() {
     done
 
     # Step 2: the three personas, the reuse persona in another working
-    # directory, in a new state dir (a start reads its state dir's
-    # last-applied configuration; a change to it waits for a reload). Each
-    # working directory has the report-in delay.
-    new_state_dir launch
+    # directory, with fresh last-applied state (a start otherwise keeps the
+    # previous configuration). Keep this server's canonical state path so its
+    # finished reuse/resume rows remain owned. Each workdir has report-in delay.
+    reset_state_dir launch
     LT_WORK[spawn]="$(make_workdir spawn)"
     LT_WORK[reuse]="$(make_workdir reuse-b)"
     for role in "${LT_ROLES[@]}"; do

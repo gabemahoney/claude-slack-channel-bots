@@ -1,5 +1,5 @@
 /** Real AD fresh/resume lifecycle and an unanswered startup hold. No native UI reads. */
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
 import { captureLiveLife, sessionPresent, waitForLifeExit, type EndedLife } from './ended-life.ts'
@@ -8,8 +8,8 @@ const PKG = process.env.CSCB_PKG_DIR ?? '/test-repo/node_modules/claude-slack-ch
 const { runAgentDirectorStartupGate } = await import(`${PKG}/src/agent-director-startup.ts`)
 const { initOutageState } = await import(`${PKG}/src/outage-state.ts`)
 const { installSlackChannelBotTemplate } = await import(`${PKG}/src/agent-director-template.ts`)
-const { spawnForPersona, setSystemPromptPreparer, setDeliveryPersonaLookup } = await import(`${PKG}/src/session-manager.ts`)
-const { personaInstanceId, personaKey } = await import(`${PKG}/src/persona-identity.ts`)
+const { spawnForPersona, setCscbServerLabelValue, setSystemPromptPreparer, setDeliveryPersonaLookup } = await import(`${PKG}/src/session-manager.ts`)
+const { cscbServerLabelValue, personaInstanceId, personaKey } = await import(`${PKG}/src/persona-identity.ts`)
 const { resolvePersonaConfig, resolveServerStateDir, isSupportedPersona } = await import(`${PKG}/src/config.ts`)
 const { createLaunchPromptPreparer } = await import(`${PKG}/src/bot-system-prompt.ts`)
 const { getClient } = await import(`${PKG}/src/agent-director-client.ts`)
@@ -82,13 +82,17 @@ async function main() {
     },
   })
 
+  const stateDir = resolveServerStateDir()
+  mkdirSync(stateDir, { recursive: true })
+  setCscbServerLabelValue(cscbServerLabelValue(realpathSync(stateDir)))
+
   setDeliveryPersonaLookup((wanted: string) => personaCfg.personas.find((p) => p.key === wanted && isSupportedPersona(p)), () => personaCfg)
   // Exercise the same template and launch prompt preparer as the daemon; its
   // one configuration is both the persona's and the applied top level.
   if (typeof createLaunchPromptPreparer !== 'function') driverFail('the installed package exports no createLaunchPromptPreparer')
   setSystemPromptPreparer(createLaunchPromptPreparer({
     appliedConfig: () => personaCfg,
-    stateDir: resolveServerStateDir(),
+    stateDir,
     removeLegacyReplyHooks: () => {},
     log: (line: string) => console.error(line),
   }))

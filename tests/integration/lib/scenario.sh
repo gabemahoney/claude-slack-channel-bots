@@ -416,6 +416,7 @@
 #
 #   State dirs, ports, files
 #   new_state_dir [<label>]            fresh state dir under SCENARIO_ROOT, exported as SLACK_STATE_DIR
+#   reset_state_dir <archive-label>    stopped same-server life: archive state, recreate its canonical path
 #   free_port                          print a free loopback port (20000-29999)
 #   make_workdir <name>                create and `git init` SCENARIO_ROOT/work/<name>; print its path
 #   write_config                       stdin -> $SLACK_STATE_DIR/config.json, written atomically
@@ -2191,7 +2192,7 @@ _scenario_sessions_reconnected() {
 
 session_barrier_wait() {
     local timeout_s="$1" step="$2" name waiting=''
-    [[ -v SESSION_BARRIER[@] ]] || fail "${step}: session_barrier_mark was not run"
+    [[ -n "${SESSION_BARRIER[*]:-}" ]] || fail "${step}: session_barrier_mark was not run"
     _scenario_check_timeout "${timeout_s}" "${step}"
     _scenario_poll_until "${timeout_s}" _scenario_sessions_reconnected && return 0
     for name in "${!SESSION_BARRIER[@]}"; do _scenario_session_reconnected "${name}" || waiting+=" ${name}"; done
@@ -2722,6 +2723,26 @@ new_state_dir() {
     [[ ! -e "${dir}" ]] || fail "new_state_dir: ${dir} already exists"
     mkdir -p "${dir}" || fail "new_state_dir: could not create ${dir}"
     export SLACK_STATE_DIR="${dir}"
+}
+
+# A different canonical state path is a different CSCB server. Use this for
+# a same-server restart that needs fresh last-applied/config/log files while
+# its AD rows survive. The old life stays available to failure evidence and
+# log dumps; the next start registers the recreated path as usual.
+reset_state_dir() {
+    require_ci_image reset_state_dir
+    require_scenario_home reset_state_dir
+    require_scenario_state reset_state_dir
+    local label="${1:-}" archive
+    [[ -n "${label}" && "${label}" != *[!a-zA-Z0-9_-]* ]] \
+        || fail 'reset_state_dir: invalid archive label'
+    [[ ! -L "${SLACK_STATE_DIR}" ]] || fail 'reset_state_dir: state directory is a symlink'
+    [[ -z "$(server_pid)" ]] || fail 'reset_state_dir: stop the server first'
+    archive="${SCENARIO_ROOT}/state-before-${label}"
+    [[ ! -e "${archive}" && ! -L "${archive}" ]] || fail "reset_state_dir: ${archive} already exists"
+    mv -- "${SLACK_STATE_DIR}" "${archive}" || fail 'reset_state_dir: could not archive state'
+    _scenario_register_state_dir "${archive}"
+    mkdir -- "${SLACK_STATE_DIR}" || fail 'reset_state_dir: could not recreate state'
 }
 
 free_port() {

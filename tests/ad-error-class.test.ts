@@ -45,6 +45,8 @@ import { ErrInternal, ErrConfigMalformed, ErrSchemaMismatch } from 'agent-direct
  */
 
 import { afterEach, describe, expect, test } from 'bun:test'
+import * as adErrorClass from '../src/ad-error-class.ts'
+import { unavailableRetryCauseFor, UNAVAILABLE_RETRY_CAUSE_UNCLASSIFIED } from '../src/unavailable-retry.ts'
 
 import {
   AD_CALL_KILL_ROW_NOT_READ_LIVE,
@@ -134,8 +136,8 @@ import { REQUIRED_ERR_NAMES } from '../src/agent-director-startup.ts'
 import { AD_BELOW_PHASE1_FLOOR } from '../src/install-check.ts'
 import { MAX_LOGGED_MESSAGE_LENGTH } from '../src/persona-connection-errors.ts'
 import { REDACTED_TOKEN_PLACEHOLDER } from '../src/slack-log-redaction.ts'
-import { CONFLICT_CASES, KILL_FAILED_DESCRIPTIONS, STUB_RESOLVE_DEFAULT_PATH, STUB_SURVIVOR_PIDS, STUB_WORKER_PID, STUB_TMUX_SESSION_ID, STUB_TMUX_SESSION_NAME, STUB_TMUX_SOCKET_PATH, UNUSABLE_NAME_FAULTS, errCallTimeout, errConfigMalformed, errCwdNotADirectory, errCwdNotFound, errGeneric, errInstanceIdCollision, errInternal, errInvalidFlags, errJsonlMissing, errJsonlNeverWritten, errNoSessionId, errSchemaMismatch, errSendKeysWhileRelayed, errSpawnNotFound, errSpawnNotInteractive, errSpawnNotInteractiveLeftover, errSpawnNotInteractiveNoLaunchStart, errSpawnNotPausable, errSpawnNotResumable, errSystemInstallDisappeared, errTmuxCaptureFailed, errTmuxKillFailed, NEW_ROW_ENDED_RETRY, errTmuxNotAvailable, errTmuxNotAvailableDifferentServer, errTmuxNotAvailableNewRowEnded, errTmuxSendKeys, errTmuxSessionConflict, errTmuxSessionCreate, errDeliveryMissing, errDeliveryUnsupported, errTmuxUnresponsive, errTmuxUnresponsiveAfterDuplicateSession, errTmuxUnresponsiveLaunchTimeout, errTmuxUnresponsiveNewRowEnded, errTmuxUnresponsiveStillStarting, errTmuxUnresponsiveStillStopping, errUnknownErrorName, errUnusableName, makeStubCallLog, makeStubClient, makeStubResolveSystemBinary, stubCallCount, type ConflictCase, type ConflictOptions, type StubResolveSystemBinaryOutcome, errCantSend } from './test-helpers/agent-director-stub.ts'
-import { OLD_AD_VERSION, CODEX_BOTS_VERSION } from './test-helpers/agent-director-versions.ts'
+import { errRelayFallenBack, CONFLICT_CASES, KILL_FAILED_DESCRIPTIONS, STUB_RESOLVE_DEFAULT_PATH, STUB_SURVIVOR_PIDS, STUB_WORKER_PID, STUB_TMUX_SESSION_ID, STUB_TMUX_SESSION_NAME, STUB_TMUX_SOCKET_PATH, UNUSABLE_NAME_FAULTS, errCallTimeout, errConfigMalformed, errCwdNotADirectory, errCwdNotFound, errGeneric, errInstanceIdCollision, errInternal, errInvalidFlags, errJsonlMissing, errJsonlNeverWritten, errNoSessionId, errSchemaMismatch, errSendKeysWhileRelayed, errSpawnNotFound, errSpawnNotInteractive, errSpawnNotInteractiveLeftover, errSpawnNotInteractiveNoLaunchStart, errSpawnNotPausable, errSpawnNotResumable, errSystemInstallDisappeared, errTmuxCaptureFailed, errTmuxKillFailed, NEW_ROW_ENDED_RETRY, errTmuxNotAvailable, errTmuxNotAvailableDifferentServer, errTmuxNotAvailableNewRowEnded, errTmuxSendKeys, errTmuxSessionConflict, errTmuxSessionCreate, errDeliveryMissing, errDeliveryUnsupported, errTmuxUnresponsive, errTmuxUnresponsiveAfterDuplicateSession, errTmuxUnresponsiveLaunchTimeout, errTmuxUnresponsiveNewRowEnded, errTmuxUnresponsiveStillStarting, errTmuxUnresponsiveStillStopping, errUnknownErrorName, errUnusableName, makeStubCallLog, makeStubClient, makeStubResolveSystemBinary, stubCallCount, type ConflictCase, type ConflictOptions, type StubResolveSystemBinaryOutcome, errCantSend } from './test-helpers/agent-director-stub.ts'
+import { AGENT_DELIVERY_VERSION, OLD_AD_VERSION, CODEX_BOTS_VERSION } from './test-helpers/agent-director-versions.ts'
 import {
   BOT_TOKEN_PREFIX,
   LEAK_SENTINEL,
@@ -2305,5 +2307,47 @@ describe('new native client errors adopt no policy', () => {
       expect(trigger.calls()).toBe(0)
       expect(classifyAdError(errUnknownErrorName(C.name)).errorClass).toBe(AD_ERROR_CLASS_UNAVAILABLE)
       assertNoLeak(result)
+  })
+})
+
+describe('b.x8y native Typed delivery permission holds', () => {
+  const holds = [
+    ['relay-fallen-back', errRelayFallenBack],
+    ['relay-held', errSendKeysWhileRelayed],
+  ] as const
+
+  test.each(holds)('%s recognises the native instance independently of details and description', (hold, makeError) => {
+    const values = [makeError(), Object.assign(makeError(), { errDescription: undefined, errDetails: undefined }), Object.assign(makeError(), {
+      errDescription: sentinelInMessage('hostile description /private/request'),
+      errDetails: { request_token: 'private-request-token', tool_input: 'private queued body' },
+    }), Object.defineProperties(makeError(), {
+      errDescription: { get() { throw new Error('description must not be inspected') } },
+      errDetails: { get() { throw new Error('details must not be inspected') } },
+    })]
+    // The local diagnosis must not alter launch/reconnect retry classification.
+    const ordinary = makeError()
+    expect(classifyAdError(ordinary).errorClass).toBe(AD_ERROR_CLASS_UNCLASSIFIED)
+    expect(unavailableRetryCauseFor(ordinary, 'send-keys')).toEqual({ kind: UNAVAILABLE_RETRY_CAUSE_UNCLASSIFIED, error: ordinary })
+    const classifyHold = Reflect.get(adErrorClass, 'deliveryPermissionHoldOf')
+    expect(typeof classifyHold).toBe('function')
+    for (const error of values) expect(classifyHold(error)).toBe(hold)
+    assertNoLeak(holds.map(([token]) => token))
+  })
+
+  test('rejects spoofed names, unknown envelopes and throwing values without throwing', () => {
+    const classifyHold = Reflect.get(adErrorClass, 'deliveryPermissionHoldOf')
+    expect(typeof classifyHold).toBe('function')
+    const hostile = new Proxy({}, { get() { throw new Error('no property reads') }, getPrototypeOf() { throw new Error('no prototype reads') } })
+    const negatives: unknown[] = [undefined, null, 1, 'ErrRelayFallenBack', hostile, errTmuxSendKeys(), errCallTimeout(),
+      ...['ErrRelayFallenBack', 'ErrSendKeysWhileRelayed'].flatMap(name => [
+        errGeneric('send-keys', name), errUnknownErrorName(name),
+        Object.assign(new Error('ordinary error'), { name, errName: name }),
+        { name, errName: name, errDetails: { request_token: 'private-request-token' } },
+      ]),
+    ]
+    for (const value of negatives) {
+      expect(() => classifyHold(value)).not.toThrow()
+      expect(classifyHold(value)).toBeUndefined()
+    }
   })
 })

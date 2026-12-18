@@ -8,19 +8,201 @@ import { createDeliveryCallBudget, DELIVERY_MAX_AD_CALLS_PER_S, DeliveryBudgetWa
 import { makeEngineHarness, type EngineHarness } from './test-helpers/delivery-engine.ts'
 import { durableIo } from './test-helpers/durable-io.ts'
 import { type FakeClock, createFakeClock } from './test-helpers/fake-clock.ts'
-import { runningAgentOf } from '../src/running-agent.ts'
-import { cancelOwnRowSettles, qualifyOwnRowRead } from '../src/own-row-settle.ts'
+import { observeRunningAgentRow, runningAgentOf } from '../src/running-agent.ts'
+import { cancelOwnRowSettles, OwnRowSettleCancelled, qualifyOwnRowRead } from '../src/own-row-settle.ts'
 import { makeCoveredAdSim } from './test-helpers/covered-ad-sim.ts'
 import { makeBusyHarness } from './test-helpers/busy-send.ts'
 import { cannedBusyResult, cannedDeliveryLookup, errTmuxUnresponsive, errCallTimeout } from './test-helpers/agent-director-stub.ts'
 import { buildCoveredOrderBreakLog, COVERED_DELIVERY_RETRY_MS } from '../src/covered-delivery.ts'
 import * as deliveryConstants from '../src/delivery-constants.ts'
+import { runInFakeHomeTestCase } from './test-helpers/fake-home-subprocess.ts'
+import { assertNoLeak } from './test-helpers/credentials.ts'
 
 const harnesses: EngineHarness[] = []
 afterEach(async () => { for (const h of harnesses.splice(0).reverse()) await h.cleanup() })
 async function harness(options: Parameters<typeof makeEngineHarness>[0] = {}) { const h = await makeEngineHarness(options); harnesses.push(h); return h }
 
 const WINDOW_MS = 10000, LIMIT = DELIVERY_MAX_AD_CALLS_PER_S * 10
+
+// A reconnect regression can spin in clock.flush() or hang engine.stop(),
+// starving Bun's timeout. Bound the entire selected case, including cleanup,
+// in another process. These focused children take under a second on this box;
+// five seconds allows for process startup and disk contention.
+const RECONNECT_WATCHDOG_MS = 5_000
+
+type ReconnectEntry = 'lifecycle-timer' | 'queued-engine'
+async function reconnectBudgetHarness(entry: ReconnectEntry, waits: number[], cancel = false) {
+  const attempts: { key: string; at: number }[] = [], rejected: unknown[] = [], infos: string[] = []
+  let h!: EngineHarness, forgotten: Promise<void> | undefined
+  h = await makeEngineHarness({ keys: ['alpha', 'beta', 'quiet'],
+    onInfo: (_key, message) => infos.push(message),
+    reconnect: async (key, _client, beforeCall) => {
+      attempts.push({ key, at: h.clock.now() })
+      beforeCall()
+      // The downstream scope/adapter propagates this real local signal. Keep
+      // its producer independent of the scheduling consumer under test.
+      const delay = waits[attempts.length - 1]
+      if (delay !== undefined) throw new DeliveryBudgetWait(delay)
+      if (cancel) {
+        forgotten = h.engine.forget(key)
+        throw new OwnRowSettleCancelled()
+      }
+      h.p(key).connected = true
+      h.lifecycle.clearDeferred(key)
+    },
+  })
+  // Record rejection at the lifecycle's generic timer-error boundary without
+  // replacing the production callback installed by createDeliveryEngines.
+  const retry = h.lifecycle.retryReconnect
+  h.lifecycle.retryReconnect = async key => {
+    try { await retry(key) } catch (error) { rejected.push(error); throw error }
+  }
+  observeRunningAgentRow('alpha', h.p().row)
+  h.p().connected = false
+  h.lifecycle.defer('alpha')
+  if (entry === 'queued-engine') { await h.accept('held for reconnect'); await h.tick() }
+  return { h, attempts, rejected, infos, forgotten: () => forgotten,
+    async cleanup() {
+      try { await h.cleanup() } finally {
+        expect(h.clock.pending()).toEqual([])
+        assertNoLeak([infos, rejected, h.errors, h.calls, h.events])
+      }
+    },
+  }
+}
+
+const ordinaryReconnectMs = deliveryConstants.NOT_NOW_RETRY_MS[0]
+test.each([
+  ['lifecycle-timer', 'short', ordinaryReconnectMs / 2],
+  ['lifecycle-timer', 'long', ordinaryReconnectMs * 2 + 321],
+  ['queued-engine', 'short', ordinaryReconnectMs / 2],
+  ['queued-engine', 'long', ordinaryReconnectMs * 2 + 321],
+] as const)('b.tz7 %s reconnect uses %s budget delay %i', async (entry, label, delayMs) => {
+  const name = `b.tz7 ${entry} reconnect uses ${label} budget delay ${delayMs}`
+  await runInFakeHomeTestCase({ testPath: import.meta.path, name, timeoutMs: RECONNECT_WATCHDOG_MS }, async () => {
+    const secondDelay = label === 'short' ? ordinaryReconnectMs * 2 + 123 : ordinaryReconnectMs / 2
+    const r = await reconnectBudgetHarness(entry, [delayMs, secondDelay]), { h, attempts } = r
+    try {
+      await h.clock.advance(ordinaryReconnectMs)
+      expect(attempts).toEqual([{ key: 'alpha', at: ordinaryReconnectMs }])
+      // An active sibling still delivers while alpha waits; quiet never calls
+      // AD. Every advance has a fixed endpoint, with no run-until-idle loop.
+      await h.accept('independent sibling', 'beta'); await h.tick('beta')
+      await h.clock.advance(ENTER_DELAY_MS + DELIVERY_ROW_POLL_MS)
+      expect(h.queue.openCount('beta')).toBe(0)
+      expect(h.textCalls('beta').map(call => call.params.text)).toEqual(['independent sibling'])
+      expect(h.calls.filter(call => call.key === 'quiet')).toEqual([])
+      expect(h.clock.pending().map(timer => timer.dueAt)).toEqual([ordinaryReconnectMs + delayMs])
+      await h.clock.advanceTo(ordinaryReconnectMs + delayMs - 1)
+      // A competing retry owner cannot make the retained deferral due early.
+      await h.lifecycle.retryReconnect('alpha')
+      expect(attempts).toEqual([{ key: 'alpha', at: ordinaryReconnectMs }])
+      await h.clock.advance(1)
+      expect(attempts).toEqual([
+        { key: 'alpha', at: ordinaryReconnectMs }, { key: 'alpha', at: ordinaryReconnectMs + delayMs },
+      ])
+      const finalDue = ordinaryReconnectMs + delayMs + secondDelay
+      expect(h.clock.pending().map(timer => timer.dueAt)).toEqual([finalDue])
+      await h.clock.advanceTo(finalDue - 1)
+      await h.lifecycle.retryReconnect('alpha')
+      expect(attempts).toHaveLength(2)
+      await h.clock.advance(1)
+      expect(attempts).toEqual([
+        { key: 'alpha', at: ordinaryReconnectMs }, { key: 'alpha', at: ordinaryReconnectMs + delayMs }, { key: 'alpha', at: finalDue },
+      ])
+      if (entry === 'queued-engine') {
+        // The now-connected persona drains through the real executor/receipt.
+        for (let step = 0; step < 8 && h.queue.openCount('alpha'); step++) await h.clock.advance(DELIVERY_ROW_POLL_MS)
+        expect(h.queue.openCount('alpha')).toBe(0)
+        expect(h.textCalls().map(call => call.params.text)).toEqual(['held for reconnect'])
+      } else expect(h.calls.filter(call => call.key === 'alpha')).toEqual([])
+      expect(h.lifecycle.deferred('alpha')).toBeUndefined()
+      expect(h.lifecycle.owner('alpha')).toBe('free')
+      expect(r.rejected).toEqual([])
+      expect(h.errors).toEqual([])
+      expect(r.infos).toEqual([])
+      expect(h.events.filter(event => event.type === 'error')).toEqual([])
+      expect(h.clock.pending()).toEqual([])
+      const calls = [...h.calls]
+      await h.clock.advance(WINDOW_MS * 2)
+      expect(h.calls).toEqual(calls)
+      expect(attempts).toHaveLength(3)
+    } finally { await r.cleanup() }
+  })
+}, RECONNECT_WATCHDOG_MS + 2_000)
+
+test('b.tz7 early target wakes preserve the reconnect budget deadline without AD reads', async () => {
+  const name = 'b.tz7 early target wakes preserve the reconnect budget deadline without AD reads'
+  await runInFakeHomeTestCase({ testPath: import.meta.path, name, timeoutMs: RECONNECT_WATCHDOG_MS }, async () => {
+    const delayMs = ordinaryReconnectMs + DELIVERY_ROW_POLL_MS * 2 + 321
+    const r = await reconnectBudgetHarness('queued-engine', [delayMs]), { h, attempts } = r
+    try {
+      await h.clock.advance(ordinaryReconnectMs)
+      expect(attempts).toEqual([{ key: 'alpha', at: ordinaryReconnectMs }])
+      const callsBeforeWait = h.calls.filter(call => call.key === 'alpha')
+      const dueAt = h.clock.now() + delayMs
+      await h.accept('accepted during budget wait')
+      h.engine.wake('alpha')
+      await h.clock.advance(1)
+      await h.tick()
+      // Cross the row-cache bound as well: a cache hit on the immediate wake
+      // alone would hide the unguarded executor's next native get.
+      await h.clock.advanceTo(ordinaryReconnectMs + DELIVERY_ROW_POLL_MS + 1)
+      await h.tick()
+      expect(h.calls.filter(call => call.key === 'alpha')).toEqual(callsBeforeWait)
+      await h.clock.advanceTo(dueAt - 1)
+      h.engine.wake('alpha'); await h.tick()
+      expect(h.calls.filter(call => call.key === 'alpha')).toEqual(callsBeforeWait)
+      expect(attempts).toEqual([{ key: 'alpha', at: ordinaryReconnectMs }])
+      expect(h.clock.pending().map(timer => timer.dueAt)).toEqual([dueAt])
+      await h.clock.advance(1)
+      expect(attempts).toEqual([{ key: 'alpha', at: ordinaryReconnectMs }, { key: 'alpha', at: dueAt }])
+      for (let step = 0; step < 12 && h.queue.openCount('alpha'); step++) await h.clock.advance(DELIVERY_ROW_POLL_MS)
+      expect(h.queue.openCount('alpha')).toBe(0)
+      expect(h.textCalls().map(call => call.params.text)).toEqual(['held for reconnect', 'accepted during budget wait'])
+      expect(h.calls.filter(call => call.key !== 'alpha')).toEqual([])
+      expect(r.rejected).toEqual([])
+      expect(h.errors).toEqual([])
+      expect(h.lifecycle.deferred('alpha')).toBeUndefined()
+      expect(h.clock.pending()).toEqual([])
+    } finally { await r.cleanup() }
+  })
+}, RECONNECT_WATCHDOG_MS + 2_000)
+
+test.each(['lifecycle-timer', 'queued-engine'] as const)('b.tz7 %s budget retry cancellation never rearms a forgotten persona', async entry => {
+  const name = `b.tz7 ${entry} budget retry cancellation never rearms a forgotten persona`
+  await runInFakeHomeTestCase({ testPath: import.meta.path, name, timeoutMs: RECONNECT_WATCHDOG_MS }, async () => {
+    const delayMs = ordinaryReconnectMs / 2
+    const r = await reconnectBudgetHarness(entry, [delayMs], true), { h, attempts } = r
+    try {
+      await h.clock.advance(ordinaryReconnectMs)
+      expect(attempts).toEqual([{ key: 'alpha', at: ordinaryReconnectMs }])
+      await h.clock.advance(delayMs - 1)
+      expect(attempts).toHaveLength(1)
+      await h.clock.advance(1)
+      const atBudgetExpiry = [...attempts]
+      // Also reach cancellation on the broken scheduler, so its independent
+      // silence/cleanup assertions run before the failing timing assertion.
+      await h.clock.advanceTo(ordinaryReconnectMs * 3)
+      await r.forgotten()
+      expect(h.lifecycle.active('alpha')).toBe(false)
+      expect(h.lifecycle.deferred('alpha')).toBeUndefined()
+      expect(h.lifecycle.owner('alpha')).toBe('free')
+      expect(h.clock.pending()).toEqual([])
+      const calls = [...h.calls]
+      await h.clock.advance(WINDOW_MS * 2)
+      expect(h.calls).toEqual(calls)
+      expect(attempts).toHaveLength(2)
+      expect(r.rejected).toEqual([])
+      expect(h.errors).toEqual([])
+      expect(r.infos).toEqual([])
+      expect(h.events.filter(event => event.type === 'error')).toEqual([])
+      expect(atBudgetExpiry).toEqual([
+        { key: 'alpha', at: ordinaryReconnectMs }, { key: 'alpha', at: ordinaryReconnectMs + delayMs },
+      ])
+    } finally { await r.cleanup() }
+  })
+}, RECONNECT_WATCHDOG_MS + 2_000)
 
 test('b.63q shutdown keeps the Typed draft call budget spent by ordinary delivery', async () => {
   const h = await harness()

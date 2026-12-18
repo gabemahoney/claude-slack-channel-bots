@@ -179,13 +179,29 @@ type RunBashChild = HostSafeChildEnvOptions & { tools: readonly string[] }
  * Run a bash harness with `home` as HOME and a host-safe PATH: `child.pathDirs`
  * (the test's fake-prefix or stub directories) first, then the dirs of
  * `child.tools`. Never inherits the real env.
+ *
+ * The child is SIGKILLed after RUN_BASH_TIMEOUT_MS, below Bun's default 5 s test
+ * timeout: a synchronous spawn cannot be interrupted by the test timeout, so a
+ * hung harness would otherwise hang the runner. A killed or unspawnable child
+ * throws instead of returning a status, so a timeout can never satisfy an
+ * expected non-zero exit.
  */
+const RUN_BASH_TIMEOUT_MS = 4_000
+
 function runBash(body: string, home: string, child: RunBashChild): RunResult {
   const r = spawnSync('bash', ['-c', body], {
     env: hostSafeChildEnv(home, { tools: child.tools, pathDirs: child.pathDirs, extras: child.extras }),
     encoding: 'utf-8',
+    timeout: RUN_BASH_TIMEOUT_MS,
+    killSignal: 'SIGKILL',
   })
-  return { code: r.status ?? 1, stdout: r.stdout ?? '', stderr: r.stderr ?? '' }
+  if (r.error || r.signal !== null || r.status === null) {
+    throw new Error(
+      `runBash child did not exit normally (timeout ${RUN_BASH_TIMEOUT_MS} ms): ` +
+        `error=${r.error?.message ?? 'none'} signal=${r.signal ?? 'none'}\nstderr:\n${r.stderr ?? ''}`,
+    )
+  }
+  return { code: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '' }
 }
 
 const tmpDirs: string[] = []
@@ -1453,12 +1469,13 @@ describe('a pre-fix-shaped script lacks every surface these tests assert on', ()
     const pre = phase7Order(PRE_FIX_PHASE7)
     expect(pre).toEqual(['SR-7.1', 'SR-7.2', 'SR-7.3', 'SR-7.4', 'SR-7.5'])
     expect(phase7Order(fixed).filter((s) => pre.includes(s))).toEqual(pre)
-    // Exit codes are untouched: same codes, same SR owners, no new code added.
+    // Phase 7 exit codes are unchanged; the release table also includes SR-5.5.
     const codes = fixed.match(/^#\s+(\d+)\s+SR-\d+\.\d+/gm)?.map((l) => l.trim())
     expect(codes).toEqual([
       '#   50  SR-5.2',
       '#   51  SR-5.3',
       '#   52  SR-5.4',
+      '#   53  SR-5.5',
       '#   60  SR-6.1',
       '#   70  SR-7.1',
       '#   71  SR-7.3',

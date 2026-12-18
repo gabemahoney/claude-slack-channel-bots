@@ -34,12 +34,13 @@ This runbook applies when the global install is a `file:` dependency, for exampl
 
 Every file under the installed package's `src/` is a symlink back into the
 working tree, so "installed" and "the editor buffer" are the same bytes.
-Worse, the symlink farm was materialized before the cron feature landed, so the
-5 cron files (`cron-bootstrap.ts`, `cron-dispatch.ts`, `cron-log.ts`,
-`cron-scheduler.ts`, `crontable.ts`) and four other newer runtime files are
-absent from the installed tree on disk. Published npm `0.8.2` (`latest`) has no
-cron code at all. A customer running `bun install -g claude-slack-channel-bots`
-today gets a build with no cron.
+Worse, the symlink farm is materialized once, at install time, so runtime
+files added to the checkout later are absent from the installed tree on disk.
+(When this runbook was written, that left out the 5 cron files and four other
+runtime files.) A customer running `bun install -g claude-slack-channel-bots`
+gets the published registry release instead, so a `file:` host runs a build no
+customer runs. To see which release the registry's `latest` tag points at, run
+`npm view claude-slack-channel-bots dist-tags.latest`.
 
 The fix is to publish a real release and reinstall this box from the registry,
 so it matches what customers run.
@@ -86,8 +87,10 @@ Or the one-shot alias:
 
 `/publish prepare` bumps, versions `CHANGELOG.md`, packs, smoke-tests the
 tarball, and commits + tags locally — nothing reaches origin or npm, so it is free to rerun. `/publish
-promote` pushes the commit, runs `npm publish`, pushes the tag, polls the
-registry until `<version>` is visible, then sanitizes the global manifest and
+promote` pushes the commit, runs `npm publish`, pushes the tag, creates the
+GitHub release in origin's validated github.com push repository (or skips it
+if it already exists), using notes and the install pair from the prepared
+commit, then polls the registry until `<version>` is visible, then sanitizes the global manifest and
 reinstalls (see Phase 2 — promote already does the registry reinstall for you).
 
 On any non-zero exit, the scripts print an `SR-X.Y` diagnostic with an

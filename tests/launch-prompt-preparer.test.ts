@@ -35,7 +35,7 @@ import {
 import { SYSTEM_PROMPT_UNWRITABLE, buildDeliveryDiagnostic } from '../src/persona-diagnostics.ts'
 import { personaPromptFilePath } from '../src/persona-identity.ts'
 import { TAG_DESCRIPTION } from '../src/tag-description.ts'
-import { assertNoLeak } from './test-helpers/credentials.ts'
+import { LEAK_SENTINEL, assertNoLeak, sentinelInMessage, writtenFile } from './test-helpers/credentials.ts'
 import { makeMultiPersonaConfig, type PersonaSpec } from './test-helpers/persona-config.ts'
 
 let base: string
@@ -143,30 +143,37 @@ describe('createLaunchPromptPreparer reads the applied configuration at each cal
 })
 
 describe('a failed write fails the call closed (SR-4.7)', () => {
+  // Exercise the real writer's error wrapper and the preparer's diagnostic together.
+  const privateText = 'private operator instruction'
+  const injected = () => Object.assign(new Error(`${privateText} ${sentinelInMessage('prompt-write')}`),
+    { path: LEAK_SENTINEL, cause: LEAK_SENTINEL })
   test.each([
-    ['the Persona Prompt File', 'EACCES', (key: string) => personaPromptFilePath(stateDir, key)],
-    ['the Shared Prompt File', 'ENOSPC', (_key: string) => botSystemPromptPath(stateDir)],
-  ] as const)('%s: one line whose path= names it and code= is the write error\'s, and the same error rethrown', (_file, code, target) => {
-    const cause = writeError(code)
-    const [, beta] = personas()
-    const failPath = target(beta.key)
-    const { prepare, recorded } = preparerWith(
-      () => ({ system_prompt_mode: 'append' }),
-      { promptOverrides: { writeFile: failingWrite(failPath, cause) } },
-    )
+    ['safe persona errno', 'persona', () => Object.assign(injected(), { code: 'EACCES' }), 'EACCES'],
+    ['safe shared errno', 'shared', () => Object.assign(injected(), { code: 'ENOSPC' }), 'ENOSPC'],
+    ['unsafe errno', 'persona', () => Object.assign(injected(), { code: 'EIO ' + sentinelInMessage('code') }), undefined],
+    ['no errno', 'persona', injected, undefined],
+    ['throwing errno getter', 'persona', () => Object.defineProperty(injected(), 'code', {
+      get() { throw Object.assign(injected(), { code: 'EIO' }) },
+    }), undefined],
+  ] as const)('%s: the failed write exposes only the target and safe code in the error and diagnostic', (_label, target, error, code) => {
+    const file = operatorFile('operator.md', privateText)
+    const shared = { system_prompt_mode: 'append' as const, append_system_prompt_file: file }
+    const [, beta] = personas([{}, {}], shared)
+    const failPath = target === 'persona' ? personaPromptFilePath(stateDir, beta.key) : botSystemPromptPath(stateDir)
+    const { prepare, recorded } = preparerWith(() => shared, {
+      promptOverrides: { writeFile: failingWrite(failPath, error()) },
+    })
 
     let thrown: unknown
-    try {
-      prepare(beta)
-    } catch (err) {
-      thrown = err
-    }
+    try { prepare(beta) } catch (err) { thrown = err }
+    assertNoLeak({ logs: recorded.logs, thrown, files: writtenFile(stateDir) })
+    expect(JSON.stringify([recorded.logs, thrown]).includes(privateText)).toBe(false)
     expect(thrown).toBeInstanceOf(PromptFileWriteError)
-    expect((thrown as PromptFileWriteError).path).toBe(failPath)
-    expect((thrown as PromptFileWriteError).cause).toBe(cause)
-    expect(recorded.logs).toEqual([`[slack] system-prompt-unwritable: persona=${beta.key} path=${JSON.stringify(failPath)} code=${code}`])
-    expect(recorded.logs).toEqual([buildDeliveryDiagnostic(SYSTEM_PROMPT_UNWRITABLE, beta.key, `path=${JSON.stringify(failPath)} code=${code}`)])
-    assertNoLeak({ logs: recorded.logs, thrown })
+    expect(thrown).toMatchObject({ path: failPath, code, message: 'Could not write system prompt file' })
+    expect(thrown).not.toHaveProperty('cause')
+    const detail = `path=${JSON.stringify(failPath)} code=${code ?? 'unknown'}`
+    expect(recorded.logs).toEqual([`[slack] system-prompt-unwritable: persona=${beta.key} ${detail}`])
+    expect(recorded.logs).toEqual([buildDeliveryDiagnostic(SYSTEM_PROMPT_UNWRITABLE, beta.key, detail)])
   })
 
   test('any other failure (here the cleanup) rethrows that very error object, logged against the Shared Prompt File', () => {

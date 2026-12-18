@@ -764,9 +764,14 @@ const PROMPT_SETTINGS: readonly NextLaunchSetting[] = ['append_system_prompt_fil
  * opened, and a change leaving the mode `none` is never asked.
  */
 function ownPromptFileProblem(persona: ConfiguredPersona, reason: boolean, facts: ChangePlanFacts): OwnPromptFileProblem | undefined {
-  if (!isSupportedPersona(persona) || !reason || persona.system_prompt_mode !== 'append' || !persona.own_settings.append_system_prompt_file) return undefined
+  if (!reason || persona.system_prompt_mode !== 'append' || !persona.own_settings.append_system_prompt_file) return undefined
   const file = persona.append_system_prompt_file
-  return file === undefined ? undefined : facts.operatorPromptFileProblem?.(file)
+  if (file === undefined) return undefined
+  try {
+    return facts.operatorPromptFileProblem ? facts.operatorPromptFileProblem(file) : FACT_UNKNOWN
+  } catch {
+    return FACT_UNKNOWN
+  }
 }
 
 /**
@@ -1121,11 +1126,11 @@ export function restoredAgentDeliveryLine(p: ChangePlanPersonaRef, value: AgentD
   return `${personaRef(p)}: ${restoredAgentDeliveryClause(value)}; ${restoredAgentClause(CLAUDE_PROFILE.agent, CLAUDE_PROFILE.agent)}.`
 }
 
-function refusedAgentExplanation(p: RefusedPersonaChange, kept = true): string {
+function refusedAgentExplanation(p: RefusedPersonaChange, kept = true, warning = ''): string {
   const delivery = p.reason === 'agent_delivery_missing' || p.reason === 'agent_delivery_invalid'
   const clause = delivery ? (kept ? REFUSED_AGENT_DELIVERY_KEPT_CLAUSE : REFUSED_AGENT_CLAUSE) :
     (kept ? REFUSED_AGENT_KEPT_CLAUSE : 'It will not run until a supported agent is added')
-  return `${p.reasonText} ${clause}.`
+  return `${p.reasonText} ${clause}${warning}.`
 }
 
 export function refusedAgentLine(p: RefusedPersonaChange): string {
@@ -1238,7 +1243,7 @@ export function destructiveLine(p: DestructivePersonaChange, refused?: RefusedPe
   )
   if (refused) {
     return `${DESTRUCTIVE_PREFIX} ${personaRef(p)} ${what.join(' and ')}: the old identity will be retired: its session stopped and never resumed. ` +
-      `The new identity is recorded: ${refusedAgentExplanation(refused, false)}`
+      `The new identity is recorded: ${refusedAgentExplanation(refused, false, ownPromptFileWarning(p.ownPromptFileProblem))}`
   }
   return (
     `${DESTRUCTIVE_PREFIX} ${personaRef(p)} ${what.join(' and ')}: ${DESTRUCTIVE_RETIRED_CLAUSE}` +
@@ -1248,7 +1253,7 @@ export function destructiveLine(p: DestructivePersonaChange, refused?: RefusedPe
 
 /** An addition's preview line, each of its three forms ending with the own prompt file warning (`ownPromptFileWarning`). */
 function addedLine(p: AddedPersonaChange, refused?: RefusedPersonaChange): string {
-  if (refused) return `${personaRef(p)} is added: ${refusedAgentExplanation(refused, false)}`
+  if (refused) return `${personaRef(p)} is added: ${refusedAgentExplanation(refused, false, ownPromptFileWarning(p.ownPromptFileProblem))}`
   const warning = ownPromptFileWarning(p.ownPromptFileProblem)
   if (p.cannotComeUp === undefined) return `${personaRef(p)} is added; whether it can come up could not be checked${warning}.`
   if (p.cannotComeUp.length === 0) return `${personaRef(p)} is added: it will be brought up and launched${warning}.`

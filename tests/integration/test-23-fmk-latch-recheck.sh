@@ -1192,9 +1192,9 @@ p1_latch_life() {
     for key in "${P1_KEYS[@]}"; do
         POSTS_BEFORE[${key}]="$(post_count "${key}")" || exit 1
     done
-    # A start runs its state dir's last-applied record, so this life, which
-    # adds the held-dialog persona, starts in a state dir of its own.
-    new_state_dir p1-latch-life
+    # Admit the added held-dialog persona with fresh last-applied state,
+    # keeping the canonical path and ownership of the note persona's row.
+    reset_state_dir p1-latch-life
     write_personas_config "${P1_KEYS[@]}"
     LATCH_LIFE_MARK="$(ad_shim_mark)"
     start_live "${step}"
@@ -1463,9 +1463,9 @@ p2_life1() {
     for key in "${P2_KEYS[@]}"; do
         prepare_persona "${key}"
     done
-    # Part 1's personas stay configured. A start runs its state dir's
-    # last-applied record, so this life starts in a state dir of its own.
-    new_state_dir p2-life1
+    # Part 1's personas stay configured and owned by this same server. Fresh
+    # last-applied state admits Part 2's added personas at the same path.
+    reset_state_dir p2-life1
     write_personas_config "${P1_KEYS[@]}" "${P2_LIFE1_KEYS[@]}"
     n=$(( ${#P1_KEYS[@]} + ${#P2_LIFE1_KEYS[@]} ))
     start_live "${step}"
@@ -1981,10 +1981,9 @@ p2_latch_life() {
     for key in "${P2_KEYS[@]}"; do
         POSTS_BEFORE[${key}]="$(post_count "${key}")" || exit 1
     done
-    # A start runs its state dir's last-applied record, so this life, which
-    # adds the personas with no row, starts in a state dir of its own. Part
-    # 1's personas stay configured.
-    new_state_dir latch-life
+    # Fresh last-applied state admits the personas with no row, keeping the
+    # same server identity for every surviving row. Part 1 stays configured.
+    reset_state_dir latch-life
     write_personas_config "${P1_KEYS[@]}" "${P2_KEYS[@]}"
     n=$(( ${#P1_KEYS[@]} + ${#P2_KEYS[@]} ))
     LATCH_LIFE_MARK="$(ad_shim_mark)"

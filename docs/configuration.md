@@ -27,13 +27,11 @@ A complete `config.json` in strict mode (`channel_mode` absent, the default), wi
 `planner` and `helpdesk` inherit the top-level prompt and reaction settings; only `planner` inherits `claude_config_dir`. Codex never inherits a Claude folder. A persona's own reaction replaces the default, or turns it off with `false`. **Custom emoji must exist in the Slack workspace before configuration**; `spinthinking` is custom. See [Acknowledgement reactions](server-settings.md#acknowledgement-reactions).
 
 ```json
-{
-  "personas": [
+{ "personas": [
     {
       "name": "planner", "agent": "claude", "credentials_file": "~/.config/claude-slack-channel-bots/planner-credentials.json",
       "working_directory": "~/projects/alpha", "agent_delivery": "typed",
-      "channels": [{ "id": "C0123456789", "delivery": "all" }, { "id": "C0555555555", "delivery": "all" }],
-      "permission_prompts": "C0123456789"
+      "channels": [{ "id": "C0123456789", "delivery": "all" }, { "id": "C0555555555", "delivery": "all" }], "permission_prompts": "C0123456789"
     },
     {
       "name": "reviewer", "agent": "claude", "credentials_file": "~/.config/claude-slack-channel-bots/reviewer-credentials.json",
@@ -77,10 +75,10 @@ A complete `config.json` in strict mode (`channel_mode` absent, the default), wi
 | `model` | string | no | none (the Agent chooses) | Persona-only model name, used exactly as written. See [Next-launch settings](#next-launch-settings). |
 | `effort` | string | no | none (the Agent chooses) | Persona-only effort level from the selected Agent's list in [Next-launch settings](#next-launch-settings). |
 | `reaction_notices` | boolean | no | `true` | Reaction Notice switch for this persona in both modes. Persona-only, with no top-level inheritance. See [Reaction Notices](bots.md#reaction-notices). |
-| `append_system_prompt_file` | string | no | top-level `append_system_prompt_file` | This persona's own system prompt file. It replaces the [server-wide file](server-settings.md#server-wide-settings) for this persona only; the two are never combined. `~` is expanded and the path made absolute, as for the top-level setting. See [Next-launch settings](#next-launch-settings). |
-| `system_prompt_mode` | `"append"` or `"none"` | no | top-level `system_prompt_mode` | This persona's own system prompt mode. `"none"` leaves out both its own and the server-wide file for this persona. See the [server-wide setting](server-settings.md#server-wide-settings). |
-| `queued_ack_reaction` | string or `false` | no | top-level `queued_ack_reaction` | This persona's own queued reaction: an emoji name without colons, or `false` to turn it off for this persona only. When unset, the persona uses the server-wide value. See [Acknowledgement reactions](server-settings.md#acknowledgement-reactions). |
-| `ack_reaction` | string or `false` | no | top-level `ack_reaction` | This persona's own delivered reaction: an emoji name without colons, or `false` to turn it off for this persona only. When unset, the persona uses the server-wide value. See [Acknowledgement reactions](server-settings.md#acknowledgement-reactions). |
+| `append_system_prompt_file` | string | no | top-level file, if any | The persona’s own operator prompt file. Omit to inherit the file independently of the mode. At either level, this setting accepts any string, expands `~` using the server user’s home and resolves relative paths against the server’s working directory to give an absolute path. |
+| `system_prompt_mode` | string | no | top-level mode (`"append"` by default) | `"append"` includes the operator file when readable. `"none"` ignores it and keeps the tag description. Omit to inherit the mode independently of the file. |
+| `queued_ack_reaction` | nonempty string or `false` | no | top-level `queued_ack_reaction` (`"beehive"`) | Own queued acknowledgement emoji name or JSON `false` (Off); omission independently inherits the matching default. See [Next-launch settings](#next-launch-settings). |
+| `ack_reaction` | nonempty string or `false` | no | top-level `ack_reaction` (`"spinthinking"`) | Own delivered acknowledgement emoji name or JSON `false` (Off); omission independently inherits the matching default. See [Next-launch settings](#next-launch-settings). |
 | `agent_delivery` | string | Claude only | none | Every Claude persona needs `"typed"` or `"busy_send"`, case-sensitive, with no default, inheritance or top-level form. Missing/invalid delivery refuses only that Claude persona; Codex omits it and timing. Selecting Typed or removing this declaration also removes timing in the same edit; see below and [upgrade preparation](migration.md#upgrading-to-per-bot-agent-delivery). |
 | `busy_send_timing` | string | no (Claude only) | `"next_step"` | Only with `agent_delivery: "busy_send"`: `"next_step"` or `"after_turn"`, case-sensitive, per persona only, with no inheritance. Remove alongside a Typed switch or delivery removal; see below. |
 
@@ -88,7 +86,7 @@ With `"busy_send_timing": "next_step"` (the default), a Busy Send bot receives m
 
 For a Busy Send bot, change only `config.json`: selecting Typed or removing `agent_delivery` also removes `busy_send_timing` in the same edit before preview/confirmation. Once the whole file is valid, missing delivery refuses only that Bot. Valid delivery/timing changes apply at the next Launch (fresh start or resume), keeping its Conversation; see [reload effects](reload.md#what-a-confirmation-applies).
 
-A path is nonempty and absolute, `~` or starts with `~/`; `~` is expanded and the path made absolute. Structured configured-path fields in Slack notices, logs and previews show the full path, with safe quoting and escaping, even when token-shaped. Actual credentials and untrusted failure text remain redacted, including a configured path quoted inside that text.
+Paths must be absolute, `~` or start with `~/`, except `append_system_prompt_file`. Structured configured-path fields in Slack notices, logs and previews show the full path, with `~` expanded and safe quoting and escaping, even when token-shaped. Actual credentials and untrusted failure text remain redacted, including a configured path quoted inside that text.
 
 ### Channel entries
 
@@ -131,7 +129,7 @@ Each persona's Slack tokens live in its own credentials file, and `config.json` 
 - The file's content is checked when the persona comes up, not when `config.json` is checked. A missing or malformed file keeps only that persona down (see [Troubleshooting](troubleshooting.md#troubleshooting)).
 - On a running server, a change to the file waits for confirmation like a `config.json` edit (see [Reload](reload.md#reload)).
 
-Write the file with `claude-slack-channel-bots credentials <persona>` in your own terminal, once the persona is declared in `config.json`: the [credentials command](../skills/setup-slack-channel-bots/SKILL.md#credentials-command) of the setup wizard, `setup-slack-channel-bots`. It checks both tokens with Slack and writes the file, mode 0600, only when both pass; see [`claude-slack-channel-bots credentials`](cli.md#claude-slack-channel-bots-credentials).
+Write it in your own terminal with `claude-slack-channel-bots credentials <persona>` after declaring the persona in `config.json`. This [credentials command](../skills/setup-slack-channel-bots/SKILL.md#credentials-command) in the `setup-slack-channel-bots` wizard validates both tokens with Slack and writes mode 0600 only when both pass; see [the CLI reference](cli.md#claude-slack-channel-bots-credentials) for piped input and its line order.
 
 To rotate a persona's tokens, run the credentials command for it again (see the wizard's [Rotate a persona's tokens](../skills/setup-slack-channel-bots/SKILL.md#rotate-a-personas-tokens)), then confirm the pending change (see [Confirming a change](reload.md#confirming-a-change)). Only that persona reconnects, and no restart is needed.
 
@@ -153,7 +151,7 @@ Any number of personas may list the same channel, each with its own `delivery`; 
 
 - **On:** anyone in the workspace can DM the persona's own Slack app, and that persona alone receives the DM and answers in it. The persona can also start a DM with a workspace user by passing the user's ID to `reply`, and posts there as itself.
 - **Off:** DMs to the persona's app are not delivered; the server logs one `persona-dm-dropped` line naming the persona and `dm.enabled`. The persona cannot open or read a DM, and only corrections to previously posted messages may post there. Permission prompts can still be updated, and [storage-warning recovery](../skills/debug-slack-channel-bots/SKILL.md#message-saved-after-retry) can edit its warning and post one fallback correction in the original DM.
-- **Group DMs** (DMs with more than one person) are never delivered to any persona, whatever `dm.enabled` says.
+- **Group DMs** (DMs with more than one person) are never delivered to any persona, whatever `dm.enabled` says, even when listed.
 
 `dm.contact` is the person who receives the persona’s prompts and notices when its required `permission_prompts` destination is `"dm"`, in both modes. In either mode a `"dm"` destination needs `dm.enabled: true` and a `dm.contact`. `dm.contact` gates nothing else: it doesn't limit who can DM the persona.
 
@@ -169,6 +167,8 @@ Starting a DM with a user (a `reply` to a user ID, or a persona whose destinatio
 Choose with [delivery values](#delivery-values) in mind: if two personas each receive every message in the other’s destination and storing fails, notices stop after one *Message not saved* each per episode, with further failures counted in `server.log`. [Permission Relay](bots.md#permission-relay) covers responses; [Troubleshooting](troubleshooting.md#troubleshooting) covers failed posts.
 
 ### Next-launch settings
+
+For Claude, confirmed `append_system_prompt_file` and `system_prompt_mode` changes, own or inherited, apply at the next launch, subject to resume exceptions. With `fresh_system_prompt` true, a Claude conversation started by an earlier release gets top-level changes at its next launch and own changes at its next fresh conversation. With `fresh_system_prompt` false, Claude waits for a fresh conversation. Codex always needs a fresh conversation for changed instructions. See [launch and covered recovery timing](reload.md#when-next-launch-and-server-wide-changes-take-effect).
 
 **Agent Folder.** Claude selects its own `claude_config_dir`, else the top-level setting, else `<home>/.claude`. Codex selects its own `codex_home`, else `<home>/.codex`, with no top-level form or inheritance; `home` is the launch home. CSCB explicitly sets `CODEX_HOME` to the selected folder's strict real path even for the default, matching the folder it labels and checks; inherited `CODEX_HOME` cannot redirect it. CSCB neither creates nor authenticates an account folder. For path failures, see [Agent Folder recovery](../skills/debug-slack-channel-bots/SKILL.md#persona-config-dir-unresolvable).
 

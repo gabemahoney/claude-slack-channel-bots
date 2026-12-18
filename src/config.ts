@@ -166,6 +166,7 @@ const SHARED_TOP_LEVEL_KEYS = [
   'port',
   'session_restart_delay',
   'health_check_interval',
+  'box_admin_channel',
   'exit_timeout',
   'stop_timeout',
   'mcp_config_path',
@@ -294,6 +295,12 @@ export const PERSONA_TOP_LEVEL_KEYS: readonly string[] = [
   ...PERSONA_ONLY_SERVER_KEYS,
 ]
 
+/** Keys whose resolved values retain own/inherited provenance, in validation order. */
+export const PERSONA_OWN_SETTING_KEYS = [
+  'append_system_prompt_file', 'system_prompt_mode', 'queued_ack_reaction', 'ack_reaction',
+] as const
+export type PersonaOwnSettingKey = (typeof PERSONA_OWN_SETTING_KEYS)[number]
+
 /**
  * Keys allowed in a persona entry. Both modes validate the same channels
  * and required permission destination; removed keys are always rejected.
@@ -312,31 +319,10 @@ export const PERSONA_ENTRY_KEYS: readonly (keyof PersonaInput)[] = [
   'effort',
   'reaction_notices',
   'agent',
-  'append_system_prompt_file',
-  'system_prompt_mode',
-  'queued_ack_reaction',
-  'ack_reaction',
+  ...PERSONA_OWN_SETTING_KEYS,
   'agent_delivery',
   'busy_send_timing',
 ]
-
-/**
- * The persona-entry keys that fall back to a top-level default and whose
- * origin the resolved `Persona` records in `own_settings`: own when the
- * persona's entry sets the key (whatever the value, one equal to the
- * top-level value included), else inherited. In check order.
- * `claude_config_dir` and `stop_hook_bootstrap` also inherit a top-level
- * value but are not recorded here.
- */
-export const PERSONA_OWN_SETTING_KEYS = [
-  'append_system_prompt_file',
-  'system_prompt_mode',
-  'queued_ack_reaction',
-  'ack_reaction',
-] as const
-
-/** A persona-entry key whose own-or-inherited origin `Persona.own_settings` records. */
-export type PersonaOwnSettingKey = (typeof PERSONA_OWN_SETTING_KEYS)[number]
 
 /** The persona-entry acknowledgement reaction keys. */
 type PersonaReactionKey = Extract<PersonaOwnSettingKey, 'queued_ack_reaction' | 'ack_reaction'>
@@ -394,6 +380,8 @@ export interface ServerSettingsInput {
   port?: number
   session_restart_delay?: number
   health_check_interval?: number
+  /** Optional Slack channel for long handover hold alerts, in addition to the persona destination. */
+  box_admin_channel?: string
   exit_timeout?: number
   stop_timeout?: number
   mcp_config_path?: string
@@ -480,6 +468,7 @@ export interface ServerSettings {
   port: number
   session_restart_delay: number
   health_check_interval: number
+  box_admin_channel?: string
   exit_timeout: number
   stop_timeout: number
   mcp_config_path: string
@@ -592,18 +581,10 @@ interface PersonaInputFields {
   stop_hook_bootstrap?: boolean
   /** Whether the persona receives Reaction Notices, in both modes: per persona only, with no top-level value. Defaults to `true`. */
   reaction_notices?: boolean
-  /**
-   * The persona's own Operator Prompt File, replacing the server-wide one for
-   * this persona. Any string; `~` is expanded and the path made absolute as
-   * for the top-level key. Defaults to the top-level value.
-   */
+  /** Operator prompt file and mode each default independently to the top-level value. */
   append_system_prompt_file?: string
-  /** The persona's own system prompt mode, `append` or `none`. Defaults to the top-level value. */
   system_prompt_mode?: string
-  /**
-   * The persona's own emoji for durably queued Slack messages; `false` turns
-   * the reaction off for this persona. Defaults to the top-level value.
-   */
+  /** Queued acknowledgement: own emoji or Off, else the top-level value. */
   queued_ack_reaction?: PersonaReaction
   /**
    * The persona's own emoji for receipt-confirmed delivery; `false` turns the
@@ -669,14 +650,11 @@ export interface PersonaFields {
   effort?: unknown
   /** The persona's own `reaction_notices`, `true` when unset. Never inherited. */
   reaction_notices: boolean
-  /**
-   * Effective Operator Prompt File: the per-persona value, else the top-level
-   * value, else absent. Absolute.
-   */
+  /** Effective absolute operator prompt path, absent if neither scope sets it. */
   append_system_prompt_file?: string
-  /** Effective system prompt mode: the per-persona value, else the top-level value. */
+  /** Effective operator prompt mode (`append` or `none`). */
   system_prompt_mode: string
-  /** Effective queued reaction: the per-persona value (an emoji name or Off), else the top-level value. */
+  /** Effective queued acknowledgement: own emoji or Off, else the top-level value. */
   queued_ack_reaction: PersonaReaction
   /** Effective delivered reaction: the per-persona value (an emoji name or Off), else the top-level value. */
   ack_reaction: PersonaReaction
@@ -778,6 +756,7 @@ function applyServerDefaults(input: ServerSettingsInput, configDir: string, cron
     port: input.port ?? 3100,
     session_restart_delay: input.session_restart_delay ?? 60,
     health_check_interval: input.health_check_interval ?? 120,
+    box_admin_channel: input.box_admin_channel,
     exit_timeout: input.exit_timeout ?? 120,
     stop_timeout: input.stop_timeout ?? 30,
     mcp_config_path: input.mcp_config_path ?? '~/.claude/slack-mcp.json',
@@ -1079,9 +1058,13 @@ function checkNonNegative(value: number, key: string, style: RuleStyle): void {
   if (value < 0) throw ruleError(style, `${key} must be a non-negative number.`)
 }
 
-function checkAllowedValue(value: unknown, key: string, allowed: readonly string[], style: RuleStyle): void {
+function checkAllowedValue(value: unknown, key: string, allowed: readonly string[], style: RuleStyle): asserts value is string {
   if (allowed.includes(value as string)) return
   throw ruleError(style, `${key} is invalid. Allowed values are: ${allowed.join(', ')}.`)
+}
+
+function checkOptionalString(value: unknown, key: string, style: RuleStyle): asserts value is string | undefined {
+  if (value !== undefined && typeof value !== 'string') throw ruleError(style, mustBeStringWhenSet(key))
 }
 
 /** A string that is non-empty after trimming. */
@@ -1121,6 +1104,9 @@ function checkOptionalPositiveInteger(value: unknown, key: string, style: RuleSt
  * enumerated modes.
  */
 function validateServerTimingsAndModes(config: ServerSettings, style: RuleStyle): void {
+  if (config.box_admin_channel !== undefined && (typeof config.box_admin_channel !== 'string' || !CHANNEL_ID_RE.test(config.box_admin_channel))) {
+    throw ruleError(style, `box_admin_channel must be a Slack channel ID matching ${CHANNEL_ID_RE.source} when set.`)
+  }
   checkNonNegative(config.session_restart_delay, 'session_restart_delay', style)
   checkNonNegative(config.health_check_interval, 'health_check_interval', style)
   checkNonNegative(config.exit_timeout, 'exit_timeout', style)
@@ -1336,10 +1322,7 @@ function resolvePersonaServerSettings(
   env: NodeJS.ProcessEnv,
 ): PersonaServerSettings {
   for (const key of UNCHECKED_TOP_LEVEL_PATH_KEYS) {
-    const value = parsed[key]
-    if (value !== undefined && typeof value !== 'string') {
-      throw ruleError(PERSONA_RULE_STYLE, mustBeStringWhenSet(key))
-    }
+    checkOptionalString(parsed[key], key, PERSONA_RULE_STYLE)
   }
   const input = parsed as Partial<PersonaConfigInput>
   const withDefaults = applyServerDefaults(input, configDir, resolveDefaultCronTablePath(configDir, home, env))
@@ -1598,16 +1581,6 @@ function parsePersonaEntry(
   const folders = parsePersonaAgentFolders(raw, inherited, home, style)
   const ownStopHook = raw['stop_hook_bootstrap']
   if (ownStopHook !== undefined) checkBoolean(ownStopHook, 'stop_hook_bootstrap', style)
-  const ownPromptFile = raw['append_system_prompt_file']
-  if (ownPromptFile !== undefined && typeof ownPromptFile !== 'string') {
-    throw ruleError(style, mustBeStringWhenSet('append_system_prompt_file'))
-  }
-  const append_system_prompt_file =
-    ownPromptFile !== undefined ? resolveServerPath(ownPromptFile, home) : inherited.append_system_prompt_file
-  const ownPromptMode = raw['system_prompt_mode']
-  if (ownPromptMode !== undefined) {
-    checkAllowedValue(ownPromptMode, 'system_prompt_mode', ALLOWED_SYSTEM_PROMPT_MODES, style)
-  }
   const model = raw['model']
   if (profile && model !== undefined && !profile.modelRule.accepts(model)) {
     throw ruleError(style, profile.modelRule.reason)
@@ -1624,6 +1597,14 @@ function parsePersonaEntry(
   }
   const ownReactionNotices = raw['reaction_notices']
   if (ownReactionNotices !== undefined) checkBoolean(ownReactionNotices, 'reaction_notices', style)
+  const ownPromptFile = raw['append_system_prompt_file']
+  checkOptionalString(ownPromptFile, 'append_system_prompt_file', style)
+  const append_system_prompt_file =
+    ownPromptFile !== undefined ? resolveServerPath(ownPromptFile, home) : inherited.append_system_prompt_file
+  const ownPromptMode = raw['system_prompt_mode']
+  if (ownPromptMode !== undefined) {
+    checkAllowedValue(ownPromptMode, 'system_prompt_mode', ALLOWED_SYSTEM_PROMPT_MODES, style)
+  }
   const ownQueuedAck = raw['queued_ack_reaction']
   checkPersonaReaction(ownQueuedAck, 'queued_ack_reaction', style)
   const ownAck = raw['ack_reaction']
@@ -1650,7 +1631,7 @@ function parsePersonaEntry(
     ...(profile && effort !== undefined ? { effort } : {}),
     reaction_notices: (ownReactionNotices as boolean | undefined) ?? true,
     ...(append_system_prompt_file !== undefined ? { append_system_prompt_file } : {}),
-    system_prompt_mode: (ownPromptMode as string | undefined) ?? inherited.system_prompt_mode,
+    system_prompt_mode: ownPromptMode ?? inherited.system_prompt_mode,
     queued_ack_reaction: (ownQueuedAck as PersonaReaction | undefined) ?? inherited.queued_ack_reaction,
     ack_reaction: (ownAck as PersonaReaction | undefined) ?? inherited.ack_reaction,
     own_settings: ownSettingsOf(raw),
@@ -1948,11 +1929,10 @@ export interface ResolvePersonaConfigOptions {
  *   4. `personas` present and an array (it may be empty);
  * 5. server-wide settings defaulted and validated, including `channel_mode`;
  *   6. each persona entry in array order, by the rules of the channel mode
- *      this configuration's own switch picks (see `parsePersonaEntry`;
- * to), inheriting the resolved top-level
- *      `claude_config_dir`, `stop_hook_bootstrap`, `append_system_prompt_file`,
- *      `system_prompt_mode`, `queued_ack_reaction` and `ack_reaction` where
- *      the entry does not set its own;
+ *      this configuration's own switch picks (see `parsePersonaEntry`),
+ *      inheriting the resolved directory, reminder, prompt and reaction settings;
+ *      reaction_notices precedes prompt file, mode, queued and delivered reaction validation,
+ *      then channel content checks and finally agent refusal classification;
  * 7. the cross-persona name/key rule (see
  *      `checkUniqueNamesAndKeys`): no name or key equal to another persona's
  *      name or key;
@@ -2423,6 +2403,10 @@ const SAFE_ERRNO_CODE_RE = /^E[A-Z0-9]+$/
 /** The `code` of an errno-style error when it is a safe errno identifier. */
 export function readErrnoCode(err: unknown): string | undefined {
   if (typeof err !== 'object' || err === null) return undefined
-  const code = (err as { code?: unknown }).code
-  return typeof code === 'string' && SAFE_ERRNO_CODE_RE.test(code) ? code : undefined
+  try {
+    const code = (err as { code?: unknown }).code
+    return typeof code === 'string' && SAFE_ERRNO_CODE_RE.test(code) ? code : undefined
+  } catch {
+    return undefined // A throwing getter supplies no safe code.
+  }
 }

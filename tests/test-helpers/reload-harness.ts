@@ -1,3 +1,5 @@
+import { cscbServerLabelValue } from '../../src/persona-identity.ts'
+import { _resetCscbServerLabelValue, setCscbServerLabelValue } from '../../src/session-manager.ts'
 import { CLAUDE_PROFILE, agentProfileFor, isSupportedAgent } from '../../src/agent-profiles.ts'
 import { isSupportedPersona, isRefusedPersona, resolveRealPath, channelModeOf, parsePersonaConfigBytes, DM_DESTINATION, MAX_RELOAD_FILE_BYTES, replySettingsOf, type Persona, type PersonaFields, type PersonaConfig, type PersonaConfigFs, type PersonaInput, type ReplySettings, MCP_SERVER_NAME } from '../../src/config.ts'
 import { supportedPersonaFor, makePersona } from './persona-config.ts'
@@ -4253,6 +4255,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       captureConsole({ lines: logs, live: () => !stopped })
       setClientForTests(composition!.client as Parameters<typeof setClientForTests>[0])
       _setSpawnHomeDir(home)
+      setCscbServerLabelValue(cscbServerLabelValue(realpathSync(stateDir)))
       // A new server process: nothing in flight (no launch, no dialog
 
       _resetInFlightLaunches()
@@ -4704,6 +4707,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
           _resetInFlightLaunches()
           resetClientForTests()
           _resetSpawnHomeDir()
+          _resetCscbServerLabelValue()
           _resetFindMissingMemo()
           setConfigDirUnresolvableHook(undefined)
           setSessionNotifier(undefined)

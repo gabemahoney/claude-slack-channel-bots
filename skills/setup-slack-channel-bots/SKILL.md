@@ -654,8 +654,8 @@ checks the rules with it. Never set or change it here.
 
 ### Step 7 — System prompt for the personas
 
-The top-level `append_system_prompt_file` names the server-wide file, appended
-to the system prompt of every persona that sets none of its own. Without one, a
+Give a persona its own file for a distinct role. Its own file replaces the server-wide file
+named by `append_system_prompt_file`. Include the instructions to reply in Slack. Without them, a
 persona may answer in its terminal, which nobody sees, instead of in Slack.
 
 1. Read the template, `<package-root>/skills/EXAMPLE_CLAUDE.md`, and show it to
@@ -683,7 +683,7 @@ its instruction to send answers and questions through `reply`. Write an
 optional per-persona file only in the state directory and only when chosen.
 Describe the Agent's own instruction files to the operator; never generate,
 copy or edit them in a working directory. Both prompt settings are server-wide
-defaults, which a persona may override. See
+defaults. A persona can override each independently. Confirm config changes before the next launch. See
 [Instruction edits and resume](../../docs/bots.md#instruction-edits-and-resume)
 and Step 10 for timing.
 
@@ -734,7 +734,12 @@ Only the operator removes them; never clean them up automatically.
 
 ### Step 10 — How the change takes effect
 
-Explain the case that matches Step 3. Link to [Reload](../../docs/reload.md).
+If only the prompt file contents changed, there is no pending change and
+no `reload-applied` line. Skip confirmation and explain the prompt timing below.
+
+For configuration or credentials changes, use the server state from Step 3
+and link to [Reload](../../docs/reload.md).
+
 Earlier-release upgrade preparation follows the maintained joint procedure;
 current-release refusal repair uses the ordinary confirmation below, without
 installing a bridge. In both cases confirm only after reviewing all current
@@ -796,20 +801,21 @@ changes take effect`). On a running server, a confirmed change to
 Claude persona it affects at that persona's next launch, its instance kept,
 subject to resume exceptions;
 Codex receives changed instructions only at its next fresh Conversation.
-A persona the same change adds launches with it. To carry it out sooner for
-Claude, the operator
-waits for the `reload-applied` line, then runs:
+A persona the same change adds launches with it. To carry it out sooner, after `reload-applied` the operator can run
+`claude-slack-channel-bots clean_restart <bot>` from a terminal.
+Prompt changes require no `clean_restart --server`. With `fresh_system_prompt` true,
+Claude rereads the generated file at launch. Covered recovery retains the
+generated text. For Claude with
+`fresh_system_prompt` false, wait for a fresh conversation. An earlier-release
+Claude conversation still reads the shared file when snapshots are off.
+A restart can resume Codex with its saved instructions. Follow
+[Reload](../../docs/reload.md#when-next-launch-and-server-wide-changes-take-effect)
+and [Instruction edits and resume](../../docs/bots.md#instruction-edits-and-resume).
 
-```bash
-claude-slack-channel-bots clean_restart --server
-```
-
-It restarts the server and relaunches every persona. Conversation and prompt
-timing follow [Reload](../../docs/reload.md#when-next-launch-and-server-wide-changes-take-effect)
-and [Instruction edits and resume](../../docs/bots.md#instruction-edits-and-resume);
-`clean_restart` alone can resume Codex with its saved instructions.
-The operator runs it from a terminal; you never do. Run from a bot's own
-session, it ends that session and leaves the server down.
+If a server restart is also needed, the operator runs
+`claude-slack-channel-bots clean_restart --server` from a terminal.
+It relaunches every persona. Never run it from a bot session because it
+would end the session and leave the server down.
 
 After the change is applied (a confirmation or a first start), confirm each
 new persona came up: `server.log` has its `persona-start` line
@@ -863,8 +869,8 @@ Report:
   `append_system_prompt_file` or `system_prompt_mode`, use Step 10's
   Agent-qualified timing and link to
   [Instruction edits and resume](../../docs/bots.md#instruction-edits-and-resume).
-  Where Step 7 only edited the prompt file's text, nothing is pending: the edit
-  follows the same maintained timing: Claude's resume exceptions include
+  A content edit alone creates no pending change. Explain the next launch
+  timing. Claude's resume exceptions include
   `fresh_system_prompt`; Codex needs a fresh Conversation for changed CSCB
   instructions. Give the operator the maintained procedure linked there.
 - How to confirm each new persona came up (Step 10).
@@ -897,7 +903,7 @@ have the operator type it instead.
 It finds the persona by name or key in `config.json` as it stands, prints the
 persona and the path of its `credentials_file`, and runs the package's
 credentials script (`scripts/write-credentials.sh`) for that file, on the
-operator's terminal. A persona `config.json` doesn't declare, or a
+operator's terminal or with piped standard input. A persona `config.json` doesn't declare, or a
 `config.json` that can't be loaded, stops it before anything is asked. The
 script:
 
@@ -905,8 +911,9 @@ script:
   then that `curl` is installed, before asking anything.
 - If the file already exists, asks for `yes` to replace it. Anything else, an
   empty answer included, exits non-zero and leaves the file untouched.
-- Reads the bot token, then the app-level token, without echo. An empty
-  answer (a stray Enter) asks again.
+- Reads the bot token, then the app-level token, without terminal echo.
+  On a terminal an empty token answer asks again; with piped standard input an empty or missing token line fails validation.
+- With piped input, send one value per line: `yes` only when the credentials file already exists, then the bot token, then the app-level token. Use a private local input source, never token values in command arguments or chat; see [the CLI reference](../../docs/cli.md#claude-slack-channel-bots-credentials).
 - Checks that neither is empty, that `bot_token` starts with `xoxb-` and
   `app_token` with `xapp-`, and that each holds only letters, digits and
   dashes. A failure names the key and the rule, and nothing is sent to Slack.

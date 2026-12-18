@@ -116,24 +116,19 @@ When the connection in step 1 fails, the command prints `[slack] <command>: agen
 
 ## `claude-slack-channel-bots credentials`
 
-Writes one persona's credentials file from your terminal. The setup wizard gives you this line (see [Credentials files](configuration.md#credentials-files)):
+Writes one persona's credentials file from terminal input or piped standard input. The setup wizard gives you this line (see [Credentials files](configuration.md#credentials-files)):
 
 ```sh
 claude-slack-channel-bots credentials <persona>
 ```
 
-`<persona>` is the persona's name or its key, as `config.json` declares it; quote a name with spaces for your shell. The command reads `STATE_DIR/config.json` as it stands, not the last-applied record, so a persona you have just declared is found before you confirm anything. It needs no running server and no agent-director.
+`<persona>` is its declared name or key; quote names with spaces for your shell. The command reads `STATE_DIR/config.json` as it stands, not the last-applied record, so a just-declared persona is found before any change is confirmed; it needs no running server or agent-director.
 
-It prints `Credentials file of persona "<name>" (key=<key>): <path>`, then runs the package's `scripts/write-credentials.sh` with `bash` for that path, on your terminal:
+With piped input, send one value per line: `yes` only when the credentials file already exists, then the bot token, then the app-level token; anything except literal `yes` at the replacement prompt leaves the existing file untouched. On a terminal, an empty token answer asks again; with piped input, an empty or missing token line is an empty value and fails validation. Tokens are read bot first, then app-level, without terminal echo, and reach `curl` only on standard input; supply them locally through a private input source, never as command arguments or in chat.
 
-1. If the file exists, it asks you to type `yes` to replace it. Anything else leaves the file untouched.
-2. It asks for the bot token, then the app-level token, without echoing them. A token goes to `curl` only on its standard input, never on a command line.
-3. It checks both locally (not empty, `xoxb-` / `xapp-`, only letters, digits and dashes), then validates the bot token with Slack `auth.test` and the app token with `apps.connections.open`, printing `bot_token: ok (auth.test)` and `app_token: ok (apps.connections.open)`, or the key and Slack's error code.
-4. Only when both pass, it writes the file, a JSON object with `bot_token` and `app_token`, with mode 0600, replacing it in one step, and prints `Wrote <path> with mode 0600. bot_token and app_token both validated.`
+It prints `Credentials file of persona "<name>" (key=<key>): <path>`, then runs the package's `scripts/write-credentials.sh` with `bash` for that path. The script checks both tokens locally (nonempty, `xoxb-` / `xapp-`, letters, digits and dashes), then with Slack `auth.test` and `apps.connections.open`, printing `bot_token: ok (auth.test)` and `app_token: ok (apps.connections.open)`, or the key and Slack's error code. Only when both pass, it writes JSON with `bot_token` and `app_token` in one replacement with mode 0600 and prints `Wrote <path> with mode 0600. bot_token and app_token both validated.`
 
-It needs `bash` and `curl`. Exit codes: `0` when the file was written; `2` without exactly one persona (it prints `Usage: claude-slack-channel-bots credentials <persona name or key>`); `1` otherwise, with nothing written. A `config.json` that can't be loaded prints `credentials: cannot read the personas in <path>:` and the loader's error; a name or key no persona has prints `credentials: no persona in <path> has that name or key; declare it there first (declared: …)`, listing the declared personas. Neither asks for a token.
-
-On a running server, a new or replaced credentials file waits for confirmation like a `config.json` edit (see [Reload](reload.md#reload)).
+Needs `bash` and `curl`; exit codes are `0` when written, `2` without exactly one persona (prints `Usage: claude-slack-channel-bots credentials <persona name or key>`), and `1` otherwise, with nothing written. A configuration that cannot be loaded prints `credentials: cannot read the personas in <path>:` followed by the loader's error; an unknown name or key prints `credentials: no persona in <path> has that name or key; declare it there first (declared: …)`, listing the declared personas; neither asks for a token. On a running server, a new or replaced credentials file waits for [confirmation](reload.md#reload) like a `config.json` edit; the wizard explains [token validation failures](../skills/setup-slack-channel-bots/SKILL.md#credentials-command).
 
 ## `claude-slack-channel-bots clear-latch`
 
@@ -165,7 +160,7 @@ It needs no agent-director, reads no configuration file and writes or removes no
 
 Stops CSCB's delivery of the first eligible undelivered item for an up persona, keeping its text and history permanently and letting later work proceed under the normal delivery rules. This is an operator-only last resort; there is no automatic expiry or retry limit.
 
-An unresolved Post Hold is eligible, even when the queue holds only unresolved thread holds. Unresolved Memory Holds and withdrawn holds are ineligible. The command cannot pass an earlier eligible item to reach a Post Hold.
+An unresolved Post Hold is eligible, even when the queue holds only unresolved thread holds; unresolved Memory Holds and withdrawn holds are ineligible. The command cannot pass an earlier eligible item to reach a Post Hold.
 
 **Busy Send limit:** For each eligible item agent-director already holds or whose admission is unknown, that copy may still arrive after local abandonment, even after later work. CSCB will not retype it. The durable abandonment, retained text/history and normal progress of later work still apply; abandonment does not cancel agent-director's copy.
 
@@ -175,19 +170,15 @@ An unresolved Post Hold is eligible, even when the queue holds only unresolved t
 claude-slack-channel-bots abandon-message <persona> <ts>
 ```
 
-Use the persona's name or key in the running configuration (quote names with spaces). Copy `ts="<ts>"` from that item's `message-not-taken-in`, `message-retyped` or `delivery-stuck` line in `server.log`, for Slack, interject and cron items alike.
+Use the running persona's name or key (quote names with spaces). Copy the item's `ts` from the [held legacy input](troubleshooting.md#held-legacy-input) notice or its `covered-legacy-held`, `message-not-taken-in`, `message-retyped` or `delivery-stuck` line in `server.log`.
 
-The argument is the timestamp alone, with exactly six fractional digits. Edits can share a timestamp: a matching current eligible head takes precedence over retained older revisions.
+For Slack, interject and cron items, pass only the timestamp with exactly six fractional digits. If edits share a timestamp, the current eligible head takes precedence over retained older revisions.
 
-The server records the abandonment before confirming success, logs `message-abandoned`, and attempts a *Message not delivered* notice. Both notice texts say the text is kept.
+The server records the abandonment before confirming success, logs `message-abandoned`, and attempts a *Message not delivered* notice that says the text is kept. If agent-director may still hold the item, including when its admission is unknown, the notice says CSCB stopped delivering it and it may still arrive; otherwise, including when all covered submissions were definitively refused, it says the item was not delivered and an operator stopped its delivery.
 
-If agent-director may still hold the item, including when its admission is unknown, the notice says CSCB stopped delivering it and it may still arrive. Otherwise, including when all covered submissions were definitively refused, it says the item was not delivered and an operator stopped its delivery.
+Slack items get the notice in their original conversation/thread; interject/cron items use the persona's normal destination. Notice posting is best effort. An existing queued reaction stays; abandonment adds no delivered reaction or reply reminder.
 
-Slack items get the notice in their original conversation/thread; interject/cron items use the persona's normal destination. Notice posting is best effort.
-
-An existing queued reaction stays; abandonment adds no delivered reaction or reply reminder. A latched or held persona can be abandoned while up; the command does not clear its hold.
-
-One line goes to stderr; the persona argument is never echoed. Successful output names the configured persona returned by the server.
+A latched or held persona can be abandoned while up; the command does not clear its hold. One line goes to stderr naming the configured persona returned by the server on success; the persona argument is never echoed.
 
 Exit codes: `0` once abandonment is durable; `2` for missing/extra/empty arguments or an invalid timestamp; `1` for refusal or an unconfirmed result. The line identifies successful abandonment or its refusal (unknown persona/item, persona down, delivered/already-abandoned/non-head item, or an operation in flight). Nothing is abandoned on refusal.
 
@@ -200,6 +191,12 @@ The CLI makes one direct request to `127.0.0.1` at the PID-matching recorded por
 ## PID file
 
 The PID file is stored at `STATE_DIR/server.pid` (default: `~/.config/claude-slack-channel-bots/server.pid`). It is written on startup and removed on clean shutdown. A conflict check at startup prevents running two servers against the same state directory.
+
+For two servers under one Linux user, give each a distinct `SLACK_STATE_DIR` (different real directories), port and `mcp_config_path`, and distinct persona keys across both configurations. Each state directory holds its server's PID, configuration, logs and durable state; startup cleanup and permission polling skip rows explicitly owned by another server.
+
+Every server sharing the agent-director store must run a CSCB version with these ownership checks: an older server can still stop another server's bots. Startup cleanup considers a persona-labelled row without a server ownership label only when its persona is configured here; other persona rows without that label stay untouched and unrecorded as retired. Resuming a row keeps its labels; a fresh or reused launch supplies the server label.
+
+Using the same persona key in two servers is unsupported because they share instance IDs and tmux names. At startup each server installs all three shared templates, `slack-channel-bot`, `slack-channel-bot-typed` and `slack-channel-bot-codex`. The last server to start sets them for both servers. Confirming a reload leaves them unchanged. For independent templates, use separate Linux users with separate HOMEs.
 
 Beside it, `STATE_DIR/server.port` records the server's process ID and the port it actually listens on. The server writes it once it is listening and removes it on shutdown.
 

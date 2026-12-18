@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { archiveCommit, preparationEnv, treeDigest } from './context.ts'
-import { commitModules, fullCommit, makePlan, planningRefusalReason } from './plan.ts'
+import { COLLAB_RECOVERY_REFUSALS, commitModules, fullCommit, makePlan, planningRefusalReason } from './plan.ts'
 import { collectCollab, readCollabEvidence, remoteDirectory, stageCollabKit, startCollab, type Transfer } from './collab1.ts'
 import { saveJson } from './scheduler.ts'
 
@@ -22,20 +22,26 @@ export async function runCollabPart(argv: string[], transfer: Transfer = operato
     commit = fullCommit(argv[0] ?? '')
     if (argv[1] !== '--output' || !argv[2] || argv.length > 4 || argv[3] && argv[3] !== '--resume') throw new Error('invalid arguments')
     output = resolve(argv[2]); mkdirSync(output, { recursive: true, mode: 0o700 })
-    const path = join(output, 'collab1-state.json'), repo = resolve(import.meta.dir, '../..')
+    const path = join(output, 'collab1-state.json'), repo = resolve(import.meta.dir, '../..'), stage = join(output, 'collab1-upload')
     let record: { commit: string; remote: string; phase: string; treeHash: string }
+    const saved: typeof record | undefined = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : undefined
+    if (saved?.phase === 'unlaunched') throw new Error(COLLAB_RECOVERY_REFUSALS.unlaunched)
     if (argv[3] === '--resume') {
-      record = JSON.parse(readFileSync(path, 'utf8'))
+      if (saved === undefined) throw new Error(COLLAB_RECOVERY_REFUSALS.noRun)
+      record = saved
       if (treeDigest(join(output, 'collab1-upload/tree')) !== record.treeHash) throw new Error('collab1 archived tree changed')
       if (record.commit !== commit || !/^cscb-sched-lanes\/[a-f0-9]{40}-[a-f0-9]{16}$/.test(record.remote)) throw new Error('collab1 resume identity differs')
     } else {
+      if (!existsSync(path) && existsSync(stage)) throw new Error(COLLAB_RECOVERY_REFUSALS.orphanUpload)
       if (existsSync(path) || existsSync(join(output, 'collab1'))) throw new Error('collab1 already started; use --resume, never rerun')
-      const stage = join(output, 'collab1-upload'); mkdirSync(stage)
+      mkdirSync(stage)
       const tree = archiveCommit(repo, commit, stage)
       const kit = join(stage, 'kit'); stageCollabKit(tree, kit)
-      record = { commit, remote: remoteDirectory(commit, randomBytes(8).toString('hex')), phase: 'starting', treeHash: treeDigest(tree) }
+      record = { commit, remote: remoteDirectory(commit, randomBytes(8).toString('hex')), phase: 'unlaunched', treeHash: treeDigest(tree) }
       saveJson(path, record)
-      await startCollab(transfer, record.remote, readFileSync(join(stage, 'commit.tar')), kit, commit)
+      await startCollab(transfer, record.remote, readFileSync(join(stage, 'commit.tar')), kit, commit, () => {
+        record.phase = 'starting'; saveJson(path, record)
+      })
       record.phase = 'started'; saveJson(path, record)
     }
     const manifest = await collectCollab(transfer, record.remote, output)

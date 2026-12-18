@@ -66,8 +66,10 @@ export interface DeliveryLifecycle {
   reconnectInput(key: string): ReconnectInput | undefined
   rememberReconnectInput(key: string, input: ReconnectInput): void
   clearReconnectInput(key: string): void
-  deferred(key: string): { due: boolean } | undefined
-  defer(key: string): void
+  /** A budget wait also exposes its remaining delay to the queued executor. */
+  deferred(key: string): { due: boolean; delayMs?: number } | undefined
+  /** An explicit budget delay overrides ordinary reconnect/refusal spacing once. */
+  defer(key: string, delayMs?: number): void
   clearDeferred(key: string): void
   engineRunning(key: string, running: boolean): void
   setReconnect(callback: (key: string) => Promise<void>): void
@@ -86,7 +88,7 @@ export function createDeliveryLifecycle(options: {
   interface State {
     // null means conflicting or incomplete identity while the session was empty.
     unboundRow?: Pick<DeliveryRowBinding, 'instance_id' | 'started_at'> | null
-    rowBinding?: DeliveryRowBinding; coveredRun?: CoveredReconnectRun; covered?: CoveredReconnectRequest & { done?: boolean }; inputHeld?: boolean; state?: string; session?: string; launchStartedAt?: string | null; waited: boolean; owner: TypingOwner | 'free'; lease?: object; running: boolean; disabled?: boolean; deferred?: { dueAt: number }; timer?: unknown; reconnecting?: Promise<void>; reconnectInput?: ReconnectInput
+    rowBinding?: DeliveryRowBinding; coveredRun?: CoveredReconnectRun; covered?: CoveredReconnectRequest & { done?: boolean }; inputHeld?: boolean; state?: string; session?: string; launchStartedAt?: string | null; waited: boolean; owner: TypingOwner | 'free'; lease?: object; running: boolean; disabled?: boolean; deferred?: { dueAt: number; budgetWait?: true }; timer?: unknown; reconnecting?: Promise<void>; reconnectInput?: ReconnectInput
   }
   const states = new Map<string, State>()
   let stopped = false, reconnect: ((key: string) => Promise<void>) | undefined, recovery: ((key: string) => Promise<boolean>) | undefined
@@ -244,11 +246,11 @@ export function createDeliveryLifecycle(options: {
     reconnectInput: key => state(key).reconnectInput,
     rememberReconnectInput(key, input) { if (api.active(key)) state(key).reconnectInput = input },
     clearReconnectInput(key) { state(key).reconnectInput = undefined },
-    deferred(key) { const d = state(key).deferred; return d ? { due: clock.now() >= d.dueAt } : undefined },
-    defer(key) {
+    deferred(key) { const d = state(key).deferred; return d ? { due: clock.now() >= d.dueAt, ...(d.budgetWait ? { delayMs: Math.max(0, d.dueAt - clock.now()) } : {}) } : undefined },
+    defer(key, delayMs) {
       if (!ownRowRetryReadGoes(key) || stopped || state(key).disabled || state(key).coveredRun?.exhausted) return
       const s = state(key)
-      s.deferred = { dueAt: clock.now() + (s.coveredRun?.retryDelayMs ?? NOT_NOW_RETRY_MS[0]) }
+      s.deferred = { dueAt: clock.now() + (delayMs ?? s.coveredRun?.retryDelayMs ?? NOT_NOW_RETRY_MS[0]), ...(delayMs !== undefined ? { budgetWait: true as const } : {}) }
       arm(key, s)
     },
     clearDeferred(key) { const s = state(key); cancel(s); s.deferred = undefined },
@@ -259,7 +261,7 @@ export function createDeliveryLifecycle(options: {
       const s = state(key)
       if (stopped || s.disabled || s.coveredRun?.exhausted || s.inputHeld || !s.deferred || s.deferred.dueAt > clock.now() || !reconnect) return
       if (s.reconnecting) return s.reconnecting
-      s.deferred.dueAt = clock.now() + (s.coveredRun?.retryDelayMs ?? NOT_NOW_RETRY_MS[0])
+      s.deferred = { dueAt: clock.now() + (s.coveredRun?.retryDelayMs ?? NOT_NOW_RETRY_MS[0]) }
       s.reconnecting = runDetachedRecoveryAttempt(key, () => Promise.resolve().then(() => reconnect!(key))).finally(() => { s.reconnecting = undefined })
       await s.reconnecting
     },

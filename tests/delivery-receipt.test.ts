@@ -542,6 +542,115 @@ describe('receipt reader', () => {
     expect(readers.read(1, h.row, { profile: first }).receipt).toBeUndefined()
   })
 
+  describe('b.8ss damage within the full-receipt send window', () => {
+    const broken = '{broken α🙂 JSON\n', cut = '{"type":"assistant","message":'
+    for (const agent of ['claude', 'codex'] as const) {
+      const entry = agent === 'claude' ? promptEntry : codexPromptEntry
+      test.each(['P0', 'P1', 'P2', 'P3', 'P4', 'equal-end'] as const)(`${agent} %s preserves absence and receipt boundaries`, async variant => {
+        const h = await fixture(agent)
+        if (variant === 'P1' || variant === 'P2') fs.writeFileSync(h.path, broken + '{}\n')
+        if (variant === 'equal-end') fs.writeFileSync(h.path, broken)
+        if (variant === 'P4') fs.writeFileSync(h.path, cut)
+        await h.send()
+        if (variant === 'P3') fs.appendFileSync(h.path, broken)
+        if (variant === 'P2' || variant === 'P4') h.append(entry(h.text))
+        const readers = equivalentReaders(h, agent)
+        for (let lap = 0; lap < 2; lap++) {
+          const observed = readers.read(1)
+          const blocked = variant === 'P3' || variant === 'P4'
+          expect(observed.complete).toBe(!blocked)
+          expect(observed.candidates).toMatchObject([{ required: true, reasons: blocked ? ['malformed'] : [] }])
+          expect(observed.receipt?.text).toBe(variant === 'P2' ? h.text : undefined)
+          fs.appendFileSync(h.path, '{}\n')
+        }
+        readers.forget()
+        expect(readers.read(1).complete).toBe(variant !== 'P3' && variant !== 'P4')
+      })
+
+      test(`${agent} interleaved sends retain independent damage windows through appends and resets`, async () => {
+        const h = await fixture(agent)
+        fs.writeFileSync(h.path, broken + '{}\n')
+        await h.send(0)
+        const early = h.item().accepted.seq
+        const late = await h.accept(); await h.send()
+        const readers = equivalentReaders(h, agent)
+        for (const seq of [late, early, late, early]) {
+          const observed = readers.read(seq)
+          expect(observed.complete).toBe(seq === late)
+          expect(observed.candidates?.[0]?.reasons).toEqual(seq === late ? [] : ['malformed'])
+        }
+        fs.appendFileSync(h.path, '{}\n')
+        expect(readers.read(late).complete).toBe(true)
+        expect(readers.read(early).complete).toBe(false)
+        fs.appendFileSync(h.path, broken)
+        expect(readers.read(late).candidates?.[0]?.reasons).toEqual(['malformed'])
+        expect(readers.read(early).complete).toBe(false)
+        readers.forget()
+        expect(readers.read(late).complete).toBe(false)
+        fs.renameSync(h.path, join(h.root, 'old.jsonl'))
+        fs.writeFileSync(h.path, '{}\n')
+        expect(readers.read(late).complete).toBe(true)
+        fs.appendFileSync(h.path, broken)
+        expect(readers.read(early).complete).toBe(false)
+        fs.truncateSync(h.path, 0)
+        expect(readers.read(early).complete).toBe(true)
+      })
+
+      test(`${agent} another path uses its frozen EOF, otherwise all damage remains in scope`, async () => {
+        const h = await fixture(agent), prior = join(h.root, 'other.jsonl')
+        fs.writeFileSync(prior, broken)
+        const row = { ...h.row, prior_sessions: [{ jsonl_path: prior }] }
+        const readers = equivalentReaders(h, agent)
+        // No send: no byte window permits exempting any damaged line.
+        expect(readers.read(1, row)).toMatchObject({ complete: false, candidates: [expect.anything(), { reasons: ['malformed'] }] })
+        await h.send()
+        expect(readers.read(1, row)).toMatchObject({ complete: true, candidates: [expect.anything(), { reasons: [] }] })
+        // A fresh reader first sees this path after the send, with no frozen EOF.
+        readers.forget()
+        expect(readers.read(1, row)).toMatchObject({ complete: false, candidates: [expect.anything(), { reasons: ['malformed'] }] })
+      })
+
+      test(`${agent} unfinished pre-send tail stays open to a hidden receipt on append`, async () => {
+        const h = await fixture(agent)
+        fs.writeFileSync(h.path, broken + cut)
+        await h.send()
+        const readers = equivalentReaders(h, agent)
+        expect(readers.read(1)).toMatchObject({ complete: false, candidates: [{ reasons: ['unfinished'] }], receipt: undefined })
+        h.append(entry(h.text))
+        expect(readers.read(1)).toMatchObject({ complete: false, candidates: [{ reasons: ['malformed'] }], receipt: undefined })
+        fs.appendFileSync(h.path, '{}\n')
+        expect(readers.read(1).complete).toBe(false)
+      })
+
+      test(`${agent} a later attempt cannot replace the first effective full-receipt window`, async () => {
+        const h = await fixture(agent)
+        await h.send(0)
+        fs.appendFileSync(h.path, broken)
+        await h.send()
+        const readers = equivalentReaders(h, agent)
+        expect(readers.read(1).candidates?.[0]?.reasons).toEqual(['malformed'])
+        await h.queue.append('alpha', refusedRecord(1, 1, 2000))
+        expect(readers.read(1)).toMatchObject({ complete: true, candidates: [{ reasons: [] }] })
+        await h.queue.append('alpha', refusedRecord(1, 2, 2100))
+        expect(readers.read(1)).toMatchObject({ complete: false, candidates: [{ reasons: ['malformed'] }] })
+      })
+    }
+
+    test('chunked pending bytes keep the original damaged line end across the send boundary', async () => {
+      const h = await fixture()
+      fs.writeFileSync(h.path, broken + cut)
+      await h.send()
+      const reader = createDeliveryReceiptReader({ fs: { ...fs,
+        readSync: ((fd: number, buffer: Buffer, offset: number, length: number, position: number) =>
+          fs.readSync(fd, buffer, offset, Math.min(length, 7), position)) as typeof fs.readSync,
+      } })
+      const read = () => reader.read(CLAUDE_PROFILE.deliveryTranscript, h.row, h.item(), 1)
+      expect(read()).toMatchObject({ complete: false, candidates: [{ reasons: ['unfinished'] }] })
+      h.append(promptEntry(h.text))
+      expect(read()).toMatchObject({ complete: false, candidates: [{ reasons: ['malformed'] }], receipt: undefined })
+    })
+  })
+
   describe('b.ehq candidate completeness', () => {
     const beforeSend = '1969-12-31T23:59:59Z', boundary = '1970-01-01T00:00:00Z'
     const failures = [

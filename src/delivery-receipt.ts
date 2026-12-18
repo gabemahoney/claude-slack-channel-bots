@@ -19,7 +19,8 @@ export interface ReceiptCandidateObservation {
 }
 export interface ReceiptObservation {
   path: string; size: number; availability: 'readable' | 'not-yet-written' | 'unreadable'
-  /** All required references and candidate files reached valid JSONL EOFs.
+  /** All required references and candidate files reached valid JSONL EOFs
+   * within the full-receipt send window; an unfinished tail stays incomplete.
    * Gone or provably pre-send history cannot veto absence. */
   complete?: boolean
   candidates?: readonly ReceiptCandidateObservation[]
@@ -92,7 +93,7 @@ export function effectiveSends(item: QueueItem, part: number): SentRecord[] {
 export function deliveryTranscriptPath(row: DeliveryTranscriptRow): string | undefined {
   return locateTranscript(row)
 }
-interface CachedFile { dev: number; ino: number; size: number; pending: Buffer; records: ReceiptRecord[]; damaged: boolean; parseRecord: AgentProfile['deliveryTranscript']['parseRecord'] }
+interface CachedFile { dev: number; ino: number; size: number; pending: Buffer; records: ReceiptRecord[]; damagedEnd: number; parseRecord: AgentProfile['deliveryTranscript']['parseRecord'] }
 interface TranscriptCandidate {
   path: string; origins: ReceiptCandidateOrigin[]; archiveEnds: (number | undefined)[]
 }
@@ -169,7 +170,7 @@ function createReader(fs: typeof nodeFs, source?: { read(): { reset: boolean; it
   // independently of the parsed cache, even when a file cannot be opened.
   const observed = new Map<string, number>(), windows = new Map<string, ReadonlyMap<string, number>>()
   const sendIdentity = (seq: number, send: SentRecord): string => `${seq}:${send.part}:${send.attempt}`
-  function readFile(profile: AgentProfile['deliveryTranscript'], path: string, missingAllowed: boolean): { size: number; availability: ReceiptObservation['availability']; complete: boolean; gone?: boolean; reasons: ReceiptIncompleteReason[]; records: readonly ReceiptRecord[] } {
+  function readFile(profile: AgentProfile['deliveryTranscript'], path: string, missingAllowed: boolean, windowStart: number): { size: number; availability: ReceiptObservation['availability']; complete: boolean; gone?: boolean; reasons: ReceiptIncompleteReason[]; records: readonly ReceiptRecord[] } {
     let fd: number | undefined, observedSize: number | undefined
     // Schema changes discard parsed bytes only, never send windows or credits.
     if (files.get(path)?.parseRecord !== profile.parseRecord) files.delete(path)
@@ -183,7 +184,7 @@ function createReader(fs: typeof nodeFs, source?: { read(): { reset: boolean; it
       const st = fs.fstatSync(fd)
       if (!st.isFile()) throw new Error('Not a regular transcript')
       let c = files.get(path)
-      if (!c || c.dev !== st.dev || c.ino !== st.ino || st.size < c.size) { c = { dev: st.dev, ino: st.ino, size: 0, pending: Buffer.alloc(0), records: [], damaged: false, parseRecord: profile.parseRecord }; files.set(path, c) }
+      if (!c || c.dev !== st.dev || c.ino !== st.ino || st.size < c.size) { c = { dev: st.dev, ino: st.ino, size: 0, pending: Buffer.alloc(0), records: [], damagedEnd: 0, parseRecord: profile.parseRecord }; files.set(path, c) }
       while (c.size < st.size) {
         const buffer = Buffer.alloc(Math.min(TRANSCRIPT_READ_BYTES, st.size - c.size))
         const n = fs.readSync(fd, buffer, 0, buffer.length, c.size)
@@ -198,13 +199,17 @@ function createReader(fs: typeof nodeFs, source?: { read(): { reset: boolean; it
             const timestamp = object(value)?.timestamp
             const at = typeof timestamp === 'string' ? Date.parse(timestamp) : typeof timestamp === 'number' ? timestamp : undefined
             if (parsed.kind !== 'other') c.records.push({ path, offset: start + offset, end: start + newline + 1, text: parsed.text ?? '', kind: parsed.kind, uuid: parsed.uuid, at: at !== undefined && Number.isFinite(at) ? at : undefined })
-          } catch { c.damaged = true /* damaged lines cannot prove absence */ }
+          } catch {
+            // Ends increase during the append-only scan. Keep file facts, not
+            // one send's verdict: a straddling line can still hide its receipt.
+            c.damagedEnd = start + newline + 1
+          }
           offset = newline + 1
         }
         c.pending = bytes.subarray(offset)
       }
       const reasons: ReceiptIncompleteReason[] = []
-      if (c.damaged) reasons.push('malformed')
+      if (c.damagedEnd > windowStart) reasons.push('malformed')
       if (c.pending.length) reasons.push('unfinished')
       return { size: st.size, availability: st.size ? 'readable' : 'not-yet-written', complete: reasons.length === 0, reasons, records: c.records }
     } catch (err) {
@@ -242,8 +247,11 @@ function createReader(fs: typeof nodeFs, source?: { read(): { reset: boolean; it
       const availability = new Map<string, ReceiptObservation['availability']>()
       let size = 0, unreadable = false, complete = true
       const credited = source ? credits : new Set(allItems.flatMap(i => i.records.filter((r): r is DeliveredRecord => r.kind === 'delivered').map(r => receiptIdentity(r.receipt))))
+      const windowStart = (path: string, send: SentRecord | undefined): number => send
+        ? path === send.transcript_path ? send.transcript_size : windows.get(sendIdentity(item.accepted.seq, send))?.get(path) ?? 0
+        : 0 // Without a byte window, no damaged line can be exempted.
       const inWindow = (r: ReceiptRecord, send: SentRecord | undefined): boolean => send
-        ? r.offset >= (r.path === send.transcript_path ? send.transcript_size : windows.get(sendIdentity(item.accepted.seq, send))?.get(r.path) ?? 0)
+        ? r.offset >= windowStart(r.path, send)
         : !!unknown && r.at !== undefined && r.at >= unknown.at
       const inPartialWindow = (r: ReceiptRecord, send: SentRecord): boolean => {
         if (r.at !== undefined && r.at < send.at) return false
@@ -262,7 +270,7 @@ function createReader(fs: typeof nodeFs, source?: { read(): { reset: boolean; it
           continue
         }
         const current = p === path
-        const f = readFile(profile, p, current && row.transcript_status !== 'present')
+        const f = readFile(profile, p, current && row.transcript_status !== 'present', windowStart(p, first))
         const basis = candidateBasis(candidate, !!f.gone, earliestSendAt)
         const required = basis !== 'history-gone' && basis !== 'history-before-send'
         candidates.push({ path: p, origins: candidate.origins, required, basis, reasons: f.reasons })

@@ -4,6 +4,8 @@ import { DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS, MAX_AGENT_DIRECTOR_CALL_TIMEOUT
 import { APP_TOKEN_PREFIX, LEAK_SENTINEL, REDACTED_SENTINEL_TAIL, assertNoLeak, fakeToken, sentinelInMessage, writeCredentialsFile, writtenFile } from './test-helpers/credentials.ts'
 import { _resetRunningAgents } from '../src/running-agent.ts'
 import { afterEach, beforeEach, describe, expect, test, spyOn } from 'bun:test'
+import { cscbServerLabelValue } from '../src/persona-identity.ts'
+import { _resetCscbServerLabelValue, setCscbServerLabelValue } from '../src/session-manager.ts'
 import { setOwnRowSettleServices } from '../src/own-row-settle.ts'
 beforeEach(() => setOwnRowSettleServices({ effectiveWaitMs: () => 0 }))
 afterEach(() => setOwnRowSettleServices())
@@ -23,7 +25,7 @@ import { CODEX_PROFILE } from '../src/agent-profiles.ts'
 import { recoverDeliveryGone, setDeliveryPersonaLookup, DEAD_SESSION_CAUSE_ROW_READ_FINISHED, ESCALATE_DEAD_EVIDENCE, ESCALATE_DEAD_ROW_ABSENT_AT_PANE_READ, PERSONA_KILL_STOP_CAUSE_RECHECK, PROMPT_ROW_SWEEP_AFTER_MS, SPAWN_ACTION_FRESH_RETIRED, _resetConfiguredPersonaQuery, _resetFindMissingMemo, _resetInFlightLaunches, _resetNotConnectedEpisodes, _resetNow, _resetOldLifeHolds, _resetRetiredKeyStore, _resetSpawnHomeDir, _setFindMissingMemoTtlMs, _setNow, _setSpawnHomeDir, carriedDeadEvidenceOf, escalateDeadSweepLine, forgetNotConnectedEpisode, isLaunchInFlight, pendingRowRuleAlreadyRanLine, pendingRowRuleNotInstalledLine, personaKillStoppedNoAlertsLine, promptRowSweepFinishedLine, reconnectTransientLine, setConfiguredPersonaQuery, setConflictLatch, setKillFailureAlerts, setOldLifeHolds, setRetiredKeyStore, setSessionNotifier, setStuckLaunchEpisodes, spawnForPersona, type DeadEvidenceSource, type EscalateDeadVerdict } from '../src/session-manager.ts'
 import { getSessionByPersona, registerSession, unregisterSession } from '../src/registry.ts'
 import { makeSessionServer, makeTransport } from './test-helpers/persona-routing-harness.ts'
-afterEach(() => setDeliveryPersonaLookup(() => undefined))
+afterEach(() => { setDeliveryPersonaLookup(() => undefined); _resetCscbServerLabelValue() })
 
 import type { Client, ClientOptions, FindMissingParams, FindMissingResult, GetParams, KillParams, ReadPaneParams, ReadPaneResult, ResumeParams, SendKeysParams, SendKeysResult, SpawnParams, StatusParams, StatusResult } from 'agent-director'
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -1686,6 +1688,7 @@ describe('_buildReconnectSessionAdapter', () => {
     // The launch resolves its unset claude_config_dir against a temp home.
     mkdirSync(join(dir, 'home', '.claude'), { recursive: true })
     _setSpawnHomeDir(join(dir, 'home'))
+    setCscbServerLabelValue(cscbServerLabelValue(realpathSync(dir)))
     const config = makeStandInPersonaConfig({ c1: {} }, dir)
     setDeliveryPersonaLookup(key => config.personas.filter(isSupportedPersona).find(p => p.key === key), () => config)
     // GONE: with nothing in flight this row escalates (i-b).
@@ -2288,6 +2291,7 @@ describe('_buildReconnectSessionAdapter', () => {
       // The launch resolves its unset claude_config_dir against a temp home.
       mkdirSync(join(dir, 'home', '.claude'), { recursive: true })
       _setSpawnHomeDir(join(dir, 'home'))
+      setCscbServerLabelValue(cscbServerLabelValue(realpathSync(dir)))
       const config = makeStandInPersonaConfig({ c1: {} }, dir)
       setDeliveryPersonaLookup(key => config.personas.filter(isSupportedPersona).find(p => p.key === key), () => config)
       const h = makeHarness({ statusState: 'check_permission', paneError: paneGone() })
@@ -4716,6 +4720,7 @@ describe('_buildKillSessionAdapter: the checked kill\'s outcome', () => {
   test('launch in flight: no kill (the skip line only); answers the guard result, even with a kill that would be refused', async () => {
     mkdirSync(join(dir, 'home', '.claude'), { recursive: true })
     _setSpawnHomeDir(join(dir, 'home'))
+    setCscbServerLabelValue(cscbServerLabelValue(realpathSync(dir)))
     const config = makeStandInPersonaConfig({ c1: {} }, dir)
     setDeliveryPersonaLookup(key => config.personas.filter(isSupportedPersona).find(p => p.key === key), () => config)
     const stub = install(errTmuxUnresponsive('kill'))

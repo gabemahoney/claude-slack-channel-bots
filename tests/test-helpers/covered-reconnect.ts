@@ -13,7 +13,8 @@ import { AGENT_DIRECTOR_DEAD_STATES } from '../../src/liveness-reading.ts'
 import { coveredPauseStepOf, coveredResumeStepOf, isLiveRowSequenceRunning, isNoTranscriptResumeError, OWN_ROW_READ_ROW, type ReconnectResult } from '../../src/session-manager.ts'
 import { personaInstanceId } from '../../src/persona-identity.ts'
 import { agentProfileFor, agentProfileForRow, compareRowAgent, ROW_AGENT_MATCH, supportedRowAgentOf, type SupportedAgent } from '../../src/agent-profiles.ts'
-import { mayScheduleMcpReconnect, ownsMcpReconnect, retireProfileSkippedReconnect } from '../../src/delivery-engine.ts'
+import { OwnRowSettleCancelled } from '../../src/own-row-settle.ts'
+import { DeliveryBudgetWait, mayScheduleMcpReconnect, ownsMcpReconnect, retireProfileSkippedReconnect } from '../../src/delivery-engine.ts'
 import { observeRunningAgentRow } from '../../src/running-agent.ts'
 import { getSessionByPersona } from '../../src/registry.ts'
 import { makeStubClient } from './agent-director-stub.ts'
@@ -61,7 +62,7 @@ export async function runEnabledReconnectBranch(options: {
   if (currentAt < ownershipEnd || currentEnd > start) throw new Error('reconnect current closure absent')
   observeRunningAgentRow(key, row)
   const deps = {
-    PersonaEligibilityChanged, isSupportedPersona, ownRowRetryReadGoes,
+    PersonaEligibilityChanged, DeliveryBudgetWait, OwnRowSettleCancelled, isSupportedPersona, ownRowRetryReadGoes,
     captured: { life, request: life.coveredReconnect(key), run: life.coveredReconnectRun(key) },
     deliveryLifecycle: life, ownsMcpReconnect, mayScheduleMcpReconnect, isLiveRowSequenceRunning,
     agentProfileFor, agentProfileForRow, compareRowAgent, ROW_AGENT_MATCH, retireProfileSkippedReconnect,

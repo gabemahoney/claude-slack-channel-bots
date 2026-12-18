@@ -12,7 +12,7 @@ import { cannedReadPaneResult } from './ad-results.ts'
 import { IDLE_PANE } from './working-row-panes.ts'
 
 import { expect } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -114,7 +114,7 @@ import {
   type TmuxUnresponsiveEndResult,
   type UnclassifiedErrorEndReason,
 } from '../../src/persona-episodes.ts'
-import { personaInstanceId, personaSpawnEnv, personaTmuxSessionName, renderPersonaRef } from '../../src/persona-identity.ts'
+import { CSCB_SERVER_LABEL_KEY, cscbServerLabelValue, personaInstanceId, personaSpawnEnv, personaTmuxSessionName, renderPersonaRef } from '../../src/persona-identity.ts'
 import { createPersonaRouting, type PersonaRouting } from '../../src/persona-routing.ts'
 import { createPersonaSerializer, type PersonaSerialize, type PersonaSerializer } from '../../src/persona-serializer.ts'
 import { createPersonaRelaunchGate, createPersonaUpPredicate, type PersonaUpQuery } from '../../src/persona-start.ts'
@@ -154,6 +154,7 @@ import {
   deferPendingRow,
   type TmuxUnavailableRetryDeps,
 } from '../../src/server.ts'
+import { _resetCscbServerLabelValue, setCscbServerLabelValue } from '../../src/session-manager.ts'
 import { durableWriteFileSync } from '../../src/atomic-write.ts'
 import {
   createOldLifeHoldSet,
@@ -273,6 +274,7 @@ const SCRIPTED_REFUSAL: UnavailableRetryOutcome = Object.freeze({ kind: 'again' 
 interface RecoveryAmbient {
   /** `process.env.SLACK_STATE_DIR` (undefined: unset). */
   readonly stateDir: string | undefined
+  readonly serverLabelValue: string | undefined
   readonly consoleError: typeof console.error
 }
 
@@ -287,16 +289,20 @@ interface RecoveryAmbientFrame {
  * order: see {@link releaseRecoveryAmbient}.
  */
 const liveAmbientFrames: RecoveryAmbientFrame[] = []
+let ambientServerLabelValue: string | undefined
 
 function putAmbient(values: RecoveryAmbient): void {
   if (values.stateDir === undefined) delete process.env['SLACK_STATE_DIR']
   else process.env['SLACK_STATE_DIR'] = values.stateDir
   console.error = values.consoleError
+  ambientServerLabelValue = values.serverLabelValue
+  if (values.serverLabelValue === undefined) _resetCscbServerLabelValue()
+  else setCscbServerLabelValue(values.serverLabelValue)
 }
 
 /** Point `SLACK_STATE_DIR` and `console.error` at a new harness's, saving what was in effect: the newest live harness's values win. */
 function takeRecoveryAmbient(values: RecoveryAmbient): RecoveryAmbientFrame {
-  const frame: RecoveryAmbientFrame = { saved: { stateDir: process.env['SLACK_STATE_DIR'], consoleError: console.error } }
+  const frame: RecoveryAmbientFrame = { saved: { stateDir: process.env['SLACK_STATE_DIR'], consoleError: console.error, serverLabelValue: ambientServerLabelValue } }
   liveAmbientFrames.push(frame)
   putAmbient(values)
   return frame
@@ -318,7 +324,12 @@ function releaseRecoveryAmbient(frame: RecoveryAmbientFrame): void {
   liveAmbientFrames.splice(index, 1)
   const newer = liveAmbientFrames[index]
   if (newer === undefined) putAmbient(frame.saved)
-  else newer.saved = frame.saved
+  else {
+    newer.saved = frame.saved
+    // resetStubSpawnPath also clears the binding: an older cleanup must
+    // leave the newest live harness's identity installed.
+    if (ambientServerLabelValue !== undefined) setCscbServerLabelValue(ambientServerLabelValue)
+  }
 }
 
 /** The connection status the relaunch gate reads for every persona: serving. */
@@ -697,6 +708,7 @@ export interface RecoveryHarness {
   readonly keys: readonly string[]
   readonly home: string
   readonly stateDir: string
+  readonly serverLabelValue: string
   readonly stub: StubSpawnPath
   readonly lines: string[]
   /** Every `console.error` line while the harness is live, in order. */
@@ -981,6 +993,7 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
   const stateDir = join(root, 'state')
   mkdirSync(home)
   mkdirSync(stateDir)
+  const serverLabelValue = cscbServerLabelValue(realpathSync(stateDir))
 
   const clock = createFakeClock()
   const lines: string[] = []
@@ -1305,6 +1318,7 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
   // overlapping harnesses are cleaned up in (`releaseRecoveryAmbient`).
   const ambient = takeRecoveryAmbient({
     stateDir,
+    serverLabelValue,
     consoleError: (...args: unknown[]) => {
       errors.push(args.map(String).join(' '))
     },
@@ -1342,6 +1356,7 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
   const oldLifeHolds = createOldLifeHoldSet({ log: (line) => console.error(line) })
 
   const stub = installStubSpawnPath(home)
+  setCscbServerLabelValue(serverLabelValue)
   const connectOnEnter = new Set<string>()
   const registeredConnections = new Map<string, SessionEntry>()
   let connectionNumber = 0
@@ -2116,6 +2131,7 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
     keys,
     home,
     stateDir,
+    serverLabelValue,
     stub,
     lines,
     errors,
@@ -2624,7 +2640,8 @@ export function recheckAtCapLinesOf(h: RecoveryHarness, key: string): string[] {
  * `overrides`.
  */
 export function personaRow(h: RecoveryHarness, key: string, overrides: PersonaGetResultOverrides = {}): CannedGetResult {
-  return cannedGetResult(overrides, personaOf(h, key), h.home)
+  const base = cannedGetResult({}, personaOf(h, key), h.home)
+  return cannedGetResult({ ...overrides, labels: overrides.labels ?? { ...base.labels, [CSCB_SERVER_LABEL_KEY]: h.serverLabelValue } }, personaOf(h, key), h.home)
 }
 
 /** Install the shared control-input store through the production service seam.

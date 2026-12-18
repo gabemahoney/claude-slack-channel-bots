@@ -306,7 +306,7 @@ afterEach(() => {
 /** Start the poller as `src/server.ts` wires it, reading the installed agent-director client. */
 function startPoller(intervalMs = 1000, isPersonaLatched = (_key: string) => false) {
   const clients = makePersonaClients((key) => (key === KEY_A ? stubA : undefined))
-  return startManualPoller({
+  return startManualPoller({ serverLabelValue: '0123456789ab',
     isPersonaLatched,
     intervalMs,
     getClient,

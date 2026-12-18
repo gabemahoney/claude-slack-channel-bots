@@ -3734,13 +3734,29 @@ expect_driver_verb() {
 }
 
 leg_fmk_driver_reuse_spawn() {
-    local step="fmk-driver reuse-spawn"
+    local step="fmk-driver reuse-spawn" key id prompt launches="${SCENARIO_BIN}/stub-claude-launches.jsonl"
     DRV_WORK="$(make_workdir drv)"
     stub_mode "${DRV_WORK}" "${STUB_MODE_AT_ONCE}"
     run_driver "${step}" reuse-spawn
     [[ "${DRIVER_LINE}" == *" called=true "* && "${DRIVER_LINE}" == *" result={"* ]] \
         || fail "${step}: the outcome line has no called=true or no result: ${DRIVER_LINE}"
     expect_driver_verb "${step}" spawn
+    [[ "${DRIVER_LINE}" == *" action=spawned "* && "${DRIVER_LINE}" == *" error=none "* ]] \
+        || fail "${step}: the driver did not successfully launch its worker"
+    # Only after run_driver has closed its CSCB call accounting, observe the
+    # reported worker's exact argv. Other legs use the same stub record.
+    key="$(persona_key "${DRV_NAME}")"
+    id="$(bun "${SCENARIO_FIXTURES}/fmk-texts.ts" personaInstanceId "${key}")"
+    prompt="${SLACK_STATE_DIR}/bot-system-prompt.${key}.md"
+    wait_until "${LIVE_REPORT_WAIT_S}" "${step}: ${id} never reported in" row_state_is "${id}" waiting
+    flock -s "${launches}" jq -se --arg id "${id}" --arg cwd "$(realpath -e -- "${DRV_WORK}")" \
+        --arg path "${prompt}" --arg flag --append-system-prompt-file '
+        map(select(.instance_id == $id)) | length == 1 and .[0].cwd == $cwd and
+        (.[0].argv | map(select(startswith($flag))) == [$flag] and .[index($flag) + 1] == $path)
+    ' "${launches}" > /dev/null || fail "${step}: expected one launch naming only ${prompt}"
+    [[ -f "${prompt}" && ! -L "${prompt}" ]] && \
+        bun "${SCENARIO_FIXTURES}/fmk-texts.ts" TAG_DESCRIPTION | cmp -s - "${prompt}" \
+        || fail "${step}: missing or incorrect tag-only prompt at ${prompt}"
 }
 
 leg_fmk_driver_read_pane() {

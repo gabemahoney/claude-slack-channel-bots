@@ -1447,7 +1447,7 @@ function buildFilesRefusedText(reason: string, fileCount: number, posted?: strin
   )
 }
 
-export const FETCH_MESSAGES_DESCRIPTION = 'Fetch message history from a channel, DM conversation or thread. Returns a JSON array, oldest first. In a thread_hybrid channel with thread_ts, returns { messages, next_cursor } instead: one page of the thread, its channel message on the first page only; pass next_cursor back as cursor for the next page until none is returned.'
+export const FETCH_MESSAGES_DESCRIPTION = "Fetch message history from a channel, DM conversation or thread. Returns a JSON array, oldest first; with thread_ts, starts with the parent, which counts toward limit, and outside a thread_hybrid channel, including in a DM, stops at limit with no continuation indicator, ignoring cursor. In a thread_hybrid channel with thread_ts, returns { messages, next_cursor } instead: one page, parent on the first page only; pass next_cursor back as cursor until none is returned. Each message contains ts, user, user_id, text, thread_ts and files when available; user is the author's display name, real name, Slack username or ID, in that order, or unknown without a user; user_id is omitted without a user. Absent fields are omitted; files contains only name, mimetype and size. No other Slack message fields are returned. limit defaults to 20, at most 100."
 export const FETCH_MESSAGES_CURSOR_DESCRIPTION = 'In a thread_hybrid channel with thread_ts: the next_cursor from the previous page, to read the next page (optional)'
 
 export function fetchMessagesCursorRefusal(): string {
@@ -1493,7 +1493,7 @@ export const SESSION_TOOL_DEFINITIONS: Tool[] = [
           type: 'array',
           items: { type: 'string' },
           description:
-            'Absolute paths of files to upload (optional). All files share one message under their own names: in thread_ts if given, otherwise threaded under the text, or in the conversation when text is ""; the text\'s <@ID> mentions are repeated with them.',
+            'Absolute paths of files to upload (optional); relative paths resolve from the server\'s working directory. State-directory files outside inbox/ and persona credentials files named by the applied or current configuration are blocked, including through symlinks. All files share one message under their own names: in thread_ts if given, otherwise threaded under the text, or in the conversation when text is ""; the text\'s <@ID> mentions are repeated with them.',
         },
         message_id: {
           type: 'string',

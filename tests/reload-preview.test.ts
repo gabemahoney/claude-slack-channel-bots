@@ -236,6 +236,7 @@ beforeEach(() => {
 /** Facts with the alias-map real path and whatever else the case sets. */
 function facts(extra: Partial<ChangePlanFacts> = {}): ChangePlanFacts {
   return {
+    operatorPromptFileProblem: () => undefined,
     realPath: (p) => aliases.get(p) ?? p,
     strictRealPath: (p) => aliases.get(p) ?? p,
     agentFolderRealPath: (p) => { const path = resolvePersonaAgentFolder(p, home); return aliases.get(path) ?? path },
@@ -2992,14 +2993,39 @@ describe("a persona's own Operator Prompt File that cannot be read warns on each
     expect(lines.join('\n')).not.toContain('its own append_system_prompt_file')
   })
 
-  test('without the fact (a caller that gathers none), nothing warns', () => {
-    const { plan, lines } = preview(edited((c) => (entry(c, 'bravo').append_system_prompt_file = fileOf('bravo'))))
-
-    expect(plan.nextLaunch).toEqual([{ ...ref('bravo', 1), own: ['append_system_prompt_file'], inherited: [] }])
-    expect(lines.join('\n')).not.toContain('tag description only')
+  test.each(['agent', 'agent_delivery'] as const)('refused personas missing %s get own-file checks without service transitions', key => {
+    const before = baseInput()
+    for (const p of before.personas) delete (p as Partial<PersonaInput>)[key]
+    const after = structuredClone(before)
+    const delta = persona('delta', 'C0D0001')
+    delete (delta as Partial<PersonaInput>)[key]
+    after.personas.push(delta)
+    entry(after, 'bravo').working_directory = join(root, 'moved')
+    const paths = ['alpha', 'bravo', 'delta'].map(name => {
+      const path = fileOf(name)
+      entry(after, name).append_system_prompt_file = path
+      return path
+    })
+    const { f, asked } = promptFacts(() => MISSING)
+    const { plan, lines } = previewBetween(parse(before), parse(after), f)
+    expect(asked).toEqual(paths)
+    expect(plan.inPlace).toEqual([])
+    const warned = lines.filter(line => line.includes(ownPromptFileWarning(MISSING)))
+    expect(warned).toHaveLength(3)
+    for (const line of warned) {
+      expect(line).toContain(key === 'agent' ? missingPersonaAgentReason() : buildPersonaRefusalReason('agent_delivery_missing'))
+    }
   })
 
-  test('warnings change nothing else: validity, noEffectiveChange, counts, header and apply inputs match the plan without the fact', () => {
+  test.each(['absent', 'throws'])('a check that is %s warns that the fact is unknown', kind => {
+    const f = facts({ operatorPromptFileProblem: kind === 'absent' ? undefined : () => { throw new Error('unavailable') } })
+    const { plan, lines } = preview(edited((c) => (entry(c, 'bravo').append_system_prompt_file = fileOf('bravo'))), f)
+
+    expect(plan.nextLaunch).toEqual([{ ...ref('bravo', 1), own: ['append_system_prompt_file'], inherited: [], ownPromptFileProblem: FACT_UNKNOWN }])
+    expect(lines.join('\n')).toContain(ownPromptFileWarning(FACT_UNKNOWN))
+  })
+
+  test('warnings change nothing else: validity, noEffectiveChange, counts, header and apply inputs match the plan for a readable file', () => {
     const before = (c: EditableInput) => {
       c.system_prompt_mode = 'none'
       entry(c, 'alpha').append_system_prompt_file = fileOf('alpha')
@@ -3380,6 +3406,7 @@ describe('server-wide settings', () => {
     ['port', () => 3200],
     ['session_restart_delay', () => 61],
     ['health_check_interval', () => 121],
+    ['box_admin_channel', () => 'C0ADMIN01'],
     ['mcp_config_path', () => join(root, 'other-mcp.json')],
     ['cozempic_prescription', () => 'gentle'],
     ['fresh_system_prompt', () => false], //

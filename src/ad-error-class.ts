@@ -180,6 +180,8 @@ import {
   ErrTmuxUnresponsive,
   ErrUnknownErrorName,
   ErrSubmissionUnconfirmed,
+  ErrRelayFallenBack,
+  ErrSendKeysWhileRelayed,
   STORE_OPEN_ERR_NAMES,
 } from './agent-director-errors.ts'
 import {
@@ -510,6 +512,16 @@ export function classifyAdError(value: unknown): AdErrorClassification {
   } catch {
     return { errorClass: AD_ERROR_CLASS_UNAVAILABLE }
   }
+}
+
+/** Delivery-only diagnoses; global error classes and retry arming stay unchanged. */
+export type DeliveryPermissionHold = 'relay-fallen-back' | 'relay-held'
+
+/** Native no-input permission refusals. Descriptions and details grant no authority. */
+export function deliveryPermissionHoldOf(error: unknown): DeliveryPermissionHold | undefined {
+  if (isAdErrorInstance(error, ErrRelayFallenBack)) return 'relay-fallen-back'
+  if (isAdErrorInstance(error, ErrSendKeysWhileRelayed)) return 'relay-held'
+  return undefined
 }
 
 export type AdInputStep = 'text' | 'enter' | 'pause'

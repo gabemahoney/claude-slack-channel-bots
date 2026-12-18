@@ -1044,7 +1044,7 @@ describe('section 6 carry: a click is decided only through the persona whose con
       },
     }
     initOutageState({ getClient: () => ad as unknown as AdClient, notify: () => {} })
-    const poller = startManualPoller({
+    const poller = startManualPoller({ serverLabelValue: '0123456789ab',
       getClient: (() => ad) as never,
       clientFor: h.clientFor,
       getPersona: (key) => h.getPersona(key),

@@ -19,6 +19,7 @@ import { appendTranscript, codexPromptEntry, endedTurn, promptEntry, replyEntry,
 import { makeMultiPersonaConfig } from './persona-config.ts'
 
 export async function makeEngineHarness(options: { busySendTiming?: DeliveryEngineDeps['busySendTiming']; onInfo?(key: string, message: string): void; keys?: string[]; constants?: DeliveryEngineDeps['constants']; stateDir?: string; queue?: DeliveryQueue; queueFs?: DeliveryQueueOptions['fs']; configuredAgent?: 'claude' | 'codex'; clientFor?: DeliveryEngineDeps['clientFor']; isUp?: DeliveryEngineDeps['isUp']; isHeld?: DeliveryEngineDeps['isHeld']; onRow?: DeliveryEngineDeps['onRow']; inspectUpgrade?: DeliveryEngineDeps['inspectUpgrade']; refreshTranscript?: DeliveryEngineDeps['refreshTranscript']; onEvent?: DeliveryEngineDeps['onEvent']; onCoveredBlocked?: DeliveryEngineDeps['onCoveredBlocked']
+  instanceId?: DeliveryEngineDeps['instanceId']
   onCoveredOrderBreak?: DeliveryEngineDeps['onCoveredOrderBreak']
   onSubmissionUnconfirmed?: DeliveryEngineDeps['onSubmissionUnconfirmed']
   onShutdownInfo?: DeliveryEngineDeps['onShutdownInfo']
@@ -114,7 +115,7 @@ export async function makeEngineHarness(options: { busySendTiming?: DeliveryEngi
       busySendTiming: options.busySendTiming, queue, lifecycle, clock, constants: options.constants, receiptReader: options.receiptReader, inputHolds: options.inputHolds,
       clientFor: options.clientFor ?? (async key => personas.get(key)!.stub),
       call: options.call,
-      instanceId: key => `cscb_${key}`,
+      instanceId: options.instanceId ?? (key => `cscb_${key}`),
       persona: key => {
         const state = personas.get(key)?.state
         return state?.applied && isSupportedPersona(state.configured) ? { cwd: state.configured.working_directory } : undefined

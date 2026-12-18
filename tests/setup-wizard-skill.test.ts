@@ -997,6 +997,13 @@ describe('setup wizard: current shared strict/open configuration', () => {
 })
 
 describe('setup wizard: credentials command section', () => {
+  test('b.e1u: piped values and terminal-only empty-token retry are explicit', () => {
+    const section = flat(requiredSection(skill, '## Credentials command', SKILL_FILE))
+    expect(section).toMatch(/piped standard input/i)
+    expect(section).toMatch(/one value per line: `yes` only when the credentials file already exists, then the bot token, then the app-level token/i)
+    expect(section).toMatch(/On a terminal an empty token answer asks again/i)
+    expect(section).toMatch(/with piped standard input an empty or missing token line fails validation/i)
+  })
   // The section's one-line block is run end to end by tests/credentials-command.test.ts;
   // this pins only that the section names the declared persona, both checks, the mode and the packaged script.
   test.each([

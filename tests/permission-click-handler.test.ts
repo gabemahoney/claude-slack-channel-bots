@@ -21,7 +21,7 @@ import { makeReloadHarness, type ReloadRun } from './test-helpers/reload-harness
  *     markHandled NOT called; one token-safe log line; nothing leaks.
  *   - ErrAlreadyDecided → buttonless stale-copy repaint, no markHandled
  * mutation or repeated decision.
- *   - ErrRelayFallenBack → log + buttonless human-check-at-the-pane
+ *   - ErrRelayFallenBack → log + buttonless human permission-recovery
  * repaint + no markHandled + no retry.
  *   - ErrNoOpenPermissionRequest → one named log line + buttonless "click
  *     not applied" repaint + no markHandled + no retry (never the generic
@@ -81,7 +81,8 @@ import { mkdtempSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { ErrSystemInstallDisappeared, ErrTmuxNotAvailable, type Client, type DecideParams, type DecideResult } from 'agent-director'
-import { NO_OPEN_REQUEST_TEXT, buildRelayFallenBackLine, handlePermissionClick, type ClickDeps } from '../src/permission-click-handler.ts'
+import { NO_OPEN_REQUEST_TEXT, handlePermissionClick, type ClickDeps } from '../src/permission-click-handler.ts'
+import { buildRelayFallenBackClickDiagnostic } from '../src/permission-notices.ts'
 import type { AdVersionRecheckTrigger } from '../src/ad-error-class.ts'
 import {
   AD_VERSION_RECHECK_TIME_LIMIT_MS,
@@ -324,7 +325,7 @@ async function runSeedTick(
     },
   })
   initOutageState({ getClient: () => getClient() as unknown as Client, notify: () => {} })
-  const ivl = startManualPoller({ getClient: getClient as never, clientFor: h.clients.clientFor, getPersona: h.getPersona, getPersonaConfig: () => null })
+  const ivl = startManualPoller({ serverLabelValue: '0123456789ab', getClient: getClient as never, clientFor: h.clients.clientFor, getPersona: h.getPersona, getPersonaConfig: () => null })
   await ivl.tick()
   return ivl.pending
 }
@@ -481,7 +482,7 @@ async function duplicatePromptScenario(opts: { agent?: Persona['agent']; dm?: bo
   if (opts.retry === false) stub.script.post.push(...Array.from({ length: 4 }, () => ({ kind: 'network' as const })))
   else stub.script.post.push({ kind: 'ok', result: { ts: RETRY_COPY_TS } })
   initOutageState({ getClient: () => client as unknown as Client, notify: () => {} })
-  const ivl = startManualPoller({ getClient: () => client as unknown as Client, clientFor: h.clients.clientFor,
+  const ivl = startManualPoller({ serverLabelValue: '0123456789ab', getClient: () => client as unknown as Client, clientFor: h.clients.clientFor,
     getPersona: h.getPersona, getPersonaConfig: () => null, destinationHold: hold, emitTrail: trail.emit, log,
     isPersonaUp })
   await ivl.tick()
@@ -750,8 +751,11 @@ describe('b.sh3 A2 duplicate permission copies', () => {
     expect(s.permissionCalls).toEqual(Array.from({ length: 3 }, () => ({ request_token: TOKEN_A })))
     expectCopyRepaints(s.stub, [s.lost, { channel: s.knownChannel, messageTs: RETRY_COPY_TS }], delivery === 'delivered' ? ALLOWED_TEXT : RELAY_FALLEN_BACK_TEXT)
     if (delivery === 'fallen_back') {
+      expect(getLivePermission(s.instance, TOKEN_A)).toMatchObject({ handled: false })
       await s.ivl.tick()
       expect(updatesOn(s.stub)).toHaveLength(2)
+      expect(getLivePermission(s.instance, TOKEN_A)).toMatchObject({ handled: false })
+      expect(s.permissionCalls).toEqual(Array.from({ length: 4 }, () => ({ request_token: TOKEN_A })))
     }
     expect(s.decisions).toHaveLength(1)
     s.checkIsolation()
@@ -957,14 +961,35 @@ describe('b.sh3 A2 duplicate permission copies', () => {
   test.each([
     ['ErrNoOpenPermissionRequest', errNoOpenPermissionRequest, NO_OPEN_REQUEST_TEXT],
     ['ErrRelayFallenBack', errRelayFallenBack, RELAY_FALLEN_BACK_TEXT],
-  ] as const)('%s repaints both clicked and tracked copies without treating the refusal as an applied verdict', async (_name, makeError, text) => {
+  ] as const)('%s repaints both clicked and tracked copies without treating the refusal as an applied verdict', async (name, makeError, text) => {
     const s = await duplicatePromptScenario()
     const decide = makeDecideStub({ throwOn: makeError() })
     initOutageState({ getClient: () => decide.client as unknown as Client, notify: () => {} })
     await s.click('deny')
     expect(decide.calls).toHaveLength(1)
-    expectCopyRepaints(s.stub, [s.lost, { channel: s.knownChannel, messageTs: RETRY_COPY_TS }], text)
+    const targets = [s.lost, { channel: s.knownChannel, messageTs: RETRY_COPY_TS }]
+    expectCopyRepaints(s.stub, targets, text)
     expect(getLivePermission(s.instance, TOKEN_A)).toMatchObject({ handled: false })
+    if (name === 'ErrRelayFallenBack') {
+      expect(s.permissionCalls).toEqual([])
+      s.resolve('fallen_back')
+      await s.ivl.tick()
+      expect(s.permissionCalls).toEqual([{ request_token: TOKEN_A }])
+      // Existing poller reconciliation repeats the click handler's repaint.
+      // Every copy in both batches must carry the same shared text and section.
+      expectCopyRepaints(s.stub, [...targets, ...targets], RELAY_FALLEN_BACK_TEXT)
+      expect(getLivePermission(s.instance, TOKEN_A)).toMatchObject({ handled: false })
+      s.notFound()
+      await s.ivl.tick()
+      expect(s.permissionCalls).toEqual([{ request_token: TOKEN_A }, { request_token: TOKEN_A }])
+      expect(updatesOn(s.stub)).toHaveLength(6)
+      for (const call of updatesOn(s.stub).slice(4)) {
+        expect(call.text).toBe('*Permission* — Denied (closed)')
+        expect(call.blocks).toEqual([{ type: 'section', text: { type: 'mrkdwn', text: '*Permission* — Denied (closed)' } }])
+      }
+      expect(getLivePermission(s.instance, TOKEN_A)).toBeUndefined()
+      expect(decide.calls).toHaveLength(1)
+    }
     s.checkIsolation()
   })
 
@@ -1108,7 +1133,7 @@ describe('handlePermissionClick — happy path', () => {
       },
     }
     initOutageState({ getClient: () => client as unknown as Client, notify: () => {} })
-    const ivl = startManualPoller({ getClient: () => client as unknown as Client, clientFor: h.clients.clientFor, getPersona: h.getPersona, getPersonaConfig: () => null })
+    const ivl = startManualPoller({ serverLabelValue: '0123456789ab', getClient: () => client as unknown as Client, clientFor: h.clients.clientFor, getPersona: h.getPersona, getPersonaConfig: () => null })
     await ivl.tick()
     const original = getLivePermission(h.instanceA, TOKEN_A)!
     const siblingEntry = getLivePermission(h.instanceA, TOKEN_B)!
@@ -1143,11 +1168,13 @@ describe('handlePermissionClick — happy path', () => {
     permission = { ...permission, delivery: outcome }
     await ivl.tick()
     if (outcome === 'fallen_back') {
-      expect(updatesOn(h.stubA).map((call) => call.text)).toEqual([RELAY_FALLEN_BACK_TEXT])
+      expectCopyRepaints(h.stubA, [{ channel: CHANNEL_A, messageTs: original.messageTs }], RELAY_FALLEN_BACK_TEXT)
       expect(getLivePermission(h.instanceA, TOKEN_A)).toBe(original)
+      expect(original.handled).toBe(false)
       await ivl.tick()
       expect(updatesOn(h.stubA)).toHaveLength(1)
       expect(getLivePermission(h.instanceA, TOKEN_A)).toBe(original)
+      expect(original.handled).toBe(false)
       permission = { ...permission, pane_answer: 'sent', decision_reason: 'pane' }
       await ivl.tick()
     }
@@ -1490,7 +1517,7 @@ describe('handlePermissionClick — stale click', () => {
         get: async () => cannedGetResultPlural({ state: 'check_permission', permission_requests: [TOKEN_A, TOKEN_B].map(request_token => cannedPermissionRequest({ request_token })) }, original, config.root),
       }
       initOutageState({ getClient: () => ad as unknown as Client, notify: () => {} })
-      const poller = startManualPoller({ getClient: () => ad as unknown as Client, clientFor, getPersona, getPersonaConfig: () => run!.serverConfig() })
+      const poller = startManualPoller({ serverLabelValue: '0123456789ab', getClient: () => ad as unknown as Client, clientFor, getPersona, getPersonaConfig: () => run!.serverConfig() })
       await poller.tick()
       const posted = getLivePermission(instance, TOKEN_A)!, unclicked = getLivePermission(instance, TOKEN_B)!
       expect(posted).toBeDefined(); expect(unclicked).toBeDefined()
@@ -1793,10 +1820,8 @@ describe('handlePermissionClick — decide-error handling', () => {
 // ---------------------------------------------------------------------------
 
 describe('handlePermissionClick — ErrRelayFallenBack', () => {
-  test('pin: exact relay fallback click-log builder', () => {
-    expect(buildRelayFallenBackLine('cscb_example', TOKEN_A)).toBe(
-      `[slack] permission-click: ErrRelayFallenBack from decide for cscb_example (request_token=${TOKEN_A}) — relay unavailable; a person must check this request at the session's tmux pane, which may show no prompt`,
-    )
+  test('pins the relay-fallen-back click diagnostic bytes', () => {
+    expect(buildRelayFallenBackClickDiagnostic('cscb_example', 'request-example')).toBe('[slack] permission-click: ErrRelayFallenBack from decide for cscb_example (request_token=request-example) — permission relay fell back; a human must inspect the request and answer or record its answer through agent-director; see the Delivery stuck entry in docs/troubleshooting.md')
   })
 
   test.each([...AGENTS])('%s native fallback repaints the original buttonless, preserves trail dispatch and leaves the entry unhandled', async agent => {
@@ -1823,17 +1848,17 @@ describe('handlePermissionClick — ErrRelayFallenBack', () => {
     expect(decide.calls).toEqual([{ instance_id: h.instanceA, request_token: TOKEN_A, decision: 'allow' }])
 
     // The operator's click is surfaced, not swallowed: one chat.update over
-    // the original prompt message, carrying the pane-redirect text and no
+    // the original prompt message, carrying the human recovery text and no
     // actions block (the buttons are now inert).
     const updates = updatesOn(h.stubA)
     expect(updates).toHaveLength(1)
     expect(updates[0]!.channel).toBe(CHANNEL_A)
     expect(updates[0]!.ts).toBe(messageTs)
     expect(updates[0]!.text).toBe(RELAY_FALLEN_BACK_TEXT)
-    const blocks = updates[0]!.blocks as Array<{ type: string }>
-    expect(blocks.find((b) => b.type === 'actions')).toBeUndefined()
+    expect(updates[0]!.blocks).toEqual([{ type: 'section', text: { type: 'mrkdwn', text: RELAY_FALLEN_BACK_TEXT } }])
+    expectNoMetadata(updates[0]!)
     // The repaint went through A's client only.
-    expect(slackCalls(h.stubB)).toBe(0)
+    expect(slackCalls(h.stubB, h.stubD)).toBe(0)
 
     // The decide attempt is classified, not bucketed into 'other'.
     const decided = trail.events.find((e) => e.event === 'cscb.ad_decide.attempted')
@@ -1850,13 +1875,12 @@ describe('handlePermissionClick — ErrRelayFallenBack', () => {
     expect(closure!.request_token).toBe(TOKEN_A)
     expect(closure!.channel).toBe(CHANNEL_A)
 
-    // markHandled is deliberately NOT called: this is not a verdict, so the
     // A later AD reconciliation may render over it; refusal supplies no proof.
     expect(getLivePermission(h.instanceA, TOKEN_A)?.handled).toBe(false)
 
     // Loud, not silent: the operator-facing repaint is accompanied by a log.
     expect(logs).toHaveLength(1)
-    expect(logs).toEqual([[buildRelayFallenBackLine(h.instanceA, TOKEN_A)]])
+    expect(logs).toEqual([[buildRelayFallenBackClickDiagnostic(h.instanceA, TOKEN_A)]])
     expect(decide.unexpectedCalls).toEqual([])
     expect(trail.events.filter(e => e.event === 'cscb.ad_decide.attempted')).toHaveLength(1)
     assertNoLeak({ logs, trail: trail.events, calls: decide.calls, slack: h.stubA.calls })
@@ -1867,11 +1891,12 @@ describe('handlePermissionClick — ErrRelayFallenBack', () => {
     const decide = makeDecideStub({ throwOn: errRelayFallenBack() })
     initOutageState({ getClient: () => decide.client as unknown as Client, notify: () => {} })
 
+    const logs: unknown[][] = []
     const result = await handlePermissionClick(
       encodePermissionActionId('deny', h.instanceA, TOKEN_C),
       clickDeps({
         emitTrail: trail.emit,
-        log: () => { /* swallow */ },
+        log: (...args) => { logs.push(args) },
       }),
       { channel: CHANNEL_A },
     )
@@ -1884,6 +1909,8 @@ describe('handlePermissionClick — ErrRelayFallenBack', () => {
     expect(trail.events.find((e) => e.event === 'cscb.chat_update.attempted')).toBeUndefined()
     const decided = trail.events.find((e) => e.event === 'cscb.ad_decide.attempted')
     expect(decided!['result_class']).toBe('ErrRelayFallenBack')
+    expect(logs.map(args => args.join(' '))).toEqual([buildRelayFallenBackClickDiagnostic(h.instanceA, TOKEN_C)])
+    assertNoLeak({ logs, trail: trail.events })
   })
 })
 

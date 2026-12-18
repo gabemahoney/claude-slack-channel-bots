@@ -1,7 +1,7 @@
 import type { BusyDeliveryLookup, BusyDeliveryResult, CantSendDetails, NotPausableCause } from '../../src/ad-busy-send-types.ts'
 import { cannedReadPaneResult } from './ad-results.ts'
 
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { AgentDirectorError, ErrAlreadyDecided, ErrBunVersionTooOld, ErrCallTimeout, ErrCwdNotADirectory, ErrCwdNotFound, ErrInstanceIdCollision, ErrInvalidFlags, ErrInternal, ErrConfigMalformed, ErrSchemaMismatch, ErrJsonlMissing, ErrJsonlNeverWritten, ErrNoOpenPermissionRequest, ErrNoSessionId, ErrPauseTimeout, ErrRelayFallenBack, ErrRelayModeOff, ErrSendKeysWhileRelayed, ErrSpawnNotFound, ErrSpawnDeniedFlag, ErrSpawnNotInteractive, ErrSpawnNotPausable, ErrSpawnNotResumable, ErrSystemInstallDisappeared, ErrSystemInstallNotFound, ErrSystemInstallTooOld, ErrSystemInstallUnreachable, ErrTmuxCaptureFailed, ErrTmuxNotAvailable, ErrTmuxSendKeys, ErrTmuxSessionCreate, ErrTemplateExists, ErrTemplateMalformed, ErrTemplateNameUnsafe, ErrUnknownErrorName, ErrSubmissionUnconfirmed, type UnreachableReason, type ClientOptions, type Confirmation, type Confirmations, type ContextReading, type DecideParams, type DecideResult, type FindMissingParams, type FindMissingResult, type GetParams, type GetResult, type KillParams, type KillResult, type ListParams, type ListRow, type ListResult, type MakeTemplateParams, type MakeTemplateResult, type PauseParams, type PauseResult, type ReadPaneParams, type ReadPaneResult, type ResumeParams, type ResumeResult, type SendKeysParams, type SendKeysResult, type SpawnParams, type SpawnResult, type StatusParams, type StatusResult, type VersionParams, type VersionResult } from 'agent-director'
 import { ErrCantSend, ErrDeliveryMissing, ErrDeliveryUnsupported, ERR_SCHEMA_MISMATCH_NAME, ERR_TMUX_KILL_FAILED_NAME, ERR_TMUX_SESSION_CONFLICT_NAME, ERR_TMUX_UNRESPONSIVE_NAME, ErrTmuxKillFailed, ErrTmuxSessionConflict, ErrTmuxUnresponsive, ErrDialogMaybeOpen, ErrPaneChanged } from '../../src/agent-director-errors.ts'
@@ -12,10 +12,11 @@ import { CLAUDE_PROFILE, SUPPORTED_AGENTS, agentProfileFor } from '../../src/age
 import {
   PERSONA_INSTANCE_ID_PREFIX,
   PERSONA_TMUX_SESSION_PREFIX,
+  cscbServerLabelValue,
   personaInstanceId,
   personaTmuxSessionName,
 } from '../../src/persona-identity.ts'
-import { _resetInFlightLaunches, _resetSpawnHomeDir, _setSpawnHomeDir, personaConfigDirLabelValue } from '../../src/session-manager.ts'
+import { _resetCscbServerLabelValue, setCscbServerLabelValue, _resetInFlightLaunches, _resetSpawnHomeDir, _setSpawnHomeDir, personaConfigDirLabelValue } from '../../src/session-manager.ts'
 import {
   CONFLICT_ANOTHER_STORE_PHRASE,
   CONFLICT_CONFLICTING_LABELS_PHRASE,
@@ -2241,6 +2242,8 @@ export function stubCallCount(log: StubCallLog): number {
 
 /** The stub client `installStubSpawnPath` installed, and what it recorded. */
 export interface StubSpawnPath {
+  /** The server identity bound for this stub's spawn and start-sweep paths. */
+  readonly serverLabelValue: string
   /** Every call the stub client received, by verb. */
   readonly calls: StubCallLog
   /** The installed client; a test may wrap its verbs (e.g. `spawn`). */
@@ -2257,7 +2260,12 @@ export function installStubSpawnPath(homeDir: string): StubSpawnPath {
   setClientForTests(client as unknown as Parameters<typeof setClientForTests>[0])
   for (const agent of SUPPORTED_AGENTS) mkdirSync(join(homeDir, agentProfileFor(agent).agentFolder.defaultSubdir), { recursive: true })
   _setSpawnHomeDir(homeDir)
+  const stateDir = join(homeDir, 'cscb-state')
+  mkdirSync(stateDir, { recursive: true })
+  const serverLabelValue = cscbServerLabelValue(realpathSync(stateDir))
+  setCscbServerLabelValue(serverLabelValue)
   return {
+    serverLabelValue,
     calls,
     client,
     callCount: () => stubCallCount(calls),
@@ -2269,6 +2277,7 @@ export function resetStubSpawnPath(): void {
   _resetInFlightLaunches()
   resetClientForTests()
   _resetSpawnHomeDir()
+  _resetCscbServerLabelValue()
 }
 
 // ---------------------------------------------------------------------------

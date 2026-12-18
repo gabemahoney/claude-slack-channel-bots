@@ -178,13 +178,13 @@ import { setPersonaEligibilityQuery } from '../src/session-manager.ts'
 
 import { SERVER_POST_METADATA, expectNoMetadata } from './test-helpers/server-post.ts'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, rmSync } from 'fs'
+import { createHash } from 'node:crypto'
+import { mkdtempSync, realpathSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import {
   _resetPollerState,
   LIST_RECOVERED_LINE,
-  RELAY_FALLEN_BACK_TEXT,
   PROMPT_JSON_SUMMARY_MAX,
   PROMPT_TOOL_NAME_MAX,
   SLACK_SECTION_TEXT_MAX,
@@ -211,6 +211,7 @@ import {
   type PollerDeps,
 } from '../src/permission-poller.ts'
 import { _resetTrailFdForTests } from '../src/permission-trail.ts'
+import { RELAY_FALLEN_BACK_TEXT } from '../src/permission-notices.ts'
 import { describeThrownValue } from '../src/persona-connection-errors.ts'
 import {
   createPersonaDestinations,
@@ -236,6 +237,7 @@ import {
   cannedGetPermissionResponse,
   cannedGetResult,
   cannedListRow,
+  cannedOk,
   cannedPermissionRequest,
   cannedTwoRowPluralProjection,
   defaultCannedRowCwd,
@@ -244,6 +246,7 @@ import {
   errSpawnNotFound,
   makeStubClient,
   makeStubCallLog,
+  stubCallCount,
   type CannedGetResult,
 } from './test-helpers/agent-director-stub.ts'
 import { holdOwnPostReady, makeOwnPostHarness, makeRecordingOwnPostObserver, type OwnPostHarness } from './test-helpers/own-post.ts'
@@ -340,6 +343,7 @@ const TOKEN_B = '22222222-2222-4222-8222-222222222222'
 
 /** Temp dir for persona paths and the `home` the canned rows are computed against. */
 let personaDir: string
+let serverLabelValue: string
 /** The applied persona set `getPersona` reads on every call; a test may swap it. */
 let config: PersonaConfig
 let A: Persona
@@ -366,6 +370,7 @@ beforeEach(() => {
   })
 
   personaDir = mkdtempSync(join(tmpdir(), 'poller-personas-'))
+  serverLabelValue = createHash('sha256').update(realpathSync(personaDir), 'utf8').digest('hex').slice(0, 12)
   config = makeMultiPersonaConfig(
     [
       {
@@ -433,7 +438,7 @@ function startPoller(
   getClient: PollerDeps['getClient'],
   opts: Partial<PollerDeps> = {},
 ): ManualIntervalControl {
-  return startManualPoller({ getClient, clientFor: clients.clientFor, getPersona, getPersonaConfig: () => config, ...opts })
+  return startManualPoller({ serverLabelValue, getClient, clientFor: clients.clientFor, getPersona, getPersonaConfig: () => config, ...opts })
 }
 
 /**
@@ -731,6 +736,144 @@ describe('b.sh3 A2 unknown permission post outcomes', () => {
 // ---------------------------------------------------------------------------
 // Listed-row read budget (b.8yp), retaining b.92q discovery and F4.
 // ---------------------------------------------------------------------------
+
+describe('server ownership in permission polling (b.agu)', () => {
+  const stamp = '2026-12-17T00:00:01.000Z'
+
+  function labelledRow(persona: Persona, value: string, instanceId = personaInstanceId(persona.key)) {
+    const base = checkPermRow(persona)
+    return { ...base, instance_id: instanceId, labels: { ...base.labels, cscb_server: value } }
+  }
+
+  test.each(['prompt', 'wedge'] as const)('foreign rows silently skip %s discovery and wedge effects while modern and legacy peers proceed', async mode => {
+    const foreignValue = createHash('sha256').update(join(personaDir, 'other-server'), 'utf8').digest('hex').slice(0, 12)
+    const foreignId = `${INSTANCE_A}_foreign`
+    const foreign = labelledRow(A, foreignValue, foreignId)
+    const foreignNoPersona = { ...foreign, instance_id: `${foreignId}_no_persona`, labels: { service: 'cscb', cscb_server: foreignValue } }
+    const foreignUnknown = { ...foreign, instance_id: `${foreignId}_unknown`, labels: { ...foreign.labels, persona: 'not_configured_here' } }
+    // Presence wins over matching persona/ID, including an empty server value.
+    const foreignEmpty = labelledRow(A, '', `${foreignId}_empty`)
+    const rows = [foreign, foreignNoPersona, foreignUnknown, foreignEmpty, labelledRow(A, serverLabelValue), checkPermRow(B)]
+    const calls: Array<{ method: string; params: unknown }> = []
+    const logs: unknown[][] = []
+    const trail = makeTrailCapture()
+    const ivl = startPoller(() => ({
+      list: async params => { calls.push({ method: 'list', params }); return cannedListResult({ spawns: rows }) },
+      get: async ({ instance_id }) => {
+        calls.push({ method: 'get', params: instance_id })
+        const row = rows.find(row => row.instance_id === instance_id)!
+        const persona = instance_id === INSTANCE_B ? B : A
+        return cannedGetResult({ instance_id, labels: row.labels, state: 'check_permission',
+          permission_requests: instance_id.startsWith(foreignId) && mode === 'wedge'
+            ? [] : [cannedPermissionRequest({ request_token: instance_id === INSTANCE_A ? TOKEN_A : TOKEN_B })],
+        }, persona, personaDir)
+      },
+    }), { log: (...args) => { logs.push(args) }, emitTrail: trail.emit })
+    const ticks = wedgeTripTicks(1000) + 1
+    for (let tick = 0; tick < ticks; tick++) {
+      const before = calls.length
+      await ivl.tick()
+      // C=2, P=0. Foreign rows consume no calls, even at the wedge threshold.
+      expect(calls.slice(before)).toEqual([
+        { method: 'list', params: { label: ['service=cscb'] } },
+        { method: 'get', params: INSTANCE_A }, { method: 'get', params: INSTANCE_B },
+      ])
+    }
+    expect(posts(stubA).map(post => post.channel)).toEqual([A_DEST])
+    expect(posts(stubB).map(post => post.channel)).toEqual([B_DEST])
+    expect(slackCalls(stubD)).toBe(0)
+    expect(updates(stubA)).toEqual([])
+    for (const row of rows.slice(0, 4)) expect(getLivePermission(row.instance_id, TOKEN_B)).toBeUndefined()
+    expect(trail.events.filter(event => event.event === 'cscb.poller.wedge_detected')).toEqual([])
+    expect(logs).toEqual([])
+    assertNoLeak({ logs, trail: trail.events, calls, slack: [stubA.calls, stubB.calls, stubD.calls] })
+  })
+
+  test('a tracked prompt becoming foreign is neither read nor closed; its local peer still closes', async () => {
+    let foreign = false
+    const calls: string[] = []
+    const logs: unknown[][] = []
+    const trail = makeTrailCapture()
+    const ivl = startPoller(() => ({
+      list: async params => {
+        expect(params).toEqual({ label: ['service=cscb'] })
+        calls.push('list')
+        return cannedListResult({ spawns: [labelledRow(A, foreign ? 'other-server' : serverLabelValue), checkPermRow(B)] })
+      },
+      get: async ({ instance_id }) => {
+        calls.push(`get:${instance_id}`)
+        const persona = instance_id === INSTANCE_A ? A : B
+        return cannedGetResult({ state: 'waiting', labels: instance_id === INSTANCE_A
+          ? labelledRow(A, foreign ? 'other-server' : serverLabelValue).labels : checkPermRow(B).labels,
+        permission_requests: foreign ? [] : [cannedPermissionRequest({ request_token: persona === A ? TOKEN_A : TOKEN_B })] }, persona, personaDir)
+      },
+      getPermission: async ({ request_token }) => {
+        calls.push(`getPermission:${request_token}`)
+        return cannedGetPermissionResponse({ request_token, decision: 'deny', decision_reason: 'operator' })
+      },
+    }), { log: (...args) => { logs.push(args) }, emitTrail: trail.emit })
+    await ivl.tick()
+    const tracked = getLivePermission(INSTANCE_A, TOKEN_A)
+    expect(tracked).toBeDefined()
+    expect(getLivePermission(INSTANCE_B, TOKEN_B)).toBeDefined()
+    const trailBefore = trail.events.length
+    foreign = true
+    calls.length = 0
+    await ivl.tick()
+    expect(calls).toEqual(['list', `get:${INSTANCE_B}`, `getPermission:${TOKEN_B}`])
+    expect(updates(stubA)).toEqual([])
+    expect(updates(stubB).map(update => update.channel)).toEqual([B_DEST])
+    expect(getLivePermission(INSTANCE_A, TOKEN_A)).toBe(tracked)
+    expect(getLivePermission(INSTANCE_B, TOKEN_B)).toBeUndefined()
+    expect(trail.events.slice(trailBefore).filter(event => event['instance_id'] === INSTANCE_A)).toEqual([])
+    expect(posts(stubA)).toHaveLength(1)
+    expect(posts(stubB)).toHaveLength(1)
+    expect(slackCalls(stubD)).toBe(0)
+    expect(logs).toEqual([])
+    assertNoLeak({ logs, trail: trail.events, calls, slack: [stubA.calls, stubB.calls] })
+  })
+
+  test('mixed modern/legacy rows retain 1+C+P and unchanged-idle caching beside a foreign row', async () => {
+    const idle = { ...labelledRow(B, serverLabelValue, `${INSTANCE_B}_idle`), state: 'waiting' as const, state_changed_at: stamp }
+    const rows = [labelledRow(A, serverLabelValue), checkPermRow(B), idle, labelledRow(A, 'other-server', `${INSTANCE_A}_foreign`)]
+    const calls: string[] = []
+    let open = true
+    const ivl = startPoller(() => ({
+      list: async params => {
+        expect(params).toEqual({ label: ['service=cscb'] })
+        calls.push('list'); return cannedListResult({ spawns: rows })
+      },
+      get: async ({ instance_id }) => {
+        calls.push(`get:${instance_id}`)
+        const persona = instance_id === INSTANCE_A ? A : B
+        return { ...cannedGetResult({ instance_id, labels: rows.find(row => row.instance_id === instance_id)!.labels,
+          state: instance_id === idle.instance_id ? 'waiting' : 'check_permission',
+          permission_requests: open && instance_id !== idle.instance_id
+            ? [cannedPermissionRequest({ request_token: persona === A ? TOKEN_A : TOKEN_B })] : [],
+        }, persona, personaDir), state_changed_at: stamp }
+      },
+      getPermission: async ({ request_token }) => {
+        calls.push(`getPermission:${request_token}`)
+        return cannedGetPermissionResponse({ request_token, decision: 'allow', decision_reason: null })
+      },
+    }))
+    await ivl.tick()
+    expect(calls).toEqual(['list', `get:${INSTANCE_A}`, `get:${INSTANCE_B}`, `get:${idle.instance_id}`]) // 1+3+0
+    calls.length = 0
+    await ivl.tick()
+    expect(calls).toEqual(['list', `get:${INSTANCE_A}`, `get:${INSTANCE_B}`]) // 1+2+0
+    calls.length = 0
+    open = false
+    await ivl.tick()
+    expect(calls).toEqual(['list', `get:${INSTANCE_A}`, `get:${INSTANCE_B}`, `getPermission:${TOKEN_A}`, `getPermission:${TOKEN_B}`]) // 1+2+2
+    expect(updates(stubA).map(update => update.channel)).toEqual([A_DEST])
+    expect(updates(stubB).map(update => update.channel)).toEqual([B_DEST])
+    expect(posts(stubA)).toHaveLength(1)
+    expect(posts(stubB)).toHaveLength(1)
+    expect(slackCalls(stubD)).toBe(0)
+    assertNoLeak({ calls, slack: [stubA.calls, stubB.calls] })
+  })
+})
 
 describe.each(['claude', 'codex'] as const)('%s listed-row read budget', agent => {
   let checkScenarios: Array<() => void>
@@ -1252,17 +1395,20 @@ describe('poller tick — persona routing', () => {
     expect(slackCalls(stubB, stubD)).toBe(0)
   })
 
-  test.each<[string, Record<string, string>, string]>([
+  test.each(([
     ['no persona label', { service: 'cscb' }, 'has no persona label'],
     // The old label names A's key, so a fallback to it would visibly get and post.
     ['only the old channel label', { service: 'cscb', channel: KEY_A }, 'has no persona label'],
     ['a persona the config does not have', { service: 'cscb', persona: 'ghost_persona' }, 'names no applied persona (persona=ghost_persona)'],
-  ])('row with %s → logged with its instance ID and skipped: zero get calls, no post, no live entry, no orphan outage state', async (_name, labels, logFragment) => {
+  ] satisfies Array<[string, Record<string, string>, string]>).flatMap(([name, labels, logFragment]): Array<[string, Record<string, string>, string, boolean]> => [
+    [`legacy ${name}`, labels, logFragment, false],
+    [`same-server ${name}`, labels, logFragment, true],
+  ]))('row with %s → logged with its instance ID and skipped: zero get calls, no post, no live entry, no orphan outage state', async (_name, labels, logFragment, modern) => {
     const logCalls: unknown[][] = []
     const getCalls: unknown[] = []
     const ivl = startPoller(() => ({
       list: async () => (cannedListResult({
-        spawns: [cannedListRow({ state: 'check_permission', labels }, A, personaDir)],
+        spawns: [cannedListRow({ state: 'check_permission', labels: modern ? { ...labels, cscb_server: serverLabelValue } : labels }, A, personaDir)],
       })),
       get: async (params: unknown) => {
         getCalls.push(params)
@@ -2546,6 +2692,7 @@ describe('poller tick — a throw while a persona\'s retry is due leaves it retr
     let open = { [instanceA]: [request(input.tokenA, 1)] }
     const ivl = makeManualInterval()
     mod.startPermissionPoller({
+      serverLabelValue: '0123456789ab',
       intervalMs: 1000,
       getClient: () => ({
         list: async () => ({ spawns }),
@@ -3118,7 +3265,8 @@ async function seedAndClose(opts: {
 
 describe('newly-closed reconciliation + verdict rendering', () => {
   test('pin: shared relay fallback allows an absent native prompt', () => {
-    expect(RELAY_FALLEN_BACK_TEXT).toBe('*Permission* — relay unavailable; a person must check this request at the session\'s tmux pane, which may show no prompt')
+    expect(RELAY_FALLEN_BACK_TEXT).toContain('relay fell back; a human must inspect this request and answer or record its answer through agent-director')
+    expect(RELAY_FALLEN_BACK_TEXT).not.toMatch(/elapsed|at the session's tmux pane/)
   })
 
   describe.each(['claude', 'codex'] as const)('%s live-row verdict parity', agent => {
@@ -3161,10 +3309,12 @@ describe('newly-closed reconciliation + verdict rendering', () => {
       expect(post.channel).toBe(A_DEST)
     }
     expect(updates(stubA)).toEqual([])
-    expect(getLivePermission(INSTANCE_A, TOKEN_A)).toBeDefined()
+    expect(getLivePermission(INSTANCE_A, TOKEN_A)).toMatchObject({ handled: false })
+    const awaitingDelivery = delivery === 'not_confirmed'
+    expect(getPermissionCalls).toEqual(Array.from({ length: awaitingDelivery ? 2 : 0 }, () => ({ request_token: TOKEN_A })))
     closed = true
     await ivl.tick()
-    expect(getPermissionCalls.at(-1)).toEqual({ request_token: TOKEN_A })
+    expect(getPermissionCalls).toEqual(Array.from({ length: awaitingDelivery ? 3 : 1 }, () => ({ request_token: TOKEN_A })))
     expect(updates(stubA).map((c) => c.text)).toEqual(['*Permission* — Allowed'])
     expect(getLivePermission(INSTANCE_A, TOKEN_A)).toBeUndefined()
     expect(slackCalls(stubB, stubD)).toBe(0)
@@ -3199,6 +3349,7 @@ describe('newly-closed reconciliation + verdict rendering', () => {
     expect(calls.getCalls).toHaveLength(4)
     expect(Object.entries(calls).filter(([name]) => !['listCalls', 'getCalls', 'getPermissionCalls'].includes(name)).flatMap(([, values]) => values)).toEqual([])
     assertNoLeak({ captured, calls, posts: posts(stubA), updates: updates(stubA) }, 'pending verdict reconciliation')
+    expectNoMetadata(updates(stubA)[0]!)
     expect(slackCalls(stubB, stubD)).toBe(0)
     expect(getLivePermission(INSTANCE_A, token) !== undefined).toBe(final.delivery === 'fallen_back')
   })
@@ -3623,6 +3774,7 @@ describe('poller lifecycle', () => {
       get: async () => cannedGetResult({ instance_id: 'x' }),
     })
     const deps: PollerDeps = {
+      serverLabelValue,
       getClient,
       clientFor: clients.clientFor,
       getPersona,
