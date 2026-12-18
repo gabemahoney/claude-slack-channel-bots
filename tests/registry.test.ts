@@ -110,6 +110,7 @@ import {
   FETCH_MESSAGES_DESCRIPTION,
   FETCH_MESSAGES_CURSOR_DESCRIPTION,
   fetchMessagesCursorRefusal,
+  formatFetchedReactions,
   SET_CHANNEL_DELIVERY_TOOL,
   slackRefusalToolErrorText,
   replyPartialFailureText,
@@ -2886,6 +2887,64 @@ describe('fetch_messages', () => {
     assertNoLeak({ result, lines: h.lines })
   })
 
+  // Reactions on read history: name, count and reacting user IDs, for channel,
+  // DM and thread reads; malformed entries dropped, empty lists omitted.
+  const REACTED = [
+    { name: '+1', count: 2, users: ['U0REACT1', 'U0REACT2'] },
+    { name: 'eyes', count: 5, users: ['U0REACT1'] },
+    { name: 'tada', count: 1 },
+  ]
+  const REACTED_EXPECTED = [
+    { name: '+1', count: 2, users: ['U0REACT1', 'U0REACT2'] },
+    { name: 'eyes', count: 5, users: ['U0REACT1'] },
+    { name: 'tada', count: 1 },
+  ]
+  function reactedMessages(threadTs?: string) {
+    return [
+      { ts: '1700000000.000100', user: 'U0AUTHOR', text: 'root', ...(threadTs ? { thread_ts: threadTs } : {}), reactions: REACTED },
+      { ts: '1700000000.000101', user: 'U0AUTHOR', text: 'plain', ...(threadTs ? { thread_ts: threadTs } : {}) },
+      { ts: '1700000000.000102', user: 'U0AUTHOR', text: 'empty', ...(threadTs ? { thread_ts: threadTs } : {}), reactions: [] },
+      { ts: '1700000000.000103', user: 'U0AUTHOR', text: 'malformed', ...(threadTs ? { thread_ts: threadTs } : {}), reactions: [
+        null, 'x', { count: 1 }, { name: '', count: 1 }, { name: 'ok', count: '3' },
+        { name: 'heart', count: 1, users: ['U0REACT3', 7, null], extra: 'dropped' },
+      ] },
+      { ts: '1700000000.000104', user: 'U0AUTHOR', text: 'not-array', ...(threadTs ? { thread_ts: threadTs } : {}), reactions: { name: '+1', count: 1 } },
+    ]
+  }
+  const REACTED_RESULT = (threadTs?: string) => [
+    { reactions: REACTED_EXPECTED }, {}, {}, { reactions: [{ name: 'heart', count: 1, users: ['U0REACT3'] }] }, {},
+  ].map((extra, i) => ({ ts: `1700000000.00010${i}`, user: 'name-U0AUTHOR', user_id: 'U0AUTHOR',
+    text: ['root', 'plain', 'empty', 'malformed', 'not-array'][i], ...(threadTs ? { thread_ts: threadTs } : {}), ...extra }))
+
+  test.each((['strict', 'open'] as const).flatMap(mode =>
+    (['channel history', 'channel thread', 'channel thread_hybrid', 'DM history', 'DM thread'] as const).map(scope => ({ mode, scope }))))(
+    '$mode / $scope returns each message\'s reactions with name, count and users', async ({ mode, scope }) => {
+      const { session, stub, _fixtureChoice } = await reader(mode)
+      const dm = scope.startsWith('DM')
+      const thread = scope.includes('thread')
+      if (dm) applyPersona(h.alpha, true)
+      if (scope === 'channel thread') expect(_fixtureChoice('all').kind).toBe('applied')
+      const channel = dm ? 'D0DIRECT1' : A_ALL
+      const threadTs = thread ? '1700000000.000100' : undefined
+      const slack = reactedMessages(threadTs)
+      stub.script[thread ? 'replies' : 'history'].push({ kind: 'ok', result: { messages: thread ? slack : [...slack].reverse() } })
+      const result = await session.call('fetch_messages', { channel, ...(threadTs ? { thread_ts: threadTs } : {}) })
+      expect(result.isError).toBeUndefined()
+      const body = JSON.parse(result.content[0]!.text)
+      expect(scope === 'channel thread_hybrid' ? body : { messages: body }).toEqual({ messages: REACTED_RESULT(threadTs) })
+      expect(stub.callLog.map(c => c.method)).toEqual([thread ? 'conversations.replies' : 'conversations.history'])
+    },
+  )
+
+  test('formatFetchedReactions keeps only name, count and string users, and omits absent or empty lists', () => {
+    expect(formatFetchedReactions(undefined)).toBeUndefined()
+    expect(formatFetchedReactions([])).toBeUndefined()
+    expect(formatFetchedReactions({ name: '+1', count: 1 })).toBeUndefined()
+    expect(formatFetchedReactions([{ name: '+1', count: Number.NaN }, { name: 'x' }])).toBeUndefined()
+    expect(formatFetchedReactions(REACTED)).toEqual(REACTED_EXPECTED)
+    expect(formatFetchedReactions([{ name: 'a', count: 1, users: 'U1' }])).toEqual([{ name: 'a', count: 1 }])
+  })
+
   test.each(['strict', 'open'] as const)('%s dry-run in thread_hybrid ignores cursor before any Slack call', async mode => {
     const { session } = await reader(mode)
     process.env['SLACK_DRY_RUN'] = '1'
@@ -4634,7 +4693,7 @@ describe('tool list and instructions', () => {
     const { client } = await openPersonaSession(h.alpha)
     const { tools } = await client.listTools()
     const description = tools.find(t => t.name === 'fetch_messages')!.description!
-    for (const phrase of ['ts, user, user_id, text, thread_ts and files', 'name, mimetype and size', 'Absent fields are omitted', 'parent, which counts toward limit', 'including in a DM', 'no continuation indicator', 'ignoring cursor', 'unknown without a user']) expect(description).toContain(phrase)
+    for (const phrase of ['ts, user, user_id, text, thread_ts, files and reactions', 'name, mimetype and size', 'reactions contains only name, count and, when Slack returns them, users', 'Absent fields are omitted', 'parent, which counts toward limit', 'including in a DM', 'no continuation indicator', 'ignoring cursor', 'unknown without a user']) expect(description).toContain(phrase)
   })
   // six tools, the five Slack tools with their inputs and
   // `set_channel_delivery` with `channel` and `delivery`, both required.

@@ -6,6 +6,8 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ## Unreleased
 
+- `fetch_messages` now returns each message's `reactions` for channel, DM and thread reads: one `{ name, count, users }` entry per emoji, with `users` holding the reacting user IDs when Slack returns them (Slack may list fewer than `count`). Messages without reactions have no `reactions` field. Reactions still wake no persona; this changes only what history reads show. See [Tools](docs/bots.md#tools).
+
 - Each persona now has its own generated prompt file at launch. It can override `append_system_prompt_file` and `system_prompt_mode` independently. Confirmed own and inherited changes keep the instance and apply at its next launch, subject to [resume timing](docs/reload.md#when-next-launch-and-server-wide-changes-take-effect).\
   With `fresh_system_prompt` set to `true`, a conversation started by an earlier release still reads the Shared Prompt File on resume. The Shared Prompt File contains the tag description plus the readable server-wide file when the applied top-level mode is `append`. The persona’s own settings take effect at its next fresh conversation.\
   With `fresh_system_prompt` set to `false`, a resumed conversation keeps its prompt until the next fresh conversation.\

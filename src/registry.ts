@@ -1440,8 +1440,29 @@ function buildFilesRefusedText(reason: string, fileCount: number, posted?: strin
   )
 }
 
-export const FETCH_MESSAGES_DESCRIPTION = "Fetch message history from a channel, DM conversation or thread. Returns a JSON array, oldest first; with thread_ts, starts with the parent, which counts toward limit, and outside a thread_hybrid channel, including in a DM, stops at limit with no continuation indicator, ignoring cursor. In a thread_hybrid channel with thread_ts, returns { messages, next_cursor } instead: one page, parent on the first page only; pass next_cursor back as cursor until none is returned. Each message contains ts, user, user_id, text, thread_ts and files when available; user is the author's display name, real name, Slack username or ID, in that order, or unknown without a user; user_id is omitted without a user. Absent fields are omitted; files contains only name, mimetype and size. No other Slack message fields are returned. limit defaults to 20, at most 100."
+export const FETCH_MESSAGES_DESCRIPTION = "Fetch message history from a channel, DM conversation or thread. Returns a JSON array, oldest first; with thread_ts, starts with the parent, which counts toward limit, and outside a thread_hybrid channel, including in a DM, stops at limit with no continuation indicator, ignoring cursor. In a thread_hybrid channel with thread_ts, returns { messages, next_cursor } instead: one page, parent on the first page only; pass next_cursor back as cursor until none is returned. Each message contains ts, user, user_id, text, thread_ts, files and reactions when available; user is the author's display name, real name, Slack username or ID, in that order, or unknown without a user; user_id is omitted without a user. Absent fields are omitted; files contains only name, mimetype and size; reactions contains only name, count and, when Slack returns them, users (reacting user IDs, which Slack may truncate below count). No other Slack message fields are returned. limit defaults to 20, at most 100."
 export const FETCH_MESSAGES_CURSOR_DESCRIPTION = 'In a thread_hybrid channel with thread_ts: the next_cursor from the previous page, to read the next page (optional)'
+
+/** One reaction as fetch_messages returns it: emoji name, count and, when Slack sent them, reacting user IDs. */
+export interface FetchedReaction { name: string; count: number; users?: string[] }
+
+/**
+ * Projects a Slack message's `reactions` field for fetch_messages. Only
+ * `name`, `count` and string `users` are kept; malformed entries are
+ * dropped, and an absent, empty or non-array field yields undefined so the
+ * key is omitted. Reading history never notifies a persona.
+ */
+export function formatFetchedReactions(reactions: unknown): FetchedReaction[] | undefined {
+  if (!Array.isArray(reactions)) return undefined
+  const out: FetchedReaction[] = []
+  for (const r of reactions) {
+    if (!r || typeof r !== 'object') continue
+    const { name, count, users } = r as { name?: unknown; count?: unknown; users?: unknown }
+    if (typeof name !== 'string' || name === '' || typeof count !== 'number' || !Number.isFinite(count)) continue
+    out.push({ name, count, ...(Array.isArray(users) ? { users: users.filter((u): u is string => typeof u === 'string') } : {}) })
+  }
+  return out.length ? out : undefined
+}
 
 export function fetchMessagesCursorRefusal(): string {
   return 'Tool "fetch_messages" refused: cursor must be a string.'
@@ -2001,6 +2022,7 @@ export function createSessionServer(
               mimetype: f.mimetype,
               size: f.size,
             })),
+            reactions: formatFetchedReactions(m.reactions),
           }
         }
         const formatted = await Promise.all(messages.map(formatMessage))
