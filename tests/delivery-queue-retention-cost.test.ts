@@ -381,7 +381,7 @@ test('cancellation at the charged-build yield stops retention queries and preser
     const reader = createQueueItemReader(queue, 'alpha'), initial = reader(), count = queue.openCount('alpha')
     expect(initial.reset).toBe(true)
     probe.arm()
-    pending = queue.compact('alpha', () => alive).then(() => { done = true })
+    pending = probe.run(() => queue.compact('alpha', () => alive)).then(() => { done = true })
     await pumpCompactionPreparation(probe, pending, () => {
       if (h.counts().builds > 0) { reached = true; alive = false; return false }
     })

@@ -4265,16 +4265,60 @@ describe('b.wp5 queue compaction preparation', () => {
   )
 
   test('preparation pump bounds a preparation that keeps yielding', async () => {
-    const probe = compactionProbe()
     const limit = 16 // Prove the exact per-call bound without exhausting the fixture-sized default.
-    let running = true, resumed = 0, work: Promise<void> | undefined
+    let released = 0, yielded = 0, held = false
+    // This preparation never finishes. Each next() presents its next held
+    // yield without invoking an event-loop primitive or installing a spy.
+    const probe = {
+      async next() {
+        if (++yielded > limit + 4) throw new Error('endless preparation fixture fuse exceeded')
+        held = true; return 'paused' as const
+      },
+      release() { released++; held = false },
+      get paused() { return held },
+    }
+    const work = new Promise<void>(() => {})
+    await expect(pumpCompactionPreparation(probe, work, undefined, limit)).rejects.toThrow('compaction preparation yield limit exceeded')
+    expect(released).toBe(limit)
+    expect(yielded).toBe(limit + 1)
+    expect(probe.paused).toBe(true)
+  })
+
+  test.each(['immediate', 'shared-export', 'hook-shared-export'] as const)('foreign immediates run while preparation is held without changing its release count (%s)', async kind => {
+    const probe = compactionProbe()
+    let immediate: ReturnType<typeof setImmediate> | undefined, work: Promise<void> | undefined
     try {
-      probe.arm()
-      work = (async () => { while (running) { await yieldToEventLoop(); resumed++ } })()
-      await expect(pumpCompactionPreparation(probe, work, undefined, limit)).rejects.toThrow('compaction preparation yield limit exceeded')
-      expect(resumed).toBe(limit)
-      expect(probe.paused).toBe(true)
-    } finally { running = false; probe.restore(); await work }
+      let startForeignFromHook: (() => void) | undefined
+      const q = await loadFixture(largeCompactionRecords().slice(0, 128), {
+        threadJoinSaved() { probe.outside(() => startForeignFromHook?.()); return () => false },
+      })
+      const counts: number[] = []
+      for (const background of [false, true]) {
+        let released = 0, ticks = 0
+        const foreignDone = Promise.withResolvers<void>(), state = { done: false }
+        const schedule = () => { if (kind === 'immediate') immediate = setImmediate(tick); else void journal.yieldToEventLoop().then(tick) }
+        const tick = () => { if (++ticks === 2) foreignDone.resolve(); else schedule() }
+        let started = false
+        startForeignFromHook = () => {
+          if (kind === 'hook-shared-export' && background && !started) { started = true; schedule() }
+        }
+        probe.arm(); work = finish(probe.run(() => q.compact('alpha')), state)
+        await pumpPreparation(probe, work, () => state.done, async () => {
+          if (background && released === 0) {
+            if (kind !== 'hook-shared-export') probe.outside(schedule)
+            await foreignDone.promise
+            expect(probe.paused).toBe(true)
+            expect(released).toBe(0)
+          }
+          released++
+        })
+        expect(state).not.toHaveProperty('error')
+        if (background) expect(ticks).toBe(2)
+        counts.push(released)
+      }
+      expect(counts[0]).toBeGreaterThan(0)
+      expect(counts[1]).toBe(counts[0])
+    } finally { if (immediate) clearImmediate(immediate); probe.restore(); await work }
   })
 
   test('preparation pump awaits a deferred native fsync callback without spending preparation turns', async () => {
@@ -4300,7 +4344,7 @@ describe('b.wp5 queue compaction preparation', () => {
     try {
       const q = await loadFixture(largeCompactionRecords(), { fs: io.fs })
       const state = { done: false }
-      armed = true; probe.arm(); work = finish(q.compact('alpha'), state)
+      armed = true; probe.arm(); work = finish(probe.run(() => q.compact('alpha')), state)
       // A transparent promise-compatible observer records joining the actual
       // pending rewrite. Await must use its then method, not Promise's native
       // fast path. The original poller ignores this work argument entirely.
@@ -4356,13 +4400,15 @@ describe('b.wp5 queue compaction preparation', () => {
       const records = largeCompactionRecords()
       records.push(acceptedRecord(5000, { ...compactionSlack(5000), via: 'mention', thread_join: COMPACTION_JOIN }, 1000), fixedRecord(5000), deliveredRecord(5000))
       const q = await loadFixture(records, { fs: io.fs, threadJoinSaved(key) {
-        if (startPeer && key === 'alpha' && !peer) peer = q.accept('beta', injectedInput({ text: 'independent peer' })).then(result => { peerDone = result.status === 'accepted'; return result })
+        probe.outside(() => {
+          if (startPeer && key === 'alpha' && !peer) peer = q.accept('beta', injectedInput({ text: 'independent peer' })).then(result => { peerDone = result.status === 'accepted'; return result })
+        })
         return () => false
       } })
       const state = { done: false }
       startPeer = true
       probe.arm(() => { peerDoneAtRewrite = peerDone })
-      work = finish(q.compact('alpha'), state)
+      work = finish(probe.run(() => q.compact('alpha')), state)
       await pumpPreparation(probe, work, () => state.done, async () => {
         // A fixed microtask allowance lets the independent append finish while
         // alpha is paused at its own yield, without giving alpha extra work.
@@ -4381,7 +4427,7 @@ describe('b.wp5 queue compaction preparation', () => {
     try {
       const q = await loadFixture(largeCompactionRecords())
       const state = { done: false }
-      probe.arm(); work = finish(q.compact('alpha'), state)
+      probe.arm(); work = finish(probe.run(() => q.compact('alpha')), state)
       await pumpPreparation(probe, work, () => state.done)
       expect(state).not.toHaveProperty('error')
       expect(probe.images).toHaveLength(1)
@@ -4413,7 +4459,7 @@ describe('b.wp5 queue compaction preparation', () => {
       expect(lines[0]).toContain('\\ud800')
       const q = await loadFixture([record])
       const state = { done: false }
-      probe.arm(); work = finish(q.compact('alpha'), state)
+      probe.arm(); work = finish(probe.run(() => q.compact('alpha')), state)
       await pumpPreparation(probe, work, () => state.done)
       expect(state).not.toHaveProperty('error')
       expect(probe.images).toHaveLength(1)
@@ -4435,7 +4481,7 @@ describe('b.wp5 queue compaction preparation', () => {
       const q = await loadFixture(records)
       counter = compactionWorkCounter()
       const state = { done: false }
-      probe.arm(); work = finish(q.compact('alpha'), state)
+      probe.arm(); work = finish(probe.run(() => q.compact('alpha')), state)
       await pumpPreparation(probe, work, () => state.done)
       counter.restore()
       expect(state).not.toHaveProperty('error')
@@ -4473,7 +4519,7 @@ describe('b.wp5 queue compaction preparation', () => {
       const bytes = fs.readFileSync(queuePath(dir)), before = q.items('alpha')
       const reader = createQueueItemReader(q, 'alpha'); reader()
       const state = { done: false }
-      phase = ''; probe.arm(); work = finish(q.compact('alpha', () => alive), state)
+      phase = ''; probe.arm(); work = finish(probe.run(() => q.compact('alpha', () => alive)), state)
       await pumpPreparation(probe, work, () => state.done, () => {
         if (phase === 'queue-compact-stringify') { alive = false; cancelledDuringEncoding = true }
       })
@@ -4528,7 +4574,7 @@ describe('b.wp5 queue compaction preparation', () => {
       expect(q.item('alpha', 5000)?.accepted.thread_join).toEqual(COMPACTION_JOIN)
       saved = initialSaved; lookups = 0
       const state = { done: false }
-      probe.arm(); work = finish(q.compact('alpha'), state)
+      probe.arm(); work = finish(probe.run(() => q.compact('alpha')), state)
       await pumpPreparation(probe, work, () => state.done, () => {
         if (!changed && lookups) { saved = !saved; changed = true }
       })
@@ -4553,7 +4599,7 @@ describe('b.wp5 queue compaction preparation', () => {
       const bytes = fs.readFileSync(queuePath(dir)), before = q.item('alpha', 1)
       const reader = createQueueItemReader(q, 'alpha'); reader()
       const state = { done: false }
-      probe.arm(); work = finish(q.compact('alpha', () => alive), state)
+      probe.arm(); work = finish(probe.run(() => q.compact('alpha', () => alive)), state)
       await pumpPreparation(probe, work, () => state.done, () => { alive = false; cancelled = true })
       expect(state).not.toHaveProperty('error')
       if (cancelled) {
@@ -4591,7 +4637,7 @@ describe('b.wp5 queue compaction preparation', () => {
         const change = reader()
         if (change.reset || change.items.length || q.openCount('alpha') !== before.filter(isOpenItem).length || q.item('alpha', 6) !== before.find(item => item.accepted.seq === 6) || q.item('alpha', 5000)?.hold?.state !== 'unresolved' || notifications) badSnapshot = true
       }
-      const enqueue = () => {
+      const enqueue = () => probe.outside(() => {
         if (queued) return
         queued = true
         if (race === 'accept') raced = q.accept('alpha', compactionSlack(6000))
@@ -4600,9 +4646,9 @@ describe('b.wp5 queue compaction preparation', () => {
         else if (race === 'publication') saved = true
         else if (race === 'stop') raced = q.stop()
         else failWrite = true
-      }
+      })
       const state: { done: boolean; error?: unknown } = { done: false }
-      holding = true; probe.arm(); work = finish(q.compact('alpha'), state)
+      holding = true; probe.arm(); work = finish(probe.run(() => q.compact('alpha')), state)
       // Before-fix has no preparation yields; fall back to the durability hold
       // for unchanged atomicity controls. With slicing, visit EVERY yield.
       await pumpPreparation(probe, Promise.race([work, durabilityReached.promise]), () => state.done || atDurability, () => {
@@ -4642,7 +4688,8 @@ describe('b.wp5 queue compaction preparation', () => {
         if (race === 'publication') {
           // Re-run at the final publication to compare complete end state;
           // the freshness matrix above also compares the first image itself.
-          await q.compact('alpha')
+          probe.arm(); work = probe.run(() => q.compact('alpha'))
+          await pumpCompactionPreparation(probe, work)
           expect(q.item('alpha', 4)).toBeUndefined()
         }
         if (race !== 'stop') expect(await q.accept('alpha', injectedInput())).toMatchObject({ status: 'accepted', seq: race === 'accept' ? 5002 : 5001 })

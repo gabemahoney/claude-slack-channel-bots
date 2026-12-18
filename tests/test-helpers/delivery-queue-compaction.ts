@@ -1,4 +1,5 @@
 import { spyOn } from 'bun:test'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import * as journal from '../../src/durable-journal.ts'
 import * as attribution from '../../src/test-stall-attribution.ts'
 import type { QueueRecord, SubmittedRecord } from '../../src/delivery-queue.ts'
@@ -57,11 +58,17 @@ export const compactionTurn = () => new Promise<void>(resolve => nativeImmediate
  * Native I/O waits never consume this deterministic work budget. */
 export const COMPACTION_PUMP_LIMIT = 4096
 
-/** Observe the real journal entry, and hold only preparation's existing event-loop
- * yields. Test pumps bypass the spy. Disk work and journal durability stay real. */
+/** Hold callbacks only in the explicitly owned compaction's async context.
+ * run() owns preparation/rewrite and their async continuations. Hooks launching
+ * independent work must use outside() around the launch (including registering
+ * its continuations), so that work does not inherit ownership. Exiting restores
+ * the compaction's context; its subsequent yields remain owned. Preparation and
+ * rewrite boundaries stay distinct, and all filesystem work stays real. */
 export function compactionProbe() {
   let armed = false, writing = false
-  const pending: Array<() => void> = []
+  const owner = new AsyncLocalStorage<boolean>()
+  const outside = <T>(operation: () => T): T => owner.exit(operation)
+  const pending: Array<{ resume(): void; kind: 'paused' | 'rewrite' }> = []
   let changed = Promise.withResolvers<void>()
   const notify = () => { const previous = changed; changed = Promise.withResolvers<void>(); previous.resolve() }
   const images: Array<{ path: string; chunks: readonly Uint8Array[]; chunked: boolean }> = []
@@ -71,28 +78,35 @@ export function compactionProbe() {
     const actual = create(options)
     return { ...actual,
       rewrite(...args: Parameters<typeof actual.rewrite>) {
-        if (armed) { writing = true; images.push({ path: args[0], chunks: [args[1]], chunked: false }); notify(); onRewrite?.() }
+        if (armed && owner.getStore()) { writing = true; images.push({ path: args[0], chunks: [args[1]], chunked: false }); notify(); outside(() => onRewrite?.()) }
         return actual.rewrite(...args)
       },
       rewriteChunks(...args: Parameters<typeof actual.rewriteChunks>) {
-        if (armed) { writing = true; images.push({ path: args[0], chunks: args[1], chunked: true }); notify(); onRewrite?.() }
+        if (armed && owner.getStore()) { writing = true; images.push({ path: args[0], chunks: args[1], chunked: true }); notify(); outside(() => onRewrite?.()) }
         return actual.rewriteChunks(...args)
       },
     }
   })
   const immediate = spyOn(globalThis, 'setImmediate').mockImplementation(((callback: (...args: unknown[]) => void, ...args: unknown[]) => {
-    if (!armed || writing) return nativeImmediate(callback, ...args)
-    return nativeImmediate(() => { if (armed) { pending.push(() => callback(...args)); notify() } else callback(...args) })
+    if (!armed || !owner.getStore()) return nativeImmediate(callback, ...args)
+    const held = { resume: () => owner.run(true, () => callback(...args)), kind: writing ? 'rewrite' as const : 'paused' as const }
+    pending.push(held); notify()
+    // The owned journal yield/failure callbacks ignore the Immediate handle.
+    // A resource-free handle keeps cancellation available without a native hop.
+    return { ref() { return this }, unref() { return this }, hasRef: () => false,
+      [Symbol.dispose]() { const index = pending.indexOf(held); if (index >= 0) pending.splice(index, 1) },
+    }
   }) as typeof setImmediate)
   return {
     images,
+    outside,
+    run<T>(operation: () => T): T { return owner.run(true, operation) },
     get paused() { return pending.length > 0 },
     get writing() { return writing },
-    async next(work: Promise<unknown>): Promise<'paused' | 'writing' | 'done'> {
+    async next(work: Promise<unknown>): Promise<'paused' | 'rewrite' | 'done'> {
       for (;;) {
         const notification = changed.promise
-        if (pending.length) return 'paused'
-        if (writing) return 'writing'
+        if (pending.length) return pending[0]!.kind
         if (!armed) { await work; return 'done' }
         // Includes load/rollback I/O before the first preparation yield.
         const event = await Promise.race([notification.then(() => 'changed'), work.then(() => 'done')])
@@ -100,19 +114,24 @@ export function compactionProbe() {
       }
     },
     arm(beforeRewrite?: () => void) { armed = true; writing = false; images.length = 0; onRewrite = beforeRewrite },
-    release() { pending.shift()?.() },
-    restore() { armed = false; for (const resume of pending.splice(0)) resume(); notify(); immediate.mockRestore(); factory.mockRestore() },
+    release() { pending.shift()?.resume() },
+    restore() { armed = false; for (const held of pending.splice(0)) held.resume(); notify(); immediate.mockRestore(); factory.mockRestore() },
   }
 }
 
 /** Visit each held yield. A false callback leaves that yield held for an
  * assertion/cancellation; otherwise the bound counts only released yields.
- * Actual I/O is awaited on work, with Bun's case timeout as the hang guard. */
-export async function pumpCompactionPreparation(probe: ReturnType<typeof compactionProbe>, work: Promise<unknown>,
+ * Owned rewrite callbacks have their own bound and never invoke the preparation
+ * callback. Actual I/O waits use work/notifications, not native polling. */
+export async function pumpCompactionPreparation(probe: Pick<ReturnType<typeof compactionProbe>, 'next' | 'release'>, work: Promise<unknown>,
   paused: () => void | boolean | Promise<void | boolean> = () => {}, limit = COMPACTION_PUMP_LIMIT) {
-  let released = 0
+  let released = 0, rewritten = 0
   for (;;) {
     const step = await probe.next(work)
+    if (step === 'rewrite') {
+      if (rewritten === limit) throw new Error('compaction rewrite yield limit exceeded')
+      probe.release(); rewritten++; continue
+    }
     if (step !== 'paused') { await work; return }
     if (released === limit) throw new Error('compaction preparation yield limit exceeded')
     if (await paused() === false) return
