@@ -238,7 +238,7 @@ exit ${originalStatus}
 `], {
       encoding: 'utf8', timeout: 4000,
       env: hostSafeChildEnv(home, { tools: ['cat', 'find', 'grep', 'sed', 'wc', 'rm'],
-        extras: { SLACK_STATE_DIR: join(home, 'state') } }),
+        extras: { SLACK_STATE_DIR: join(home, 'state'), SCENARIO_FIXTURES: join(import.meta.dir, 'integration/fixtures') } }),
     })
     // Check safely before any assertion can echo the captured text on failure.
     assertNoLeak({ stdout: child.stdout, stderr: child.stderr, error: child.error })

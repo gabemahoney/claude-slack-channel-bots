@@ -824,6 +824,10 @@ Once writable, it reconciles durable delivery attempts and the receipt window af
 
 Reconnect shares the persona lease with delivery and revalidates AD `waiting`, marker, relay, launch/session identity and local holds before each key. `ad-input-holds.ts` durably writes `text-intent` before reconnect text, `text-ready` after known successful text, and `enter-intent` before Enter. Only native `ErrSubmissionUnconfirmed` with ambiguous facts advances to `uncertain`.
 
+`delivery-lifecycle.ts` invalidates leases on observed pending/end/session transitions, with one covered-reconnect exception: an active, non-exhausted current run for the same session keeps its exact reconnect lease across `ended`/`missing` observations. This includes reads while pause is in flight, while a pause refusal is being resolved and after pause completes, so queued delivery cannot take the lease before resume; it does not depend on `resumePending` already being set.
+
+The exception grants no authority to delivery-owned leases, a retired run, a different session or a pending/new launch. Teardown and shutdown still revoke lifecycle authority; run retirement removes the exception, and the reconnect invocation releases its own lease in `finally`, without a stale release freeing a newer lease.
+
 A generic text/Enter refusal such as `ErrTmuxUnresponsive` leaves a plain intent and the process-local draft, without an uncertainty hold; its next guarded retry is Enter-only, with no retype. Plain `text-intent`/`enter-intent` records recovered without an in-memory draft are durably removed at startup, restoring the ordinary fresh-row path. A known `text-ready` draft retains its first guarded Enter.
 
 A definite text refusal clears only its own revision; validated native no-input Enter refusal retains the known draft. Revision checks prevent a delayed successful answer from clearing newer uncertainty.
@@ -997,7 +1001,9 @@ On an original submission, structured `agent_not_covered` permits fallback only 
 
 **Reconnect.** Uncovered rows use guarded `/mcp reconnect slack-channel-router` text and separate Enter, followed by fresh registry confirmation ([Reconnect and lifecycle](#per-persona-delivery-engine)). Covered rows never receive that command. The default factory requires all three facts before pause: a fresh covered row, the effective client's `getDelivery` method, and its `binaryVersion` meeting `COVERED_RECONNECT_MIN_VERSION` (0.19.0, prerelease suffix ignored). `outageClientFor` shares client selection with the outage wrapper, including the async-local persona client, and the pause uses that same client. The pinned 0.21.1 client provides `getDelivery`; the fresh coverage and binary-version checks still apply. Unsupported clients announce once and disable automatic retries for that attempt.
 
-Conditional `pause({ only_if_waiting: true })` runs under the reconnect lease. The subsequent resume explicitly reads current applied delivery at its actual call boundary, after pause and readiness/ownership awaits; routing into this covered path still depends on AD's coverage for the existing Launch, not a newer configured value.
+Conditional `pause({ only_if_waiting: true })` runs under the reconnect lease. The current same-session covered run keeps that exact lease across `ended`/`missing`, including an end observed before the pause call returns or during refusal resolution ([Reconnect and lifecycle](#per-persona-delivery-engine)); a genuine same-session end during pause still requires the reconnect's fresh finished-row read before resume. The invocation releases its lease in `finally`.
+
+The subsequent resume explicitly reads current applied delivery at its actual call boundary, after pause and readiness/ownership awaits; routing into this covered path still depends on AD's coverage for the existing Launch, not a newer configured value.
 
 Native pause success is recorded on the captured covered continuation inside `session-manager.ts`'s client callback, before `withOutageDetection` rechecks eligibility. The continuation keeps that completion if the run loses readiness and defers, including when the wrapper rejects after a successful native pause. A later run skips pause and requires fresh same-conversation `ended`/`missing` evidence before resume; eligibility, readiness and ownership guards still apply.
 

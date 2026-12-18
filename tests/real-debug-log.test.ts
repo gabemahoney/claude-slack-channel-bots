@@ -3,13 +3,43 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { spawn, spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { captureDebugLog, captureScenarioEvidence, debugEvidenceIncomplete, keepDebugLog, type DebugStatus } from './real-agent/real-debug-log.ts'
+import { captureDebugLog, captureScenarioEvidence, debugEvidenceIncomplete, debugLogRedactor, keepDebugLog, type DebugStatus } from './real-agent/real-debug-log.ts'
 import { assertNoLeak, fakeToken, writtenFile } from './test-helpers/credentials.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { writeAgentDirectorConfig } from './test-helpers/ad-settings.ts'
+import { expectOverlapMasked, MASKING_OVERLAPS, maskingOverlap } from './test-helpers/debug-redaction-overlap.ts'
 
 const roots: string[] = []
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
+
+test.each([...MASKING_OVERLAPS])('CR1 shared masker preserves credential recognition across environment overlap: %s', kind => {
+  const fixture = maskingOverlap(kind), redact = debugLogRedactor(fixture.env)
+  const output = fixture.text.split('\n').map(redact).join('\n')
+  expectOverlapMasked(output)
+})
+
+test.each([...MASKING_OVERLAPS])('CR1 streamed debug sink masks environment overlap before emitting: %s', async kind => {
+  const fixture = maskingOverlap(kind), kept: string[] = []
+  const bytes = new TextEncoder().encode(fixture.text)
+  async function* chunks() { for (let i = 0; i < bytes.length; i += 7) yield bytes.subarray(i, i + 7) }
+  const status = await keepDebugLog(chunks(), line => { kept.push(line) }, fixture.env)
+  expect(status).toMatchObject({ complete: true, failed: false, dropped_lines: 0 })
+  expectOverlapMasked(kept.join(''))
+})
+
+test.each([...MASKING_OVERLAPS])('CR1 scenario evidence masks environment overlap before retaining files: %s', kind => {
+  const root = mkdtempSync(join(tmpdir(), 'scenario-evidence-overlap-')); roots.push(root)
+  const state = join(root, 'state'), directory = join(root, 'evidence'), shimLog = join(root, 'agent-director-shim.log')
+  mkdirSync(state); mkdirSync(directory)
+  const fixture = maskingOverlap(kind)
+  writeFileSync(join(state, 'server.log'), fixture.text)
+  writeFileSync(shimLog, fixture.text)
+  captureScenarioEvidence({ directory, stateDirs: [state], shimLog }, fixture.env)
+  for (const path of [join(directory, 'state/server.log'), join(directory, 'agent-director-shim.log')]) {
+    expectOverlapMasked(readFileSync(path, 'utf8'))
+  }
+  assertNoLeak(writtenFile(directory))
+})
 
 test.each(['absent optional files', 'symlink source', 'directory source', 'existing destination file', 'destination directory'] as const)(
   'b.yqh scenario collector handles %s without losing other evidence', mode => {
