@@ -21502,6 +21502,81 @@ describe('a recorded key is launched by a reuse spawn at every launch path, neve
     expect(h.retiredEntry(p)).toMatchObject({ recorded: true, marked: false })
   })
 
+  test.each([
+    ['stops resolving, so the launch defers before reading retirement', true],
+    ['still resolves, so the launch reads retirement and tries reuse', false],
+  ] as const)('P is retired while findMissing is held and its config dir %s', async (_case, broken) => {
+    const { h, p, b } = buildRecoveryCase({ harnessNow: true, personas: [{ claude_config_dir: '~/p-config' }, {}] })
+    const persona = harnessPersona(h, p)
+    const configDir = join(h.home, 'p-config')
+    mkdirSync(configDir)
+    const held: Array<Parameters<ConfigDirUnresolvableHook>> = []
+    setConfigDirUnresolvableHook((...args) => (held.push(args), false))
+    const starts = recordSequenceStarts()
+    h.script({
+      spawnError: errInstanceIdCollision(),
+      getResult: harnessRow(h, persona, { state: 'waiting' }),
+      sendKeysError: errTmuxSendKeys(),
+    })
+    const sweep = holdFindMissing(h.stub.client)
+    const order = recordCallOrder(h)
+    const throughSweep = ['spawn', 'get', 'get', 'get', 'sendKeys', 'findMissing']
+    const reads: Array<[query: string, key: string, after: string | undefined]> = []
+    const launch = h.launch(p)
+    let result: SpawnPersonaResult
+    try {
+      await Promise.race([sweep.entered(), launch])
+      expect(sweep.heldCount()).toBe(1)
+      expect(order).toEqual(throughSweep)
+      h.retireKey(p)
+      _setConfigDirFs({ realpath: realpathFailingUnder(configDir, () => broken) })
+
+      // Earlier own-row reads legitimately check the mark. Release an empty
+      // sweep so no unverified row needs another get before the resume decision.
+      const store = h.retiredKeys
+      setRetiredKeyStore({
+        ...store,
+        isRecorded: (key) => { reads.push(['isRecorded', key, order.at(-1)]); return store.isRecorded(key) },
+        isMarked: (key) => { reads.push(['isMarked', key, order.at(-1)]); return store.isMarked(key) },
+        recordGeneration: (key) => { reads.push(['recordGeneration', key, order.at(-1)]); return store.recordGeneration(key) },
+      })
+    } finally {
+      sweep.releaseAll()
+      result = await launch
+    }
+    await h.clock.flush()
+    assertNoLeak({ result, held, starts })
+    expectUntouched(h, b)
+    expect(h.retiredKeys.keys()).toEqual([p])
+    expect(h.retiredKeys.isMarked(p)).toBe(false)
+    expect(h.retiredKeyWrites).toHaveLength(1)
+    expect(getFailureCount(p)).toBe(0)
+    expect(getFailureCount(b)).toBe(0)
+    expect(h.triggers).toHaveLength(0)
+    expect(h.notices).toHaveLength(0)
+    const lines = configDirLines(h.errors.join('\n'))
+    if (broken) {
+      expect(reads).toHaveLength(0)
+      expect(result).toStrictEqual({
+        key: p, action: 'deferred',
+        deferredBy: { step: 'claude-config-dir', class: PERSONA_CONFIG_DIR_UNRESOLVABLE, cause: expect.stringContaining('(EIO)') },
+      })
+      expect(held.map(([who, failure]) => [who.key, failure.class])).toEqual([[p, PERSONA_CONFIG_DIR_UNRESOLVABLE]])
+      expect(lines).toHaveLength(1)
+      expectConfigDirUnresolvableLine(lines[0], persona, configDir)
+      expect(order).toEqual(throughSweep)
+      expect(starts).toHaveLength(0)
+    } else {
+      expect(reads[0]).toEqual(['isRecorded', p, 'findMissing'])
+      expect(result).toStrictEqual({ key: p, action: 'sequence-waiting' })
+      expect(held).toHaveLength(0)
+      expect(lines).toHaveLength(0)
+      expect(order).toEqual([...throughSweep, 'spawn', 'get'])
+      expect(h.stub.calls.spawnCalls.map((call) => call.reuse_finished)).toEqual([undefined, true])
+      expect(starts).toEqual([retiredSequenceRequest(h, p, 'waiting', NOT_RECORDED_AT_START)])
+    }
+  })
+
   // the resume site's first read decides only the
   // resume_enabled false step for a key not recorded; a key recorded then
   // (its new life's waiting row: the collision get's clear refused) whose

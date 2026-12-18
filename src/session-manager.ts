@@ -11,9 +11,9 @@ import { buildAdInputHoldNotice, buildAdInputOutcomeLine, buildAdInputHoldCleare
  * The previous tmux-direct implementation has been replaced with calls to the
  * agent-director TypeScript library `Client` singleton. Spawns are
  * keyed by persona: instance ID `cscb_<key>`, tmux session
- * `slack_bot_<key>`, `relay_mode='on'`, and the labels `service=cscb`,
- * `persona=<key>` and `config_dir=<12 hex of the real effective
- * claude_config_dir>`, and no other label. Per-persona reconciliation uses
+ * `slack_bot_<key>`, `relay_mode='on'`. `buildSpawnParams` supplies the
+ * labels, including the tag prompt, config directory and Start Values
+ * that `compareRowToPersona` checks. Per-persona reconciliation uses
  * the collision-then-act dispatch:
  *
  *   1. Try `client.spawn(...)` directly: a plain first spawn from
@@ -44,9 +44,9 @@ import { buildAdInputHoldNotice, buildAdInputOutcomeLine, buildAdInputHoldCleare
  *      the persona (a configured persona's own row reading `pending` with no
  *      launch start, or carrying a `provenance_conflict` note, or an UNUSABLE
  *      NAME answer) ends the ladder with `latched` before anything below,
- *      the `cwd` and `config_dir` guards included. A row whose `cwd`
- *      differs from the persona's working directory by real path is replaced
- * whatever its state, with no row deleted. Otherwise branch on the observed state (ended/missing
+ *      the `cwd` and `config_dir` guards included. The collision guard
+ *      checks the tag prompt first, then the working directory, then
+ *      retirement. After those checks branch on the observed state (ended/missing
  *      → resume, or the replacement when `resume_enabled` is false; waiting
  *      → /mcp reconnect via sendKeys; working →
  *      wait for agent-director to report waiting, then reconnect;
@@ -214,7 +214,10 @@ import { buildAdInputHoldNotice, buildAdInputOutcomeLine, buildAdInputHoldCleare
  * `readPersonaOwnPane`. Only AD success and error classes are consumed;
  * pane text is discarded. CONFLICT and UNUSABLE NAME latch the persona.
  *
- * Both row checks go through `compareRowToPersona`. At most one launch per
+ * Both row checks use `compareRowToPersona` from `resume-blockers.ts`,
+ * re-exported here for existing callers. That module gives the first
+ * blocker in each of the collision and resume orders. This ladder owns
+ * the server observations and actions at each point. At most one launch per
  * persona is in flight: a concurrent call for the same key
  * joins the running ladder. AD pre-trust handles folder trust; other
  * startup dialogs await a human. Every launch
@@ -453,32 +456,31 @@ import {
   type StrictRealPathFs,
   MCP_SERVER_NAME,
   channelModeOf,
-  resolveRealPathStrict,
-  tryResolveRealPath,
 } from './config.ts'
+import {
+  compareRowToPersona,
+  findCollisionResumeBlocker,
+  findResumePointBlocker,
+  rowHasSessionId,
+  type RowPersonaComparison,
+} from './resume-blockers.ts'
 import { _resetReactionsInForce, forgetReactionsInForce, recordReactionsInForce } from './persona-reactions.ts'
 import { checkPersonaConfigDir, type ConfigDirCheckResult } from './persona-bringup.ts'
 import type { PersonaCheckFailure } from './persona-diagnostics.ts'
 import {
   CSCB_SERVER_LABEL_KEY,
   CONFIG_DIR_LABEL_PREFIX,
-  EFFORT_LABEL_KEY,
-  MODEL_LABEL_KEY,
   PERSONA_INSTANCE_ID_PREFIX,
   PERSONA_LABEL_KEY,
   PERSONA_LABEL_PREFIX,
   SERVICE_LABEL,
   configDirLabelValue,
-  effortLabelValue,
-  modelLabelValue,
   personaInstanceId,
   personaSpawnEnv,
   personaTmuxSessionName,
   renderPersonaRef,
-  resolveClaudeConfigDir,
   startValueLabels,
   tmuxExactSessionTarget,
-  type StartLabelKey,
 } from './persona-identity.ts'
 import { getClient, AGENT_DELIVERY_TEMPLATE_NAMES } from './agent-director-client.ts'
 import { buildStartAgentArgs } from './agent-director-template.ts'
@@ -1002,9 +1004,7 @@ import {
   type NeverEarlyWaitClock,
 } from './ad-settings.ts'
 import { startupSummaryEnding, type StartupSummaryEndingCounts } from './startup-summary-ending.ts'
-import { realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { resolve as resolvePath } from 'node:path'
 
 export const STARTUP_ERROR_SPAWN_FAILED = 'spawn-failed'
 export const ESCALATE_DEAD_REPROBE_DECIDES = "sweeping and escalating (escalate-dead); the restart path's re-probe decides"
@@ -1074,6 +1074,18 @@ export { AGENT_DIRECTOR_LIVE_STATES }
 
 export { DIALOG_READY_TIMEOUT_MS }
 
+// Compatibility exports for callers of the original session-manager API.
+// The CLI can import the comparison and blockers directly from resume-blockers.ts.
+export {
+  compareRowToPersona,
+  ConfigDirUnresolvableError,
+  personaConfigDirLabelValue,
+  rowHasSessionId,
+  startValuesDifferingOf,
+  strictConfigDirLabel,
+  type RowPersonaComparison,
+} from './resume-blockers.ts'
+
 /**
  * Persona reference for log lines and startup-error messages:
  * the name JSON-quoted with the key beside it.
@@ -1085,204 +1097,6 @@ function personaRef(persona: Pick<Persona, 'name' | 'key'>): string {
 /** Log reference for a persona when only its key is in scope. */
 function keyRef(key: string): string {
   return `persona=${key}`
-}
-
-/**
- * Thrown by `personaConfigDirLabelValue` for a claude_config_dir that cannot
- * be resolved to a real path: there is no lexical fallback, so
- * such a directory has no `config_dir` label. Carries the configured
- * directory (tilde-expanded, absolute) and the errno code; never a token.
- */
-export class ConfigDirUnresolvableError extends Error {
-  constructor(
-    readonly path: string,
-    readonly code: string,
-  ) {
-    super(`claude_config_dir ${JSON.stringify(path)} cannot be resolved to a real path (${code})`)
-    this.name = 'ConfigDirUnresolvableError'
-  }
-}
-
-/**
- * A persona's `config_dir` label value, or why there is none: the configured
- * directory and the errno code when it cannot be resolved to a real path.
- */
-function strictConfigDirLabel(
-  configDir: string | undefined,
-  home: string,
-  fs: Partial<StrictRealPathFs> | undefined,
-): { label: string } | { path: string; code: string } {
-  const path = resolveClaudeConfigDir(configDir, home)
-  const resolution = resolveRealPathStrict(path, fs)
-  return resolution.resolved ? { label: configDirLabelValue(resolution.path, home) } : { path, code: resolution.code }
-}
-
-/**
- * Value of a persona's `config_dir` label: the 12-hex hash of the REAL path
- * of its effective claude_config_dir. An absent
- * directory means `<home>/.claude`. The directory is tilde-expanded and
- * resolved against `home`, then real-pathed with `resolveRealPathStrict`, so
- * a symlink and its target give the same label, and a directory not created
- * yet gives the label of the real path it will have (its nearest existing
- * ancestor's real path plus the rest). There is no lexical fallback: a directory that cannot be resolved (a symlink on its path pointing
- * to nothing, an unmounted drive, a dropped mount) throws
- * `ConfigDirUnresolvableError`. `configDirLabelValue` alone hashes
- * lexically; this is the one derivation spawns and later label comparisons
- * use (the launch checks the directory first, `checkLaunchConfigDir`, and
- * `compareRowToPersona` reports it as unresolved rather than throwing).
- *
- * @param configDir  The persona's effective claude_config_dir, as configured.
- * @param home       Home directory; defaults to the OS home, read at call time.
- * @param fs         Realpath and lstat overrides; default the real file system.
- */
-export function personaConfigDirLabelValue(
-  configDir?: string,
-  home: string = homedir(),
-  fs?: Partial<StrictRealPathFs>,
-): string {
-  const result = strictConfigDirLabel(configDir, home, fs)
-  if ('label' in result) return result.label
-  throw new ConfigDirUnresolvableError(result.path, result.code)
-}
-
-/** Label-map key of the `config_dir=<hash>` label (`config_dir`). */
-const CONFIG_DIR_LABEL_KEY = CONFIG_DIR_LABEL_PREFIX.slice(0, -1)
-
-/** How an agent-director row compares with a persona. */
-export interface RowPersonaComparison {
-  /** the current tag prompt and launch contract. */
-  tagPrompt: boolean
-  /** The row's `cwd` and the persona's working_directory have the same real path. */
-  cwdMatches: boolean
-  /**
-   * The persona's working_directory resolved to a real path. When it did not
-   * (missing, not searchable, a dangling symlink), `cwdMatches` is only the
-   * lexical comparison.
-   */
-  workingDirectoryResolved: boolean
-  /**
-   * The `cwd` condition cannot be evaluated now: the persona's
-   * working_directory has no real path AND the row's `cwd` has none either
-   * (absent, missing, a dangling symlink's old target) or equals the
-   * configured working_directory lexically. The start sweep and the collision
-   * ladder never act on such a row on `cwd` grounds. A row whose `cwd`
-   * resolves to an existing directory elsewhere is not deferred: it is a
-   * `cwd` mismatch even while the working directory is missing, so a persona
-   * never adopts a directory another persona may now own.
-   */
-  cwdCheckDeferred: boolean
-  /**
-   * The persona's effective claude_config_dir resolved to a real path (or to
-   * the one it will have once created; `resolveRealPathStrict`). When it did
-   * not, there is no `config_dir` verdict: `configDirMatches` and
-   * `expectedConfigDirLabel` are undefined, and a caller keeps the row rather
-   * than treat it as a mismatch.
-   */
-  configDirResolved: boolean
-  /**
-   * The row carries a `config_dir` label equal to `expectedConfigDirLabel`;
-   * undefined (no verdict) when the directory is unresolvable. Check
-   * `configDirResolved` before acting on it.
-   */
-  configDirMatches: boolean | undefined
-  /** The row's `config_dir` label value; undefined when the label is absent. */
-  configDirLabel: string | undefined
-  /**
-   * The `config_dir` label a spawn of the persona carries now
-   * (`personaConfigDirLabelValue`); undefined when the directory is
-   * unresolvable, since no label is ever derived from its lexical path.
-   */
-  expectedConfigDirLabel: string | undefined
-  /**
-   * The Start Values whose row label differs from the persona's value,
-   * `model` before `effort`; empty when none do. Read by the three Resume
-   * Decisions only, never by the pending-row rule.
-   */
-  startValuesDiffering: readonly StartLabelKey[]
-}
-
-/**
- * Compare an agent-director row with a persona. The
- * one place a row's `cwd` is compared with a persona's working directory,
- * a row's `config_dir` label with the persona's current effective
- * claude_config_dir and its Start Labels with the persona's `model` and
- * `effort`; the collision ladder's `cwd` guard, its pre-resume
- * `config_dir` and Start Values guards and the start sweep's `cwd`
- * condition all use it. Side-effect free.
- *
- * - `cwdMatches`: `resolveRealPath` on both sides (a symlink to the working
- *   directory matches). A row with no `cwd` never matches.
- * - `workingDirectoryResolved`: the persona's working directory has a real
- *   path (`tryResolveRealPath`).
- * - `cwdCheckDeferred`: the working directory has no real path and the row's
- *   `cwd` has none either or equals the configured path lexically. Callers
- *   skip the `cwd` condition for such a row rather than act on the lexical
- * comparison; a row whose `cwd` resolves to an existing
- *   directory is compared as usual and so mismatches.
- * - `configDirResolved`: the persona's effective claude_config_dir has a real
- * path (`resolveRealPathStrict`, no lexical fallback).
- * - `configDirMatches`: the row's `config_dir` label is present and equals
- *   `personaConfigDirLabelValue(persona.claude_config_dir, home, configDirFs)`,
- *   the value the spawn writes; undefined when the directory is unresolvable.
- * - `startValuesDiffering`: for `model` and `effort`, from `row.labels`
- *   only, the key differs when exactly one of the row's Start Label and the
- *   persona's value is present, or both are and the label is not the
- *   value's derivation (`modelLabelValue`, `effortLabelValue`; exact, so
- *   another spelling of the same model differs). A row with neither label
- *   (an earlier release's, or a persona's that set neither) differs on
- *   exactly the keys the persona sets.
- *
- * @param row          The row's `cwd` and `labels` (from `get` or `list`).
- * @param persona      The resolved persona.
- * @param home         Home directory for an unset claude_config_dir; defaults
- *   to the OS home, read at call time.
- * @param realpath     Realpath function; defaults to `fs.realpathSync`.
- * @param configDirFs  Realpath and lstat for the claude_config_dir; default
- *   `realpath` and the real `lstat`.
- */
-export function compareRowToPersona(
-  row: { cwd?: string; labels?: Record<string, string> },
-  persona: Pick<Persona, 'working_directory' | 'claude_config_dir' | 'model' | 'effort'>,
-  home: string = homedir(),
-  realpath: (path: string) => string = realpathSync,
-  configDirFs: Partial<StrictRealPathFs> = { realpath },
-): RowPersonaComparison {
-  const workingDirectory = tryResolveRealPath(persona.working_directory, realpath)
-  const configuredLexical = resolvePath(persona.working_directory)
-  const rowCwdReal = row.cwd ? tryResolveRealPath(row.cwd, realpath) : undefined
-  const cwdMatches = !!row.cwd && (rowCwdReal ?? resolvePath(row.cwd)) === (workingDirectory ?? configuredLexical)
-  const cwdCheckDeferred =
-    workingDirectory === undefined &&
-    (rowCwdReal === undefined || resolvePath(row.cwd!) === configuredLexical)
-  const configDirLabel = row.labels?.[CONFIG_DIR_LABEL_KEY]
-  const expected = strictConfigDirLabel(persona.claude_config_dir, home, configDirFs)
-  const expectedConfigDirLabel = 'label' in expected ? expected.label : undefined
-  return {
-    tagPrompt: row.labels?.tag_prompt === '1',
-    cwdMatches,
-    workingDirectoryResolved: workingDirectory !== undefined,
-    cwdCheckDeferred,
-    configDirResolved: expectedConfigDirLabel !== undefined,
-    configDirMatches:
-      expectedConfigDirLabel === undefined ? undefined : configDirLabel !== undefined && configDirLabel === expectedConfigDirLabel,
-    configDirLabel,
-    expectedConfigDirLabel,
-    startValuesDiffering: startValuesDifferingOf(row.labels, persona),
-  }
-}
-
-/** `compareRowToPersona`'s `startValuesDiffering`: the Start Label keys that differ, `model` before `effort`. Pure. */
-function startValuesDifferingOf(labels: Record<string, string> | undefined, persona: Pick<Persona, 'model' | 'effort'>): StartLabelKey[] {
-  const differing: StartLabelKey[] = []
-  if (startLabelDiffers(labels?.[MODEL_LABEL_KEY], persona.model, modelLabelValue)) differing.push(MODEL_LABEL_KEY)
-  if (startLabelDiffers(labels?.[EFFORT_LABEL_KEY], persona.effort, effortLabelValue)) differing.push(EFFORT_LABEL_KEY)
-  return differing
-}
-
-/** Whether a row's Start Label `label` differs from the persona's `value`: exactly one is present, or the label is not `derive(value)`. Pure. */
-function startLabelDiffers(label: string | undefined, value: string | undefined, derive: (value: string) => string): boolean {
-  if (label === undefined || value === undefined) return (label === undefined) !== (value === undefined)
-  return label !== derive(value)
 }
 
 // ---------------------------------------------------------------------------
@@ -9078,8 +8892,11 @@ function plainSpawnCollisionAtLadder(run: LadderRun, what: string): Promise<Spaw
 }
 
 /**
- * Recover a collided spawn whose live session cannot be reached: resume-first
- * (preserves session history) when resume_enabled. The `resume` and its
+ * Recover a collided spawn whose live session cannot be reached. After
+ * the optional sweep, `findResumePointBlocker` in `resume-blockers.ts`
+ * gives an unresolved config directory priority even over retirement.
+ * The collision guard has a different order and has already checked cwd.
+ * The server keeps each action here. The `resume` and its
  * outcomes follow the contract table through the one `resume` outcome
  * handler that both `resume` sites use (`resumeAtSite`; the other site is
  * the live-row sequence's launch entry, `launchForLiveRowSequence`), each
@@ -9118,13 +8935,10 @@ function plainSpawnCollisionAtLadder(run: LadderRun, what: string): Promise<Spaw
  * These two are the handler's only sites: a refused `resume` is not retried
  * anywhere else.
  *
- * no `resume` is made once the persona's last
- * `UNREPORTED_RESUME_FALLBACK_AFTER` resumes in a row ended before their row
- * reported in (`settleResumeOnRead`): one line
- * (`unreportedResumeFallbackLine`), then one reuse spawn of the same id
- * through the replace step's finished-row branch (`reuseFinishedRow`), with
- * nothing deleted, after the retired-key, `resume_enabled` and `config_dir`
- * steps.
+ * After the label checks, an ambiguity hold answers `latched`. If the last
+ * `UNREPORTED_RESUME_FALLBACK_AFTER` resumes ended before reporting in and
+ * the ambiguity count is zero, log `unreportedResumeFallbackLine` and reuse
+ * the same id through `reuseFinishedRow`, keeping the old history.
  *
  * `opts.lastRead` is the row state the caller last read, which the replace
  * step decides on: the `ended`/`missing` branch's collision
@@ -9200,13 +9014,12 @@ function plainSpawnCollisionAtLadder(run: LadderRun, what: string): Promise<Spaw
  * when the path holds dead evidence, and is otherwise read again first, the
  * fresh state deciding.
  *
- * `config_dir` guard, : before the
+ * `config_dir` guard: before the
  * `resume` call (after the reconcile-missing-first sweep), the row's
  * `config_dir` label — captured by the collision `get` when the ladder
  * started — is compared with the persona's current effective
  * claude_config_dir through `compareRowToPersona`. On a mismatch or a
- * missing label it does not resume, because agent-director's `ResumeParams`
- * carries only the instance ID and a resume keeps the old
+ * missing label it does not resume, because a resume keeps the old
  * `CLAUDE_CONFIG_DIR`: the row is replaced as for `resume_enabled: false`
  * (`replaceAtResumeSite`), by a reuse spawn of the same id (a fresh conversation
  * in the same AD life),
@@ -9216,10 +9029,8 @@ function plainSpawnCollisionAtLadder(run: LadderRun, what: string): Promise<Spaw
  * directory that cannot be resolved keeps the row and answers `deferred`
  * with no call.
  *
- * Start Values guard: the last check before the `resume`, after the
- * `resume_enabled` false, retired-key, missing `tag_prompt`, `config_dir`
- * and repeated-unreported-resume steps, each of which keeps precedence and
- * logs no Fresh-Start Line. A `resume` replays the row's stored start
+ * Start Values are the last check before the `resume`. Earlier blockers
+ * log no Fresh-Start Line. A `resume` replays the row's stored start
  * arguments, so a row whose `session_id` is non-empty and whose Start
  * Labels differ from the persona's `model` or `effort` (the same
  * `compareRowToPersona` result's `startValuesDiffering`) is not resumed: one
@@ -9374,33 +9185,40 @@ async function resumeOrFreshSpawn(
     }
   }
 
-  // a resume keeps the row's old
-  // CLAUDE_CONFIG_DIR, so resume only a row labelled with the persona's
-  // current effective config dir.
+  // Re-evaluate the pure decision as server observations become available.
+  // Only deferral can be acted on before the post-sweep retirement read.
   const comparison = compareRowToPersona(row, persona, spawnHomeDir(), undefined, _configDirFs)
-  if (!comparison.configDirResolved) return deferForUnresolvedConfigDir(persona, ref)
-  // no `resume` while the key is recorded, marked or not,
-  // read after the sweep's await, so a key recorded during it is never resumed.
+  const rowFacts = { comparison, row, resumeEnabled: config.resume_enabled !== false }
+  if (findResumePointBlocker(rowFacts)?.kind === 'config-dir-unresolved') return deferForUnresolvedConfigDir(persona, ref)
+
+  // A key recorded during the sweep must not resume. If its entry was
+  // cleared instead, resume_enabled still applies before the label checks.
   const retired = retiredKeyReadingOf(key)
-  if (retired.recorded) return retiredKeyAtResumeSite(run, lastRead, retired)
-  // A key read recorded above whose entry was cleared during the sweep
-  // still takes the `resume_enabled` false step.
-  if (config.resume_enabled === false) return resumeDisabledAtResumeSite(run, lastRead, deadEvidence)
-  if (!comparison.tagPrompt) return replaceAtResumeSite(run, lastRead, TAG_UPGRADE_WHY, deadEvidence)
-  if (!comparison.configDirMatches) {
-    console.error(`[slack] spawnForPersona: ${configDirMismatchText(persona, ref, comparison)} — not resuming; replacing its row by a reuse spawn of the same id`)
-    return replaceAtResumeSite(run, lastRead, CONFIG_DIR_MISMATCH_WHY, deadEvidence)
+  const beforeHistory = { ...rowFacts, retiredKeyRecorded: retired.recorded }
+  switch (findResumePointBlocker(beforeHistory)?.kind) {
+    case 'retired-key':
+      return retiredKeyAtResumeSite(run, lastRead, retired)
+    case 'resume-disabled':
+      return resumeDisabledAtResumeSite(run, lastRead, deadEvidence)
+    case 'tag-prompt-missing':
+      return replaceAtResumeSite(run, lastRead, TAG_UPGRADE_WHY, deadEvidence)
+    case 'config-dir-mismatch':
+      console.error(`[slack] spawnForPersona: ${configDirMismatchText(persona, ref, comparison)} — not resuming; replacing its row by a reuse spawn of the same id`)
+      return replaceAtResumeSite(run, lastRead, CONFIG_DIR_MISMATCH_WHY, deadEvidence)
   }
 
-  // a transcript whose last resumes in a row all ended before their
-  // row reported in is not resumed again: one line, then the reuse spawn of
-  // the same id brings the persona up fresh, through the replace step's
-  // finished-row branch (a collision re-runs get-then-act once).
-  // Nothing is deleted. A reuse that does not succeed leaves the run as it
-  // is, so the next attempt makes the reuse again, not a resume.
+  // Only now consult resume history. A hold stops the read of the ambiguous
+  // count, as does a streak below the fallback threshold.
   const endedInARow = resumesEndedUnreported.get(key) ?? 0
-  if (resumeOutcomeHolds.has(key)) return { key, action: 'latched' }
-  if (endedInARow >= UNREPORTED_RESUME_FALLBACK_AFTER && (resumesEndedAmbiguous.get(key) ?? 0) === 0) {
+  const ambiguityHold = resumeOutcomeHolds.has(key)
+  const blocker = findResumePointBlocker({
+    ...beforeHistory,
+    ambiguityHold,
+    unreportedResumeFallback:
+      !ambiguityHold && endedInARow >= UNREPORTED_RESUME_FALLBACK_AFTER && (resumesEndedAmbiguous.get(key) ?? 0) === 0,
+  })
+  if (blocker?.kind === 'ambiguity-hold') return { key, action: 'latched' }
+  if (blocker?.kind === 'unreported-resume-fallback') {
     console.error(unreportedResumeFallbackLine(ref, endedInARow))
     return reuseFinishedRow(run, UNREPORTED_RESUME_REUSE_WHAT, () =>
       reuseSpawnForPersona(persona, config, { isStartup, lastRead, retiredAtStart: run.retiredAtStart }),
@@ -9412,8 +9230,8 @@ async function resumeOrFreshSpawn(
   // `effort` is not resumed. One Fresh-Start Line, then the row is replaced
   // as for a `config_dir` mismatch; the replace step's own lines follow. A
   // row with no session id holds no conversation and keeps today's path.
-  if (rowHasSessionId(row) && comparison.startValuesDiffering.length > 0) {
-    console.error(freshStartLine(ref, comparison.startValuesDiffering))
+  if (blocker?.kind === 'start-values-differ') {
+    console.error(freshStartLine(ref, blocker.differing))
     return replaceAtResumeSite(run, lastRead, START_VALUES_DIFFER_WHY, deadEvidence)
   }
 
@@ -9507,11 +9325,6 @@ const CONFIG_DIR_MISMATCH_WHY = 'its config_dir label is missing or differs'
 
 /** The replace step's reason for a row whose Start Labels differ from the persona's `model` or `effort`. */
 export const START_VALUES_DIFFER_WHY = 'its model or effort differs from what its conversation started with'
-
-/** Whether a row read by `get` holds a conversation: its `session_id` is a non-empty string. Pure. */
-function rowHasSessionId(row: Pick<GetResult, 'session_id'>): boolean {
-  return typeof row.session_id === 'string' && row.session_id !== ''
-}
 
 /** The replace step's reason for a row whose `cwd` differs from the persona's working directory by real path. */
 const CWD_MISMATCH_WHY = "its cwd differs from the persona's working directory"
@@ -12429,9 +12242,10 @@ function retiredKeyAtCollision(
 }
 
 /**
- * The collision ladder's get-then-act: the
- * collision `get`, then the `cwd` guard and the state branches, as
- * `spawnForPersona`'s step 5 lists them. Entered once after the first
+ * The collision ladder's get-then-act. After the collision `get`,
+ * `findCollisionResumeBlocker` in `resume-blockers.ts` checks the tag
+ * prompt, cwd and retirement in that order. The state-specific actions
+ * stay here. Entered once after the first
  * spawn's collision, and once more when a reuse spawn of the replace step's
  * finished-row branch collides (`run.reuseCollisionRerun`, `reuseFinishedRow`).
  * A retired key's first launch is itself a reuse, so its collision enters it
@@ -12510,17 +12324,15 @@ async function ladderGetThenAct(run: LadderRun): Promise<SpawnPersonaResult> {
   const collisionVoidedBy = lastReadIsFinished(lastRead) ? deadEvidenceVoidingRead(DEAD_EVIDENCE_READ_BY_COLLISION_GET, lastRead) : undefined
   if (collisionVoidedBy !== undefined) run = voidDeadEvidence(run, CARRIED_DEAD_EVIDENCE_NONE, collisionVoidedBy).run
 
-  // a row in another directory (by
-  // real path) is never resumed, reconnected or waited on, whatever its state
-  // and resume_enabled: it is replaced with no row deleted, a live row
-  // through the live-row sequence, then a reuse spawn; a finished row by a
-  // reuse spawn (the replace step).
+  // Judge tag and cwd before reading retirement. Lexically equal unresolved
+  // paths match and pass the cwd guard, even with cwdCheckDeferred set.
   const comparison = compareRowToPersona(row, persona, spawnHomeDir())
   noteTagPromptReading(key, row)
-  if (!comparison.tagPrompt && (AGENT_DIRECTOR_DEAD_STATES.has(state) || ['waiting', 'pending', 'ask_user'].includes(state))) {
-    return replacePersonaRow(run, lastRead, TAG_UPGRADE_WHY)
-  }
-  if (!comparison.tagPrompt) {
+  const blocker = findCollisionResumeBlocker({ comparison })
+  if (blocker?.kind === 'tag-prompt-missing') {
+    if (AGENT_DIRECTOR_DEAD_STATES.has(state) || ['waiting', 'pending', 'ask_user'].includes(state)) {
+      return replacePersonaRow(run, lastRead, TAG_UPGRADE_WHY)
+    }
     // working/check_permission wait for a fresh eligible read.
     hooks?.onWorkingRowWait?.()
     const waited = await waitForWaitingAndReconnectWithCause(key, config, ref)
@@ -12529,21 +12341,16 @@ async function ladderGetThenAct(run: LadderRun): Promise<SpawnPersonaResult> {
     if (waited.stopping) return { key, action: 'failed', stopping: true }
     return { key, action: isLiveRowSequenceRunning(key) ? 'sequence-waiting' : SPAWN_ACTION_RETRYING }
   }
-  if (!comparison.cwdMatches) {
-    if (comparison.cwdCheckDeferred) {
-      // neither the working directory nor the row's cwd has a
-      // real path right now, so the row cannot be shown to be in another
-      // directory. Keep it (its instance and history) and fail the launch as a
-      // spawn in a missing directory would: the cwd-unreachable notice, then
-      // restart recovery. A row whose cwd resolves to an existing directory is
-      // not deferred and is replaced below.
-      console.error(
-        `[slack] spawnForPersona: ${ref} working_directory=${persona.working_directory} cannot be resolved to a real path — ` +
-          `keeping its row (cwd=${row.cwd || '<none>'}, state=${state}); the launch fails and is retried by the restart path`,
-      )
-      setOutageFlag(key, 'cwd-unreachable', persona.working_directory)
-      return { key, action: 'failed' }
-    }
+  if (blocker?.kind === 'cwd-deferred') {
+    // The row cannot be shown to be elsewhere. Keep it for restart recovery.
+    console.error(
+      `[slack] spawnForPersona: ${ref} working_directory=${persona.working_directory} cannot be resolved to a real path — ` +
+        `keeping its row (cwd=${row.cwd || '<none>'}, state=${state}); the launch fails and is retried by the restart path`,
+    )
+    setOutageFlag(key, 'cwd-unreachable', persona.working_directory)
+    return { key, action: 'failed' }
+  }
+  if (blocker?.kind === 'cwd-mismatch') {
     console.error(
       `[slack] spawnForPersona: ${ref} row cwd=${row.cwd || '<none>'} differs from working_directory=${persona.working_directory} (state=${state}) — replacing the row by a reuse spawn of the same id; nothing is deleted`,
     )
@@ -12556,8 +12363,10 @@ async function ladderGetThenAct(run: LadderRun): Promise<SpawnPersonaResult> {
   // old life the live-row sequence; a new life (mark set) that is live
   // goes on to the live branches below as any live row.
   const retired = retiredKeyReadingOf(key)
-  const retiredStep = retired.recorded ? retiredKeyAtCollision(run, retired, lastRead) : undefined
-  if (retiredStep !== undefined) return retiredStep
+  if (findCollisionResumeBlocker({ comparison, retiredKeyRecorded: retired.recorded })?.kind === 'retired-key') {
+    const retiredStep = retiredKeyAtCollision(run, retired, lastRead)
+    if (retiredStep !== undefined) return retiredStep
+  }
 
   if (state === 'ended' || state === 'missing') {
     // an escalate-dead verdict the restart path carried in is
