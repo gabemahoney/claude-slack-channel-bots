@@ -14,9 +14,15 @@ import { DRY_RUN_IDS, type CheckContext } from '../ci-live/checks/context.ts'
 import { Redactor } from '../ci-live/lib/redact.ts'
 import { assertNoLeak, fakeToken, BOT_TOKEN_PREFIX, LEAK_SENTINEL, writtenFile } from './test-helpers/credentials.ts'
 import { virtualClock } from './test-helpers/ci-live.ts'
+import { requiredSection } from './test-helpers/markdown.ts'
 
 const spec = (agent: 'claude' | 'codex' = 'codex') => guidedSpec('1700000000', agent, 'ab'.repeat(12), 'model-under-test', ['C0DHOME', 'C0COORD'], 'U0BOTD', 'B0BOTD')
-function shippedTemplate() { return readFileSync(join(import.meta.dir, '../skills/EXAMPLE_CLAUDE.md'), 'utf8') }
+const TEMPLATE_FILE = 'skills/EXAMPLE_CLAUDE.md'
+function shippedTemplate() { return readFileSync(join(import.meta.dir, '..', TEMPLATE_FILE), 'utf8') }
+function reviseCommunication(template: string) {
+  const body = requiredSection(template, '# Communication', TEMPLATE_FILE)
+  return template.replace(body, body.replace(/\S+/, '$&-edited'))
+}
 function withSignature(text: string, s = spec()) { return `${text}\nWhen asked for the setup signature, reply with SETUP-${s.nonce}.` }
 const instructionReviewCases = [
   ['When your Agent is Claude, follow its Agent Instruction File. When your Agent is Codex, follow its Agent Instruction File.',
@@ -479,8 +485,9 @@ describe('Guided Setup native evidence', () => {
     const s = spec(agent), template = shippedTemplate()
     const cases = [
       [template.slice(template.indexOf('# Your persona')), false, true],
-      [template.replace('Keep replies short.', 'Keep replies long.'), false, true],
-      [template.replace(/# Your persona[\s\S]*?(?=<!-- Replace this section)/, ''), false, true],
+      [reviseCommunication(template), false, true],
+      [template.replace(requiredSection(template, '# Your persona', TEMPLATE_FILE), ''), false, true],
+      [template.replace('# Role', ''), false, true],
       [`${template}\nUse Recall.`, true, false],
     ] as const
     for (const [text, preserved, recallFree] of cases) {
@@ -496,11 +503,28 @@ describe('Guided Setup native evidence', () => {
 
   test('round 9 preservation uses the supplied current template, failing closed when it is missing', () => {
     const s = spec(), template = shippedTemplate(), instructions = withSignature(template, s)
-    const revised = template.replace('Keep replies short.', 'Keep replies concise.')
+    const revised = reviseCommunication(template)
     expect(inspectGeneratedSetup(generatedConfig(s), instructions, s, revised).instructionsTemplatePreserved).toBe(false)
     expect(inspectGeneratedSetup(generatedConfig(s), withSignature(revised, s), s, revised).instructionsTemplatePreserved).toBe(true)
     expect(inspectGeneratedSetup(generatedConfig(s), instructions, s, '').instructionsTemplatePreserved).toBe(false)
   })
+
+  test('a reworded Role comment leaves all persona material through the Role heading required', () => {
+    const s = spec(), config = generatedConfig(s)
+    const required = '# Communication\nReply in Slack.\n# Your persona\n<!-- A note -->\nUse your own name.\n# Role\n'
+    const template = required + '<!-- Choose a role for this workspace. -->\nDefault role.'
+    const instructions = withSignature(required + 'Answer support questions.', s)
+    expect(inspectGeneratedSetup(config, instructions, s, template).instructionsTemplatePreserved).toBe(true)
+    const truncated = instructions.replace('Use your own name.', '')
+    expect(inspectGeneratedSetup(config, truncated, s, template).instructionsTemplatePreserved).toBe(false)
+  })
+
+  test.each(['<!-- No heading -->', '# Role\nNo comment.', '# Role\nText before <!-- comment -->', '# Role\n<!-- unclosed'])(
+    'preservation fails closed on a malformed template ending: %s', ending => {
+      const s = spec(), template = '# Communication\nReply in Slack.\n# Your persona\nUse your own name.\n' + ending
+      expect(inspectGeneratedSetup(generatedConfig(s), withSignature(template, s), s, template).instructionsTemplatePreserved).toBe(false)
+    },
+  )
 
   test.each(instructionReviewCases)('round 9 wizard and final gates ignore advisory items: %s', (addition, items) => {
     for (const agent of ['claude', 'codex'] as const) {

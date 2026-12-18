@@ -354,9 +354,9 @@ export function inspectGeneratedSetup(config: unknown, instructions: string, s: 
     && channels.length === s.channels.length && channels.every((c: any, i: number) => c.id === s.channels[i] && c.delivery === 'all')
   const normalize = (text: string) => text.replace(/\s+/g, ' ').trim()
   const communication = template.match(/^# Communication\s*\n[\s\S]*?(?=^# Your persona\s*$)/m)?.[0]
-  // The required persona material ends at the replace-me comment, including
-  // the intervening Role heading. The replaceable role text is not compared.
-  const persona = template.match(/^# Your persona\s*\n[\s\S]*?(?=<!--\s*Replace this section\b)/m)?.[0]
+  // Keep the Role heading. Its leading comment marks the replaceable text,
+  // regardless of the comment's wording or earlier comments in the template.
+  const persona = template.match(/^# Your persona\s*\n[\s\S]*?^# Role\s*\n(?=[ \t]*<!--[\s\S]*?-->)/m)?.[0]
   const normalized = normalize(instructions)
   const instructionsTemplatePreserved = [communication, persona]
     .every(section => section !== undefined && normalized.includes(normalize(section)))

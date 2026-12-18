@@ -13,7 +13,7 @@
  *   the delivery and settings it had.
  * - Downgrade: the runbook's steps for going back to 0.19.5 (remove every
  *   Codex Bot; remove `agent` from the rest; remove the five per-Bot keys
- *   0.19.5 lacks, `codex_home` among them, keeping the top-level settings)
+ *   0.19.5 lacks and the top-level `box_admin_channel`)
  *   turn a configuration that uses every key this release accepts, a Bot it
  *   holds for its missing agent included, into one 0.19.5's own loader
  *   serves, `agent_delivery` and `busy_send_timing` included. Skipping any
@@ -221,32 +221,38 @@ describe('upgrading from 0.19.4', () => {
 })
 
 /**
- * The runbook's step 3: the per-Bot keys 0.19.5 does not know, removed from
- * every Bot left after step 1. The first four are per-Bot settings whose
+ * Along with removing `box_admin_channel` at the top level, step 3 removes
+ * these keys from every Bot left after step 1. The first four are settings whose
  * top-level settings of the same names stay. `codex_home` is left only on a
  * Bot this release holds for a missing, miscased or unknown agent, since it
  * refuses the key on a Claude Bot.
  */
-const STEP_3_KEYS = ['queued_ack_reaction', 'ack_reaction', 'append_system_prompt_file', 'system_prompt_mode', 'codex_home'] as const
+const STEP_3_BOT_KEYS: readonly string[] = ['queued_ack_reaction', 'ack_reaction', 'append_system_prompt_file', 'system_prompt_mode', 'codex_home']
 
-interface DowngradeSteps { removeCodexBots: boolean; removeAgent: boolean; removeKeys: readonly string[] }
-const DOCUMENTED_STEPS: DowngradeSteps = { removeCodexBots: true, removeAgent: true, removeKeys: STEP_3_KEYS }
+interface DowngradeSteps {
+  removeCodexBots: boolean
+  removeAgent: boolean
+  removeBotKeys: readonly string[]
+  removeBoxAdminChannel: boolean
+}
+const DOCUMENTED_STEPS: DowngradeSteps = {
+  removeCodexBots: true, removeAgent: true, removeBotKeys: STEP_3_BOT_KEYS, removeBoxAdminChannel: true,
+}
 
 /** The runbook's edit for going back to 0.19.5, or that edit with a step skipped. */
 function downgradeTo0195(config: Json, steps: DowngradeSteps = DOCUMENTED_STEPS): Json {
-  const personas = (structuredClone(config).personas as Json[])
-    .filter(persona => !(steps.removeCodexBots && persona.agent === 'codex'))
-    .map(persona => {
-      const kept = { ...persona }
-      if (steps.removeAgent) delete kept.agent
-      for (const key of steps.removeKeys) delete kept[key]
-      return kept
-    })
-  return { ...structuredClone(config), personas }
+  const { personas, ...topLevel } = structuredClone(config)
+  const kept = (personas as Json[]).filter(persona => !(steps.removeCodexBots && persona.agent === 'codex'))
+  for (const persona of kept) {
+    if (steps.removeAgent) delete persona.agent
+    for (const key of steps.removeBotKeys) delete persona[key]
+  }
+  if (steps.removeBoxAdminChannel) delete topLevel.box_admin_channel
+  return { ...topLevel, personas: kept }
 }
 
 /** Every top-level key this release accepts, each set away from its default. */
-const MAXIMAL_TOP_LEVEL: Json = {
+const MAXIMAL_TOP_LEVEL = {
   bind: '127.0.0.2',
   port: 18431,
   session_restart_delay: 45,
@@ -268,6 +274,7 @@ const MAXIMAL_TOP_LEVEL: Json = {
   cron_log_path: '~/cron/cron.log',
   cron_log_max_bytes: 65536,
   channel_mode: 'open',
+  box_admin_channel: 'C0MAXADMIN',
   queued_ack_reaction: 'hourglass',
   ack_reaction: 'eyes',
   reply_chunk_limit: 3000,
@@ -314,14 +321,14 @@ const firstRemainingBotSetting = (key: string): string =>
   (MAXIMAL_PERSONAS.find(persona => persona.agent !== 'codex' && persona[key] !== undefined)!.name as string)
 
 describe('downgrading to 0.19.5', () => {
-  test('this release added exactly agent and the step-3 keys to a Bot entry; every other key and value list is 0.19.5\'s', () => {
+  test('this release adds only agent and the step-3 keys to the 0.19.5 key lists and keeps the shared value lists', () => {
     const known0195 = release0195.PERSONA_ENTRY_KEYS as readonly string[]
     const knownHere = current.PERSONA_ENTRY_KEYS as readonly string[]
     expect(knownHere.filter(key => !known0195.includes(key)).sort())
-      .toEqual(['agent', ...STEP_3_KEYS].sort())
+      .toEqual(['agent', ...STEP_3_BOT_KEYS].sort())
     expect(known0195.filter(key => !knownHere.includes(key))).toEqual([])
-    expect([...STEP_3_KEYS as readonly string[]].sort()).toEqual([...current.PERSONA_OWN_SETTING_KEYS, 'codex_home'].sort())
-    expect([...current.PERSONA_TOP_LEVEL_KEYS].sort()).toEqual([...release0195.PERSONA_TOP_LEVEL_KEYS].sort())
+    expect([...STEP_3_BOT_KEYS].sort()).toEqual([...current.PERSONA_OWN_SETTING_KEYS, 'codex_home'].sort())
+    expect([...current.PERSONA_TOP_LEVEL_KEYS].sort()).toEqual([...release0195.PERSONA_TOP_LEVEL_KEYS, 'box_admin_channel'].sort())
     expect({
       dm: current.PERSONA_DM_KEYS, channel: current.CHANNEL_ENTRY_KEYS, delivery: current.DELIVERY_MODES,
       agentDelivery: current.AGENT_DELIVERY_VALUES, timing: current.BUSY_SEND_TIMING_VALUES, mode: current.CHANNEL_MODES,
@@ -352,7 +359,10 @@ describe('downgrading to 0.19.5', () => {
 
   test('after the documented steps this release confirms the edit, and 0.19.5 serves every remaining Bot with the same settings', () => {
     const before = loadHere(encode(maximalConfig()))
-    const edited = encode(downgradeTo0195(maximalConfig()))
+    const downgraded = downgradeTo0195(maximalConfig())
+    expect(before.box_admin_channel).toBe(MAXIMAL_TOP_LEVEL.box_admin_channel)
+    expect(Object.keys(downgraded).sort()).toEqual([...release0195.PERSONA_TOP_LEVEL_KEYS].sort())
+    const edited = encode(downgraded)
     // Confirmed on the running release first: it holds each remaining Bot for its missing agent.
     expect(loadHere(edited).personas.map(statusOf))
       .toEqual(['writer', 'reviewer', 'planner', 'drafter'].map(key => ({ key, agentStatus: 'refused', reason: 'missing' })))
@@ -374,8 +384,8 @@ describe('downgrading to 0.19.5', () => {
     const sharedClaudeDir = { claude_config_dir: join(HOME, '.claude-shared') }
     expect(pick(before.personas[0]!, ['claude_config_dir'])).toEqual(sharedClaudeDir)
     expect(pick(loaded.personas.at(-1)!, ['claude_config_dir'])).toEqual(sharedClaudeDir)
-    // The top-level settings stay, and 0.19.5 resolves each one as this release does.
-    for (const key of current.PERSONA_TOP_LEVEL_KEYS.filter(key => key !== 'personas')) {
+    // Every supported top-level setting stays, and 0.19.5 resolves each one as this release does.
+    for (const key of release0195.PERSONA_TOP_LEVEL_KEYS.filter(key => key !== 'personas')) {
       expect({ key, set: (before as unknown as Json)[key] !== undefined }).toEqual({ key, set: true })
       expect({ key, value: (loaded as unknown as Json)[key] }).toEqual({ key, value: (before as unknown as Json)[key] })
     }
@@ -388,8 +398,10 @@ describe('downgrading to 0.19.5', () => {
     ['step 1, keeping the Codex Bot', { ...DOCUMENTED_STEPS, removeCodexBots: false },
       `"coder" (key=coder): effort is invalid. Allowed values are: ${release0195.EFFORT_LEVELS.join(', ')}.`],
     ['step 2, keeping agent', { ...DOCUMENTED_STEPS, removeAgent: false }, unknownField('writer', 'agent')],
-    ...STEP_3_KEYS.map((key): [string, DowngradeSteps, string] =>
-      [`step 3 for ${key}`, { ...DOCUMENTED_STEPS, removeKeys: STEP_3_KEYS.filter(other => other !== key) }, unknownField(firstRemainingBotSetting(key), key)]),
+    ...STEP_3_BOT_KEYS.map((key): [string, DowngradeSteps, string] =>
+      [`step 3 for ${key}`, { ...DOCUMENTED_STEPS, removeBotKeys: STEP_3_BOT_KEYS.filter(other => other !== key) }, unknownField(firstRemainingBotSetting(key), key)]),
+    ['step 3 for top-level box_admin_channel', { ...DOCUMENTED_STEPS, removeBoxAdminChannel: false },
+      'unknown top-level field(s) in config.json: "box_admin_channel".'],
   ]
   test.each(SKIPPED_STEPS)('skipping %s leaves a file this release confirms but 0.19.5 rejects', (_step, steps, message) => {
     const edited = encode(downgradeTo0195(maximalConfig(), steps))
@@ -434,7 +446,7 @@ describe('downgrading to 0.19.5', () => {
     const config = maximalConfig()
     config.personas = (config.personas as Json[]).map(persona => (persona.name === 'drafter' ? { ...persona, ...agent } : persona))
     expect(statusOf(loadHere(encode(config)).personas.at(-1)!)).toEqual({ key: 'drafter', agentStatus: 'refused', reason })
-    const keepingCodexHome: DowngradeSteps = { ...DOCUMENTED_STEPS, removeKeys: STEP_3_KEYS.filter(key => key !== 'codex_home') }
+    const keepingCodexHome: DowngradeSteps = { ...DOCUMENTED_STEPS, removeBotKeys: STEP_3_BOT_KEYS.filter(key => key !== 'codex_home') }
     expect(() => load0195(encode(downgradeTo0195(config, keepingCodexHome)))).toThrow(unknownField('drafter', 'codex_home'))
     expect(pick(load0195(encode(downgradeTo0195(config))).personas.at(-1)!, ['key', 'agentStatus', 'agent_delivery']))
       .toEqual({ key: 'drafter', agentStatus: 'supported', agent_delivery: 'typed' })
