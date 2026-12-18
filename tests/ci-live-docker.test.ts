@@ -152,6 +152,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -689,7 +690,7 @@ describe('TestContainer', () => {
 
   test('writeFile refuses a mode that is not three octal digits, and reports a failed write by path and exit code', async () => {
     const ok = recordingSpawn()
-    await expect(new TestContainer(new DockerCli(ok.spawn, {}), NAME).writeFile('/x', 'y', '6000')).rejects.toThrow('three octal digits')
+    await expectRejectionToThrow(new TestContainer(new DockerCli(ok.spawn, {}), NAME).writeFile('/x', 'y', '6000'), 'three octal digits')
     expect(ok.calls).toEqual([])
     const failing = recordingSpawn({ code: 1, stderr: LEAK_SENTINEL })
     let err: unknown

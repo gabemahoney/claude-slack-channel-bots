@@ -1,4 +1,5 @@
 /** Offline controls: extracted harness functions, inert replies, no AD/tmux/server. */
+import { expectRejectionToThrow } from '../test-helpers/promise-assertions.ts'
 import { expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
@@ -137,7 +138,7 @@ test.each(['before-force', 'after-force'])('timed %s consumer keeps an establish
 
 test('until rejects a callback that crosses its deadline after its AD read', async () => {
   const f = timedDriver(1)
-  await expect(f.context.until('callback deadline', async () => { f.advance(30_001); return true })).rejects.toThrow('callback deadline')
+  await expectRejectionToThrow(f.context.until('callback deadline', async () => { f.advance(30_001); return true }), 'callback deadline')
 })
 
 test('shell retry scope includes dynamic argv and opts in only the untimed Test 19 row snapshot', () => {
@@ -161,7 +162,7 @@ test.each([1, 30_000])('until consumer enforces its own deadline after a %i ms r
   const f = timedDriver(delay)
   const callback = async (deadline: number) => (await f.context.ad('get', [], deadline)).answer?.state === 'waiting'
   if (delay === 1) expect(await f.context.until('deadline', callback)).toBe(true)
-  else await expect(f.context.until('deadline', callback)).rejects.toThrow('deadline')
+  else await expectRejectionToThrow(f.context.until('deadline', callback), 'deadline')
 })
 
 const fakeAd = `#!/bin/bash
@@ -240,7 +241,7 @@ test.each([
   }
   const ad = new Function('Bun', 'binary', 'record', `${js}\nreturn ad`)(fakeBun, 'inert', (_: string, event: any) => events.push(event))
   if (failures < expected) await ad(verb)
-  else await expect(ad(verb)).rejects.toThrow('failed')
+  else await expectRejectionToThrow(ad(verb), 'failed')
   expect(attempts).toBe(expected)
   expect(sleeps).toBe(expected - 1)
   expect(events).toHaveLength(attempts)

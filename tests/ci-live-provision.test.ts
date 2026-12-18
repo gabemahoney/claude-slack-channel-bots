@@ -49,6 +49,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -203,7 +204,7 @@ describe('SlackApi.call', () => {
 
   test('refuses a string that is not a Slack method name, without calling fetch', async () => {
     const f = scriptedFetch(json({ ok: true }))
-    await expect(api(f.fetch).call('../auth.test?x=1', BOT_TOKEN)).rejects.toThrow('not a Slack method name')
+    await expectRejectionToThrow(api(f.fetch).call('../auth.test?x=1', BOT_TOKEN), 'not a Slack method name')
     expect(f.calls).toEqual([])
   })
 
@@ -624,7 +625,7 @@ describe('runAppsStage', () => {
       if (method === 'apps.manifest.create' && ++creates === 2) throw new Error('process killed')
       return manifestApi()(method, params)
     })
-    await expect(runAppsStage(crashing.deps)).rejects.toThrow('process killed')
+    await expectRejectionToThrow(runAppsStage(crashing.deps), 'process killed')
     expect(recorded(crashing.appsFile.load())).toBe(`a:A0APPNEW01 b:pending ${STARTED}`)
 
     const rerun = rerunOf(crashing, manifestApi({ A0APPNEW01: personaManifest(REPO_MANIFEST, 'a') }, {}, 1))
@@ -1419,7 +1420,7 @@ describe("buildAppSetupSource: the setup-readiness checks' view of this run's pr
     expect(members(buildAppSetupSource(partial, h.deps).provisioned('d'))).toEqual(members(NOTHING))
     // An install stage that fails rejects runProvisioning, so the runner has no report.
     h.deps.browser = async () => stubBrowser(h.stub, { installApp: async () => Promise.reject(new FlowError('install page showed no button')) }).driver
-    await expect(runProvisioning(h.deps, null)).rejects.toThrow()
+    await expectRejectionToThrow(runProvisioning(h.deps, null))
     for (const l of PERSONA_LETTERS) expect(members(buildAppSetupSource(null, h.deps).provisioned(l))).toEqual(members(NOTHING))
   })
 

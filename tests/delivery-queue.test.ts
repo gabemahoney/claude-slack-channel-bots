@@ -1,3 +1,4 @@
+import { expectRejection, expectRejectionToThrow, expectResolution } from './test-helpers/promise-assertions.ts'
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import * as fs from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -137,10 +138,10 @@ describe('restored queue replay and preparation custody', () => {
     if (fault === 'repair') {
       expect(await q.loadForRecovery!('alpha', () => true)).toBe(1)
       expect(q.items('alpha').map(i => i.accepted.text)).toEqual(['disk'])
-      await expect(q.append('alpha', fixedRecord())).rejects.toThrow('EIO recovery repair')
+      await expectRejectionToThrow(q.append('alpha', fixedRecord()), 'EIO recovery repair')
       expect(q.item('alpha', 1)!.fixed).toBeUndefined()
     } else {
-      await expect(q.loadForRecovery!('alpha', () => true)).rejects.toThrow(`EIO recovery ${fault}`)
+      await expectRejectionToThrow(q.loadForRecovery!('alpha', () => true), `EIO recovery ${fault}`)
       expect(q.items('alpha')).toEqual([])
     }
     expect(fs.readFileSync(queuePath(dir))).toEqual(before)
@@ -166,7 +167,7 @@ describe('restored queue replay and preparation custody', () => {
     eligible = how.startsWith('caller')
     const before = fs.readFileSync(queuePath(dir))
     expect(await q.loadForRecovery!('alpha', current)).toBeUndefined()
-    await expect(q.append('alpha', fixedRecord(), current)).rejects.toBeInstanceOf(QueueAppendCancelled)
+    expect(await expectRejection(q.append('alpha', fixedRecord(), current))).toBeInstanceOf(QueueAppendCancelled)
     expect(fs.readFileSync(queuePath(dir))).toEqual(before)
     expect(q.isWritable!('alpha')).toBe(true)
     expect(q.item('alpha', 1)!.fixed).toBeUndefined()
@@ -278,7 +279,7 @@ describe('b.6cg operator abandonment', () => {
     await q.accept('alpha', slackInput())
     await q.accept('alpha', injectedInput({ text: 'later' }))
     await q.accept('beta', injectedInput({ text: 'sibling' }))
-    await expect(q.append('alpha', deliveredRecord())).rejects.toThrow()
+    await expectRejectionToThrow(q.append('alpha', deliveredRecord()))
     expect(q.isWritable?.('alpha')).toBe(true)
     expect(await q.abandon('alpha', 1, 2000)).toBe('abandoned')
     const item = q.item('alpha', 1)!
@@ -545,7 +546,7 @@ describe('durable queued reaction metadata', () => {
     seedQueue(dir, [accepted()])
     const q = await open(), before = q.item('alpha', 1), bytes = fs.readFileSync(queuePath(dir))
     // Exercise persisted/untyped input validation at the public boundary.
-    await expect(q.rememberQueuedReaction('alpha', 1, name as string)).rejects.toThrow('Invalid queued reaction')
+    await expectRejectionToThrow(q.rememberQueuedReaction('alpha', 1, name as string), 'Invalid queued reaction')
     expect(q.item('alpha', 1)).toEqual(before)
     expect(fs.readFileSync(queuePath(dir))).toEqual(bytes)
     expect(await q.rememberQueuedReaction('alpha', 1, 'custom_queue')).toBe('custom_queue')
@@ -578,7 +579,7 @@ describe('durable queued reaction metadata', () => {
     const q = await open({ fs: seam, now: clock.now }), before = q.item('alpha', 1)!
     const boundary = fs.statSync(queuePath(dir)).size
     failing = true
-    await expect(q.append('alpha', noticedRecord(1, 1000))).rejects.toThrow('EIO append sync')
+    await expectRejectionToThrow(q.append('alpha', noticedRecord(1, 1000)), 'EIO append sync')
     expect(fs.statSync(queuePath(dir)).size).toBeGreaterThan(boundary)
     failing = false
     expect(await q.rememberQueuedReaction('alpha', 1, 'original_queue')).toBe('original_queue')
@@ -836,7 +837,7 @@ test("queue-directory sync failures publish neither new Slack keys nor completed
   const before = q.item('alpha', 1)!
   sync.fail(queueDir)
   for (let retry = 0; retry < 2; retry++) {
-    await expect(q.append('alpha', deliveredRecord())).rejects.toThrow('EIO injected sync')
+    await expectRejectionToThrow(q.append('alpha', deliveredRecord()), 'EIO injected sync')
     expect(q.item('alpha', 1)).toEqual(before)
     expect(q.lookupSlackKey('alpha', slackInput().key!)).toEqual({ status: 'duplicate', seq: 1, item: before })
     expect(q.openCount('alpha')).toBe(1)
@@ -899,7 +900,7 @@ test('open fixed bytes never expire; sent is not delivered; only refused send pa
   const replay = await open({ now: clock.now }); const item = replay.items('alpha')[0]!
   expect(item.fixed!.parts).toEqual(['exact\nbytes🙂']); expect(item.delivered).toBe(false); expect(item.retypeCount).toBe(1); expect(item.nextAttempt).toBe(3)
   expect(item.records.filter(r => r.kind === 'sent')).toHaveLength(1)
-  await expect(replay.append('alpha', fixedRecord(1, ['changed']))).rejects.toThrow('immutable')
+  await expectRejectionToThrow(replay.append('alpha', fixedRecord(1, ['changed'])), 'immutable')
 })
 test('live summaries preserve multipart delivery counts, refused retypes and unknown attempts through repeated compaction and reload', async () => {
   const edited = slackInput({ key: { ...slackInput().key!, edited_ts: 'edit' } })
@@ -945,7 +946,7 @@ test('live summaries preserve multipart delivery counts, refused retypes and unk
     expect(q.lookupSlackKey('alpha', slackInput().key!)).toEqual({ status: 'duplicate', seq: 1 })
     expect(q.lookupSlackKey('alpha', edited.key!)).toEqual({ status: 'duplicate', seq: 3, item: items[1] })
     expect(await q.accept('alpha', edited)).toEqual({ status: 'duplicate', seq: 3, item: items[1] })
-    await expect(q.append('alpha', sentRecord(2, 7, 'retype'))).rejects.toThrow('Attempt number must increase')
+    await expectRejectionToThrow(q.append('alpha', sentRecord(2, 7, 'retype')), 'Attempt number must increase')
   }
   expect(await q.accept('alpha', injectedInput())).toMatchObject({ status: 'accepted', seq: 4 })
   expect(q.items('alpha').map(item => item.accepted.seq)).toEqual([2, 3, 4])
@@ -1006,7 +1007,7 @@ describe('append validation refusals', () => {
     const q = createDeliveryQueue({ stateDir: dir, onEvent: event => events.push(event) })
     queues.push(q)
     if (state === 'stopped') { await q.start(); await q.stop() }
-    await expect(q.append('alpha', sentRecord())).rejects.toThrow('Queue is not writable')
+    await expectRejectionToThrow(q.append('alpha', sentRecord()), 'Queue is not writable')
     expect(q.isWritable!('alpha')).toBe(true)
     expect(events.filter(event => event.type === 'append-failed')).toEqual([])
     expect(fs.existsSync(queuePath(dir))).toBe(false)
@@ -1022,7 +1023,7 @@ describe('append validation refusals', () => {
     expect(await q.accept('alpha', injectedInput())).toMatchObject({ status: 'accepted', seq: 1 })
     const bytes = fs.readFileSync(queuePath(dir)), item = q.item('alpha', 1)
     // Exercise validation at the untyped public boundary, as with journal input.
-    await expect(q.append('alpha', record as QueueRecord)).rejects.toThrow(message)
+    await expectRejectionToThrow(q.append('alpha', record as QueueRecord), message)
     expect(fs.readFileSync(queuePath(dir))).toEqual(bytes)
     expect(q.item('alpha', 1)).toEqual(item)
     expect(q.isWritable!('alpha')).toBe(true)
@@ -1044,10 +1045,10 @@ describe('append validation refusals', () => {
     const q = await open({ fs: seam, onEvent: event => events.push(event) })
     await q.accept('alpha', injectedInput())
     fail = true
-    await expect(q.append('alpha', sentRecord())).rejects.toThrow('EIO append sync')
+    await expectRejectionToThrow(q.append('alpha', sentRecord()), 'EIO append sync')
     expect(q.isWritable!('alpha')).toBe(false)
     fail = false
-    await expect(q.append('alpha', sentRecord(99))).rejects.toThrow('Append has no accepted item')
+    await expectRejectionToThrow(q.append('alpha', sentRecord(99)), 'Append has no accepted item')
     expect(q.isWritable!('alpha')).toBe(false)
     expect(events.filter(event => event.type === 'append-failed')).toHaveLength(1)
     expect(events.filter(event => event.type === 'writable')).toEqual([])
@@ -1067,7 +1068,7 @@ describe('append validation refusals', () => {
     const fixed: QueueRecord = fixedRecord(1, ['fixed bytes'])
     await q.append('alpha', fixed)
     fail = true
-    await expect(q.append('alpha', sentRecord())).rejects.toThrow('EIO append sync')
+    await expectRejectionToThrow(q.append('alpha', sentRecord()), 'EIO append sync')
     fail = false
     const bytes = fs.readFileSync(queuePath(dir))
     await q.append('alpha', fixed)
@@ -1088,7 +1089,7 @@ describe('append validation refusals', () => {
       return (fs.readFileSync as Function)(path, ...args)
     } } as typeof fs
     const q = await open({ fs: seam, onEvent: event => events.push(event) })
-    await expect(q.append('alpha', sentRecord())).rejects.toThrow('EIO journal read')
+    await expectRejectionToThrow(q.append('alpha', sentRecord()), 'EIO journal read')
     expect(q.isWritable!('alpha')).toBe(false)
     expect(events.filter(event => event.type === 'append-failed')).toMatchObject([{ key: 'alpha', seq: 1, path: queuePath(dir) }])
     fail = false
@@ -1466,7 +1467,7 @@ test('fixed append fsync failure leaves accepted-only work retryable and no fixe
   const seam = failFileSyncs(() => failed, 'EIO')
   const q = await open({ fs: seam }); await q.accept('alpha', injectedInput()); failed = true
   const fixed = fixedRecord(1, ['exact fixed bytes'])
-  await expect(q.append('alpha', { ...fixed, parts: [...fixed.parts] })).rejects.toThrow('EIO'); expect(q.items('alpha')[0]!.fixed).toBeUndefined()
+  await expectRejectionToThrow(q.append('alpha', { ...fixed, parts: [...fixed.parts] }), 'EIO'); expect(q.items('alpha')[0]!.fixed).toBeUndefined()
   failed = false; await q.append('alpha', { ...fixed, parts: [...fixed.parts] }); await q.stop(); expect((await open()).items('alpha')[0]!.fixed!.parts).toEqual([...fixed.parts])
 })
 test('simultaneous redeliveries share one durable Slack acceptance; per-persona queues remain independent', async () => {
@@ -1796,7 +1797,7 @@ test.each(['EIO', 'EACCES'].flatMap(code => ['accept', 'compact'].map(operation 
   expect(q.items('alpha')).toEqual([])
   expect(q.lookupSlackKey('alpha', slackInput().key!)).toBeUndefined()
   if (operation === 'accept') expect((await q.accept('alpha', injectedInput())).status).toBe('failed')
-  else await expect(q.compact('alpha')).rejects.toThrow(code)
+  else await expectRejectionToThrow(q.compact('alpha'), code)
   expect(q.items('alpha')).toEqual([])
   fail = false
   if (operation === 'accept') expect(await q.accept('alpha', injectedInput())).toMatchObject({ status: 'accepted', seq: 2 })
@@ -3270,7 +3271,7 @@ describe('Memory Hold queue records', () => {
     expect(await q.resolveHolds('alpha', [])).toHaveLength(0)
     expect(fs.readFileSync(queuePath(dir))).toEqual(before)
     expect(events).toHaveLength(1)
-    for (const build of [releasedRecord, withdrawnRecord, parkedRecord]) await expect(q.append('alpha', build())).rejects.toThrow('Invalid append record')
+    for (const build of [releasedRecord, withdrawnRecord, parkedRecord]) await expectRejectionToThrow(q.append('alpha', build()), 'Invalid append record')
     assertNoLeak(events)
   })
 
@@ -3283,7 +3284,7 @@ describe('Memory Hold queue records', () => {
     const bytes = fs.readFileSync(queuePath(dir)), holds = q.unresolvedHolds('alpha')
     const resolutions: HoldResolution[] = [{ seq: 1, outcome: 'released', at: clock.now() + 50 }, { seq: 2, outcome: 'withdrawn', at: clock.now() + 60 }]
     events.length = 0; fail = true
-    await expect(q.resolveHolds('alpha', resolutions)).rejects.toThrow('EIO hold resolution')
+    await expectRejectionToThrow(q.resolveHolds('alpha', resolutions), 'EIO hold resolution')
     expect(q.isWritable!('alpha')).toBe(false)
     expect(q.unresolvedHolds('alpha')).toEqual(holds)
     expect(q.openCount('alpha')).toBe(0)
@@ -3318,7 +3319,7 @@ describe('Memory Hold queue records', () => {
     const arrayOutcome = { seq: 1, outcome: [outcome], at: clock.now() + 10 } as unknown as HoldResolution
     const refused = async () => {
       events.length = 0
-      await expect(q.resolveHolds('alpha', [arrayOutcome])).rejects.toThrow('Invalid hold resolution')
+      await expectRejectionToThrow(q.resolveHolds('alpha', [arrayOutcome]), 'Invalid hold resolution')
       expect({ holds: q.unresolvedHolds('alpha'), bytes: fs.readFileSync(queuePath(dir)), events, state: q.item('alpha', 1)!.hold!.state })
         .toEqual({ holds, bytes, events: [], state: 'unresolved' })
     }
@@ -3327,7 +3328,7 @@ describe('Memory Hold queue records', () => {
     expect(q.isWritable!('alpha')).toBe(true)
     // Blocked by a storage failure: refused, and the block is kept (only a durable append clears it).
     fail = true
-    await expect(q.resolveHolds('alpha', [{ seq: 2, outcome: 'released', at: clock.now() + 20 }])).rejects.toThrow('EIO hold resolution')
+    await expectRejectionToThrow(q.resolveHolds('alpha', [{ seq: 2, outcome: 'released', at: clock.now() + 20 }]), 'EIO hold resolution')
     expect(q.isWritable!('alpha')).toBe(false)
     fail = false
     await refused()
@@ -3362,7 +3363,7 @@ describe('Memory Hold queue records', () => {
       batch[0]!.outcome = 'released'
     }
     io.fail('writeSync', 'alpha', { match: path => path === queuePath(dir) })
-    await expect(q.resolveHolds('alpha', candidates, undefined, observer)).rejects.toThrow()
+    await expectRejectionToThrow(q.resolveHolds('alpha', candidates, undefined, observer))
     expect(commits).toEqual([]); expect(q.isWritable!('alpha')).toBe(false)
     io.heal(); order.length = 0; events.length = 0
     expect(await q.resolveHolds('alpha', candidates, () => false, observer)).toEqual([])
@@ -3392,7 +3393,7 @@ describe('Memory Hold queue records', () => {
       return new Promise<void>(() => {})
     })
     expect(await q.resolveHolds('beta', saved)).toEqual(saved)
-    await expect(pending).resolves.toEqual(saved)
+    expect(await expectResolution(pending)).toEqual(saved)
     expect((await q.accept('alpha', injectedInput())).status).toBe('accepted')
     expect(calls).toBe(1); expect(q.isWritable!('alpha')).toBe(true)
     expect(q.item('alpha', 1)!.hold!.state).toBe('withdrawn')
@@ -3714,7 +3715,7 @@ describe('test-only store timings', () => {
     expect(appends).toBe(2)
     expect(events.filter(e => e.type === 'holds-resolved')).toEqual([{ type: 'holds-resolved', key: 'alpha', resolutions, storeMs: APPEND, atMonoMs: start + WAIT + APPEND }])
     events.length = 0; rig.during = undefined; rig.fail = true
-    await expect(q.resolveHolds('alpha', [{ seq: 3, outcome: 'released', at: THREAD_TIME }])).rejects.toThrow('EIO timed store')
+    await expectRejectionToThrow(q.resolveHolds('alpha', [{ seq: 3, outcome: 'released', at: THREAD_TIME }]), 'EIO timed store')
     expect(events.map(e => e.type)).toEqual(['append-failed'])
     expect(timingFields(events)).toEqual([])
   })
@@ -3735,9 +3736,9 @@ describe('test-only store timings', () => {
     const bytes = fs.readFileSync(queuePath(dir))
     await q.append('alpha', fixedRecord(1))
     expect(fs.readFileSync(queuePath(dir))).toEqual(bytes)
-    await expect(q.append('alpha', fixedRecord(1, ['other']))).rejects.toThrow('Fixed text is immutable')
+    await expectRejectionToThrow(q.append('alpha', fixedRecord(1, ['other'])), 'Fixed text is immutable')
     rig.fail = true
-    await expect(q.append('alpha', fixedRecord(2))).rejects.toThrow('EIO timed store')
+    await expectRejectionToThrow(q.append('alpha', fixedRecord(2)), 'EIO timed store')
     rig.fail = false
     for (const record of [sentRecord(), deliveredRecord()]) await q.append('alpha', record)
     // b.crw: the immutable-fixed refusal is a validation refusal, so only the storage failure emits append-failed.
@@ -4046,7 +4047,7 @@ describe('Reaction Item journal', () => {
     const before = q.item('alpha', 1)!
     sync.fail(boundary === 'journal file' ? queuePath(dir) : join(dir, 'queue'))
     for (let retry = 0; retry < 2; retry++) {
-      await expect(q.append('alpha', withdrawn())).rejects.toThrow('EIO injected sync')
+      await expectRejectionToThrow(q.append('alpha', withdrawn()), 'EIO injected sync')
       expect(q.item('alpha', 1)).toEqual(before)
       expect(isQueueItemClosed(q.item('alpha', 1)!)).toBe(false)
       expect(q.openCount('alpha')).toBe(1)
@@ -4093,7 +4094,7 @@ describe('Reaction Item journal', () => {
       { ...record, reason: 'server-post', failed_condition: undefined }, { ...record, failed_condition: 'not_in_channel' }, { ...record, at: record.at + 1 },
       fixedRecord(1, ['late text']), sentRecord(), deliveredRecord(), refusedRecord(1, 1, 3000), noticedRecord(1, 3000),
     ]
-    for (const r of later) await expect(q.append('alpha', r)).rejects.toBeInstanceOf(QueueOutcomeFinal)
+    for (const r of later) expect(await expectRejection(q.append('alpha', r))).toBeInstanceOf(QueueOutcomeFinal)
     expect(fs.readFileSync(queuePath(dir))).toEqual(bytes)
     expect(q.item('alpha', 1)).toEqual(closed)
     expect(q.openCount('alpha')).toBe(1)
@@ -4109,7 +4110,7 @@ describe('Reaction Item journal', () => {
     await q.accept('alpha', input)
     const refuse = async (writable: boolean) => {
       const before = q.item('alpha', 1)!, bytes = fs.readFileSync(queuePath(dir))
-      await expect(q.append('alpha', withdrawn())).rejects.toBeInstanceOf(QueueNotWithdrawable)
+      expect(await expectRejection(q.append('alpha', withdrawn()))).toBeInstanceOf(QueueNotWithdrawable)
       expect(q.item('alpha', 1)).toEqual(before)
       expect(q.openCount('alpha')).toBe(1)
       expect(fs.readFileSync(queuePath(dir))).toEqual(bytes)
@@ -4120,7 +4121,7 @@ describe('Reaction Item journal', () => {
     expect(q.item('alpha', 1)!.fixed!.parts).toEqual(['next'])
     // After a genuine storage failure, the refusal neither clears nor repeats its block.
     sync.fail(queuePath(dir))
-    await expect(q.append('alpha', sentRecord())).rejects.toThrow('EIO injected sync')
+    await expectRejectionToThrow(q.append('alpha', sentRecord()), 'EIO injected sync')
     await refuse(false)
     sync.fail()
     await q.append('alpha', sentRecord())
@@ -4207,7 +4208,7 @@ describe('Reaction Item journal', () => {
     expect(q.lookupReactionKey('alpha', survivor.reaction_key)).toEqual({ status: 'duplicate', seq: 1, item: q.item('alpha', 1) })
     expect(q.lookupReactionKey('alpha', closed.reaction_key)).toBeUndefined()
     // No record names seq 2 now, yet a late outcome for it is still final and blocks nothing.
-    for (const late of [fixedRecord(2, ['late']), withdrawn({ seq: 2 })] as QueueRecord[]) await expect(q.append('alpha', late)).rejects.toBeInstanceOf(QueueOutcomeFinal)
+    for (const late of [fixedRecord(2, ['late']), withdrawn({ seq: 2 })] as QueueRecord[]) expect(await expectRejection(q.append('alpha', late))).toBeInstanceOf(QueueOutcomeFinal)
     expect(q.isWritable!('alpha')).toBe(true)
     expect(nonAllocation()).toEqual([openRecord])
     expect(await q.accept('alpha', closed)).toMatchObject({ status: 'accepted', seq: 3 })

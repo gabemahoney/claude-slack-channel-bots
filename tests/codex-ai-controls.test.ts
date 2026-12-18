@@ -1,4 +1,5 @@
 /** Synthetic oracle controls only; never start a native agent or read a login. */
+import { expectRejectionToThrow, expectResolution } from './test-helpers/promise-assertions.ts'
 import { afterEach, describe, expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, mkdtempSync, rmSync } from 'node:fs'
@@ -49,7 +50,7 @@ describe('completed-part pacing', () => {
     await send({ text: 'first exact part', no_enter: true })
     const enter = send({ key: 'Enter' })
     await observing
-    await expect(send({ text: 'next exact part', no_enter: true })).rejects.toThrow('successor preceded completed acknowledgement')
+    await expectRejectionToThrow(send({ text: 'next exact part', no_enter: true }), 'successor preceded completed acknowledgement')
     expect(sent).toEqual([{ text: 'first exact part', no_enter: true }, { key: 'Enter' }])
     expect(completed).toEqual([])
     release(); await enter
@@ -62,8 +63,8 @@ describe('completed-part pacing', () => {
     const send = codexMultipartSender(async (params: { text?: string; no_enter?: boolean; key?: string }) => { sent.push(params) },
       async () => { throw new Error('synthetic incomplete native turn') })
     await send({ text: 'first exact part', no_enter: true })
-    await expect(send({ key: 'Enter' })).rejects.toThrow('synthetic incomplete native turn')
-    await expect(send({ text: 'next exact part', no_enter: true })).rejects.toThrow('unacknowledged part')
+    await expectRejectionToThrow(send({ key: 'Enter' }), 'synthetic incomplete native turn')
+    await expectRejectionToThrow(send({ text: 'next exact part', no_enter: true }), 'unacknowledged part')
     expect(sent).toHaveLength(2)
     assertNoLeak(sent)
   })
@@ -131,7 +132,7 @@ describe('Codex driver completion diagnostics (synthetic; no native process)', (
       ? JSON.stringify({ ...expected, attributes: { user_id: 'PRIVATE WRONG VALUE' } })
       : kind === 'non-json' ? '{PRIVATE MALFORMED ANSWER' : 'I cannot return PRIVATE REFUSAL TEXT'
     const d = driver('answer', project(rows))
-    await expect(d.run()).rejects.toThrow()
+    await expectRejectionToThrow(d.run())
     expect(d.records).toEqual([{ label: 'oracle', value: { case: 'case_01',
       reason: kind === 'wrong-field' ? 'read-back-differs' : 'answer-not-json', fields: kind === 'wrong-field' ? ['attributes.user_id'] : ['answer'] } }])
     expect(d.elapsed()).toBe(0); expect(d.reads()).toBe(1)
@@ -142,7 +143,7 @@ describe('Codex driver completion diagnostics (synthetic; no native process)', (
     const rows = turn(); rows.pop()
     const d = driver(kind, project(rows))
     const step = kind === 'answer' ? 'native completion and answer oracle' : 'second actual exact DM take-in and completion'
-    await expect(d.run()).rejects.toThrow(`${step}: observation incomplete within bound`)
+    await expectRejectionToThrow(d.run(), `${step}: observation incomplete within bound`)
     expect(d.elapsed()).toBe(180000)
     expect(d.records).toEqual([{ label: 'bound', value: { step, milliseconds: 180000 } }])
     expect(d.stage()).toBe(`${kind === 'answer' ? 'AI-AC11-case_01' : 'AI-AC106'}-${step}`)
@@ -151,14 +152,14 @@ describe('Codex driver completion diagnostics (synthetic; no native process)', (
     // The second window completes, but the first window cannot establish an
     // independent take-in. AC106 checks receipts here, and checks JSON on its query.
     const d = driver('duplicate', project(), { ...window, sentAt: 1001 })
-    await expect(d.run()).rejects.toThrow()
+    await expectRejectionToThrow(d.run())
     expect(d.records).toEqual([{ label: 'oracle', value: { case: 'AC106', reason: 'duplicate-takeins-differ', fields: ['takeins'] } }])
     expect(d.elapsed()).toBe(0); expect(d.reads()).toBe(1)
     expect(d.stage()).toBe('AI-AC106-second actual exact DM take-in and completion')
   })
   test('exact completed JSON still passes and records completion without a rejection', async () => {
     const d = driver('answer', project())
-    await expect(d.run()).resolves.toHaveProperty('answer', JSON.stringify(expected))
+    expect(await expectResolution(d.run())).toHaveProperty('answer', JSON.stringify(expected))
     expect(d.records.map(r => r.label)).toEqual(['rollout-model', 'completed-turn'])
     expect(d.elapsed()).toBe(0)
   })
@@ -176,13 +177,13 @@ describe('Codex driver completion diagnostics (synthetic; no native process)', (
   })
   test.each(['AC15', 'AC106'])('%s acknowledgement rejection retains its case without a case field in expected JSON', async label => {
     const d = driver('answer', project(turn(window.text, { status: 'PRIVATE WRONG ACK' })), window, { status: 'received' }, `AI-${label}`)
-    await expect(d.run()).rejects.toThrow()
+    await expectRejectionToThrow(d.run())
     expect(d.records).toEqual([{ label: 'oracle', value: { case: label, reason: 'read-back-differs', fields: ['status'] } }])
     expect(d.elapsed()).toBe(0)
   })
   test('AC106 completed wrong count answer fails immediately', async () => {
     const d = driver('answer', project(turn(window.text, { case: 'AC106', messages: 2 })), window, { case: 'AC106', messages: 1 }, 'AI-AC106')
-    await expect(d.run()).rejects.toThrow()
+    await expectRejectionToThrow(d.run())
     expect(d.records).toEqual([{ label: 'oracle', value: { case: 'AC106', reason: 'read-back-differs', fields: ['messages'] } }])
     expect(d.elapsed()).toBe(0); expect(d.reads()).toBe(1)
     expect(d.stage()).toBe('AI-AC106-native completion and answer oracle')
@@ -190,7 +191,7 @@ describe('Codex driver completion diagnostics (synthetic; no native process)', (
   test('invented answer keys and values never become diagnostic field names', async () => {
     const answer = { ...expected, attributes: { ...expected.attributes, 'PRIVATE ATTRIBUTE KEY': 'PRIVATE ATTRIBUTE VALUE' }, 'PRIVATE ROOT KEY': 'PRIVATE ROOT VALUE' }
     const d = driver('answer', project(turn(window.text, answer)))
-    await expect(d.run()).rejects.toThrow()
+    await expectRejectionToThrow(d.run())
     expect(d.records).toEqual([{ label: 'oracle', value: { case: 'case_01', reason: 'read-back-differs', fields: ['attributes'] } }])
     expect(JSON.stringify(d.records)).not.toContain('PRIVATE')
   })
@@ -219,7 +220,7 @@ describe('Codex driver completion diagnostics (synthetic; no native process)', (
         expect(d.elapsed()).toBe(250); expect(d.reads()).toBe(2)
         expect(d.records.map(r => r.label)).toEqual(poll === 'answer' ? ['rollout-model', 'completed-turn'] : [])
       } else {
-        await expect(d.run()).rejects.toThrow('observation incomplete within bound')
+        await expectRejectionToThrow(d.run(), 'observation incomplete within bound')
         expect(d.elapsed()).toBe(180000); expect(d.reads()).toBe(720)
         expect(d.records).toEqual([{ label: 'bound', value: { step: poll === 'answer' ? 'native completion and answer oracle' : 'second actual exact DM take-in and completion', milliseconds: 180000 } }])
       }
@@ -235,7 +236,7 @@ describe('Codex driver completion diagnostics (synthetic; no native process)', (
         rows.splice(3, 0, { type: 'event_msg', timestamp: new Date(1002).toISOString(), payload: { type: kind, turn_id: 'synthetic-turn', message: 'PRIVATE NATIVE FAILURE' } })
       }
       const d = driver(poll, project(rows))
-      await expect(d.run()).rejects.toThrow()
+      await expectRejectionToThrow(d.run())
       const invalid = kind === 'missing-output' || kind === 'missing-completion-id'
       const reason = kind === 'wrong-model' ? 'model-mismatch' : invalid ? 'native-turn-invalid' : 'native-turn-failed'
       expect(d.records).toEqual([{ label: 'oracle', value: { case: poll === 'answer' ? 'case_01' : 'AC106', reason,
@@ -251,7 +252,7 @@ describe('Codex driver completion diagnostics (synthetic; no native process)', (
       else rows.pop()
       if (kind === 'fallback-without-terminal') rows.push({ type: 'event_msg', timestamp: new Date(1002).toISOString(), payload: { type: 'model_fallback', turn_id: 'synthetic-turn' } })
       const d = driver(poll, project(rows))
-      await expect(d.run()).rejects.toThrow('observation incomplete within bound')
+      await expectRejectionToThrow(d.run(), 'observation incomplete within bound')
       expect(d.elapsed()).toBe(180000)
       expect(d.records.map(r => r.label)).toEqual(['bound'])
     })
@@ -305,7 +306,7 @@ describe('round 2 Codex multipart through the real engine (synthetic; no native 
         },
       })
       const started = h.clock.now()
-      await expect(d.delivered(item.accepted.seq)).rejects.toThrow(kind === 'wrong-ack' ? 'native JSON read-back differs' : kind === 'missing-answer' ? 'native terminal turn rejected' : 'native completion and answer oracle: observation incomplete within bound')
+      await expectRejectionToThrow(d.delivered(item.accepted.seq), kind === 'wrong-ack' ? 'native JSON read-back differs' : kind === 'missing-answer' ? 'native terminal turn rejected' : 'native completion and answer oracle: observation incomplete within bound')
       const elapsed = h.clock.now() - started
       expect(kind !== 'incomplete' ? elapsed < 1000 : elapsed >= 180000 && elapsed < 181000).toBe(true)
       expect(d.stage()).toBe('AI-AC15-part-1-native completion and answer oracle')
@@ -313,7 +314,7 @@ describe('round 2 Codex multipart through the real engine (synthetic; no native 
         : [{ label: 'oracle', value: { case: 'AC15', reason: kind === 'wrong-ack' ? 'read-back-differs' : 'native-turn-invalid', fields: kind === 'wrong-ack' ? ['status'] : ['completion'] } }])
       expect(records.filter(r => r.label === 'bound').map(r => r.value.step)).toEqual(kind === 'incomplete' ? ['native completion and answer oracle'] : [])
       const calls = h.keyCalls().length
-      await expect(d.engineSend({ text: 'later harness send', no_enter: true })).rejects.toThrow()
+      await expectRejectionToThrow(d.engineSend({ text: 'later harness send', no_enter: true }))
       expect(h.keyCalls()).toHaveLength(calls)
       await h.advance(20000)
       expect(h.keyCalls()).toHaveLength(calls)
