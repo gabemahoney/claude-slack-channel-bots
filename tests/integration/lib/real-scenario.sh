@@ -307,6 +307,51 @@ _real_resume_seed_completed() {
         "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${identity}" "${candidate}" "${seed}" || return 1
     jq '. + {fixture_observed_at_ms:(now*1000)}' "${candidate}" > "${before}"
 }
+
+# SessionEnd can precede tmux teardown. Only AD's GONE response for the
+# ended seed permits the one-shot driver call. Never read the pane bytes.
+_real_wait_seed_stopped() {
+    require_scenario_home _real_wait_seed_stopped
+    local instance="$1" before="$2" ad="${SCENARIO_AD_ROOT}/bin/agent-director.real"
+    local deadline remaining limit state rc row="${before}.stopping" err="${before}.probe-error"
+    deadline=$(( $(_scenario_now_ms) + 30000 ))
+    while :; do
+        remaining=$(( deadline - $(_scenario_now_ms) ))
+        (( remaining > 0 )) || break
+        printf -v limit '%d.%03d' "$((remaining / 1000))" "$((remaining % 1000))"
+        timeout -k 1 "${limit}" "${ad}" get --instance-id "${instance}" >"${row}" 2>/dev/null \
+            || fail 'forced resume could not read the stopped seed'
+        state="$(jq -ers --arg id "${instance}" --slurpfile seed "${before}" '
+            select(length == 1 and ($seed | length) == 1) | .[0] |
+            select($seed[0].instance_id == $id and .instance_id == $id and .agent == "claude" and
+                (.session_id | type == "string" and length > 0) and (.jsonl_path | type == "string" and length > 0) and
+                .session_id == $seed[0].session_id and .jsonl_path == $seed[0].jsonl_path) |
+            if .state == "ended" then "ended"
+            elif (.state | IN("waiting","working","ask_user","check_permission","pending")) then "live"
+            else "unknown" end' "${row}" 2>/dev/null)" || fail 'forced resume lost the seeded conversation'
+        case "${state}" in
+            ended)
+                remaining=$(( deadline - $(_scenario_now_ms) ))
+                (( remaining > 0 )) || break
+                printf -v limit '%d.%03d' "$((remaining / 1000))" "$((remaining % 1000))"
+                rc=0
+                timeout -k 1 "${limit}" "${ad}" read-pane --instance-id "${instance}" --n-lines 1 \
+                    >/dev/null 2>"${err}" || rc=$?
+                if (( rc != 0 )); then
+                    (( rc == 1 )) && jq -es 'length == 1 and .[0].err_name == "ErrTmuxCaptureFailed"' \
+                        "${err}" >/dev/null 2>&1 || fail 'forced resume could not verify old session absence'
+                    (( $(_scenario_now_ms) < deadline )) || break
+                    return 0
+                fi ;;
+            live) ;;
+            *) fail 'forced resume lost the seeded row' ;;
+        esac
+        (( $(_scenario_now_ms) < deadline )) || break
+        sleep "${SCENARIO_POLL_S}"
+    done
+    fail 'forced resume timed out waiting for the old session to stop'
+}
+
 real_prove_resume() {
     require_ci_image real_prove_resume
     require_scenario_home real_prove_resume
@@ -327,10 +372,15 @@ real_prove_resume() {
     real_wait_idle "${key}"
     stop_server --stop-bots
     if [[ "${route}" == forced-before-start ]]; then
+        _real_wait_seed_stopped "$(real_instance "${key}")" "${before}"
+        # Only this driver owns the adjacent capture. Keep a failed attempt
+        # for the existing private, failure-only EXIT collector.
+        local capture="${SCENARIO_AD_SHIM_LOG}.forced-resume"
+        mkdir -m 700 "${capture}" || fail 'cannot prepare private forced resume evidence'
         cscb_run env "DRIVER_PERSONA=${REAL_NAME}" "DRIVER_PERSONA_CHANNEL=${REAL_CHANNEL}" \
             "DRIVER_WORKING_DIRECTORY=${REAL_WORK}" "DRIVER_AGENT_DELIVERY=${delivery}" "DRIVER_CONFIG_PATH=${SLACK_STATE_DIR}/config.json" \
-            bun "${SCENARIO_FIXTURES}/fmk-driver.ts" resume > "${SCENARIO_ROOT}/resume-driver.out" 2>&1
-        grep -q '^DRIVER: FORCED resume called=true action=resumed ' "${SCENARIO_ROOT}/resume-driver.out" \
+            bun "${SCENARIO_FIXTURES}/fmk-driver.ts" resume > "${capture}/resume-driver.out" 2>&1
+        grep -q '^DRIVER: FORCED resume called=true action=resumed ' "${capture}/resume-driver.out" \
             || fail 'production forced resume failed; no fresh fallback is allowed'
         real_wait_idle "${key}"
     fi
@@ -340,7 +390,8 @@ real_prove_resume() {
     real_ad get --instance-id "$(real_instance "${key}")" > "${after}.candidate"
     jq '. + {fixture_observed_at_ms:(now*1000)}' "${after}.candidate" > "${after}"
     bun "${SCENARIO_FIXTURES}/real-case-assertions.ts" delivery-resume "${SLACK_STATE_DIR}" "${key}" \
-        "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${before}" "${after}" "${delivery}" "${route}" "${timing}"
+        "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${before}" "${after}" "${delivery}" "${route}" "${timing}" || return $?
+    if [[ "${route}" == forced-before-start ]]; then rm -r -- "${capture}"; fi
 }
 real_wait_launch() {
     # Persona names need not equal their derived key: match by key alone.

@@ -526,4 +526,14 @@ if (( track_send )); then
     ( exec -a "$0" "${real}" "$@" )
     exit "$?"
 fi
+# The forced-resume driver alone creates this private directory. Claim its
+# first resume only. Tee both streams back to the client, retaining exec's
+# PID and exit status and keeping response bytes out of the shared log.
+capture="${log}.forced-resume"
+if [[ "${call_verb}" == resume && -d "${capture}" && ! -L "${capture}" ]] \
+    && /usr/bin/mkdir -m 700 "${capture}/reply" 2>/dev/null; then
+    exec -a "$0" "${real}" "$@" \
+        > >(umask 077; exec /usr/bin/tee "${capture}/reply/stdout") \
+        2> >(umask 077; exec /usr/bin/tee "${capture}/reply/stderr" >&2)
+fi
 exec -a "$0" "${real}" "$@"

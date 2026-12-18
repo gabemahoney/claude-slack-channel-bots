@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, appendFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, appendFileSync, statSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -14,6 +14,8 @@ import { CLAUDE_COVERED_FORM_A_FIXTURE_VERSION } from './fixtures/claude-covered
 import { cannedGetResult } from './test-helpers/agent-director-stub.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { makeFifo, mkfifoAvailable } from './test-helpers/fifo.ts'
+import { assertNoLeak, fakeToken, writtenFile } from './test-helpers/credentials.ts'
+import { captureScenarioEvidence } from './real-agent/real-debug-log.ts'
 
 test.each(['covered', 'not_covered'])('resume seed accepts its exact %s take-in followed by completion', coverage => {
   const h = resumeSeedFixture(coverage)
@@ -783,6 +785,7 @@ real_ad_input() { :; }
 wait_until() { :; }
 real_wait_idle() { printf 'idle\\n' >> "$HOME/calls"; }
 stop_server() { printf 'stop:%s\\n' "$*" >> "$HOME/calls"; }
+_real_wait_seed_stopped() { printf 'wait:%s\\n' "$1" >> "$HOME/calls"; }
 cscb_run() { printf 'forced\\n' >> "$HOME/calls"; printf 'DRIVER: FORCED resume called=true action=resumed control\\n'; }
 start_server() { printf 'start:%s\\n' "$*" >> "$HOME/calls"; }
 real_wait_launch() { printf 'connection:%s\\n' "$*" >> "$HOME/calls"; }
@@ -792,7 +795,7 @@ ${helper![0]}
 real_prove_resume seed ${route === 'server-start' ? 'busy_send' : 'typed'} ${route ?? ''} ${route === 'server-start' ? 'after_turn' : ''}
 `
         const result = spawnSync('/bin/bash', ['-c', program], { encoding: 'utf8', timeout: 5000,
-          env: hostSafeChildEnv(root, { tools: ['wc', 'grep'], extras: { SCENARIO_ROOT: root, SCENARIO_FIXTURES: root,
+          env: hostSafeChildEnv(root, { tools: ['wc', 'grep', 'mkdir', 'rm'], extras: { SCENARIO_ROOT: root, SCENARIO_FIXTURES: root,
             SLACK_STATE_DIR: root, SCENARIO_AD_SHIM_LOG: join(root, 'shim'), REAL_NAME: 'seed', REAL_CHANNEL: 'seed', REAL_WORK: root } }) })
         expect(result.error).toBeUndefined()
         if (route === 'invalid-route') {
@@ -801,7 +804,7 @@ real_prove_resume seed ${route === 'server-start' ? 'busy_send' : 'typed'} ${rou
         } else {
           expect(result.status).toBe(0); expect(result.stderr).toBe('')
           expect(readFileSync(join(root, 'calls'), 'utf8')).toBe('idle\nstop:--stop-bots\n'
-            + (route === 'server-start' ? '' : 'forced\nidle\n')
+            + (route === 'server-start' ? '' : 'wait:cscb_seed\nforced\nidle\n')
             + 'start:--live\nconnection:seed  0\nroute:' + (route ?? 'forced-before-start') + ' timing:' + (route === 'server-start' ? 'after_turn' : '') + '\n')
         }
       } finally { rmSync(root, { recursive: true, force: true }) }
@@ -817,7 +820,19 @@ real_prove_resume seed ${route === 'server-start' ? 'busy_send' : 'typed'} ${rou
     expect(matches).toHaveLength(1)
     return matches[0]![0]
   }).join('\n')
-  test.each(['complete', 'missing-seed', 'missing-completion'].flatMap(mode=>['typed','busy_send'].map(delivery=>[mode,delivery])))('resume preparation refreshes an initially null transcript: %s (%s)', (mode,delivery) => {
+  const stoppedHelper = realScenario.match(/^_real_wait_seed_stopped\(\) \{[\s\S]*?^\}/m)![0]
+  const refusal = {
+    'never-gone': 'timed out', 'late-gone': 'timed out', 'not-ended': 'timed out',
+    'wrong-session': 'lost the seeded conversation', 'wrong-path': 'lost the seeded conversation',
+    'wrong-instance': 'lost the seeded conversation', 'get-error': 'could not read the stopped seed',
+    'probe-error': 'could not verify old session absence', 'ambiguous': 'could not verify old session absence',
+    'driver-refused': 'production forced resume failed', 'fresh-fallback': 'fresh fallback cannot prove a resume',
+    'extra-resume': 'resume proof has extra Launches',
+  }
+  test.each([
+    ...['complete', 'missing-seed', 'missing-completion'].flatMap(mode => ['typed', 'busy_send'].map(delivery => [mode, delivery])),
+    ...Object.keys(refusal).map(mode => [mode, 'typed']),
+  ])('forced resume from an initially null transcript: %s (%s)', (mode,delivery) => {
     const root = mkdtempSync(join(process.env.HOME!, 'resume-seed-control-'))
     const initial = { ...row(delivery!), instance_id: 'cscb_seed', jsonl_path: null }
     const current = { ...initial, jsonl_path: join(root, 'native.jsonl') }
@@ -831,6 +846,48 @@ real_prove_resume seed ${route === 'server-start' ? 'busy_send' : 'typed'} ${rou
     const entries = mode === 'missing-seed' ? [answer] : mode === 'missing-completion' ? [user] : [user, answer]
     writeFileSync(join(root, 'initial.json'), JSON.stringify(initial)); writeFileSync(join(root, 'current.json'), JSON.stringify(current))
     writeFileSync(join(root, 'entries.json'), JSON.stringify(entries))
+    const bin = join(root, 'bin'), shimLog = join(bin, 'agent-director-shim.log')
+    mkdirSync(bin)
+    const secret = fakeToken('', 'resume'), description = 'private stopping detail ' + secret
+    const errorEnvelope = { err_name: 'ErrTmuxUnresponsive', err_description: description, err_details: { retry: false } }
+    const driverLine = `DRIVER: FORCED resume called=true action=retrying counted=false latched=false error=${errorEnvelope.err_name} class=UNAVAILABLE description=${JSON.stringify(description)}`
+    writeFileSync(join(root, 'refusal'), JSON.stringify(errorEnvelope) + '\n')
+    writeFileSync(join(root, 'outcome'), driverLine + '\n')
+    writeFileSync(join(bin, 'agent-director'), readFileSync(join(import.meta.dir, 'integration/fixtures/agent-director-shim.sh')), { mode: 0o700 })
+    // Both the bounded direct reads and the shim's one resume reach only this
+    // inert executable. The first row is still live, then two panes linger.
+    writeFileSync(join(bin, 'agent-director.real'), `#!/bin/bash
+[[ -f "$HOME/stopped" ]] || exit 7
+printf '%s\\n' "$*" >> "$HOME/checks"
+case "$*" in
+  'get --instance-id cscb_seed')
+    if [[ ! -e "$HOME/checked" || "$MODE" == not-ended ]]; then
+      : > "$HOME/checked"; cat "$HOME/current.json"; exit
+    fi
+    case "$MODE" in
+      get-error) exit 1 ;;
+      wrong-session) jq '.state="ended" | .session_id="other"' "$HOME/current.json" ;;
+      wrong-path) jq '.state="ended" | .jsonl_path="other"' "$HOME/current.json" ;;
+      wrong-instance) jq '.state="ended" | .instance_id="other"' "$HOME/current.json" ;;
+      *) jq '.state="ended"' "$HOME/current.json" ;;
+    esac ;;
+  'read-pane --instance-id cscb_seed --n-lines 1')
+    gone='{"err_name":"ErrTmuxCaptureFailed","err_description":"session absent"}'
+    case "$MODE" in
+      probe-error) printf '%s\\n' '{"err_name":"ErrTmuxUnresponsive","err_description":"ErrTmuxCaptureFailed"}' >&2; exit 1 ;;
+      ambiguous) printf '%s\\n' "$gone" "$gone" >&2; exit 1 ;;
+      late-gone) : > "$HOME/expired"; printf '%s\\n' "$gone" >&2; exit 1 ;;
+    esac
+    if [[ ! -e "$HOME/first" ]]; then : > "$HOME/first"
+    elif [[ ! -e "$HOME/second" ]]; then : > "$HOME/second"
+    elif [[ "$MODE" != never-gone ]]; then printf '%s\\n' "$gone" >&2; exit 1; fi
+    printf 'opaque-pane-must-be-discarded\\n' ;;
+  '--store-path fake resume --instance-id cscb_seed --delivery '*)
+    if [[ "$MODE" == driver-refused ]]; then cat "$HOME/refusal" >&2; exit 1; fi
+    printf '{"instance_id":"cscb_seed"}\\n' ;;
+  *) exit 7 ;;
+esac
+`, { mode: 0o700 })
     // Run the actual setup/poll helpers with inert AD and production observers.
     // A transcript and a refreshed row become available only on the one seed send.
     writeFileSync(join(root, 'observe.ts'), `
@@ -845,7 +902,9 @@ const delivery=${JSON.stringify(delivery)},callPath=${JSON.stringify(join(root,'
 const ownCall=(verb:string,at:number)=>({at,words:[verb,'--instance-id','cscb_'+key,'--delivery',delivery,...(delivery==='busy_send'?['--send-mode','steer_turn']:[]),...(verb==='spawn'?['--template',names[delivery as keyof typeof names]]:[])]})
 const calls=()=>command==='delivery-launch'?[ownCall('spawn',500)]:JSON.parse(readFileSync(callPath,'utf8'))
 if(command==='record-resume') {
-  writeFileSync(callPath,JSON.stringify([ownCall('resume',1100)]))
+  const launches = process.env.MODE === 'fresh-fallback' ? [ownCall('spawn',1100)] : [ownCall('resume',1100)]
+  if (process.env.MODE === 'extra-resume') launches.push(ownCall('resume',1150))
+  writeFileSync(callPath,JSON.stringify(launches))
   console.log('DRIVER: FORCED resume called=true action=resumed control')
 } else if(command==='record-start') {
   const rows=calls();rows.push(ownCall('spawn',1200),{at:1400,words:['get','--instance-id','cscb_'+key]})
@@ -866,7 +925,9 @@ require_ci_image() { :; }
 require_scenario_home() { :; }
 fail() { printf '%s\\n' "$*" >&2; exit 1; }
 real_instance() { printf 'cscb_%s' "$1"; }
-_scenario_now_ms() { printf 0; }
+clock=0; SCENARIO_POLL_S=inert
+_scenario_now_ms() { if [[ -e "$HOME/expired" ]]; then printf 30000; else printf '%s' "$clock"; fi; }
+sleep() { clock=$((clock + 6000)); }
 real_ad() {
   case "$1" in
     get) if [[ -f "$SCENARIO_ROOT/sent" ]]; then cat "$SCENARIO_ROOT/current.json"; else cat "$SCENARIO_ROOT/initial.json"; fi ;;
@@ -880,7 +941,14 @@ bun() { command bun "$SCENARIO_ROOT/observe.ts" "$@"; }
 wait_until() { shift 2; "$@" || "$@"; }
 real_wait_idle() { :; }
 stop_server() { [[ -s "$SCENARIO_ROOT/resume-before.json" ]]; printf 'stopped\\n' > "$SCENARIO_ROOT/stopped"; }
-cscb_run() { bun observer record-resume "$SLACK_STATE_DIR" seed shim root; }
+cscb_run() {
+  [[ "$*" == *" DRIVER_AGENT_DELIVERY=${delivery} "* && "\${!#}" == resume ]] || exit 7
+  local rc=0
+  "$HOME/bin/agent-director" --store-path fake resume --instance-id cscb_seed --delivery ${delivery} >"$HOME/client.out" 2>"$HOME/client.err" || rc=$?
+  if (( rc == 1 )); then cat "$HOME/outcome"; return; fi
+  (( rc == 0 )) || exit 7
+  bun observer record-resume "$SLACK_STATE_DIR" seed shim root
+}
 start_server() { printf 'started\\n' > "$SCENARIO_ROOT/started"; bun observer record-start "$SLACK_STATE_DIR" seed shim root; }
 real_wait_launch() { :; }
 # Deterministic observation clock; retain the real jq row transformation.
@@ -891,20 +959,39 @@ jq() {
   else command jq "$@"; fi
 }
 ${seedHelpers}
+${stoppedHelper}
 real_prove_resume seed ${delivery} forced-before-start next_step
 `
     try {
       const result = spawnSync('bash', ['-c', code], { encoding: 'utf8', timeout: 4000,
-        env: hostSafeChildEnv(root, { tools: ['bash', 'bun', 'cat', 'jq', 'grep', 'wc', 'mktemp', 'rm'], extras: { SCENARIO_ROOT: root, SCENARIO_FIXTURES: root,
-          SLACK_STATE_DIR: join(root,'state'), SCENARIO_AD_SHIM_LOG: join(root,'shim'), CSCB_PKG_DIR: join(import.meta.dir, '..'), REAL_NAME: 'seed', REAL_CHANNEL: 'seed', REAL_WORK: root } }) })
+        env: hostSafeChildEnv(root, { tools: ['bash', 'bun', 'cat', 'jq', 'grep', 'wc', 'mktemp', 'rm', 'mkdir', 'timeout'], extras: { SCENARIO_ROOT: root, SCENARIO_FIXTURES: root,
+          TMPDIR: root, MODE: mode!, SCENARIO_AD_ROOT: root, SLACK_STATE_DIR: join(root,'state'), SCENARIO_AD_SHIM_LOG: shimLog,
+          CSCB_PKG_DIR: join(import.meta.dir, '..'), REAL_NAME: 'seed', REAL_CHANNEL: 'seed', REAL_WORK: root } }) })
       expect(result.error).toBeUndefined()
+      assertNoLeak([result.stdout, result.stderr])
+      expect(result.stdout + result.stderr).not.toContain('opaque-pane-must-be-discarded')
       expect(existsSync(join(root, 'sent')), result.stderr).toBe(true)
       expect(readFileSync(join(root, 'sent'), 'utf8')).toBe('seed\n')
       expect(existsSync(current.jsonl_path)).toBe(true)
       expect(JSON.parse(readFileSync(join(root, 'resume-identity.json'),'utf8')).jsonl_path).toBeNull()
       expect({status:result.status,stderr:mode==='complete'?result.stderr:''}).toEqual({status:mode==='complete'?0:1,stderr:''})
-      expect(existsSync(join(root, 'stopped'))).toBe(mode === 'complete')
-      expect(existsSync(join(root, 'resume-before.json'))).toBe(mode === 'complete')
+      const seeded = mode !== 'missing-seed' && mode !== 'missing-completion'
+      expect(existsSync(join(root, 'stopped'))).toBe(seeded)
+      expect(existsSync(join(root, 'resume-before.json'))).toBe(seeded)
+      const launched = ['complete', 'fresh-fallback', 'extra-resume', 'driver-refused'].includes(mode!)
+      if (seeded) {
+        const checks = readFileSync(join(root, 'checks'), 'utf8').trim().split('\n')
+        const get = 'get --instance-id cscb_seed', probe = 'read-pane --instance-id cscb_seed --n-lines 1'
+        if (launched) expect(checks).toEqual([get, get, probe, get, probe, get, probe,
+          '--store-path fake resume --instance-id cscb_seed --delivery ' + delivery])
+        else {
+          expect(checks.every(c => c === get || c === probe)).toBe(true)
+          expect(existsSync(join(root, 'started'))).toBe(false)
+          if (mode === 'not-ended') expect(checks).toEqual(Array(5).fill(get))
+          else if (mode === 'never-gone') expect(checks).toEqual([get, get, probe, get, probe, get, probe, get, probe])
+          else expect(checks).toEqual(['probe-error', 'ambiguous', 'late-gone'].includes(mode!) ? [get, get, probe] : [get, get])
+        }
+      }
       if (mode === 'complete') {
         expect(result.stderr).toBe('')
         const before = JSON.parse(readFileSync(join(root, 'resume-before.json'), 'utf8'))
@@ -912,10 +999,29 @@ real_prove_resume seed ${delivery} forced-before-start next_step
         expect(before.fixture_observed_at_ms).toBeGreaterThan(0)
         const after=JSON.parse(readFileSync(join(root,'resume-after.json'),'utf8'))
         expect(after.fixture_observed_at_ms).toBe(2000)
+        expect(after.session_id).toBe(initial.session_id); expect(after.jsonl_path).toBe(current.jsonl_path)
+        expect(readFileSync(join(root, 'client.out'), 'utf8')).toBe('{"instance_id":"cscb_seed"}\n')
+        expect(readFileSync(join(root, 'client.err'), 'utf8')).toBe('')
         expect(JSON.parse(readFileSync(join(root,'lifecycle-calls.json'),'utf8')).map((c:any)=>c.words[0]))
           .toEqual(delivery==='typed'?['resume','spawn','get','send-keys','send-keys']:['resume','spawn','get'])
         expect(() => assertCompletedResumeSeed(initial, { ...current, session_id: 'foreign' }, entries, 'cscb_seed', seed)).toThrow()
-      } else expect(result.stderr).toContain(mode === 'missing-seed' ? 'setup input missing' : 'setup turn incomplete')
+      } else if (!seeded) expect(result.stderr).toContain(mode === 'missing-seed' ? 'setup input missing' : 'setup turn incomplete')
+      else expect(result.stderr).toContain(refusal[mode as keyof typeof refusal])
+      if (mode === 'driver-refused') {
+        expect(existsSync(join(root, 'started'))).toBe(false)
+        expect(readFileSync(join(root, 'client.out'), 'utf8')).toBe('')
+        expect(readFileSync(join(root, 'client.err'), 'utf8') === JSON.stringify(errorEnvelope) + '\n').toBe(true)
+        const directory = join(root, 'evidence')
+        captureScenarioEvidence({ directory, shimLog, stateDirs: [join(root, 'state')] }, { TEST_SECRET: secret })
+        assertNoLeak(writtenFile(directory))
+        for (const file of ['resume-driver.out', 'resume-ad.stderr', 'resume-ad.stdout']) {
+          expect(statSync(join(directory, file)).mode & 0o777).toBe(0o600)
+        }
+        expect(readFileSync(join(directory, 'resume-driver.out'), 'utf8')).toBe(driverLine.replace(secret, '[redacted]') + '\n')
+        expect(readFileSync(join(directory, 'resume-ad.stderr'), 'utf8')).toBe(JSON.stringify(errorEnvelope).replace(secret, '[redacted]') + '\n')
+        expect(readFileSync(join(directory, 'resume-ad.stdout'), 'utf8')).toBe('')
+        expect(readFileSync(join(directory, 'agent-director-shim.log'), 'utf8')).not.toContain('private stopping detail')
+      }
     } finally { rmSync(root, { recursive: true, force: true }) }
   })
   test.each(['old-only','other-key-only','same-key-immediate','same-key-after-poll','other-then-own'])(
@@ -964,12 +1070,13 @@ ${connected}
 _real_connected() { observations=$((observations+1)); printf 'OBSERVE:%s\\n' "$observations"; _cursor_connected "$@"; }
 ${waitLaunch}
 ${seedHelpers}
+_real_wait_seed_stopped() { :; }
 real_dm() { printf 'WORKLOAD\\n'; [[ "$ready" -eq 1 ]] || fail 'premature first workload push'; }
 real_prove_resume seed typed
 real_dm seed first-workload
 `
       try {
-        const r=Bun.spawnSync(['bash','-c',program],{env:hostSafeChildEnv(root,{tools:['bash','jq','grep','tail','wc','cat','mktemp','rm'],extras:{
+        const r=Bun.spawnSync(['bash','-c',program],{env:hostSafeChildEnv(root,{tools:['bash','jq','grep','tail','wc','cat','mktemp','rm','mkdir'],extras:{
           SCENARIO_ROOT:root,SLACK_STATE_DIR:join(root,'state'),SCENARIO_FIXTURES:root,SCENARIO_AD_SHIM_LOG:join(root,'shim'),REAL_NAME:'seed',REAL_CHANNEL:'seed',REAL_WORK:root}}),stdout:'pipe',stderr:'pipe'})
         const out=r.stdout.toString(),err=r.stderr.toString(),completes=!['old-only','other-key-only'].includes(mode!)
         expect(r.exitCode).toBe(completes?0:1)

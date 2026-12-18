@@ -93,7 +93,18 @@ export function captureScenarioEvidence(options: { directory: string; stateDirs:
       } catch { failed = true }
     }
   }
-  if (options.shimLog) keep(options.shimLog, 'agent-director-shim.log')
+  if (options.shimLog) {
+    keep(options.shimLog, 'agent-director-shim.log')
+    const capture = options.shimLog + '.forced-resume'
+    if (present(capture, true)) {
+      keep(join(capture, 'resume-driver.out'), 'resume-driver.out')
+      const reply = join(capture, 'reply')
+      if (present(reply, true)) {
+        // AD writes a success envelope to stdout and a refusal to stderr.
+        for (const stream of ['stdout', 'stderr']) keep(join(reply, stream), 'resume-ad.' + stream)
+      }
+    }
+  }
   if (failed) throw new Error('Scenario evidence incomplete')
 }
 
