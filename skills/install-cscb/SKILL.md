@@ -27,7 +27,7 @@ in `~/.config/claude-slack-channel-bots/startup-errors.log`:
 - `ad-system-install-unreachable`
 
 The gate appends a pointer to this skill on those three classes. Other
-failure classes (`ad-below-phase1-floor`, `ad-bun-version-too-old`,
+failure classes (`ad-below-phase1-floor`, `ad-bun-version-too-old`, `cscb-bun-version-too-old`,
 `ad-shim-*`, `ad-same-user`, `ad-version-floor-unreadable`) are NOT
 remediated by this skill — see the "Startup errors" section of `docs/troubleshooting.md` for
 those.
@@ -52,6 +52,10 @@ install and names no package-manager command for it: the client changes
 only with CSCB itself.
 
 ## Step 1 — Run the shared check
+
+Use Bun >=1.4.1 as required by the package's
+[Prerequisites](../../README.md#prerequisites), because the server checks its
+runtime separately from this agent-director diagnostic.
 
 From the CSCB project root, run:
 

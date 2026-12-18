@@ -62,6 +62,35 @@ describe('AD relaunch observations and typing leases', () => {
     expect(life.owner('alpha')).toBe('free')
   })
 
+  test('TR1 pending invalidates the current same-session covered reconnect lease and isolates replacement ownership from stale work', () => {
+    const { life } = harness()
+    life.observeRow('alpha', { state: 'waiting', session_id: 'conversation' })
+    const run = life.beginCoveredReconnect('alpha', 'conversation')!
+    const release = life.acquire('alpha', 'reconnect')!
+    expect(run).toBeDefined()
+    expect(life.ownsLease('alpha', release)).toBe(true)
+
+    life.observeRow('alpha', { state: 'pending', session_id: 'conversation' })
+    expect(life.ownsLease('alpha', release)).toBe(false)
+    expect(life.owner('alpha')).toBe('free')
+    expect(life.hasWaited('alpha')).toBe(false)
+
+    // Pending revoked the old invocation's lease. Complete its run, then
+    // create a replacement whose ownership stale completion cannot erase.
+    life.finishCoveredReconnectRun('alpha', run)
+    const replacement = life.beginCoveredReconnect('alpha', 'conversation')!
+    const replacementRelease = life.acquire('alpha', 'reconnect')!
+    expect(replacement).not.toBe(run)
+    expect(life.ownsLease('alpha', replacementRelease)).toBe(true)
+    life.finishCoveredReconnectRun('alpha', run)
+    release()
+    expect(life.coveredReconnectRun('alpha')).toBe(replacement)
+    expect(life.owner('alpha')).toBe('reconnect')
+    expect(life.ownsLease('alpha', replacementRelease)).toBe(true)
+    replacementRelease()
+    expect(life.owner('alpha')).toBe('free')
+  })
+
   test.each(['pending', 'ended', 'missing'])('entry into %s resets readiness and reports relaunch once, per persona', state => {
     const { life } = harness()
     const events: unknown[] = []
@@ -183,27 +212,59 @@ describe('deferred reconnect ownership', () => {
     life.forget(key); life.activate(key)
     expect(life.beginCoveredReconnect(key, 'independent-conversation')!.exhausted).toBeUndefined()
   })
-  test.each(['ended', 'missing'] as const)('CR1 same-conversation %s releases the lease but retains resume ownership and retry', async state => {
+  test.each(['ended', 'missing'] as const)('CR1 same-conversation %s retains the exact covered reconnect lease and retry until invalidated', async state => {
     const { life } = harness()
     life.observeRow('alpha', { state: 'waiting', session_id: 'original' })
     const run = life.beginCoveredReconnect('alpha', 'original')!
-    life.defer('alpha'); life.acquire('alpha', 'reconnect')
+    life.defer('alpha')
+    const release = life.acquire('alpha', 'reconnect')!
     life.observeRow('alpha', { state, session_id: 'original' })
     life.observeRow('alpha', { state, session_id: 'original' })
-    expect(life.owner('alpha')).toBe('free')
+    expect(life.owner('alpha')).toBe('reconnect')
+    expect(life.ownsLease('alpha', release)).toBe(true)
+    expect(life.acquire('alpha', 'delivery')).toBeUndefined()
     expect(life.coveredReconnectRun('alpha')).toBe(run)
     expect(life.deferred('alpha')).toEqual({ due: false })
-    life.observeRow('alpha', { state: 'waiting', session_id: 'replacement' })
+    life.observeRow('alpha', { state, session_id: 'replacement' })
+    expect(life.owner('alpha')).toBe('free')
+    expect(life.ownsLease('alpha', release)).toBe(false)
     expect(life.coveredReconnectRun('alpha')).toBeUndefined()
     expect(life.deferred('alpha')).toBeUndefined()
     const newer = life.beginCoveredReconnect('alpha', 'replacement')!
+    const newerRelease = life.acquire('alpha', 'reconnect')!
     life.defer('alpha'); life.finishCoveredReconnectRun('alpha', run)
+    release()
     expect(life.coveredReconnectRun('alpha')).toBe(newer)
+    expect(life.ownsLease('alpha', newerRelease)).toBe(true)
     expect(life.deferred('alpha')).toEqual({ due: false })
+
+    // Retirement removes the exception even while that invocation's lease
+    // is still held. A later same-session end invalidates it normally.
+    life.finishCoveredReconnectRun('alpha', newer)
+    life.observeRow('alpha', { state: 'waiting', session_id: 'replacement' })
+    life.observeRow('alpha', { state, session_id: 'replacement' })
+    expect(life.owner('alpha')).toBe('free')
+    expect(life.ownsLease('alpha', newerRelease)).toBe(false)
+
+    // A covered run never protects a delivery-owned lease from a dead row.
+    life.observeRow('alpha', { state: 'waiting', session_id: 'replacement' })
+    const deliveryRun = life.beginCoveredReconnect('alpha', 'replacement')!
+    const deliveryRelease = life.acquire('alpha', 'delivery')!
+    expect(deliveryRelease).toBeDefined()
+    life.defer('alpha')
+    life.observeRow('alpha', { state, session_id: 'replacement' })
+    expect(life.owner('alpha')).toBe('free')
+    expect(life.ownsLease('alpha', deliveryRelease)).toBe(false)
+    expect(life.coveredReconnectRun('alpha')).toBe(deliveryRun)
+
     life.forget('alpha'); life.activate('alpha')
     expect(life.coveredReconnectRun('alpha')).toBeUndefined()
+    expect(life.ownsLease('alpha', deliveryRelease)).toBe(false)
     life.beginCoveredReconnect('alpha', 'replacement'); life.defer('alpha')
+    const shutdownRelease = life.acquire('alpha', 'reconnect')!
+    expect(shutdownRelease).toBeDefined()
     await life.stop()
+    expect(life.ownsLease('alpha', shutdownRelease)).toBe(false)
     expect(life.coveredReconnectRun('alpha')).toBeUndefined()
     expect(life.deferred('alpha')).toBeUndefined()
   })

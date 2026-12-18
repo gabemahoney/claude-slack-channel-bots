@@ -1,3 +1,5 @@
+import * as sessionInUseRetry from '../src/unavailable-retry.ts'
+import { markedSessionInUse, SESSION_IN_USE_DIAGNOSTIC_MARKERS } from './test-helpers/agent-director-stub.ts'
 import { useImmediateTypingLifecycle } from './test-helpers/legacy-typing.ts'
 useImmediateTypingLifecycle()
 
@@ -3018,13 +3020,28 @@ describe('started at the ladder\'s ErrSpawnNotResumable with dead evidence: the 
   const SEQUENCE_CALLS = ['kill', 'get', 'findMissing', 'get', 'resume'] as const
 
   /** Run P's sequence to its step-6 `resume`, which answers `err`; the `get` after it (the not-resumable step's re-read) answers `reread`. */
-  async function runToStep6Resume(h: RecoveryHarness, key: string, err: Error, reread?: GetResult | Error): Promise<{ outcome: LiveRowSequenceOutcome; order: string[] }> {
-    const row = personaRow(h, key, { state: ENDED, session_id: SESSION_ID })
+  async function runToStep6Resume(h: RecoveryHarness, key: string, err: Error, reread?: GetResult | Error, sessionId = SESSION_ID): Promise<{ outcome: LiveRowSequenceOutcome; order: string[] }> {
+    const row = personaRow(h, key, { state: ENDED, session_id: sessionId })
     h.script({ resumeError: err, getResult: row, ...(reread === undefined ? {} : { getQueue: [cannedOk(row), cannedOk(row), reread instanceof Error ? cannedErr(reread) : cannedOk(reread)] }) })
     const order = recordCallOrder(h)
     const outcome = await h.runSequence(key, { lastReadState: LIVE, keepsConversation: true })
     return { outcome, order }
   }
+
+  test('b.rdy step 6 session-in-use ends without launch and arms exactly one dedicated retry', async () => {
+    const { h, p } = build()
+    const { outcome, order } = await runToStep6Resume(h, p, markedSessionInUse(), undefined, SESSION_IN_USE_DIAGNOSTIC_MARKERS.session_id)
+    expect(outcome).toMatchObject({ kind: LIVE_ROW_OUTCOME_NOT_LAUNCHED, launchKind: LIVE_ROW_LAUNCH_RESUME, notLaunched: 'session-in-use', kills: 1 })
+    expect(order).toEqual([...SEQUENCE_CALLS])
+    expect(h.sequenceRunning(p)).toBe(false)
+    expect(h.stub.calls.spawnCalls).toEqual([])
+    expect(h.stub.calls.deleteCalls).toEqual([])
+    expect(h.errors.some(line => line.includes('its row turned live') || line.includes('lost race'))).toBe(false)
+    const diagnostics = JSON.stringify([h.lines, h.errors, h.notices, h.outageNotices, h.episodeNotices, h.lostMessageNotices, h.startupErrors()])
+    expect(diagnostics).toContain('session-in-use')
+    for (const marker of Object.values(SESSION_IN_USE_DIAGNOSTIC_MARKERS)) expect(diagnostics).not.toContain(marker)
+    expectEndArmed(h, outcome, sessionInUseRetry.UNAVAILABLE_RETRY_CAUSE_SESSION_IN_USE)
+  })
 
   test('step 6\'s resume answering CONFLICT: P latched with the refused operation "resume", the sequence ends with no further call and nothing armed', async () => {
     const { h, p } = build()

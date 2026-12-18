@@ -96,6 +96,8 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import {
+  TEST_BUN_MINIMUM,
+  bunTestFloorRefusal,
   AGENT_DIRECTOR_INSTALL_DIR,
   AGENT_DIRECTOR_INSTALL_PATH,
   CLAUDE_DIR,
@@ -905,5 +907,27 @@ describe('scripts/preflight.sh SR-2.3: bun test runs under a scratch HOME', () =
     expect(run.status).toBe(13)
     expect(run.stderr).toMatch(/^SR-2\.3 \(preflight\): 'mktemp -d' failed, so 'bun test' could not be given a scratch HOME\. .*'\/publish patch'\.$/m)
     expect(run.calls).toEqual([])
+  })
+})
+
+
+describe('Bun test floor refusal', () => {
+  test.each([
+    ['1.3.12', false], ['1.3.14', false], ['1.4.0', false],
+    ['1.4.1', true], ['1.4.4', true], ['1.5.0', true], ['2.0.0', true],
+    ['1.04.1', false], ['01.4.1', false], ['1.4.01', false],
+    ['1.4.1+.', false], ['1.4.1+a..b', false], ['1.4.1+ ', false],
+    ['1.4.4+abc.1', true],
+    ['', false], ['not-a-version', false], ['1.4', false],
+  ] as const)('%j supported=%s', (version, supported) => {
+    const refusal = bunTestFloorRefusal(version)
+    if (supported) expect(refusal).toBeNull()
+    else {
+      expect(refusal).toContain(version)
+      expect(refusal).toContain(`>=${TEST_BUN_MINIMUM}`)
+      expect(refusal).toContain('tests/README.md')
+      expect(refusal).toContain('Running the unit suite')
+      expect(refusal).not.toMatch(/[\r\n]/)
+    }
   })
 })

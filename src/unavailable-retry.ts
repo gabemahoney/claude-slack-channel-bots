@@ -470,6 +470,9 @@ export const UNAVAILABLE_RETRY_CAUSE_COLLISION = 'collision'
  */
 export const UNAVAILABLE_RETRY_CAUSE_LOST_RACE = 'spawn-not-resumable-lost-race'
 
+/** Resume refused because another live row records its session; never counted. */
+export const UNAVAILABLE_RETRY_CAUSE_SESSION_IN_USE = 'session-in-use'
+
 /**
  * The cause of a persona held for an old life: an old-life wait it waits on ended with its hold going on (an
  * UNAVAILABLE, ENVIRONMENT, CONFIG or UNCLASSIFIED answer, a kill failure, a

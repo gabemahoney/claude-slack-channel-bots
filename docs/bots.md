@@ -80,7 +80,7 @@ Fresh or reuse Claude launches deny `AskUserQuestion` through the agent-director
 
 ### Memory-directory reads
 
-Each fresh or reuse Claude launch saves one `Read(//<config-dir>/projects/*/memory/**)` allowance for its own `claude_config_dir`, else the top-level one, else `~/.claude`, subject to deny rules and managed restrictions; resume retains it. Personas using that directory share its notes, while reads from another directory use the permission relay. A confirmed `claude_config_dir` change gives only that persona the new directory's rule at its next launch. See [memory-read permissions](../skills/debug-slack-channel-bots/SKILL.md#next-launch-and-server-wide-settings) for symlinks and the credential boundary.
+Each fresh or reuse Claude launch saves one `Read(//<config-dir>/projects/*/memory/**)` allowance for its own `claude_config_dir`, else the top-level one, else `~/.claude`, subject to deny rules and managed restrictions. Resume retains the rule, which never grants access to credentials at the directory root. Personas using that directory share its notes, while reads from another directory use the permission relay. A confirmed `claude_config_dir` change gives only that persona the new directory's rule at its next launch. See [memory-read permissions](../skills/debug-slack-channel-bots/SKILL.md#next-launch-and-server-wide-settings) for symlinks and the credential boundary.
 
 ---
 

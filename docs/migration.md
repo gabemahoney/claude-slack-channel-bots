@@ -290,6 +290,8 @@ For a pre-persona host needing the historical Phase 1 transition, do steps 1, 2,
 
 ### Upgrading to per-Bot Agent Delivery
 
+Use Bun >=1.4.1 for this CSCB release's installation and server launcher; see [Prerequisites](../README.md#prerequisites).
+
 1. **Install the 0.19.4 bridge first:** record the operator's go-ahead and exact current CSCB version; stage that package and the released AD `v0.21.1` installer/assets, verifying release identities and availability before downtime. Existing Bots also need published `claude-slack-channel-bots@0.19.4`; unavailable releases mean stop, with no RC/source substitute.
    - **Classify the host:** as the workers' user, check the bot launcher's HOME/PATH and preferred `$HOME/.config/agent-director/bin/agent-director`; run `agent-director version` only when its binary is found. Locate any existing installation, store or workers even without Bots, recording the resolved binary, `config_dir`, store and user/HOME/tmux identity; a missing command alone proves no fresh host.
    - **No existing Bots:** skip bridge preparation and continue at step 3; only when AD installation, state and workers are all absent is there no old-CLI reconciliation, store restore or migration to invent. A host with AD state/workers still needs step 3's existing-AD checks; resolve an absent compatible CLI before proceeding.

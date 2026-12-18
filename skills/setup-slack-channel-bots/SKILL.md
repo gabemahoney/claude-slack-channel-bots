@@ -22,6 +22,9 @@ anything already done.
 The persona configuration reference, `docs/configuration.md` in the package,
 is the authority. This skill links to its sections instead of repeating them.
 
+Use Bun >=1.4.1 for this release, as required by the package's
+[Prerequisites](../../README.md#prerequisites), because the server refuses older runtimes.
+
 ## Constraints
 
 These rules hold on either hosting Agent, regardless of the Bot's selected
@@ -135,9 +138,9 @@ jq -r '.personas[] | select((.agent == "claude" or (has("agent") | not)) and (ha
 - **Missing:** postinstall writes a skeleton with an empty `personas` array.
   Ask the operator to recover the skeleton files in their terminal.
 
-  On bun ≥ 1.1, run `bun pm -g untrusted` and run `bun pm -g trust claude-slack-channel-bots` only if it lists the package. Trust is optional; the files on disk are the only pass criterion.
+  Run `bun pm -g untrusted` and run `bun pm -g trust claude-slack-channel-bots` only if it lists the package. Trust is optional; the files on disk are the only pass criterion.
 
-  The `0 scripts ran … already trusted` exit 1 is harmless and never a rollback trigger. On bun 1.0.x, both subcommands report `unknown command`; skip them.
+  The `0 scripts ran … already trusted` exit 1 is harmless and never a rollback trigger.
 
   If `config.json` or `~/.claude/slack-mcp.json` is missing, run:
 

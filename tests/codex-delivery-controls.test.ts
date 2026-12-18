@@ -439,7 +439,9 @@ describe('D1 closing enforcement without a CSCB server (synthetic shell evidence
     ].join('\n')
     try {
       const child = spawnSync('bash', ['-c', script, 'synthetic-closure', scratch], {
-        env: hostSafeChildEnv(root, { tools: ['bash', 'grep', 'sed', 'rm'] }), encoding: 'utf8', timeout: 5000,
+        env: hostSafeChildEnv(root, { tools: ['bash', 'bun', 'grep', 'sed', 'rm'], extras: {
+          SCENARIO_FIXTURES: join(import.meta.dir, 'integration/fixtures'),
+        } }), encoding: 'utf8', timeout: 5000,
       })
       expect(child.error).toBeUndefined(); expect(child.signal).toBeNull()
       assertNoLeak({ stdout: child.stdout, stderr: child.stderr })

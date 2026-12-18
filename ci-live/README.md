@@ -29,10 +29,10 @@ exception is `hgx`, which takes a value only as an argument (see
     created on the current VM through mail.tm's API, and its address is also
     in `/tmp/cscb-test-mailbox-address.txt`.
 - On the VM: docker, the `/ci` base image (check with
-  `bun scripts/safe-docker-inspect.ts docker image inspect cscb-ci-base:v17`;
+  `bun scripts/safe-docker-inspect.ts docker image inspect cscb-ci-base:v18`;
   if confirmed missing, run `/ci` once with `CSCB_AD_SRC_DIR` set: see
   `docker/README.md`; an inspection error stops the check, with no raw fallback), Google Chrome
-  (`google-chrome --version`), bun, and `CSCB_AD_SRC_DIR` set to a checkout
+  (`google-chrome --version`), Bun >=1.4.1 (tested on 1.4.4), and `CSCB_AD_SRC_DIR` set to a checkout
   of agent-director's source tree holding the tag of the release the base
   pins (`ARG AD_VERSION` in `docker/Dockerfile.test.base`, `v0.21.1`). A run
   takes its agent-director binary explicitly: the release's
@@ -49,7 +49,7 @@ exception is `hgx`, which takes a value only as an argument (see
 - For a full run or either Guided Setup check: the host's own existing Codex
   login and a top-level model in its selected `config.toml`. Complete sign-in
   in your terminal before running; never transfer a login from another host.
-  The runner rebuilds `cscb-ci-live:v2` from `cscb-ci-base:v17` and checks
+  The runner rebuilds `cscb-ci-live:v2` from `cscb-ci-base:v18` and checks
   that `codex-code-mode-host` is executable. As `testuser`, the build verifies
   that `/usr/local/bin/codex` resolves to `/opt/codex/0.166.0/bin/codex`
   and reports `codex-cli 0.166.0`.
@@ -81,9 +81,15 @@ A VM reboot can loosen these modes: at boot the pod's `fsGroup` re-applies
 its group to the files. After a reboot, check the modes with the `stat`
 above before a run.
 
-The base pins runtime and client `0.21.1`; the runtime's peeled release commit
-is `d5a8038014ac47afd793526b777edb58aa050330`. The client pin is independent
-of the unchanged host floor `0.12.0`. A `/ci` admission must pass the
+The base pins Bun to `1.4.4` and the agent-director runtime and bundled client
+to `0.21.1`. The runtime's peeled release commit is `d5a8038014ac47afd793526b777edb58aa050330`.
+
+These pins are independent of the [host CLI checks](../docs/agent-director.md#checking-your-agent-director-install).
+The Codex Bots check sets the serving minimum at `0.20.0` (release candidates
+included), even on Claude-only hosts. CSCB retains the Phase 1 check at
+`0.12.0` (also the client's CLI minimum) and the Agent Delivery check at `0.19.0`.
+
+A `/ci` admission must pass the
 [pinned-release and cached-base check](../docker/README.md#pinned-agent-director-release-check):
 unpublished pins, digest mismatch, lookup failure and mismatched provenance FAIL
 without an offline path or override. Update pins and rebuild for drift, or

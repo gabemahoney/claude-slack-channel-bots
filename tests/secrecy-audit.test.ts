@@ -578,6 +578,9 @@ const HELPER_SURFACES: Record<string, Record<string, string>> = {
     sentinelInMessage: 'plants the leak sentinel in an error message (in a fake token and a ticket URL)',
     sentinelTicketUrl: 'plants the leak sentinel in a ticket URL',
   },
+  'tests/test-helpers/debug-redaction-overlap.ts': {
+    maskingOverlap: 'builds sentinel-bearing fake tokens, ticket URLs and environment-secret fixtures',
+  },
   'tests/test-helpers/shared-channels.ts': { sharedRecoveryRequest: 'binds exact damaged evidence and optional replacement input through the production grammar', deliveryAttempt: 'builds caller-retained attempt inputs', contradictoryBotHistory: 'derives malformed durable attempt evidence', deliveryResultSamples: 'builds durable attempt result variants', makeMembershipHarness: 'builds authenticated connection and durable membership composition', configBytes: 'serializes config input', initialSharedState: 'builds a shared config-state envelope', writeSharedState: 'writes the shared config-state envelope', makeSharedAuthority: 'builds and writes the shared authority' },
   'tests/test-helpers/persona-config.ts': { writeConfigFile: 'writes a config file' },
   'tests/test-helpers/ad-settings.ts': { writeAgentDirectorConfig: "writes agent-director's config.toml" },
@@ -1450,6 +1453,31 @@ describe('every suite that touches config, credentials or reload calls assertNoL
     }
     for (const imported of ['threadPath', 'threadJoin', 'THREAD_PERSONAS', 'type ThreadMemoryHarness']) {
       expect(touchReasonsOf(suite, `import { ${imported} } from './test-helpers/thread-memory.ts'`)).toEqual([])
+    }
+  })
+
+  test('the masking-overlap builder touches, its constants and types do not, and every consumer leak-checks without exemption', () => {
+    const helper = 'tests/test-helpers/debug-redaction-overlap.ts', suite = 'tests/real-debug-log.test.ts'
+    for (const imported of ['maskingOverlap', 'maskingOverlap as fixture']) {
+      expect(touchReasonsOf(suite, `import { ${imported} } from './test-helpers/debug-redaction-overlap.ts'`)).toEqual([
+        `imports maskingOverlap from ${helper}: ${HELPER_SURFACES[helper]!.maskingOverlap}`,
+      ])
+    }
+    for (const code of [
+      "import { MASKING_OVERLAPS } from './test-helpers/debug-redaction-overlap.ts'",
+      "import { expectOverlapMasked } from './test-helpers/debug-redaction-overlap.ts'",
+      "import type { MaskingOverlap } from './test-helpers/debug-redaction-overlap.ts'",
+      "import { type MaskingOverlap } from './test-helpers/debug-redaction-overlap.ts'",
+      "import type { maskingOverlap } from './test-helpers/debug-redaction-overlap.ts'",
+    ]) expect(touchReasonsOf(suite, code)).toEqual([])
+    const touching = SUITES.filter(file => touchReasons(file).some(reason => reason.includes(helper)))
+    expect(touching).toContain(suite)
+    expect(touching).toContain('tests/integration/failure-evidence.test.ts')
+    expect(touching.map(file => [file, callsAssertNoLeak(file), file in EXEMPT])).toEqual(touching.map(file => [file, true, false]))
+    for (const file of touching) {
+      const withoutCalls = codeOf(file).replace(/(?<![\w.$])assertNoLeak\s*\(/g, 'void (')
+      expect(touchReasonsOf(file, withoutCalls).some(reason => reason.includes(helper))).toBe(true)
+      expect(callsAssertNoLeak(file, withoutCalls)).toBe(false)
     }
   })
 

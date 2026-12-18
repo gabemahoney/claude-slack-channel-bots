@@ -528,6 +528,7 @@ import {
   reportAgentDirectorError,
   reportDeferredUnavailable,
   reportLostRaceAtSite,
+  reportSessionInUseAtSite,
   reportReuseCollisionAtSite,
   reportSystemPromptFailureAtSite,
   reportUnclassifiedAtSite,
@@ -570,6 +571,7 @@ import {
   type AdKillCall,
   type AdVerb,
   classifyAdError,
+  sessionInUseDetailsOf,
   classifyWithInvalidFlagsRecheck,
   conflictDescriptionOf,
   describeAdErrorClassification,
@@ -813,6 +815,7 @@ import {
   runOutsideAttempts,
   unavailableRetryCauseFor,
   UNAVAILABLE_RETRY_CAUSE_LOST_RACE,
+  UNAVAILABLE_RETRY_CAUSE_SESSION_IN_USE,
   UNAVAILABLE_RETRY_CAUSE_OLD_LIFE_HOLD,
   UNAVAILABLE_RETRY_CAUSE_COLLISION,
   UNAVAILABLE_RETRY_CAUSE_SEQUENCE_ENDED,
@@ -834,6 +837,7 @@ import {
 import {
   LIVE_ROW_ARM_ENDED,
   LIVE_ROW_ARM_LOST_RACE,
+  LIVE_ROW_ARM_SESSION_IN_USE,
   LIVE_ROW_ARM_NOT_JUDGED,
   LIVE_ROW_ARM_COLLISION,
   LIVE_ROW_LAUNCH_ANSWER_LAUNCHED,
@@ -842,6 +846,7 @@ import {
   LIVE_ROW_NOT_LAUNCHED_CAPPED,
   LIVE_ROW_NOT_LAUNCHED_NOT_APPLIED,
   LIVE_ROW_NOT_LAUNCHED_NOT_RESUMABLE,
+  LIVE_ROW_NOT_LAUNCHED_SESSION_IN_USE,
   LIVE_ROW_NOT_LAUNCHED_NOT_RESUMABLE_LATCHED,
   LIVE_ROW_NOT_LAUNCHED_NOT_RESUMABLE_PENDING,
   LIVE_ROW_NOT_LAUNCHED_REUSE_COLLISION,
@@ -4429,7 +4434,7 @@ export async function reconnectMcpWithCause(
           pauseRefusalObserved = false
           if (reconnectRun && ready()) coveredReconnectRefusals?.clear(key, reconnectRun, 'conditional pause completed')
         },
-        definiteResumeFailure: error => error instanceof PersonaEligibilityChanged || isNoTranscriptResumeError(error),
+        definiteResumeFailure: error => error instanceof PersonaEligibilityChanged || isNoTranscriptResumeError(error) || sessionInUseDetailsOf(error) !== undefined,
         connection: () => getSessionByPersona(key),
         ready,
         readRow: async () => {
@@ -4452,8 +4457,8 @@ export async function reconnectMcpWithCause(
         resume: async (finished): Promise<CoveredResumeDecision> => {
           const profile = agentProfileForRow(finished.agent)
           if (!profile || profile.recoversOwnMcpSession) return 'profile-skipped'
-          // AD's observed end releases the old lease. Reacquire it before
-          // resume and use the existing tracked launch/outage boundary.
+          // The current covered run keeps its lease across its pause's end.
+          // Preserve the free-owner fallback and the tracked launch/outage boundary.
           if (life?.owner(key) === 'free') release = life.acquire(key, 'reconnect')
           if (life && !release) throw new Error('Covered reconnect lost lifecycle ownership')
           const persona = appliedPersonaForResume(key)
@@ -4494,6 +4499,10 @@ export async function reconnectMcpWithCause(
       if (error instanceof PersonaEligibilityChanged || !current()) {
         retire()
         return { outcome: 'transient', retryDisabled: true }
+      }
+      if (sessionInUseDetailsOf(error)) {
+        console.error(sessionInUseLine('[slack] covered reconnect:', `persona=${key}`, 'covered'))
+        return defer()
       }
       if (isNoTranscriptResumeError(error)) {
         if (reconnectRun) reconnectRun.resumeRefused = error
@@ -10336,6 +10345,8 @@ interface ResumeSite<R> {
   readonly noTranscript: (err: AgentDirectorError) => Promise<R>
   /** The `ErrSpawnNotResumable` row: the site's not-resumable step. */
   readonly notResumable: (err: unknown) => Promise<R>
+  /** The sequence owns its no-launch result and retry arm; other sites use the attempt reporter. */
+  readonly sessionInUse?: () => R
   /**
    * Told once when the `resume` answered `ErrSpawnNotFound`, before the plain
    * spawn after it (a read of the row as gone, which
@@ -10351,6 +10362,15 @@ interface ResumeSite<R> {
   readonly plainSpawnCollided: (err: unknown) => Promise<R>
 }
 
+
+/** Fixed diagnostic: never render the refusal's untrusted holder identifiers or description. */
+export function sessionInUseLine(head: string, ref: string, retry: 'armed' | 'not-armed' | 'sequence' | 'covered'): string {
+  const ending = retry === 'armed' ? 'the retry timer is armed'
+    : retry === 'not-armed' ? 'the retry timer could not be armed'
+      : retry === 'sequence' ? 'the sequence ends without its launch'
+        : 'covered reconnect is deferred'
+  return `${head} resume refused for ${ref}: another live row records this session; session-in-use, nothing launched or counted; ${ending}`
+}
 
 async function resumeAtSite<R>(site: ResumeSite<R>): Promise<SpawnPersonaResult | R> {
   const { persona, isStartup, ref, lastRead, head } = site
@@ -10385,6 +10405,15 @@ async function resumeAtSite<R>(site: ResumeSite<R>): Promise<SpawnPersonaResult 
     // the latch before the answer's own row (the no-transcript reuse, the
     // spawn after ErrSpawnNotFound, a counted failure) is handled.
     if (isDefiniteLaunchAnswer(err, 'resume')) clearLatchBeforeOutcome(key)
+    if (sessionInUseDetailsOf(err)) {
+      if (site.sessionInUse) {
+        console.error(sessionInUseLine(head, ref, 'sequence'))
+        return site.sessionInUse()
+      }
+      const armed = reportSessionInUseAtSite(key)
+      console.error(sessionInUseLine(head, ref, armed ? 'armed' : 'not-armed'))
+      return { key, action: SPAWN_ACTION_RETRYING }
+    }
     if (isNoTranscriptResumeError(err)) return site.noTranscript(err)
     if (isAdErrorInstance(err, ErrSpawnNotResumable)) return site.notResumable(err)
     if (isAdErrorInstance(err, ErrSpawnNotFound)) {
@@ -15045,6 +15074,7 @@ async function sequenceLaunchCall(
       return sequenceReuseAnswer(persona, reused)
     },
     notResumable: (err) => sequenceNotResumable(key, ref, err),
+    sessionInUse: () => ({ key, action: LIVE_ROW_OUTCOME_NOT_LAUNCHED, reason: LIVE_ROW_NOT_LAUNCHED_SESSION_IN_USE }),
     plainSpawnCollided: () => Promise.resolve(sequenceSpawnCollision(persona)),
   })
 }
@@ -15166,6 +15196,7 @@ const LIVE_ROW_SEQUENCE_ARM_CAUSE_LABELS: { readonly [C in LiveRowSequenceArmCau
   [LIVE_ROW_ARM_ENDED]: UNAVAILABLE_RETRY_CAUSE_SEQUENCE_ENDED,
   [LIVE_ROW_ARM_COLLISION]: UNAVAILABLE_RETRY_CAUSE_COLLISION,
   [LIVE_ROW_ARM_LOST_RACE]: UNAVAILABLE_RETRY_CAUSE_LOST_RACE,
+  [LIVE_ROW_ARM_SESSION_IN_USE]: UNAVAILABLE_RETRY_CAUSE_SESSION_IN_USE,
 })
 
 /**

@@ -203,8 +203,14 @@ export function createDeliveryLifecycle(options: {
         (s.session !== undefined && row.session_id !== undefined && row.session_id !== s.session)
       if (changed) {
         s.waited = false; s.reconnectInput = undefined
-        // An AD-observed transition invalidates any keys awaiting an old lease.
-        s.owner = 'free'; s.lease = undefined
+        // A covered pause can end this Conversation before its call returns
+        // or its refusal is reconciled. Its current reconnect keeps the exact
+        // lease through the fresh finished-row read and resume, until finally.
+        const coveredReconnectOwnsEnd = (row.state === 'ended' || row.state === 'missing') &&
+          api.active(key) && s.owner === 'reconnect' && s.lease !== undefined &&
+          s.coveredRun !== undefined && !s.coveredRun.exhausted && s.coveredRun.session === s.session &&
+          (row.session_id === undefined || row.session_id === s.coveredRun.session)
+        if (!coveredReconnectOwnsEnd) { s.owner = 'free'; s.lease = undefined }
       }
       const firstWaiting = row.state === 'waiting' && !s.waited
       s.state = row.state
@@ -214,7 +220,7 @@ export function createDeliveryLifecycle(options: {
       if (changed) relaunchObserver?.(key, row, firstBinding)
       if (firstWaiting) firstWaitingObserver?.(key, row)
       if (row.state === 'ended' || row.state === 'missing') {
-        // An expected pause releases its typing lease above, but its resume still owns the retry.
+        // A covered run retains its resume/retry phase through its own pause's end.
         if (!s.coveredRun && !api.coveredReconnect(key)) api.clearDeferred(key)
         s.reconnectInput = undefined
       }

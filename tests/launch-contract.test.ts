@@ -1,9 +1,11 @@
+import * as sessionInUseRetry from '../src/unavailable-retry.ts'
+import { errSessionInUse, markedSessionInUse, SESSION_IN_USE_DIAGNOSTIC_MARKERS } from './test-helpers/agent-director-stub.ts'
 import { LAUNCH_TIMEOUT_FORM_CALL_TIMEOUT, LAUNCH_TIMEOUT_FORM_TMUX_UNRESPONSIVE, type LaunchTimeoutForm } from '../src/ad-error-class.ts'
 import { _resetReactionsInForce, reactionsInForceOf, recordReactionsInForce, type ReactionsInForce } from '../src/persona-reactions.ts'
 import { createBusySendTimingStore, openBusySendTimingStore, setBusySendTimingStore, launchedBusySendTiming } from '../src/busy-send-timing.ts'
 /** every actual launch prepares current bytes and fails closed, and every plain and reuse spawn passes its persona's own start arguments and Start Labels. */
 import { afterEach, describe, expect, test, beforeEach, spyOn } from 'bun:test'
-import { readFileSync, writeFileSync, existsSync, mkdirSync, realpathSync, symlinkSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync, existsSync, mkdirSync, realpathSync, symlinkSync, rmSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { parse } from 'smol-toml'
 import * as adSettings from '../src/ad-settings.ts'
@@ -14,7 +16,7 @@ import { agentSwitchFreshStartLine, LIVE_ROW_LAUNCH_RESUME, LIVE_ROW_LAUNCH_REUS
 import { renderPersonaRef, CONFIG_DIR_LABEL_PREFIX, EFFORT_LABEL_KEY, EFFORT_LABEL_PREFIX, effortLabelValue, MODEL_LABEL_KEY, MODEL_LABEL_PREFIX, modelLabelValue, PERSONA_LABEL_PREFIX, personaInstanceId, personaSpawnEnv, personaTmuxSessionName, SERVICE_LABEL, personaPromptFilePath } from '../src/persona-identity.ts'
 import { MAX_LOGGED_MESSAGE_LENGTH } from '../src/persona-connection-errors.ts'
 import { REDACTED_TOKEN_PLACEHOLDER, REDACTED_URL_PLACEHOLDER } from '../src/slack-log-redaction.ts'
-import { BOT_TOKEN_PREFIX, fakeToken, sentinelTicketUrl, assertNoLeak } from './test-helpers/credentials.ts'
+import { BOT_TOKEN_PREFIX, fakeToken, sentinelInMessage, sentinelTicketUrl, assertNoLeak } from './test-helpers/credentials.ts'
 import { cannedSpawnResult, errSpawnDeniedFlag, errTmuxSessionCreate, errTmuxUnresponsiveLaunchTimeout, errCallTimeout, errCwdNotFound, cannedErr, cannedStatusResult, errInstanceIdCollision, errNoSessionId, errSpawnNotFound, type PersonaGetResultOverrides, cannedOk, errTmuxSessionConflict, errTmuxUnresponsive, STUB_TMUX_SESSION_NAME } from './test-helpers/agent-director-stub.ts'
 import { type SpawnResult, type SpawnParams, type GetResult, type ResumeParams } from 'agent-director'
 import { MAX_LAUNCH_ARGUMENT_BYTES } from '../src/codex-launch-args.ts'
@@ -34,6 +36,8 @@ import {
 import { createDeliveryLifecycle } from '../src/delivery-lifecycle.ts'
 import { runEnabledReconnectBranch } from './test-helpers/covered-reconnect.ts'
 import { COVERED_AD_VERSION, BELOW_CLIENT_MIN_VERSION, CLIENT_MIN_VERSION } from './test-helpers/agent-director-versions.ts'
+import { spawnSync } from 'node:child_process'
+import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { join } from 'node:path'
 import { buildTemplateParams, buildPersonaAgentArgs, deriveMemoryReadAllowRule, EFFORT_ARG_PREFIX, MODEL_ARG_PREFIX } from '../src/agent-director-template.ts'
 import { type Persona, type PersonaReaction, type EffortLevel, type PersonaConfig, MCP_SERVER_NAME, resolveServerStateDir, AGENT_DELIVERY_VALUES, type AgentDelivery } from '../src/config.ts'
@@ -1797,6 +1801,157 @@ describe('native Busy Send timing publication', () => {
   )
 })
 
+describe('b.rdy shared resume session-in-use refusal', () => {
+  const routes = ['ladder', 'forced', 'recheck', 'sequence'] as const
+  const cases = [CLAUDE_PROFILE.agent, CODEX_PROFILE.agent].flatMap(agent => routes.map(route => ({ agent, route })))
+  test.each(cases)('$agent $route preserves the conversation and queue without a target reread or fallback', async ({ agent, route }) => {
+    const h = buildWith([{ agent }, {}], { harnessNow: true, latchRecheck: route === 'recheck' })
+    installPreparer(h)
+    const [key, peer] = h.keys as [string, string]
+    h.setUp(key, false)
+    await h.loseMessage(key)
+    const queued = structuredClone(h.queued(key))
+    expect(queued).toHaveLength(1)
+    h.setUp(key, true)
+    const row = personaRow(h, key, { ...endedWithSessionAsSpawned(h, key, h.config), session_id: SESSION_IN_USE_DIAGNOSTIC_MARKERS.session_id })
+    const before = structuredClone(row)
+    const error = markedSessionInUse()
+    h.script({ getResult: row, resumeError: error })
+    // Observe only calls after the actual resume dispatch: an ordinary
+    // collision lookup or the latch's preflight is still required.
+    const resume = h.stub.client.resume
+    let readsAtResume = 0
+    h.stub.client.resume = params => { readsAtResume = h.stub.calls.getCalls.length; return resume(params) }
+    const arm = h.controller.arm
+    const latchedAtArm: boolean[] = []
+    h.controller.arm = (armedKey, cause) => {
+      if (armedKey === key) latchedAtArm.push(h.latch.isLatched(key))
+      return arm(armedKey, cause)
+    }
+    if (route === 'ladder') {
+      h.script({ spawnQueue: [cannedErr(errInstanceIdCollision())] })
+      expect(await h.launch(key)).toEqual({ key, action: 'retrying' })
+    } else if (route === 'forced') {
+      expect((await _forceResumeForPersona(personaOf(h, key), h.config)).result).toEqual({ key, action: 'retrying' })
+    } else if (route === 'sequence') {
+      const result = await h.runSequence(key, { entryStep: LIVE_ROW_SEQUENCE_ENTRY_GET, lastReadState: LIVENESS_DEAD_ROW_ENDED, keepsConversation: true })
+      expect(result).toMatchObject({ launchKind: LIVE_ROW_LAUNCH_RESUME, notLaunched: 'session-in-use' })
+    } else {
+      await recheck(h, key, RESUME_LATCH, { ...ENDED_STATUS })
+      expect(h.latch.isLatched(key)).toBe(false)
+    }
+    const expected = agent === CODEX_PROFILE.agent ? { instance_id: row.instance_id } : expectedResume(h, key)
+    expect(h.stub.calls.resumeCalls).toEqual([expected])
+    expect(h.stub.calls.getCalls).toHaveLength(readsAtResume)
+    expect(h.stub.calls.spawnCalls).toHaveLength(route === 'ladder' ? 1 : 0)
+    expect(h.reuseSpawns()).toEqual([])
+    expect(h.stub.calls.killCalls).toEqual([])
+    expect(h.stub.calls.deleteCalls).toEqual([])
+    expect(h.stub.calls.listCalls).toEqual([])
+    expect(h.queued(key)).toEqual(queued)
+    expect(row).toEqual(before)
+    expect(getFailureCount(key)).toBe(0)
+    expect(h.slowRecovery.count(key)).toBe(0)
+    expect(h.startupErrors().filter(entry => entry.includes('spawn-failed'))).toEqual([])
+    expect(h.errors.some(line => line.includes('ErrSessionInUse') || line.includes('session-in-use'))).toBe(true)
+    const diagnostics = () => JSON.stringify([h.lines, h.errors, h.notices, h.outageNotices, h.episodeNotices, h.lostMessageNotices, h.startupErrors()])
+    for (const marker of Object.values(SESSION_IN_USE_DIAGNOSTIC_MARKERS)) expect(diagnostics()).not.toContain(marker)
+    expect(h.errors.some(line => line.includes('its row turned live') || line.includes('lost race'))).toBe(false)
+    // A definite recheck answer clears the latch first, ending its no-arm
+    // scope. The site reporter's still-latched case is covered in outage-state.
+    expect(h.triggers).toEqual([{ key, kind: sessionInUseRetry.UNAVAILABLE_RETRY_CAUSE_SESSION_IN_USE }])
+    expect(latchedAtArm).toEqual([false])
+    expect(h.controller.isArmed(key)).toBe(true)
+    expect(h.controller.isArmed(peer)).toBe(false)
+    // Clearing the external holder permits the same target's next resume;
+    // this forced seam invokes the same production handler as the ladder.
+    h.script({ resumeError: undefined })
+    expect((await _forceResumeForPersona(personaOf(h, key), h.config)).result.action).toBe('resumed')
+    expect(h.stub.calls.resumeCalls).toEqual([expected, expected])
+    expect(h.reuseSpawns()).toEqual([])
+    expect(h.queued(key)).toEqual(queued)
+    for (const marker of Object.values(SESSION_IN_USE_DIAGNOSTIC_MARKERS)) expect(diagnostics()).not.toContain(marker)
+  })
+})
+
+test('b.rdy hostile session-in-use identifiers and descriptions stay out of diagnostics and never become action targets', async () => {
+  const h = build(), key = h.keys[0]!
+  const hostile = sentinelInMessage('session-holder')
+  const error = errSessionInUse({ session_id: hostile, holder_instance_id: hostile, holder_state: 'waiting' })
+  Object.assign(error, { errDescription: hostile })
+  h.script({ resumeError: error })
+  await _forceResumeForPersona(personaOf(h, key), h.config)
+  expect(h.stub.calls.resumeCalls).toEqual([expectedResume(h, key)])
+  expect(h.stub.calls.spawnCalls).toEqual([])
+  expect(h.stub.calls.killCalls).toEqual([])
+  expect(h.stub.calls.deleteCalls).toEqual([])
+  expect(h.stub.calls.getCalls.every(call => call.instance_id === personaInstanceId(key))).toBe(true)
+  assertNoLeak(h.captured())
+})
+
+describe('Test 19 session-in-use proof', () => {
+  // Execute the integration script's oracle, following the source-audit jq
+  // tests. Unique function/command matches prevent testing a copied program.
+  function predicate(): string {
+    const source = readFileSync(join(import.meta.dir, 'integration/test-19-fmk-reuse.sh'), 'utf8')
+    const helpers = [...source.matchAll(/^t19_session_in_use\(\) \{[\s\S]*?^\}/gm)]
+    expect(helpers).toHaveLength(1)
+    const programs = [...helpers[0]![0].matchAll(/jq -e --arg sid[^']*'([^']+)'/g)]
+    expect(programs).toHaveLength(1)
+    return programs[0]![1]!
+  }
+
+  test('extracts the unique refusal predicate from the integration script', () => {
+    expect(predicate().trim().length).toBeGreaterThan(0)
+  })
+
+  describe('native jq predicate', () => {
+    const sid = 'target-conversation', holder = 'live-holder'
+    const valid = {
+      calls: 1, baseEnvelope: true,
+      details: { session_id: sid, holder_instance_id: holder, holder_state: 'waiting' },
+      outcome: { called: true, counted: false, latched: false,
+        result: { action: 'retrying' }, error: { name: 'ErrSessionInUse', errorClass: 'STATE' } },
+    }
+    let home: string
+    beforeEach(() => {
+      home = mkdtempSync(join(process.env.HOME!, 't19-jq-'))
+      // Fail before executing the predicate with any unsupported host jq.
+      const result = spawnSync('jq', ['--version'], { encoding: 'utf8', timeout: 2000,
+        env: hostSafeChildEnv(home, { tools: ['jq'] }) })
+      expect(result.error).toBeUndefined(); expect(result.signal).toBeNull(); expect(result.stderr).toBe('')
+      expect(result.status).toBe(0); expect(result.stdout.trim(), 'Test 19 requires jq 1.6 or 1.7.x').toMatch(/^jq-1\.(?:6|7(?:\.\d+)?)$/)
+    })
+    afterEach(() => { if (home) rmSync(home, { recursive: true, force: true }) })
+    const run = (value: unknown, passes: boolean) => {
+      const result = spawnSync('jq', ['-e', '--arg', 'sid', sid, '--arg', 'holder', holder, predicate()], {
+        input: JSON.stringify(value), encoding: 'utf8', timeout: 2000,
+        env: hostSafeChildEnv(home, { tools: ['jq'] }),
+      })
+      // A parse/runtime error is not a valid negative result.
+      expect(result.error).toBeUndefined(); expect(result.signal).toBeNull(); expect(result.stderr).toBe('')
+      expect(result.status).toBe(passes ? 0 : 1); expect(result.stdout.trim()).toBe(String(passes))
+    }
+    test('accepts a valid base-envelope refusal proof', () => { run(valid, true) })
+    test.each([
+      ['wrong session', { ...valid, details: { ...valid.details, session_id: 'other-session' } }],
+      ['missing session', { ...valid, details: { holder_instance_id: holder, holder_state: 'waiting' } }],
+      ['wrong holder', { ...valid, details: { ...valid.details, holder_instance_id: 'other-holder' } }],
+      ['missing holder', { ...valid, details: { session_id: sid, holder_state: 'waiting' } }],
+      ['wrong holder state', { ...valid, details: { ...valid.details, holder_state: 'ended' } }],
+      ['missing holder state', { ...valid, details: { session_id: sid, holder_instance_id: holder } }],
+      ['missing details', { ...valid, details: null }],
+      ['non-base envelope', { ...valid, baseEnvelope: false }],
+      ['counted refusal', { ...valid, outcome: { ...valid.outcome, counted: true } }],
+      ['latched refusal', { ...valid, outcome: { ...valid.outcome, latched: true } }],
+      ['uncalled resume', { ...valid, outcome: { ...valid.outcome, called: false } }],
+      ['wrong action', { ...valid, outcome: { ...valid.outcome, result: { action: 'resumed' } } }],
+      ['wrong class', { ...valid, outcome: { ...valid.outcome, error: { ...valid.outcome.error, errorClass: 'UNAVAILABLE' } } }],
+      ['wrong name', { ...valid, outcome: { ...valid.outcome, error: { ...valid.outcome.error, name: 'ErrSpawnNotResumable' } } }],
+      ['extra resume', { ...valid, calls: 2 }],
+    ] as const)('rejects %s', (_label, proof) => { run(proof, false) })
+  })
+})
 
 // ---------------------------------------------------------------------------
 // Reactions In Force through every Launch Call caller (SR-3.1, SR-5.5,

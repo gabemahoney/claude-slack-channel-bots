@@ -1,4 +1,4 @@
-FROM cscb-ci-base:v17
+FROM cscb-ci-base:v18
 RUN test -x /opt/codex/0.166.0/bin/codex-code-mode-host
 # Self-contained heavy context: the same packed production package as /ci,
 # the pinned release binary/client in the base, and all executable scenarios.

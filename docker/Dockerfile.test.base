@@ -1,4 +1,4 @@
-# docker/Dockerfile.test.base — the /ci base image, cscb-ci-base:v17.
+# docker/Dockerfile.test.base — the /ci base image, cscb-ci-base:v18.
 #
 # Source-independent layers shared by the /ci image (docker/Dockerfile.test)
 # and the /ci-live image (docker/Dockerfile.live). From the repo build context
@@ -8,7 +8,7 @@
 #
 #   docker build --network=host --secret id=gh_token,env=GH_TOKEN \
 #     --build-context agent-director-install=<directory holding install.sh> \
-#     -f docker/Dockerfile.test.base -t cscb-ci-base:v17 .
+#     -f docker/Dockerfile.test.base -t cscb-ci-base:v18 .
 #
 # agent-director is the release pinned below (AD_VERSION, AD_COMMIT): its
 # binaries come from agent-director's GitHub release, installed by that
@@ -102,7 +102,9 @@ RUN bash /opt/cscb-ci/ubuntu-apt-install.sh install \
     && chmod 0644 /etc/cscb-ci-image
 
 # Bun — Test 1 uses `bun install /tmp/package.tgz`.
-RUN curl -fsSL https://bun.sh/install | bash && cp /root/.bun/bin/bun /usr/local/bin/bun
+ARG BUN_VERSION=1.4.4
+RUN curl -fsSL https://bun.sh/install | bash -s "bun-v${BUN_VERSION}" && cp /root/.bun/bin/bun /usr/local/bin/bun \
+    && test "$(bun --version)" = "${BUN_VERSION}"
 
 # Node 20 — daemon-under-test runs on Node.
 RUN bash /opt/cscb-ci/ubuntu-apt-install.sh nodesource-20 \

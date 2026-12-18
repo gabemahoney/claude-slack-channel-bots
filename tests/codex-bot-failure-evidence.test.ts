@@ -394,13 +394,14 @@ describe('private bounded failure snapshots', () => {
     writeFileSync(join(f.bot, 'initial-row.json'), JSON.stringify({ instance_id: 'cscb_codex78', ...details }))
     const result = await captureBotFailureEvidence({ ...f.options, row: async id => JSON.stringify({
       instance_id: id, agent: 'codex', session_id: 'own-session', jsonl_path: f.rollout, ...details,
-    }) }, {})
+    }) }, { TEST_AUTH_SCHEME: 'https' })
     const kept = tree(f.options.directory)
     for (const name of ['codex-bot/initial-row.json', 'ad-cscb_codex78.json', 'ad-cscb_peer78.json']) {
       const parsed = JSON.parse(kept[name])
       expect(parsed.instance_id).toBe(name.includes('peer') ? 'cscb_peer78' : 'cscb_codex78')
-      expect(parsed.notes).toEqual(details.notes.map(redactSlackLogText))
-      expect(parsed.nested.endpoint).toBe(redactSlackLogText(details.nested.endpoint))
+      // The debug masker covers the whole URL even when a secret matches its scheme.
+      expect(parsed.notes).toEqual(['[redacted URL]"quoted"\\tail', details.notes[1]])
+      expect(parsed.nested.endpoint).toBe('[redacted URL]"')
       expect(parsed.password).toBe('[credential field withheld]')
     }
     expect(result.incomplete).toBe(false)

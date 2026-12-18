@@ -153,6 +153,7 @@ import {
 } from './persona-episodes.ts'
 import {
   UNAVAILABLE_RETRY_CAUSE_LOST_RACE,
+  UNAVAILABLE_RETRY_CAUSE_SESSION_IN_USE,
   UNAVAILABLE_RETRY_CAUSE_COLLISION,
   UNAVAILABLE_RETRY_CAUSE_UNAVAILABLE,
   UNAVAILABLE_RETRY_CAUSE_UNCLASSIFIED,
@@ -1072,6 +1073,11 @@ export function reportSystemPromptFailureAtSite(key: string, err: unknown): bool
  */
 export function reportReuseCollisionAtSite(key: string): boolean {
   return reportAttemptCause(key, { kind: UNAVAILABLE_RETRY_CAUSE_COLLISION }, 'spawn', deps?.triggerSink)
+}
+
+/** Report an uncounted session refusal through the existing attempt and retry owner. */
+export function reportSessionInUseAtSite(key: string): boolean {
+  return reportAttemptCause(key, { kind: UNAVAILABLE_RETRY_CAUSE_SESSION_IN_USE }, 'resume', deps?.triggerSink)
 }
 
 /**

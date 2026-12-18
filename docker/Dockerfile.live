@@ -38,7 +38,7 @@
 # at /tmp/package.tgz and installs it as a customer would; the install check
 # (ci-live/checks/setup-checks.ts) then checks the agent-director client it
 # resolves with ad-client-check.sh --package.
-FROM cscb-ci-base:v17
+FROM cscb-ci-base:v18
 RUN test -x /opt/codex/0.166.0/bin/codex-code-mode-host
 
 ARG HOST_UID=1000
@@ -66,7 +66,7 @@ RUN set -eux; \
         elif grep -qE '^ERROR: ad-client check [67] ' /tmp/ad-client-check.err; then \
             echo "ERROR: the agent-director release's binary and client do not pair (the ad-client check line above names what differs): the release pinned by AD_VERSION and AD_COMMIT in docker/Dockerfile.test.base is not usable as is; pin one whose binary and client pair and bump the base image version as the When to bump the base image version section of docker/README.md describes" >&2; \
         else \
-            echo "ERROR: the base image's global agent-director client or its ad-client check failed (the line above names what failed): the base image cscb-ci-base:v17 predates this tree's docker/Dockerfile.test.base or docker/ad-client-check.sh; bump the base image version as the When to bump the base image version section of docker/README.md describes" >&2; \
+            echo "ERROR: the base image's global agent-director client or its ad-client check failed (the line above names what failed): the base image cscb-ci-base:v18 predates this tree's docker/Dockerfile.test.base or docker/ad-client-check.sh; bump the base image version as the When to bump the base image version section of docker/README.md describes" >&2; \
         fi; \
         exit 1; \
     fi; \

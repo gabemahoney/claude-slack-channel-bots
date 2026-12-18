@@ -27,6 +27,16 @@ After `submitted` and `submission-blocked` records have been used, downgrading t
 
 A refused Bot keeps its identity and durable state and receives no persona-specific service reads. See [the start summary](../skills/debug-slack-channel-bots/SKILL.md#symptom-reading-the-start-summary) and [Agent Delivery refusal](../skills/debug-slack-channel-bots/SKILL.md#persona-agent-refused); separately authorized teardown and old-life cleanup remain distinct.
 
+### Resume of a session another row records
+
+| Version combination | Result |
+|---|---|
+| This CSCB + AD executing the session guard | Dedicated refusal and eligible retry after the holder condition clears. |
+| This CSCB + AD without the guard | Existing behavior; that AD still permits the duplicate-session resume. |
+| Older CSCB + AD with the guard | AD refuses; CSCB remains non-destructive, but covered reconnect can reach its uncertain-outcome deadline and report `automatic reconnect disabled`. Clearing the holder later does not restart that exhausted recovery. |
+
+The guard belongs to the AD runtime executing resume, including a retained delegate; this refusal handling needs no further client-pin or AD-floor change. See [the debug skill](../skills/debug-slack-channel-bots/SKILL.md#resume-refused-because-another-row-records-the-session) for logs and recovery.
+
 ---
 
 ## Checking your agent-director install
@@ -47,7 +57,7 @@ The script checks the system-installed binary against the installed client's own
   - `ad-system-install-unreachable` — the binary's version cannot be read: AD discovered it but the probe could not invoke it, it reported a version that does not parse (reason `unparseable-version`), or the probe failed some other way (reason `other`). The message names the `.reason` value (`unknown` when the error carries no reason or one that is not a short lowercase word), or for another failure the error's name or type. The message says to diagnose with the install-cscb skill and names the docs/migration.md section "Switching over to agent-director Phase 1"; for another failure it names that section or says to file a bug. The stderr points at the skill.
   - `ad-version-floor-unreadable` — `dist/version-floor.json` is missing or malformed, or its `min_binary_version` is missing or is not a version. The message says to check the `agent-director` npm package installed with CSCB and names the docs/migration.md section "Switching over to agent-director Phase 1". The install-cscb skill cannot fix the package, so this case does NOT append the skill instructions block.
 
-The check is diagnostic: it never prompts, installs or fetches the skill. A pass with a note permits installation beside that binary, but the server refuses it at start and stops if a runtime re-check finds it. See [Startup errors](troubleshooting.md#startup-errors); the floor refusals are not install-check failure labels.
+The check is diagnostic: it never prompts, installs or fetches the skill. It does not check [CSCB's Bun minimum](../README.md#prerequisites); neither does postinstall. A pass with a note permits installation beside that binary, but the server refuses it at start and stops if a runtime re-check finds it. See [Startup errors](troubleshooting.md#startup-errors); the floor refusals are not install-check failure labels.
 
 
 ---
@@ -63,9 +73,7 @@ while each of the eight `ErrSystemInstallUnreachable.reason` values has its
 own read-only diagnosis. A missing binary in a bot launcher's HOME/PATH does
 not prove a fresh host; the existing store and workers must be located first.
 
-The skill is NOT auto-installed by `bun install` — fetch it manually
-from CSCB's GitHub repo and place it in your local Claude skills
-folder:
+The skill is not auto-installed by `bun install`; fetch it from CSCB's GitHub repo:
 
 1. **Fetch** `SKILL.md` from:
 
@@ -88,12 +96,9 @@ folder:
    /install-cscb
    ```
 
-The skill first names the current joint installation and
-[downgrade procedure](migration.md#downgrading-to-an-earlier-release), and the
-bundled client pin, `agent-director@0.21.1`. It runs no install or upgrade
-of the client or binary.
+The skill names the current joint installation, [downgrade procedure](migration.md#downgrading-to-an-earlier-release) and bundled `agent-director@0.21.1` client. It repeats `bun run install-check` and relays its notes exactly; it installs or upgrades nothing.
 
-The skill calls `bun run install-check` on each iteration and relays any note exactly as printed, without changing a binary or starting the server. The new Codex Bots note for 0.19.1 remains visible through that rule; the retained Agent Delivery note for 0.18.8 and Phase 1 note for `0.0.0-dev` still take precedence. These are successful diagnostic checks, not additional install-check failure labels or permission to serve.
+The Codex Bots note for 0.19.1, the Agent Delivery note for 0.18.8 and the Phase 1 note for `0.0.0-dev` are successful diagnostic checks. None permits server start. Unknown note text stays visible for diagnosis.
 
 Missing/too-old installs and unreadable client-floor metadata end the skill.
 The first two follow the current joint procedure, including stopped-caller

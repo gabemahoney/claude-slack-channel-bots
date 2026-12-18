@@ -533,7 +533,7 @@ checks use them.
 
    If the count is not 0, remove those variables from the shell profile, open a new shell and start this step again. No step of this plan sets one.
 
-2. Install the build under test. The operator picks one of two sources and records which in the results, with the version (and, for a worktree, the commit):
+2. Install the build under test. CSCB requires Bun >=1.4.1 for installation and the server launcher; see [Prerequisites](../README.md#prerequisites). The operator picks one of two sources and records which in the results, with the version (and, for a worktree, the commit):
 
    - **A published prerelease**, with README Quick Start steps 1 and 2:
 
@@ -552,9 +552,9 @@ checks use them.
 
    For either source, finish the install in the operator's terminal.
 
-   On bun ≥ 1.1, run `bun pm -g untrusted` and run `bun pm -g trust claude-slack-channel-bots` only if it lists the package. Trust is optional; the files on disk are the only pass criterion.
+   Run `bun pm -g untrusted` and run `bun pm -g trust claude-slack-channel-bots` only if it lists the package. Trust is optional; the files on disk are the only pass criterion.
 
-   The `0 scripts ran … already trusted` exit 1 is harmless and never a rollback trigger. On bun 1.0.x, both subcommands report `unknown command`; skip them.
+   The `0 scripts ran … already trusted` exit 1 is harmless and never a rollback trigger.
 
    If `config.json` or `~/.claude/slack-mcp.json` is missing, run:
 

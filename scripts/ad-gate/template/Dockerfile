@@ -53,9 +53,9 @@ RUN bash /opt/cscb-ci/ubuntu-apt-install.sh install \
     && printf 'cscb-ci image (ad-gate-job: shipped CSCB vs candidate agent-director)\n' > /etc/cscb-ci-image \
     && chmod 0644 /etc/cscb-ci-image
 
-ARG BUN_VERSION=1.4.2
+ARG BUN_VERSION=1.4.4
 RUN curl -fsSL https://bun.sh/install | bash -s "bun-v${BUN_VERSION}" && cp /root/.bun/bin/bun /usr/local/bin/bun \
-    && bun --version
+    && test "$(bun --version)" = "${BUN_VERSION}"
 
 RUN bash /opt/cscb-ci/ubuntu-apt-install.sh nodesource-20 \
     && rm -rf /var/lib/apt/lists/*

@@ -2890,6 +2890,15 @@ function rcLayoutAuditFiles(): string[] {
 }
 
 describe('the /ci images (source audit)', () => {
+  test('the CI base installs the tested Bun pin and fails the build on an installed-version mismatch', () => {
+    const instructions = dockerInstructions(BASE_DOCKERFILE)
+    expect(instructions.filter(line => /^ARG BUN_VERSION=/.test(line))).toEqual(['ARG BUN_VERSION=1.4.4'])
+    const installers = instructions.filter(line => /^RUN /.test(line) && line.includes('https://bun.sh/install'))
+    expect(installers).toHaveLength(1)
+    expect(installers[0]).toContain('bash -s "bun-v${BUN_VERSION}"')
+    expect(installers[0]).toMatch(/(?:test|\[)\s+"\$\(bun --version\)"\s+=\s+"\$\{BUN_VERSION\}"/)
+  })
+
   const FROM_CONSUMERS = ['docker/Dockerfile.live', 'docker/Dockerfile.real-agent', 'docker/Dockerfile.test', 'docker/Dockerfile.test.candidate']
 
   /** Discover actual FROM instructions throughout the source tree, not a hand-picked list. */
@@ -2911,34 +2920,34 @@ describe('the /ci images (source audit)', () => {
     return [...files].flatMap(([name, text]) => [
       ...(!FROM_CONSUMERS.includes(name) ? [`unlisted base consumer: ${name}`] : []),
       ...[...text.matchAll(/^\s*FROM\s+(?:--\S+\s+)*(cscb-ci-base:[\w.-]+)/gim)]
-        .filter(match => match[1] !== 'cscb-ci-base:v17').map(match => `${name}: ${match[1]}`),
+        .filter(match => match[1] !== 'cscb-ci-base:v18').map(match => `${name}: ${match[1]}`),
     ])
   }
 
-  test('b.bvq: every FROM consumer is discovered, including candidate, and uses v17', () => {
+  test('b.bvq: every FROM consumer is discovered, including candidate, and uses v18', () => {
     const files = discoverBaseConsumers()
     expect([...files.keys()].sort()).toEqual(FROM_CONSUMERS)
     expect(consumerProblems(files)).toEqual([])
     for (const file of FROM_CONSUMERS)
       expect(dockerInstructions(file)).toContain('RUN test -x /opt/codex/0.166.0/bin/codex-code-mode-host')
-    expect(BASE_IMAGE).toBe('cscb-ci-base:v17')
+    expect(BASE_IMAGE).toBe('cscb-ci-base:v18')
   })
 
-  test('b.jjf: current base builders and live diagnostics agree on v17', () => {
+  test('b.jjf: current base builders and live diagnostics agree on v18', () => {
     for (const file of [CI_BASE_BUILD_STEP, 'scripts/real-agent-matrix.ts', 'ci-live/lib/docker.ts', 'docker/Dockerfile.live']) {
       const tags = repoFile(file).match(/cscb-ci-base:v[0-9]+/g) ?? []
       expect(tags.length, file).toBeGreaterThan(0)
-      expect([...new Set(tags)], file).toEqual(['cscb-ci-base:v17'])
+      expect([...new Set(tags)], file).toEqual(['cscb-ci-base:v18'])
     }
   })
 
-  test('b.bvq: discovery rejects a new unlisted consumer even on v17', () => {
+  test('b.bvq: discovery rejects a new unlisted consumer even on v18', () => {
     const files = discoverBaseConsumers()
-    files.set('docker/Dockerfile.unlisted', 'FROM cscb-ci-base:v17\n')
+    files.set('docker/Dockerfile.unlisted', 'FROM cscb-ci-base:v18\n')
     expect(consumerProblems(files)).toContain('unlisted base consumer: docker/Dockerfile.unlisted')
   })
 
-  test.each(['v9', 'v10', 'v11', 'v12', 'v13', 'v14', 'v15', previousBaseTag().split(':')[1]])('b.bvq: an obsolete %s FROM is refused', tag => {
+  test.each(['v9', 'v10', 'v11', 'v12', 'v13', 'v14', 'v15', 'v16', previousBaseTag().split(':')[1]])('b.bvq: an obsolete %s FROM is refused', tag => {
     const file = FROM_CONSUMERS[0]!
     expect(consumerProblems(new Map([[file, `FROM cscb-ci-base:${tag}\n`]]))).toContain(`${file}: cscb-ci-base:${tag}`)
   })
