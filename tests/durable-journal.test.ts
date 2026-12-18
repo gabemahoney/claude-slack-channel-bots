@@ -953,9 +953,10 @@ describe('whole-file rewrite', () => {
 describe('chunk-list rewrite', () => {
   const pieceSize = 7
   async function capture(rewriteChunkBytes?: number) {
-    const r = recordingFs(), writes: Array<{ bytes: Uint8Array; offset: number; length: number }> = []
+    const r = recordingFs(), writes: Array<{ bytes: Uint8Array; offset: number; length: number; snapshot: Buffer<ArrayBuffer> }> = []
     r.control.beforeWrite = ({ bytes, offset, length }) => {
-      writes.push({ bytes, offset, length })
+      // Completed writes may reuse their backing store; retain submitted bytes separately from view identity.
+      writes.push({ bytes, offset, length, snapshot: Buffer.from(bytes.subarray(offset, offset + length)) })
     }
     const seam = r.fs
     const j = createDurableJournal({ dir, parentDir: root, directoryMode: 0o700, fileMode: 0o600, fs: seam, rewriteChunkBytes })
@@ -970,6 +971,215 @@ describe('chunk-list rewrite', () => {
   // Four production pieces per sync; the last boundary uses only the final
   // fsync, including when the image ends exactly at the interval.
   const syncInterval = THREAD_MEMORY_REWRITE_FSYNC_BYTES
+
+  // Dedicated backing stores and nonzero offsets avoid Bun's small-buffer pool.
+  // The first piece can be borrowed; subsequent cached chunks straddle pieces,
+  // and the final two chunks leave an assembled, partial last piece as well.
+  function cachedImage(salt = 0) {
+    const size = THREAD_MEMORY_REWRITE_CHUNK_BYTES
+    const lengths = [size, ...Array<number>(49).fill(size / 4 + 17), size / 2 + 29, size / 2 + 43, 8197]
+    let position = 0
+    const chunks = Object.freeze(lengths.map(length => {
+      const chunk = new Uint8Array(new ArrayBuffer(length + 16), 7, length)
+      for (let i = 0; i < length; i++) chunk[i] = (salt + position + i * 37 + Math.floor((position + i) / size)) % 256
+      position += length
+      return chunk
+    }))
+    return { chunks, image: Buffer.concat(chunks) }
+  }
+
+  test('b.wp5: warm cached-chunk rewrites allocate at most one piece of assembly backing storage per rewrite', async () => {
+    const { r, j } = await capture(THREAD_MEMORY_REWRITE_CHUNK_BYTES)
+    const { chunks, image } = cachedImage(), sources = new Set<ArrayBufferLike>(chunks.map(chunk => chunk.buffer))
+    const fresh = new Map<ArrayBufferLike, number>()
+    r.control.beforeWrite = ({ bytes }) => {
+      if (!sources.has(bytes.buffer)) fresh.set(bytes.buffer, bytes.buffer.byteLength)
+    }
+    for (let rewrite = 0; rewrite < 2; rewrite++) {
+      fresh.clear()
+      await j.rewriteChunks(path, chunks)
+      expect(read()).toEqual(image)
+      expect(r.paths.size).toBe(0)
+      expect(fs.readdirSync(dir)).toEqual(['alpha.jsonl'])
+      expect(fresh.size, 'assembly backing stores per warm rewrite').toBeLessThanOrEqual(1)
+      expect([...fresh.values()].reduce((sum, bytes) => sum + bytes, 0), 'fresh assembly backing bytes per warm rewrite')
+        .toBeLessThanOrEqual(THREAD_MEMORY_REWRITE_CHUNK_BYTES)
+    }
+  })
+
+  /** Metadata/durability use the existing real-file seam. Only byte callbacks
+   * are delivered manually, so its idle() deliberately tracks metadata alone. */
+  function callbackWrites() {
+    const r = recordingFs()
+    const calls: Array<{
+      bytes: Uint8Array; offset: number; length: number; snapshot: Buffer<ArrayBuffer>; done: boolean
+      finish: (limit?: number, error?: Error) => number
+    }> = []
+    let automatic = false, completedBytes = 0
+    const seam = { ...r.fs,
+      write(fd: number, bytes: Uint8Array, offset: number, length: number, position: number | null,
+        cb: (error: NodeJS.ErrnoException | null, written: number, bytes: Uint8Array) => void) {
+        r.ops.push({ step: 'write', path: r.paths.get(fd)!, length, form: 'callback' })
+        const call = { bytes, offset, length, snapshot: Buffer.from(bytes), done: false,
+          finish(limit = length, error?: Error) {
+            if (call.done) return 0
+            call.done = true
+            const written = error ? 0 : fs.writeSync(fd, bytes, offset, Math.min(limit, length), position)
+            completedBytes += written
+            cb(error ?? null, written, bytes)
+            return written
+          },
+        }
+        calls.push(call)
+        if (automatic) queueMicrotask(() => call.finish())
+      },
+    } as typeof fs
+    const immediate = globalThis.setImmediate
+    async function turn() {
+      await r.io.idle()
+      await new Promise<void>(resolve => immediate(resolve))
+    }
+    async function until(predicate: () => boolean) {
+      for (let turnNumber = 0; turnNumber < 128 && !predicate(); turnNumber++) await turn()
+      expect(predicate(), 'rewrite reached the next manually driven boundary within 128 turns').toBe(true)
+    }
+    return { r, seam, calls, turn, until, completedBytes: () => completedBytes,
+      release() { automatic = true; for (const call of calls) call.finish() },
+    }
+  }
+
+  test.each([true, false])('b.wp5: cached assembly stays stable through held short-write callbacks, pieces and fsyncs (periodic=%s)', async periodic => {
+    const h = callbackWrites(), { chunks, image } = cachedImage()
+    const size = THREAD_MEMORY_REWRITE_CHUNK_BYTES, pieceCount = Math.ceil(image.length / size)
+    const j = createDurableJournal({ dir, parentDir: root, directoryMode: 0o700, fileMode: 0o600,
+      fs: h.seam, rewriteChunkBytes: size, rewritePeriodicFsync: periodic })
+    await j.ensureDir(); h.r.ops.length = 0
+    const synced: number[] = [], yields: number[] = []
+    h.r.control.before = op => {
+      if (op.step === 'sync' && op.path.endsWith('.tmp')) synced.push(fs.statSync(op.path).size)
+    }
+    const immediate = globalThis.setImmediate
+    const immediateSpy = spyOn(globalThis, 'setImmediate').mockImplementation(((...args: Parameters<typeof setImmediate>) => {
+      yields.push(h.completedBytes()); return immediate(...args)
+    }) as typeof setImmediate)
+    const rewriting = j.rewriteChunks(path, chunks)
+    rewriting.catch(() => {})
+    try {
+      for (let index = 0; index < pieceCount + 1; index++) {
+        await h.until(() => h.calls.length > index)
+        const call = h.calls[index]!, before = h.completedBytes(), yieldCount = yields.length
+        expect(call.length).toBeLessThanOrEqual(size)
+        expect(Buffer.from(call.bytes.subarray(call.offset, call.offset + call.length)))
+          .toEqual(image.subarray(before, before + call.length))
+        await h.turn()
+        expect(h.calls).toHaveLength(index + 1)
+        expect(yields).toHaveLength(yieldCount)
+        expect(Buffer.from(call.bytes)).toEqual(call.snapshot)
+        call.finish(index === 0 ? size - 11 : call.length)
+      }
+      await rewriting
+      expect(h.calls[1]!.offset).toBe(size - 11)
+      expect(h.calls[1]!.length).toBe(11)
+      expect(h.calls[1]!.bytes).toBe(h.calls[0]!.bytes)
+      expect(yields).toEqual(Array.from({ length: pieceCount - 1 }, (_, i) => (i + 1) * size))
+      const periodicSyncs: number[] = []
+      if (periodic) for (let at = syncInterval; at < image.length; at += syncInterval) periodicSyncs.push(at)
+      expect(synced).toEqual([...periodicSyncs, image.length])
+      const trace = ['open:temp']
+      for (let piece = 1; piece <= pieceCount; piece++) {
+        trace.push('write:temp')
+        if (piece === 1) trace.push('write:temp') // the short first write's retry
+        if (periodic && piece * size % syncInterval === 0 && piece < pieceCount) trace.push('sync:temp')
+      }
+      trace.push('sync:temp', 'close:temp', 'rename:temp', 'open:directory', 'sync:directory', 'close:directory', 'unlink:temp')
+      expect(rewriteTrace(h.r.ops)).toEqual(trace)
+      expect(read()).toEqual(image)
+      expect(h.r.paths.size).toBe(0); expect(h.r.io.busy()).toBe(false)
+      expect(fs.readdirSync(dir)).toEqual(['alpha.jsonl'])
+    } finally { immediateSpy.mockRestore(); h.release(); await rewriting.catch(() => {}); await h.r.io.idle() }
+  })
+
+  test('b.wp5: a held assembly write failure mid-rewrite preserves the original and cleans up before retry', async () => {
+    const h = callbackWrites(), { chunks, image } = cachedImage(), old = Buffer.from('original durable journal\n')
+    seed(old)
+    const j = createDurableJournal({ dir, parentDir: root, directoryMode: 0o700, fileMode: 0o600,
+      fs: h.seam, rewriteChunkBytes: THREAD_MEMORY_REWRITE_CHUNK_BYTES })
+    await j.ensureDir(); h.r.ops.length = 0
+    const error = Object.assign(new Error('EIO held assembly callback'), { code: 'EIO' })
+    const rewriting = j.rewriteChunks(path, chunks)
+    const outcome = rewriting.then(() => undefined, failure => failure)
+    try {
+      for (let index = 0; index < 4; index++) {
+        await h.until(() => h.calls.length > index)
+        const call = h.calls[index]!
+        await h.turn()
+        expect(Buffer.from(call.bytes)).toEqual(call.snapshot)
+        expect(read()).toEqual(old)
+        call.finish(call.length, index === 3 ? error : undefined)
+      }
+      expect(await outcome).toBe(error)
+      expect(rewriteTrace(h.r.ops)).toEqual(['open:temp', ...Array(4).fill('write:temp'), 'close:temp', 'unlink:temp'])
+      expect(read()).toEqual(old)
+      expect(h.r.paths.size).toBe(0); expect(h.r.io.busy()).toBe(false)
+      expect(fs.readdirSync(dir)).toEqual(['alpha.jsonl'])
+      h.release()
+      await j.rewriteChunks(path, chunks)
+      expect(read()).toEqual(image)
+      expect(h.r.paths.size).toBe(0); expect(fs.readdirSync(dir)).toEqual(['alpha.jsonl'])
+    } finally { h.release(); await outcome; await h.r.io.idle() }
+  })
+
+  test('b.wp5: concurrent persona rewrites keep independent assembly buffers while a short-write retry is held', async () => {
+    const size = THREAD_MEMORY_REWRITE_CHUNK_BYTES
+    const alpha = callbackWrites(), beta = callbackWrites(), a = cachedImage(3), b = cachedImage(109)
+    const betaDir = join(root, 'beta'), betaPath = join(betaDir, 'beta.jsonl')
+    const ja = createDurableJournal({ dir, parentDir: root, directoryMode: 0o700, fileMode: 0o600,
+      fs: alpha.seam, rewriteChunkBytes: size })
+    const jb = createDurableJournal({ dir: betaDir, parentDir: root, directoryMode: 0o700, fileMode: 0o600,
+      fs: beta.seam, rewriteChunkBytes: size })
+    await Promise.all([ja.ensureDir(), jb.ensureDir()])
+    const rewritingA = ja.rewriteChunks(path, a.chunks), rewritingB = jb.rewriteChunks(betaPath, b.chunks)
+    rewritingA.catch(() => {}); rewritingB.catch(() => {})
+    try {
+      // Complete each borrowed first piece, then hold alpha's first assembled
+      // piece across every subsequent beta piece and its own short-write retry.
+      await alpha.until(() => alpha.calls.length === 1); alpha.calls[0]!.finish()
+      await beta.until(() => beta.calls.length === 1); beta.calls[0]!.finish()
+      await alpha.until(() => alpha.calls.length === 2)
+      const held = alpha.calls[1]!
+      held.finish(size - 13)
+      await alpha.until(() => alpha.calls.length === 3)
+      const retry = alpha.calls[2]!
+      expect(retry.bytes).toBe(held.bytes)
+      expect(retry.offset).toBe(size - 13); expect(retry.length).toBe(13)
+      const betaPieces = Math.ceil(b.image.length / size)
+      for (let index = 1; index < betaPieces; index++) {
+        await beta.until(() => beta.calls.length > index)
+        const call = beta.calls[index]!
+        expect(call.bytes.buffer).not.toBe(retry.bytes.buffer)
+        expect(Buffer.from(retry.bytes)).toEqual(retry.snapshot)
+        expect(Buffer.from(call.bytes)).toEqual(call.snapshot)
+        call.finish()
+      }
+      await rewritingB
+      expect(fs.readFileSync(betaPath)).toEqual(b.image)
+      expect(alpha.calls).toHaveLength(3)
+      expect(Buffer.from(retry.bytes)).toEqual(retry.snapshot)
+      const aSources = new Set<ArrayBufferLike>(a.chunks.map(chunk => chunk.buffer)), bSources = new Set<ArrayBufferLike>(b.chunks.map(chunk => chunk.buffer))
+      alpha.release(); await rewritingA
+      const aAssembly = new Set(alpha.calls.filter(call => !aSources.has(call.bytes.buffer)).map(call => call.bytes.buffer))
+      const bAssembly = new Set(beta.calls.filter(call => !bSources.has(call.bytes.buffer)).map(call => call.bytes.buffer))
+      for (const backing of aAssembly) expect(bAssembly.has(backing)).toBe(false)
+      expect(read()).toEqual(a.image); expect(fs.readFileSync(betaPath)).toEqual(b.image)
+      expect(alpha.r.paths.size).toBe(0); expect(beta.r.paths.size).toBe(0)
+      expect(fs.readdirSync(dir)).toEqual(['alpha.jsonl']); expect(fs.readdirSync(betaDir)).toEqual(['beta.jsonl'])
+    } finally {
+      alpha.release(); beta.release()
+      await Promise.allSettled([rewritingA, rewritingB])
+      await Promise.all([alpha.r.io.idle(), beta.r.io.idle()])
+    }
+  })
+
   test.each([syncInterval / 2, syncInterval, 2 * syncInterval, 2.5 * syncInterval])(
     'rewriteChunks syncs every MiB with bytes remaining and preserves the final publish sequence (%i bytes)', async length => {
       const { r, j, writes } = await capture(THREAD_MEMORY_REWRITE_CHUNK_BYTES)
@@ -1135,7 +1345,7 @@ describe('chunk-list rewrite', () => {
       let position = 0
       for (const write of writes) {
         expect(write.length).toBeLessThanOrEqual(pieceSize)
-        expect(Buffer.from(write.bytes.subarray(write.offset, write.offset + write.length))).toEqual(image.subarray(position, position + write.length))
+        expect(write.snapshot).toEqual(image.subarray(position, position + write.length))
         let start = 0
         for (const source of chunks) {
           if (position >= start && position + write.length <= start + source.length) {
@@ -1183,6 +1393,66 @@ describe('chunk-list rewrite', () => {
     }
     expect(traces[1]).toEqual(traces[0])
   })
+
+  test.each(['omitted size', 'above-cap size'] as const)(
+    'b.wp5: legacy assembled rewrites preserve configured pieces, short writes and durability (%s)', async mode => {
+      const customSize = 2 * THREAD_MEMORY_REWRITE_CHUNK_BYTES + 17
+      const tail = Math.floor(THREAD_MEMORY_REWRITE_CHUNK_BYTES / 3) + 11
+      const image = Buffer.alloc(2 * customSize + tail)
+      for (let i = 0; i < image.length; i++) image[i] = (i * 37 + Math.floor(i / customSize)) % 256
+      // Both full custom pieces and the partial tail span multiple chunks.
+      const boundaries = [0, 13, customSize - 7, customSize + 19, 2 * customSize - 5, image.length - 29, image.length]
+      const chunks = boundaries.slice(1).map((end, i) => image.subarray(boundaries[i]!, end))
+      const configuredSize = mode === 'omitted size' ? undefined : customSize
+      const { r, j, writes } = await capture(configuredSize)
+      r.control.maxChunk = customSize - 23
+      const events: string[] = [], completed: number[] = []
+      let written = 0
+      r.control.before = op => {
+        if (['open', 'write', 'sync', 'close', 'rename', 'unlink'].includes(op.step)) {
+          events.push(`${op.step}:${op.path.endsWith('.tmp') ? 'temp' : op.path === dir ? 'directory' : 'journal'}`)
+        }
+      }
+      r.control.afterWrite = (_write, count) => { written += count; completed.push(count); events.push(`complete:${count}`) }
+      const immediate = globalThis.setImmediate
+      const immediateSpy = spyOn(globalThis, 'setImmediate').mockImplementation(((...args: Parameters<typeof setImmediate>) => {
+        events.push(`yield:${written}`); return immediate(...args)
+      }) as typeof setImmediate)
+      try {
+        await j.rewriteChunks(path, chunks)
+        const pieces = configuredSize === undefined ? [image.length] : [customSize, customSize, tail]
+        const requests: number[] = [], offsets: number[] = [], completions: number[] = []
+        const expected = ['open:temp']
+        let total = 0, unsynced = 0
+        for (const [index, length] of pieces.entries()) {
+          for (let offset = 0; offset < length;) {
+            const count = Math.min(length - offset, r.control.maxChunk)
+            requests.push(length - offset); offsets.push(offset); completions.push(count)
+            expected.push('write:temp', `complete:${count}`)
+            offset += count
+          }
+          total += length; unsynced += length
+          if (configuredSize !== undefined && unsynced >= syncInterval && index < pieces.length - 1) {
+            expected.push('sync:temp'); unsynced = 0
+          }
+          if (index < pieces.length - 1) expected.push(`yield:${total}`)
+        }
+        expected.push('sync:temp', 'close:temp', 'rename:temp', 'open:directory', 'sync:directory', 'close:directory', 'unlink:temp')
+        expect(writes.map(write => write.length)).toEqual(requests)
+        expect(writes.map(write => write.offset)).toEqual(offsets)
+        expect(completed).toEqual(completions)
+        expect(events).toEqual(expected)
+        let at = 0
+        for (const [index, write] of writes.entries()) {
+          expect(write.snapshot).toEqual(image.subarray(at, at + write.length))
+          at += completed[index]!
+        }
+        expect(written).toBe(image.length); expect(read()).toEqual(image)
+        expect(r.paths.size).toBe(0); expect(r.io.busy()).toBe(false)
+        expect(fs.readdirSync(dir)).toEqual(['alpha.jsonl'])
+      } finally { immediateSpy.mockRestore(); await r.io.idle() }
+    },
+  )
 
   test.each([23, 2.5 * syncInterval])('rewrite without rewriteChunkBytes borrows its whole input without copying or inter-piece yields (%i bytes)', async length => {
     const { r, j, writes } = await capture()
