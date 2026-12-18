@@ -612,7 +612,7 @@ describe('pinned published AD access transitions', () => {
 })
 
 describe('b.htp bounded base-read diagnostics', () => {
-  const image = 'cscb-ci-base:v17'
+  const image = 'cscb-ci-base:v18'
   const immutable = `sha256:${'a'.repeat(64)}`
   const labels = [
     ['dockerfile-read', 'read docker/Dockerfile.test'],
