@@ -194,7 +194,6 @@ t14_value PENDING_SUFFIX PENDING_FILE_SUFFIX
 t14_value APPLY_SUFFIX APPLY_FILE_SUFFIX
 t14_value TEARDOWN_LABEL PERSONA_TEARDOWN_NOTICE_LABEL
 t14_value CAUSE_REMOVED RETIRED_KEY_CAUSE_REMOVED
-t14_value CAUSE_ABSENT RETIRED_KEY_CAUSE_ABSENT_AT_START
 t14_value SUMMARY_HEAD startSweepSummaryLine.head
 
 # ---------------------------------------------------------------------------
@@ -839,17 +838,18 @@ t14_no_records_about() {
 
 # t14_check_summary <step>: exactly one start-sweep summary line after the
 # leg's mark, one the printer renders for four rows listed, <k> killed, the
-# other 3 - <k> live strays kept with their kills failed (A's at least), one
-# key recorded as retired and one row left for a latch; from 0.18.0 P
-# is missing and kept too, with no row left for a latch. <k> is logged.
+# other 2 - <k> live strays (A and B) kept with their kills failed (A's
+# at least), Q skipped and kept, no key recorded as retired and P left for
+# a latch; from 0.18.0 P is missing and kept too, with no row left for a
+# latch. <k> is logged.
 t14_check_summary() {
     local step="$1" k line n found=""
     n="$(t14_count_after "${SLACK_STATE_DIR}/server.log" "${MARK_LOG}" "${SUMMARY_HEAD}")"
     for (( k = 0; k <= 2; k++ )); do
         if ad_release_at_least 0.18.0; then
-            t14_value line startSweepSummaryLine 4 "${k}" "$(( 4 - k ))" "$(( 3 - k ))" 1 0
+            t14_value line startSweepSummaryLine 4 "${k}" "$(( 4 - k ))" "$(( 2 - k ))" 0 0
         else
-            t14_value line startSweepSummaryLine 4 "${k}" "$(( 3 - k ))" "$(( 3 - k ))" 1 1
+            t14_value line startSweepSummaryLine 4 "${k}" "$(( 3 - k ))" "$(( 2 - k ))" 0 1
         fi
         if [[ "$(t14_count_after "${SLACK_STATE_DIR}/server.log" "${MARK_LOG}" "${line}")" == 1 ]]; then
             found="${line}"
@@ -857,7 +857,7 @@ t14_check_summary() {
     done
     if [[ "${n}" != 1 || -z "${found}" ]]; then
         t14_after "${SLACK_STATE_DIR}/server.log" "${MARK_LOG}" | grep -F -- "${SUMMARY_HEAD}" | sed 's/^/  | /' >&2 || true
-        fail "${step}: ${n} start-sweep summary line(s), not one for 4 listed, the live strays not killed kept with their kills failed, 1 recorded as retired and the version-appropriate kept/latch counts"
+        fail "${step}: ${n} start-sweep summary line(s), not one for 4 listed, only A and B as live strays, Q skipped and kept, 0 recorded as retired and the version-appropriate kept/kill-failed/latch counts"
     fi
     echo "${TEST_NAME}: NOTE: ${step}: the start sweep's summary: ${found}"
 }
@@ -884,7 +884,7 @@ t14_later() {
 }
 
 # t14_check_sweep_budget <step>: the start sweep's pass budget (AC
-# 56) over the live strays A, B and Q, taken in the order of CSCB's first
+# 56) over the live strays A and B, taken in the order of CSCB's first
 # kill of each after the leg's mark (agent-director's `list` order is not
 # assumed). Before the first row whose kill failed (its `orphan-cleanup`
 # entry), a row whose kill succeeded is logged with its kills; that first
@@ -893,7 +893,7 @@ t14_later() {
 # order.
 declare -A T14_TRIES_OF=()
 t14_check_sweep_budget() {
-    local step="$1" id t first_t best spent=0 kills entries order=() rest=("${UA_ID}" "${UB_ID}" "${Q_ID}") keep
+    local step="$1" id t first_t best spent=0 kills entries order=() rest=("${UA_ID}" "${UB_ID}") keep
     declare -A first=()
     for id in "${rest[@]}"; do
         t="$(t14_first_call_time "${MARK_TIME}" kill "${id}")" || exit 1
@@ -991,10 +991,32 @@ t14_check_other_stray() {
     fi
 }
 
+# t14_check_skipped_q <step>: Q's unlabelled, unconfigured row is skipped
+# exactly once, left unread and unkilled, with its session still running
+# and no orphan-cleanup entry in either log since the leg's mark.
+t14_check_skipped_q() {
+    local step="$1" line n verb file mark
+    t14_value line startSweepSkippedRowLine.legacy-unconfigured-persona "${Q_ID}" "${Q_KEY}"
+    n="$(t14_count_after "${SLACK_STATE_DIR}/server.log" "${MARK_LOG}" "${line}")"
+    [[ "${n}" == 1 ]] || fail "${step}: ${n} documented skip line(s) for ${Q_ID}, not 1"
+    for verb in get kill; do
+        n="$(t14_cscb_count_since "${MARK_TIME}" "${verb}" "${Q_ID}")"
+        [[ "${n}" == 0 ]] || fail "${step}: ${n} CSCB ${verb} call(s) for skipped ${Q_ID}, not 0"
+    done
+    t14_has_session "${Q_SESSION}" || fail "${step}: skipped ${Q_SESSION} is no longer running"
+    for file in server.log startup-errors.log; do
+        mark="${MARK_LOG}"
+        [[ "${file}" != startup-errors.log ]] || mark="${MARK_ERRORS}"
+        n="$(t14_count_after "${SLACK_STATE_DIR}/${file}" "${mark}" "$(matcher "[${ORPHAN_LABEL}]" "${Q_ID}")")"
+        [[ "${n}" == 0 ]] || fail "${step}: ${n} ${ORPHAN_LABEL} line(s) naming skipped ${Q_ID} in ${file}"
+    done
+    echo "${TEST_NAME}: ${step}: ${Q_ID} skipped once, unread and unkilled, with ${Q_SESSION} still running and no ${ORPHAN_LABEL} entry"
+}
+
 # True once a harness `find-missing` run leaves A's, B's, Q's and P's rows
-# finished (`missing` or `ended`). P's is among them: a live row of P that a
-# later start swept (P is absent from leg 1 on) would spend that pass's
-# retry budget, leaving leg 1's X one try.
+# finished (`missing` or `ended`). A and B must not spend a later pass's
+# retry budget; Q and P are unlabelled and unconfigured from leg 1 on, so
+# later starts skip them regardless of state.
 t14_old_rows_finished() {
     local id state
     ad_capture find-missing
@@ -1077,12 +1099,12 @@ leg_upgrade_sweep() {
     tmux_shim_mode log
     wait_for_count "${m}" "$(( before + 1 ))" "${START_WAIT_S}" "${step}: the start pass never completed"
 
-    # The sweep's counts: four rows listed; every live stray it did not kill
-    # kept with its kill failed; Q's key recorded; P left for its latch
+    # The sweep's counts: four rows listed; A and B are the only live
+    # strays; Q skipped and kept, with no key recorded; P left for its latch
     # before 0.18.0, else marked missing by the list and kept without a kill.
-    # B and Q are rebuilt owned launches; their observed kill outcomes are
-    # still logged and checked individually, preserving the sweep's budget
-    # checks while A is the deliberately targeted failure.
+    # B's observed kill outcome is logged and checked individually,
+    # preserving the sweep's budget checks while A is the deliberately
+    # targeted failure. Q has no server label and is not configured here.
     t14_check_summary "${step}"
     t14_note_kills_at "${step}" "${UA_SESSION}" "${UA_SID}" "${UA_PANE}"
 
@@ -1112,11 +1134,11 @@ leg_upgrade_sweep() {
     n="$(t14_count_after "${SLACK_STATE_DIR}/server.log" "${MARK_LOG}" "$(matcher "[${ORPHAN_LABEL}] ${entry_head}" "${alert}")")"
     [[ "${n}" == 1 ]] || fail "${step}: ${n} server-log line(s) of A's ${ORPHAN_LABEL} entry, not 1"
 
-    # B's and Q's kills: each either succeeded (its per-row line, no entry,
+    # B's kill: it either succeeded (its per-row line, no entry,
     # its session gone) or did not (no such line, exactly one entry naming
     # it, its session still there); which one is logged.
     t14_check_other_stray "${UB_ID}" "" "${UB_SESSION}" "${step}"
-    t14_check_other_stray "${Q_ID}" "${Q_KEY}" "${Q_SESSION}" "${step}"
+    t14_check_skipped_q "${step}"
     n="$(t14_count_entries "${ORPHAN_LABEL}")"
     echo "${TEST_NAME}: NOTE: ${step}: ${n} ${ORPHAN_LABEL} entries after the start"
 
@@ -1164,9 +1186,12 @@ leg_upgrade_sweep() {
     [[ "${n}" == 0 ]] || fail "${step}: ${n} CSCB kill(s) of ${P_ID}"
     t14_note_posts "${MARK_RECORD}" "${P_CHANNEL}" "${step}"
 
-    # Q's key is recorded as retired, absent at the start.
-    n="$(t14_retired_cause "${Q_KEY}")"
-    [[ "${n}" == "${CAUSE_ABSENT}" ]] || fail "${step}: the retired-key record gives ${Q_KEY} the cause '${n}', not ${CAUSE_ABSENT}"
+    # Skipping Q creates no retired-key entry, even one without a cause.
+    t14_value expected retiredKeysPath "${SLACK_STATE_DIR}"
+    if [[ -f "${expected}" ]]; then
+        jq -e --arg k "${Q_KEY}" '.keys | has($k) | not' "${expected}" > /dev/null \
+            || fail "${step}: skipped ${Q_KEY} has a retired-key entry"
+    fi
 
     # No delete; every seeded row present; every running worker has a row;
     # nothing about A reaches the Slack stub.
@@ -1176,8 +1201,8 @@ leg_upgrade_sweep() {
         t14_row_get "${id}"
         echo "${TEST_NAME}: ${step}: ${id}'s row is kept, reading $(jq -r '.state' "${AD_OUT}")"
     done
-    # A's worker (its kill failed) and P's (never killed) run.
-    t14_check_workers_have_rows "${step}" 2
+    # A's worker (its kill failed), P's (never killed) and Q's (skipped) run.
+    t14_check_workers_have_rows "${step}" 3
     t14_no_records_about "${step}" "${UA_ID}" "${UA_SESSION}" "${UA_CHANNEL}"
 
     stop_server
