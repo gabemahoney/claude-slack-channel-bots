@@ -511,7 +511,9 @@ messages_waiting() {
     ts="$(scenario_ts)"; text="$(scenario_text "${key}-while-ended")"
     ack "$(push "${key}" "$2" "${ts}" "${text}")"
     wait_until "${EVENT_WAIT_S}" 'queued work while ended not accepted' queued "${key}" "$2" "${ts}" ''
-    slack_wait_messages_waiting "${LABEL[${key}]}" "$3" "${mark}" "${key}" "${key}" 1 > "${EVIDENCE}/${key}-messages-waiting.json"
+    local grace_s
+    grace_s="$(printed DEFAULT_MESSAGES_WAITING_GRACE_PERIOD)"
+    RECORD_WAIT_S="$(( grace_s + EVENT_WAIT_S ))" slack_wait_messages_waiting "${LABEL[${key}]}" "$3" "${mark}" "${key}" "${key}" 1 > "${EVIDENCE}/${key}-messages-waiting.json"
     shared_stub_notice resume "${WORK[${key}]}" "${key}" "${evidence}" > /dev/null
     MANUAL[${key}]=false
     drain "${key}"

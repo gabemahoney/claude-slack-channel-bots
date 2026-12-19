@@ -704,6 +704,7 @@
  *                                                with parts (pending_grace_seconds), the
  *                                                named <part> (`floor` or `addend`)
  *   DEFAULT_AGENT_DIRECTOR_POLL_INTERVAL_MS      src/config.ts, default permission poll interval
+ *   DEFAULT_MESSAGES_WAITING_GRACE_PERIOD        src/config.ts, default down-notice grace in seconds
  *   MAX_AGENT_DIRECTOR_POLL_INTERVAL_MS          src/config.ts, in decimal: the longest permission
  *                                                poll interval a config may set
  *   sessionEndingCommandsIn                      reads a post's text on standard input and prints
@@ -6325,6 +6326,7 @@ const ENTRIES: Readonly<Record<string, Entry>> = joinEntryTables({
   AD_SETTING_MINIMUMS: adSettingMinimum,
   MAX_AGENT_DIRECTOR_POLL_INTERVAL_MS: constantEntry('config.ts', 'MAX_AGENT_DIRECTOR_POLL_INTERVAL_MS'),
   DEFAULT_AGENT_DIRECTOR_POLL_INTERVAL_MS: constantEntry('config.ts', 'DEFAULT_AGENT_DIRECTOR_POLL_INTERVAL_MS'),
+  DEFAULT_MESSAGES_WAITING_GRACE_PERIOD: constantEntry('config.ts', 'DEFAULT_MESSAGES_WAITING_GRACE_PERIOD'),
   sessionEndingCommandsIn: sessionEndingForms,
   // Scenario 26 (test-28-fmk-provenance.sh).
   tmuxServerChangedOnset: builderEntry('outage-state.ts', 'tmuxServerChangedOnset', []),

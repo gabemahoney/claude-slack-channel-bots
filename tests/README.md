@@ -605,7 +605,7 @@ tests/
     test-33-fmk-real-keys.sh       # swallowed text/Enter, repeated misses, unknown outcomes and 5,000-byte multipart recovery;
                                    # covered unknown-untyped: lookup then identical-pair repeat, one receipt, no blocked notice/duplicates, FIFO follow-up
     test-34-fmk-real-compact.sh    # coverage-aware /compact with SessionStart proof on every gate run, then ordered exact receipts
-    test-35-fmk-real-restarts.sh   # restart, resume, new conversation and markerless upgrade replacement
+    test-35-fmk-real-restarts.sh   # restart, resume, new conversation and markerless upgrade replacement; default Messages waiting grace, short-recovery silence and zero-grace native receipts
     test-36-fmk-real-crash.sh      # server SIGKILL during input, then wait for a new open Slack socket before the next DM;
                                    # durable recovery; covered delayed children may repeat
                                    # the original pair/bytes after restart lookup, with one delivery and no duplicate take-in

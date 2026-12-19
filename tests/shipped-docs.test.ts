@@ -9836,6 +9836,12 @@ describe('shipped delivery and MCP guidance', () => {
   test.each([...MESSAGES_WAITING_STATES])('Messages waiting includes the state %s', state => {
     expect(requiredSection(delivery(), '### Messages waiting', DEBUG_SKILL_FILE)).toContain(state)
   })
+  test('Messages waiting documents its startup grace, immediate holds and zero opt-out', () => {
+    const section = requiredSection(delivery(), '### Messages waiting', DEBUG_SKILL_FILE)
+    for (const text of ['messages_waiting_grace_period', '120 seconds', '2 minutes', '`0`', 'server restart', 'latched', 'held on invalid flags', 'held after a failed kill']) expect(section.toLowerCase()).toContain(text.toLowerCase())
+    expect(readRepoFile(SERVER_SETTINGS_DOC)).toContain('| `messages_waiting_grace_period` | number | `120` |')
+    expect(skill()).toContain('messages_waiting_grace_period must be a finite non-negative number.')
+  })
 
   test('MCP guidance keeps accepted messages while disconnected and omits stream recovery', () => {
     expect(mcp()).not.toMatch(/messages?[^.]*\b(?:are|is|will be)\s+lost\b/i)
