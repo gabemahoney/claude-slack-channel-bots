@@ -34,6 +34,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+import { expectResolution } from './test-helpers/promise-assertions.ts'
 import { describe, test, expect, afterEach, beforeEach, spyOn } from 'bun:test'
 import {
   chmodSync,
@@ -1017,7 +1018,7 @@ describe('runAgentDirectorPostinstallProbe', () => {
     const result = cannedSuccessResult()
     expect(result.note).toBeUndefined()
 
-    await expect(runAgentDirectorPostinstallProbe({ runInstallCheck: checkReturning(result) })).resolves.toBeUndefined()
+    expect(await expectResolution(runAgentDirectorPostinstallProbe({ runInstallCheck: checkReturning(result) }))).toBeUndefined()
 
     expect(checkCalls).toBe(1)
     expect(logLines).toEqual([`postinstall: agent-director ${AGENT_DELIVERY_VERSION} OK`])
@@ -1029,7 +1030,7 @@ describe('runAgentDirectorPostinstallProbe', () => {
     const result = cannedSuccessResult({ binaryVersion: PRE_AGENT_DELIVERY_AD_VERSION })
     const note = buildAgentDeliveryHostNote({ foundVersion: PRE_AGENT_DELIVERY_AD_VERSION, binaryPath: result.binaryPath })
     expect(result.note).toBe(note)
-    await expect(runAgentDirectorPostinstallProbe({ runInstallCheck: checkReturning(result) })).resolves.toBeUndefined()
+    expect(await expectResolution(runAgentDirectorPostinstallProbe({ runInstallCheck: checkReturning(result) }))).toBeUndefined()
     expect(checkCalls).toBe(1)
     expect(logLines).toEqual([`postinstall: agent-director ${PRE_AGENT_DELIVERY_AD_VERSION} OK`, `postinstall: note: ${note}`])
     expect(warnLines).toEqual([])
@@ -1043,7 +1044,7 @@ describe('runAgentDirectorPostinstallProbe', () => {
     const result = cannedSuccessResult({ binaryVersion: version })
     expect(result.note).toBe(buildInstallCheckPhase1Note(version))
 
-    await expect(runAgentDirectorPostinstallProbe({ runInstallCheck: checkReturning(result) })).resolves.toBeUndefined()
+    expect(await expectResolution(runAgentDirectorPostinstallProbe({ runInstallCheck: checkReturning(result) }))).toBeUndefined()
 
     expect(checkCalls).toBe(1)
     expect(logLines).toEqual([
@@ -1064,7 +1065,7 @@ describe('runAgentDirectorPostinstallProbe', () => {
   ] as const)('a failure (%s): resolves to undefined with exactly one warning naming the class label and carrying the check message', async (label) => {
     const result = cannedFailureResult(label)
 
-    await expect(runAgentDirectorPostinstallProbe({ runInstallCheck: checkReturning(result) })).resolves.toBeUndefined()
+    expect(await expectResolution(runAgentDirectorPostinstallProbe({ runInstallCheck: checkReturning(result) }))).toBeUndefined()
 
     expect(checkCalls).toBe(1)
     expect(logLines).toEqual([])
@@ -1093,7 +1094,7 @@ describe('runAgentDirectorPostinstallProbe', () => {
   ]
 
   test.each(THROWING_CHECKS)('a check that %s: resolves to undefined with exactly one warning describing the thrown value', async (_label, make, thrown) => {
-    await expect(runAgentDirectorPostinstallProbe({ runInstallCheck: make(thrown) })).resolves.toBeUndefined()
+    expect(await expectResolution(runAgentDirectorPostinstallProbe({ runInstallCheck: make(thrown) }))).toBeUndefined()
 
     expect(checkCalls).toBe(1)
     expect(logLines).toEqual([])

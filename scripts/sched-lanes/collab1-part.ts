@@ -16,13 +16,14 @@ export function operatorTransport(): Transfer {
     return { text: await new Response(child.stdout).text(), code: await child.exited }
   } }
 }
-export async function runCollabPart(argv: string[], transfer: Transfer = operatorTransport()): Promise<number> {
+// Tests inject a small committed source; the CLI always uses this module's repo.
+export async function runCollabPart(argv: string[], transfer: Transfer = operatorTransport(), _sourceRepo = resolve(import.meta.dir, '../..')): Promise<number> {
   let commit = '', output = '', reason = 'invalid arguments', outcome = 'FAIL'
   try {
     commit = fullCommit(argv[0] ?? '')
     if (argv[1] !== '--output' || !argv[2] || argv.length > 4 || argv[3] && argv[3] !== '--resume') throw new Error('invalid arguments')
     output = resolve(argv[2]); mkdirSync(output, { recursive: true, mode: 0o700 })
-    const path = join(output, 'collab1-state.json'), repo = resolve(import.meta.dir, '../..'), stage = join(output, 'collab1-upload')
+    const path = join(output, 'collab1-state.json'), stage = join(output, 'collab1-upload')
     let record: { commit: string; remote: string; phase: string; treeHash: string }
     const saved: typeof record | undefined = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : undefined
     if (saved?.phase === 'unlaunched') throw new Error(COLLAB_RECOVERY_REFUSALS.unlaunched)
@@ -35,7 +36,7 @@ export async function runCollabPart(argv: string[], transfer: Transfer = operato
       if (!existsSync(path) && existsSync(stage)) throw new Error(COLLAB_RECOVERY_REFUSALS.orphanUpload)
       if (existsSync(path) || existsSync(join(output, 'collab1'))) throw new Error('collab1 already started; use --resume, never rerun')
       mkdirSync(stage)
-      const tree = archiveCommit(repo, commit, stage)
+      const tree = archiveCommit(_sourceRepo, commit, stage)
       const kit = join(stage, 'kit'); stageCollabKit(tree, kit)
       record = { commit, remote: remoteDirectory(commit, randomBytes(8).toString('hex')), phase: 'unlaunched', treeHash: treeDigest(tree) }
       saveJson(path, record)

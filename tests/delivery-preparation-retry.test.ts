@@ -3,6 +3,7 @@
  * same path: real preparation over the real queue fixes or withdraws each one
  * once, retries the identical record, and leaves final work final. A bot-tool
  * item keeps its stored mode and reactor name through reopen and recovery. */
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { SERVER_POST_METADATA } from './test-helpers/server-post.ts'
 import { afterEach, describe, expect, test } from 'bun:test'
 import * as fs from 'node:fs'
@@ -598,7 +599,7 @@ describe('reaction preparation fixes or withdraws through the real queue', () =>
     p.stub.script.info.push(conversation(PUBLIC))
     h.failAppend(kind)
     const item = await acceptReaction(h, reaction({ mode }))
-    await expect(p.preparation.prepare('alpha', item)).rejects.toThrow('injected append failure')
+    await expectRejectionToThrow(p.preparation.prepare('alpha', item), 'injected append failure')
     const decided = lookups(p)
     expect(decided).toBe(3)
     expect(p.preparation.owns('alpha', 1)).toBe(true)
@@ -634,7 +635,7 @@ describe('reaction preparation fixes or withdraws through the real queue', () =>
     stub.script.info.push(conversation(kind === 'withdrawn' ? { ...PUBLIC, is_ext_shared: true } : PUBLIC))
     h.failAppend(kind)
     const head = await acceptReaction(h, reaction({ mode: kind === 'withdrawn' ? 'open' : 'strict' }))
-    await expect(h.preparation.prepare('alpha', head)).rejects.toThrow('injected append failure')
+    await expectRejectionToThrow(h.preparation.prepare('alpha', head), 'injected append failure')
     await h.accept('later')
     await h.tick()
     expect(h.engine.running('alpha')).toBe(true)
@@ -824,7 +825,7 @@ describe('reaction preparation stop, forget and competing outcomes', () => {
     p.stub.script.info.push(conversation({ ...PUBLIC, is_ext_shared: true }))
     h.failAppend('withdrawn')
     const item = await acceptReaction(h, reaction({ mode: 'open' }))
-    await expect(p.preparation.prepare('alpha', item)).rejects.toThrow('injected append failure')
+    await expectRejectionToThrow(p.preparation.prepare('alpha', item), 'injected append failure')
     expect(h.clock.pendingCount()).toBe(1)
     if (how === 'stop') await p.preparation.stop()
     else p.preparation.forget('alpha')
@@ -852,7 +853,7 @@ describe('reaction preparation stop, forget and competing outcomes', () => {
     p.stubs[BETA.key]!.script.info.push(conversation({ ...PUBLIC, is_ext_shared: true }))
     h.failAppend('withdrawn')
     const other = await acceptReaction(h, reaction({ mode: 'open' }), BETA.key)
-    await expect(p.preparation.prepare(BETA.key, other)).rejects.toThrow('injected append failure')
+    await expectRejectionToThrow(p.preparation.prepare(BETA.key, other), 'injected append failure')
     const retry = h.clock.pending()
     expect(retry.map(t => t.delayMs)).toEqual([RETYPE_BACKOFF_MS[0]])
     // The forgotten persona: its lookups held; on its own it would fix the notice.
@@ -907,7 +908,7 @@ describe('reaction preparation stop, forget and competing outcomes', () => {
     if (how === 'stop') stopping = p.preparation.stop()
     else p.preparation.forget(PERSONA.key)
     gate.resolve()
-    if (append === 'fails') await expect(preparing).rejects.toThrow('injected append failure')
+    if (append === 'fails') await expectRejectionToThrow(preparing, 'injected append failure')
     else await preparing
     await stopping
     expect(outcomes(h)).toEqual(append === 'lands' ? [record] : [])
@@ -981,7 +982,7 @@ describe('reaction preparation stop, forget and competing outcomes', () => {
       await preparing
     } else {
       h.failAppend('withdrawn')
-      await expect(p.preparation.prepare('alpha', item)).rejects.toThrow('injected append failure')
+      await expectRejectionToThrow(p.preparation.prepare('alpha', item), 'injected append failure')
       await h.queue.append('alpha', record)
       await h.clock.advance(RETYPE_BACKOFF_MS[0])
     }
@@ -1087,7 +1088,7 @@ describe('closed and fixed reaction preparation recovery', () => {
     first.stub.script.info.push(conversation(PUBLIC))
     h.failAppend('fixed')
     const item = await acceptReaction(h, botTool ? botToolReaction({ mode }) : reaction({ mode }))
-    await expect(first.preparation.prepare('alpha', item)).rejects.toThrow('injected append failure')
+    await expectRejectionToThrow(first.preparation.prepare('alpha', item), 'injected append failure')
     await first.preparation.stop()
     expect(h.records().map(r => r.kind)).toEqual(['accepted'])
     await h.restartServer()

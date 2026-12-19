@@ -1,3 +1,4 @@
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { describe, expect, test } from 'bun:test'
 import { mkdtempSync, rmSync, readFileSync, writeFileSync, mkdirSync, symlinkSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -121,7 +122,7 @@ test.each(['take-in', 'submitted', 'receipt', 'delivered'] as const)('b.vz1 swit
     const h = s.hooks.find(h => h.text_hash === hash('part postbusy') && h.command === command)!
     h.at = String((fault === 'take-in' ? 6200.5 : fault === 'submitted' ? 6201.8 : 6203.5) / 1000)
   }
-  await expect(assertHistory(s)).rejects.toThrow()
+  await expectRejectionToThrow(assertHistory(s))
 })
 test('review TR1 switch rejects completion order alone after a valid baseline', async () => {
   const s = history()
@@ -129,12 +130,12 @@ test('review TR1 switch rejects completion order alone after a valid baseline', 
   const receipt = s.hooks.find(h => h.text_hash === hash('part prebusy') && h.command === 'receipt')!
   receipt.command = 'receipt-only'; receipt.event = 'none'
   s.hooks.push({ ...receipt, command: 'stop', event: 'Stop', at: '7.01' })
-  await expect(assertHistory(s)).rejects.toThrow('busy Pair completion order')
+  await expectRejectionToThrow(assertHistory(s), 'busy Pair completion order')
 })
 test('b.vz1 switch Typed still rejects successor input before prior Stop', async () => {
   const s = history()
   s.hooks.find(h => h.text_hash === hash('part pretyped') && h.command === 'receipt')!.at = '4.01'
-  await expect(assertHistory(s)).rejects.toThrow('successor overtook Stop')
+  await expectRejectionToThrow(assertHistory(s), 'successor overtook Stop')
 })
 function held(): SwitchSnapshot {
   const s = history()
@@ -220,7 +221,7 @@ describe('Test 74 switch evidence', () => {
     const textResult = sendOutcome(s, text), enterResult = sendOutcome(s, enter)
     text.at = 3200.8; enter.at = 3200.2
     textResult.ts = enterResult.ts = iso(3200)
-    await expect(assertHistory(s)).rejects.toThrow('send call order')
+    await expectRejectionToThrow(assertHistory(s), 'send call order')
   })
   test('serialized Launches still reject reversed sampled times within one outcome millisecond', () => {
     const [before, after] = switching('typed')
@@ -250,7 +251,7 @@ describe('Test 74 switch evidence', () => {
     ['extra accepted item', (s: SwitchSnapshot) => { s.queue.push({ kind: 'accepted', seq: 8, channel: 'C74', ts: 'extra' }) }],
   ] as const)('rejects %s', async (_name, mutate) => {
     const s = history(); mutate(s)
-    await expect(assertHistory(s)).rejects.toThrow()
+    await expectRejectionToThrow(assertHistory(s))
   })
   test.each(['reason', 'final', 'resend_safe', 'retry_with', 'refusal', 'order'] as const)('Held retirement requires %s', fault => {
     const s = history(), r = s.results[2]!.result
@@ -269,7 +270,7 @@ describe('Test 74 switch evidence', () => {
     if (fault === 'missing-refusal') s.queue = s.queue.filter(r => !(r.kind === 'refused' && r.seq === 4))
     if (fault === 'early-typed') s.queue.find(r => r.kind === 'refused' && r.seq === 4)!.at = 5000
     expect(() => assertSafeFallback(before, s, 'posttyped')).toThrow()
-    await expect(assertHistory(s)).rejects.toThrow()
+    await expectRejectionToThrow(assertHistory(s))
   })
   test.each(['missing', 'unknown', 'foreign', 'same Pair', 'swapped order'] as const)('several Held Pairs rejects %s', fault => {
     const s = held()
@@ -339,7 +340,7 @@ describe('Test 74 switch evidence', () => {
     s.calls.push(c)
     s.trail.push({ event: 'ad.send_keys.called', source: 'ad_send_keys', caller_pid: c.pid, instance_id: c.instance,
       ts: iso(at), outcome: 'ok', row_state: 'waiting', allow_pending: false })
-    await expect(assertHistory(order(s))).rejects.toThrow()
+    await expectRejectionToThrow(assertHistory(order(s)))
   })
   test('proven pre-input refusal plus one successful transaction retains receipts', async () => {
     const s = safeRetry()
@@ -362,7 +363,7 @@ describe('Test 74 switch evidence', () => {
       if (fault === 'missing-refusal') s.queue = s.queue.filter(f => !(f.seq === 3 && f.kind === 'refused' && f.attempt === 2))
       if (fault === 'late-refusal') s.queue.find(f => f.seq === 3 && f.kind === 'refused' && f.attempt === 2)!.at = 3201
       if (fault === 'retype') s.queue.find(f => f.seq === 3 && f.kind === 'sent' && f.attempt === 3)!.send_kind = 'retype'
-      await expect(assertHistory(s)).rejects.toThrow()
+      await expectRejectionToThrow(assertHistory(s))
     })
   test.each(['missing', 'duplicate', 'foreign-pid', 'foreign-instance', 'too-early', 'too-late'] as const)('send outcome rejects %s', async fault => {
     const s = history(), c = firstSend(s), result = sendOutcome(s, c)
@@ -372,7 +373,7 @@ describe('Test 74 switch evidence', () => {
     if (fault === 'foreign-instance') result.instance_id = 'foreign'
     if (fault === 'too-early') result.ts = iso(0)
     if (fault === 'too-late') result.ts = iso(9999)
-    await expect(assertHistory(s)).rejects.toThrow()
+    await expectRejectionToThrow(assertHistory(s))
   })
   test('finished row needs no live worker or pending-only timestamp', async () => {
     const s = history(); s.row.state = 'ended'; s.life = null
@@ -383,7 +384,7 @@ describe('Test 74 switch evidence', () => {
   })
   test('receipt-only proves receipt without claiming Stop', async () => {
     await assertReceived(history(), 'openbusy', false)
-    await expect(assertReceived(history(), 'openbusy', true)).rejects.toThrow()
+    await expectRejectionToThrow(assertReceived(history(), 'openbusy', true))
   })
   test('failure diagnostics keep known metadata and print no projected private string', () => {
     const known = diagnoseSwitch(history(), 'opentyped')
@@ -474,7 +475,7 @@ describe('Test 74 switch evidence', () => {
     expect((await selectRelease(s, fresh, name)).text_hash).toBe(text_hash)
     expect(s.hooks).toEqual(original)
     fresh.life.startTicks = '999'
-    await expect(selectRelease(s, fresh, name)).rejects.toThrow('fresh control binding')
+    await expectRejectionToThrow(selectRelease(s, fresh, name), 'fresh control binding')
   })
   test('entry refuses on the host before package/client discovery', () => {
     const home = mkdtempSync(join(tmpdir(), 'switch-entry-'))
@@ -554,8 +555,8 @@ test('shared preview printer uses the production clause and shell quoting', asyn
       expect(actual).toBe(agentDeliveryChangeClause(before, after, shellQuoteSessionName(name)!))
     }
     expect(seen).toEqual(['conflict-latch.ts', 'reload-preview-clauses.ts', 'conflict-latch.ts', 'reload-preview-clauses.ts'])
-    await expect(printer.print(['unknown', 'typed', 'bot'], context)).rejects.toThrow()
-    await expect(printer.print(['typed', 'busy_send', 'unsafe\nname'], context)).rejects.toThrow()
+    await expectRejectionToThrow(printer.print(['unknown', 'typed', 'bot'], context))
+    await expectRejectionToThrow(printer.print(['typed', 'busy_send', 'unsafe\nname'], context))
   } finally {
     assertNoLeak(captured, 'switch preview printer outputs and errors')
   }

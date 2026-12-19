@@ -1,4 +1,5 @@
 /** Pure native-record oracles; no agent, client, Docker or model runs here. */
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { expect, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
@@ -66,9 +67,9 @@ test.each([...admissionPhases, 'before', 'held', 'head', 'final', 'typed', 'type
       const read = (path: unknown) => observe(makeStubClient({ getQueue: [{ kind: 'resolve', value: burstRow(home, path, phase === 'legacy-before' ? 'not_covered' : 'covered') }] }),
         'cscb_burst', home, phase, { env: { HOME: home } }, realpathSync, resolve, join, sep, assert)
       expect((await read(inside)).row.jsonl_path).toBe(inside)
-      for (const path of [outside, join(projects, 'missing.jsonl'), 17]) await expect(read(path)).rejects.toThrow()
+      for (const path of [outside, join(projects, 'missing.jsonl'), 17]) await expectRejectionToThrow(read(path))
       if (!admissionPhases.includes(phase)) {
-        for (const path of [null, undefined, '']) await expect(read(path)).rejects.toThrow('foreign burst transcript')
+        for (const path of [null, undefined, '']) await expectRejectionToThrow(read(path), 'foreign burst transcript')
       }
     } finally { rmSync(home, { recursive: true, force: true }) }
   })
@@ -76,8 +77,8 @@ test('burst legacy-before still requires a nonempty session identity', async () 
   const home = mkdtempSync(join(tmpdir(), 'burst-row-session-'))
   try {
     const candidate = { ...burstRow(home, null, 'not_covered'), session_id: '' }
-    await expect(driverRow()(makeStubClient({ getResult: candidate }), candidate.instance_id, home, 'legacy-before',
-      { env: { HOME: home } }, realpathSync, resolve, join, sep, assert)).rejects.toThrow('foreign burst transcript')
+    await expectRejectionToThrow(driverRow()(makeStubClient({ getResult: candidate }), candidate.instance_id, home, 'legacy-before',
+      { env: { HOME: home } }, realpathSync, resolve, join, sep, assert), 'foreign burst transcript')
   } finally { rmSync(home, { recursive: true, force: true }) }
 })
 function driverFailure(failure: unknown, step = 'guards') {
