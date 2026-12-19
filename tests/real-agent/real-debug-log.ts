@@ -1,6 +1,6 @@
 /** Heavy Claude debug sink. Raw stderr stays in memory; only credential-masked
  * lines reach disk. No debug text is used for agent state or test verdicts. */
-import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, writeFileSync } from 'node:fs'
 import { open, rename, writeFile, type FileHandle } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 
@@ -106,6 +106,76 @@ export function captureScenarioEvidence(options: { directory: string; stateDirs:
     }
   }
   if (failed) throw new Error('Scenario evidence incomplete')
+}
+
+const RESUME_LOG_BYTES = 16 * 1024
+const RESUME_PROCESS_LIMIT = 256
+
+/** Live failure log only. Keep free-form AD notes, launch arguments and
+ * environment out of the job log even when the row contains them. */
+export function resumeDiagnostics(capture: string, ticks: number, env: Record<string, string | undefined>, proc = '/proc'): string {
+  const redact = debugLogRedactor(env)
+  const lines: string[] = []
+  const adFields = new Set(['instance_id', 'agent', 'state', 'displayed_state', 'session_id', 'process_liveness',
+    'started_at', 'launch_started_at', 'ended_at', 'tmux_session_name', 'pre_trust', 'err_name', 'err_description'])
+  for (const name of ['resume-driver.out', 'reply/stdout', 'reply/stderr', 'get.json']) {
+    const label = 'recorded: resume ' + name
+    try {
+      const path = join(capture, name)
+      if (!lstatSync(dirname(path)).isDirectory()) throw new Error()
+      const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+      // The full get row may contain long arguments. Bound its input as for
+      // the admission diagnostic and apply the smaller cap to the projection.
+      const bytes = Buffer.alloc((name === 'get.json' ? 1024 * 1024 : RESUME_LOG_BYTES) + 1)
+      let size: number
+      try {
+        if (!fstatSync(fd).isFile()) throw new Error()
+        size = readSync(fd, bytes, 0, bytes.length, 0)
+      } finally { closeSync(fd) }
+      // Never cut through a secret before masking it. The private EXIT
+      // collector retains the full redacted streams for later inspection.
+      const truncated = size === bytes.length
+      const end = truncated ? bytes.lastIndexOf(10, size - 2) + 1 : size
+      const text = bytes.toString('utf8', 0, end)
+      if (name === 'resume-driver.out') {
+        // Production stderr may be the only evidence before the awaited
+        // resume returns. Keep every line, including a final fragment.
+        const driver = text.split('\n')
+        if (driver.at(-1) === '') driver.pop()
+        for (const line of driver) lines.push(label + ' ' + redact(line))
+      } else if (text.trim()) {
+        const row = JSON.parse(text)
+        const selected = Object.entries(row).filter(([key, value]) => adFields.has(key) && typeof value === 'string')
+        const json = JSON.stringify(Object.fromEntries(selected))
+        lines.push(label + ' ' + (Buffer.byteLength(json) > RESUME_LOG_BYTES ? '[oversized]' : redact(json)))
+      }
+      if (truncated) lines.push(label + ' [truncated]')
+      else if (name === 'resume-driver.out' ? !size : !text.trim()) lines.push(label + ' [empty]')
+    } catch (error) {
+      lines.push(label + ((error as NodeJS.ErrnoException).code === 'ENOENT' ? ' [absent]' : ' [unavailable]'))
+    }
+  }
+  // The heavy image need not have procps. Only stat fields 1–5 and 22
+  // are needed. A process can exit between listing it and reading stat.
+  lines.push('recorded: resume processes pid ppid pgid stat etimes comm')
+  try {
+    const uptime = Number(readFileSync(join(proc, 'uptime'), 'utf8').split(' ')[0])
+    const pids = readdirSync(proc).filter(pid => /^\d+$/.test(pid)).sort((a, b) => Number(b) - Number(a))
+    for (const pid of pids.slice(0, RESUME_PROCESS_LIMIT)) {
+      let stat: string
+      try { stat = readFileSync(join(proc, pid, 'stat'), 'utf8') } catch { continue }
+      const close = stat.lastIndexOf(')')
+      const comm = stat.slice(stat.indexOf('(') + 1, close)
+      const fields = stat.slice(close + 2).split(' ')
+      const elapsed = Math.max(0, Math.floor(uptime - Number(fields[19]) / ticks))
+      lines.push(`${pid} ${fields[1]} ${fields[2]} ${fields[0]} ${elapsed} ${redact(comm)}`)
+    }
+    if (pids.length > RESUME_PROCESS_LIMIT) lines.push('recorded: resume processes [truncated]')
+  } catch {
+    lines.push('recorded: resume processes [unavailable]')
+  }
+  // Embedded line separators must never introduce a trial accounting line.
+  return lines.map(line => line.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, '?')).join('\n')
 }
 
 export interface DebugStatus {
@@ -243,6 +313,8 @@ if (import.meta.main) {
   if (!existsSync('/etc/cscb-ci-image')) process.exit(1)
   if (process.argv[2] === 'check') {
     if (!process.argv[3] || debugEvidenceIncomplete(process.argv[3])) console.log('recorded: evidence incomplete (Claude debug)')
+  } else if (process.argv[2] === 'resume') {
+    console.log(resumeDiagnostics(process.argv[3]!, Number(process.argv[4]), process.env))
   } else if (process.argv[2] === 'scenario') {
     const [, , , directory, shimLog, ...stateDirs] = process.argv
     try {

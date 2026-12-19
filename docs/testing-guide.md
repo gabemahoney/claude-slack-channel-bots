@@ -1665,6 +1665,17 @@ collision log. Covered reconnect relaunches a live waiting row, so forcing a
 resume before server start would add another resume. Both routes retain the
 strict same-session/transcript and one-resume proof.
 
+Use `real-reconnect-proof.test.ts` to check the ordered, timestamped
+`recorded: resume step=` lines on both routes. The forced driver runs once
+under `REAL_LAUNCH_WAIT_S` with a five-second SIGTERM grace before SIGKILL.
+Exercise a stuck driver and a nonzero exit, including a driver's own exit
+124. Check that the failure block includes the forced-launch message and
+runtime errors before the final failure. Keep every captured driver line
+prefixed, masked and control-escaped. Check the 16 KiB limit per stream,
+masked AD envelopes, a separately timed AD `get` state projection and up
+to 256 process rows with only pid, ppid, pgid, stat, etimes and comm.
+Keep arguments, environment values and pane contents out of diagnostics.
+
 Immediately before restarting the server, the helper captures the post-stop
 connection-log cursor and passes it to the existing `real_wait_launch` wait.
 An own connection after that cursor is required before the first resumed
@@ -1675,6 +1686,13 @@ Keep every corpus/read-back,
 no-action/no-shell, receipt, exact model, completed-answer and deadline check.
 
 Both phases feed the single final accounting pass, including native setup.
+
+In `real-agent-matrix.test.ts`, let a stub trial finish only after the
+runner has forwarded both output streams. Check each appears once and
+that the result combines the trial's exit code with the duplicate count and
+token usage from the log, including missing reports and `--keep-going` runs.
+Leave a child holding stdout open after a trial fails and check the runner
+reports that trial once and exits while the child is still alive.
 
 Busy Send proof is Test 101: explicit `busy_send`/`covered` fresh and
 same-Conversation resumed Launches, durable AD get-delivery receipts and exact

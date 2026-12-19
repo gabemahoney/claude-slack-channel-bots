@@ -2636,7 +2636,8 @@ _scenario_cscb_after() {
 # from /dev/null and output to <out-file>; SIGTERM it after <timeout-s>, and
 # SIGKILL 5 s later. Sets _SCENARIO_BOUNDED_RC (124 when it timed out, as
 # `timeout` does). In shared mode it runs `timeout <timeout-s> <command>`, as
-# the helpers always did. Never fails.
+# the helpers always did. In fmk mode _SCENARIO_BOUNDED_TIMED_OUT distinguishes
+# the watchdog from a program that itself exits 124. Never fails.
 _scenario_cscb_bounded() {
     local timeout_s="$1" out="$2" role="$3" pid
     shift 3
@@ -2645,6 +2646,7 @@ _scenario_cscb_bounded() {
         timeout "${timeout_s}" "$@" > "${out}" 2>&1 || _SCENARIO_BOUNDED_RC=$?
         return 0
     fi
+    _SCENARIO_BOUNDED_TIMED_OUT=false
     # `timeout` would itself be the process the record holds, not the CSCB
     # command, so the bound is kept here.
     ( _scenario_cscb_exec "${role}" "$@" ) < /dev/null > "${out}" 2>&1 &
@@ -2652,6 +2654,7 @@ _scenario_cscb_bounded() {
     if _scenario_poll_until "${timeout_s}" _scenario_pid_gone "${pid}"; then
         wait "${pid}" || _SCENARIO_BOUNDED_RC=$?
     else
+        _SCENARIO_BOUNDED_TIMED_OUT=true
         kill -TERM "${pid}" 2> /dev/null || true
         _scenario_poll_until 5 _scenario_pid_gone "${pid}" || kill -KILL "${pid}" 2> /dev/null || true
         wait "${pid}" 2> /dev/null || true

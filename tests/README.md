@@ -1667,6 +1667,16 @@ performs the one resume, after its refused spawn probe and bound collision log.
 Covered reconnect relaunches a live waiting row, so a forced resume before
 server start would add a second resume. The strict resume proof is unchanged.
 
+Both routes log `recorded: resume step=<name> at_ms=<epoch ms>` during setup,
+shutdown, restart and verification. On the forced route, `seed_stopped`
+means AD confirmed the ended seed and the old session was gone. The single
+driver call between `driver_start` and `driver_done` has a 300 s limit,
+with SIGKILL five seconds after SIGTERM if needed. A timeout or nonzero exit
+prints the status, elapsed time, masked driver and AD reply diagnostics,
+one bounded AD state check and process statistics before failing the trial.
+The private failure evidence keeps the redacted driver output and both
+shim streams as `resume-driver.out`, `resume-ad.stdout` and `resume-ad.stderr`.
+
 The helper captures a post-stop connection-log cursor immediately before
 server start and supplies it to the existing `real_wait_launch` timeout.
 Only an own connection after that cursor admits the first resumed workload;
@@ -2312,6 +2322,10 @@ for the combined gate and operator step.
 
 Output is private `run.log`, `plan.json` and completed `job-N.json` files,
 including the packed package SHA-256, versions and per-scenario results.
+Each Claude trial writes stdout and stderr directly to a local log. The
+runner streams that log once as the trial runs, so the job log retains
+progress even on timeout. When the trial exits, the runner parses the log
+and reports the trial's exit code even if a child still holds stdout open.
 Output paths inside the checkout or `/test-results/`, including symlink
 aliases, are refused; result files are exclusive, no-follow and secret
 scanned, with child output masked before logging. `real-agent-result:` uses

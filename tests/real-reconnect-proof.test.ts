@@ -768,12 +768,24 @@ describe('Agent Delivery lifecycle and scenario controls', () => {
       expect(result.stdout).toBe(`delivery-launch\t${timing}\ndelivery-resume\t${next}\ndelivery-resume\t${next}\n`)
     } finally { rmSync(root, { recursive: true, force: true }) }
   })
+  const resumeSteps = ['seed_sent', 'seed_completed', 'idle', 'stop_server_done']
+  const forcedSteps = ['seed_stopped', 'driver_start', 'driver_done', 'idle_after_resume']
+  const finalSteps = ['start_server_done', 'launch_observed', 'assertions_done']
+  const steps = (output: string) => output.split('\n').filter(line => line.startsWith('recorded: resume step='))
+    .map(line => /^recorded: resume step=(\w+) at_ms=\d+$/.exec(line)?.[1])
+  const resumeHelpers = ['_real_resume_step', '_real_resume_driver', 'real_prove_resume'].map(name =>
+    realScenario.match(new RegExp('^' + name + '\\(\\) \\{[\\s\\S]*?^\\}', 'm'))![0]).join('\n')
+  const boundedDriverStub = `
+_scenario_register_state_dir() { :; }
+_scenario_cscb_after() { :; }
+_scenario_cscb_bounded() {
+  _SCENARIO_BOUNDED_RC=0; _SCENARIO_BOUNDED_TIMED_OUT=false
+  driver_stub "\${@:4}" >"$2" 2>&1 || _SCENARIO_BOUNDED_RC=$?
+}`
   test.each([undefined, 'forced-before-start', 'server-start', 'invalid-route'])(
     'resume helper declares route %s and calls only the selected resume owner', route => {
       const root = mkdtempSync(join(tmpdir(), 'resume-owner-'))
       try {
-        const helper = realScenario.match(/^real_prove_resume\(\) \{[\s\S]*?^\}/m)
-        expect(helper).not.toBeNull()
         writeFileSync(join(root, 'server.log'), '')
         const program = `set -euo pipefail
 require_ci_image() { :; }
@@ -786,12 +798,15 @@ wait_until() { :; }
 real_wait_idle() { printf 'idle\\n' >> "$HOME/calls"; }
 stop_server() { printf 'stop:%s\\n' "$*" >> "$HOME/calls"; }
 _real_wait_seed_stopped() { printf 'wait:%s\\n' "$1" >> "$HOME/calls"; }
-cscb_run() { printf 'forced\\n' >> "$HOME/calls"; printf 'DRIVER: FORCED resume called=true action=resumed control\\n'; }
+REAL_LAUNCH_WAIT_S=3
+_scenario_now_ms() { printf 123; }
+driver_stub() { printf 'forced\\n' >> "$HOME/calls"; printf 'DRIVER: FORCED resume called=true action=resumed control\\n'; }
 start_server() { printf 'start:%s\\n' "$*" >> "$HOME/calls"; }
 real_wait_launch() { printf 'connection:%s\\n' "$*" >> "$HOME/calls"; }
 jq() { printf '{}\\n'; }
 bun() { if [[ "$2" == delivery-resume ]]; then printf 'route:%s timing:%s\\n' "${'${10}'}" "${'${11}'}" >> "$HOME/calls"; fi; }
-${helper![0]}
+${boundedDriverStub}
+${resumeHelpers}
 real_prove_resume seed ${route === 'server-start' ? 'busy_send' : 'typed'} ${route ?? ''} ${route === 'server-start' ? 'after_turn' : ''}
 `
         const result = spawnSync('/bin/bash', ['-c', program], { encoding: 'utf8', timeout: 5000,
@@ -803,23 +818,120 @@ real_prove_resume seed ${route === 'server-start' ? 'busy_send' : 'typed'} ${rou
           expect(existsSync(join(root, 'calls'))).toBe(false)
         } else {
           expect(result.status).toBe(0); expect(result.stderr).toBe('')
+          expect(steps(result.stdout)).toEqual([...resumeSteps, ...(route === 'server-start' ? [] : forcedSteps), ...finalSteps])
           expect(readFileSync(join(root, 'calls'), 'utf8')).toBe('idle\nstop:--stop-bots\n'
             + (route === 'server-start' ? '' : 'wait:cscb_seed\nforced\nidle\n')
             + 'start:--live\nconnection:seed  0\nroute:' + (route ?? 'forced-before-start') + ' timing:' + (route === 'server-start' ? 'after_turn' : '') + '\n')
         }
       } finally { rmSync(root, { recursive: true, force: true }) }
     })
+  // The actual watchdog has a 5 s TERM grace after our 1 s deadline. Bound
+  // the shell separately and allow Bun another 3 s to drain and clean up.
+  const driverControlMs = 12_000
+  test.each(['hang', 'exit', 'exit124'] as const)('forced resume driver diagnostic on %s', mode => {
+    const root = mkdtempSync(join(tmpdir(), 'resume-watchdog-'))
+    try {
+      const shared = readFileSync(join(import.meta.dir, 'integration/lib/scenario.sh'), 'utf8')
+      const watchdog = ['_scenario_cscb_bounded', '_scenario_poll_until', '_scenario_now_ms', 'pid_alive', '_scenario_pid_gone']
+        .map(name => shared.match(new RegExp('^' + name + '\\(\\) \\{[\\s\\S]*?^\\}', 'm'))![0]).join('\n')
+      const secret = fakeToken('', 'driver')
+      const launch = '[slack] forced-launch: forced resume of "seed" (key=seed) — no row state decides it (a test seam for tests/integration/fixtures/fmk-driver.ts)'
+      for (const dir of ['bin', 'capture', 'integration/fixtures', 'real-agent', 'proc/91']) mkdirSync(join(root, dir), { recursive: true })
+      writeFileSync(join(root, 'proc/uptime'), '123.45 0.01\n')
+      writeFileSync(join(root, 'proc/91/stat'), `91 (tee) S 42 40 ${'0 '.repeat(16)}10000 0\n`)
+      writeFileSync(join(root, 'proc/91/cmdline'), fakeToken('', 'args'))
+      writeFileSync(join(root, 'bin/agent-director.real'), `#!/bin/bash
+printf '%s\\n' "$*" >> "$HOME/ad-calls"
+if [[ "$MODE" == exit124 ]]; then exec sleep 20; fi
+printf '%s\\n' '{"instance_id":"cscb_seed","state":"pending","extra_env":{"A":"${fakeToken('', 'env')}"},"agent_args":["${fakeToken('', 'args')}"]}'
+`, { mode: 0o700 })
+      // Exercise the image collector against a synthetic process table only.
+      writeFileSync(join(root, 'real-agent/real-debug-log.ts'), `
+import { resumeDiagnostics } from ${JSON.stringify(join(import.meta.dir, 'real-agent/real-debug-log.ts'))}
+if (process.argv[2] !== 'resume') process.exit(2)
+console.log(resumeDiagnostics(process.argv[3], Number(process.argv[4]), process.env, process.env.HOME + '/proc'))
+`)
+      const program = `set -euo pipefail
+SCENARIO_FMK=1; SCENARIO_POLL_S=0.05; _SCENARIO_CLK_TCK=100
+REAL_LAUNCH_WAIT_S=1; REAL_NAME=seed; REAL_CHANNEL=seed; REAL_WORK="$HOME"
+SCENARIO_AD_ROOT="$HOME"; SCENARIO_FIXTURES="$HOME/integration/fixtures"; SLACK_STATE_DIR="$HOME/state"
+require_scenario_home() { :; }
+fail() { printf 'FAIL: %s\\n' "$*" >&2; exit 1; }
+_scenario_register_state_dir() { :; }
+_scenario_cscb_after() { :; }
+_scenario_cscb_exec() {
+  [[ "$1" == run && "$*" == *" DRIVER_AGENT_DELIVERY=typed "*" bun $SCENARIO_FIXTURES/fmk-driver.ts resume" ]] || exit 9
+  printf 'driver\\n' >> "$HOME/calls"
+  printf 'DRIVER_FAIL: fixture %s\\n' "$TEST_SECRET"
+  printf '%s\\n' '${launch}' >&2
+  printf 'TypeError: resume failed for %s\\n    at resume()\\xc2\\x9b2K\\rtokens: injected' "$TEST_SECRET" >&2
+  if [[ "$MODE" == exit124 ]]; then exit 124; fi
+  printf '\\n' >&2
+  mkdir "$HOME/capture/reply"
+  printf '{"instance_id":"cscb_seed","pre_trust":"ok"}\\n' > "$HOME/capture/reply/stdout"
+  printf '{"err_name":"ErrTmuxUnresponsive","err_description":"%s"}\\n' "$TEST_SECRET" > "$HOME/capture/reply/stderr"
+  printf 'DRIVER_FAIL: %040000d\\n' 0
+  if [[ "$MODE" == exit ]]; then exit 7; fi
+  trap '' TERM
+  exec sleep 20
+}
+kill() {
+  if [[ "$1" != -0 ]]; then printf '%s\\n' "$1" >> "$HOME/calls"; fi
+  builtin kill "$@"
+}
+${watchdog}
+${resumeHelpers}
+_real_resume_driver cscb_seed "$HOME/capture" typed
+printf 'unexpected success\\n'
+`
+      const result = spawnSync('/bin/bash', ['-c', program], {
+        encoding: 'utf8', timeout: driverControlMs, killSignal: 'SIGKILL',
+        env: hostSafeChildEnv(root, { tools: ['bun', 'mkdir', 'sleep', 'date', 'sed', 'timeout'], extras: { MODE: mode, TEST_SECRET: secret } }),
+      })
+      expect(result.error).toBeUndefined()
+      assertNoLeak([result.stdout, result.stderr])
+      expect(result.status).toBe(1)
+      expect(steps(result.stdout)).toEqual(['driver_start', 'driver_done'])
+      expect(readFileSync(join(root, 'calls'), 'utf8')).toBe(mode === 'hang' ? 'driver\n-TERM\n-KILL\n' : 'driver\n')
+      expect(readFileSync(join(root, 'ad-calls'), 'utf8')).toBe('get --instance-id cscb_seed\n')
+      const error = result.stderr, rc = mode === 'exit' ? 7 : 124
+      expect(error).toMatch(new RegExp(`recorded: forced resume driver rc=${rc} elapsed_ms=([0-9]+) timed_out=${mode === 'hang'}`))
+      // The production seam logs before awaiting resume. Keep that evidence
+      // and arbitrary runtime errors even without a final newline (exit124).
+      expect(error).toContain([
+        'recorded: resume resume-driver.out DRIVER_FAIL: fixture [redacted]',
+        'recorded: resume resume-driver.out ' + launch,
+        'recorded: resume resume-driver.out TypeError: resume failed for [redacted]',
+        'recorded: resume resume-driver.out     at resume()?2K?tokens: injected',
+      ].join('\n') + '\n')
+      expect(error).toContain('pid ppid pgid stat etimes comm\n91 42 40 S 23 tee\n')
+      if (mode === 'exit124') {
+        // An independent timeout in the diagnostic read cannot change the
+        // meaning of a driver's own exit 124 or suppress the failure block.
+        expect(error).toContain('recorded: resume AD get failed rc=124')
+        for (const file of ['stdout', 'stderr']) expect(error).toContain('reply/' + file + ' [absent]')
+      } else {
+        expect(error).toContain('get.json {"instance_id":"cscb_seed","state":"pending"}')
+        expect(error).toContain('reply/stdout {"instance_id":"cscb_seed","pre_trust":"ok"}')
+        expect(error).toContain('reply/stderr {"err_name":"ErrTmuxUnresponsive","err_description":"[redacted]"}')
+        expect(error).toContain('resume-driver.out [truncated]')
+        expect(error.length).toBeLessThan(2048)
+      }
+      expect(error.trimEnd().split('\n').at(-1)).toBe(mode === 'hang'
+        ? 'FAIL: forced resume driver did not finish within 1s' : 'FAIL: forced resume driver failed rc=' + rc)
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  }, driverControlMs + 3000)
   const assertionsSource = readFileSync(join(import.meta.dir, 'integration/fixtures/real-case-assertions.ts'), 'utf8')
   const launchBranch = assertionsSource.indexOf("} else if(command==='delivery-launch'")
   const answerBranch = assertionsSource.indexOf("} else if(command==='covered-answer')", launchBranch)
   expect(launchBranch).toBeGreaterThan(0); expect(answerBranch).toBeGreaterThan(launchBranch)
   const lifecycleBranches = assertionsSource.slice(launchBranch, answerBranch).replace(/^} else /, '') + '}'
   // The seed send goes through main's guarded real_ad_input (b.dpv); run the real helper.
-  const seedHelpers = ['real_ad_input', '_real_resume_seed_completed', 'real_prove_resume'].map(name => {
+  const seedHelpers = ['real_ad_input', '_real_resume_seed_completed'].map(name => {
     const matches = [...realScenario.matchAll(new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`, 'gm'))]
     expect(matches).toHaveLength(1)
     return matches[0]![0]
-  }).join('\n')
+  }).concat(resumeHelpers, boundedDriverStub).join('\n')
   const stoppedHelper = realScenario.match(/^_real_wait_seed_stopped\(\) \{[\s\S]*?^\}/m)![0]
   const refusal = {
     'never-gone': 'timed out', 'late-gone': 'timed out', 'not-ended': 'timed out',
@@ -941,7 +1053,8 @@ bun() { command bun "$SCENARIO_ROOT/observe.ts" "$@"; }
 wait_until() { shift 2; "$@" || "$@"; }
 real_wait_idle() { :; }
 stop_server() { [[ -s "$SCENARIO_ROOT/resume-before.json" ]]; printf 'stopped\\n' > "$SCENARIO_ROOT/stopped"; }
-cscb_run() {
+REAL_LAUNCH_WAIT_S=3
+driver_stub() {
   [[ "$*" == *" DRIVER_AGENT_DELIVERY=${delivery} "* && "\${!#}" == resume ]] || exit 7
   local rc=0
   "$HOME/bin/agent-director" --store-path fake resume --instance-id cscb_seed --delivery ${delivery} >"$HOME/client.out" 2>"$HOME/client.err" || rc=$?
@@ -994,6 +1107,8 @@ real_prove_resume seed ${delivery} forced-before-start next_step
       }
       if (mode === 'complete') {
         expect(result.stderr).toBe('')
+        expect(result.stdout).not.toContain('recorded: forced resume driver')
+        expect(steps(result.stdout)).toEqual([...resumeSteps, ...forcedSteps, ...finalSteps])
         const before = JSON.parse(readFileSync(join(root, 'resume-before.json'), 'utf8'))
         expect(before.jsonl_path).toBe(current.jsonl_path); expect(before.session_id).toBe(initial.session_id)
         expect(before.fixture_observed_at_ms).toBeGreaterThan(0)
@@ -1045,7 +1160,7 @@ real_ad() { if [[ "$1" == status ]]; then printf '%s\\n' '{"state":"waiting"}'; 
 bun() { :; }
 real_wait_idle() { :; }
 stop_server() { :; }
-cscb_run() { printf 'DRIVER: FORCED resume called=true action=resumed cursor-control\\n'; }
+driver_stub() { printf 'DRIVER: FORCED resume called=true action=resumed cursor-control\\n'; }
 ready=0; polls=0; clock=0; observations=0
 REAL_LAUNCH_WAIT_S=3; SCENARIO_POLL_S=inert
 _scenario_now_ms() { printf '%s' "$clock"; }

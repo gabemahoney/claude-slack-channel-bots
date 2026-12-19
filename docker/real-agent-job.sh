@@ -43,9 +43,14 @@ for spec in "$@"; do
     log="/tmp/real-agent-script.log"
     evidence_dir="$evidence_root/${script##*/}-trial-$trial"
     install -d -m 700 -o testuser -g testuser "$evidence_dir"
+    # A surviving descendant may keep stdout open. Follow the file for the
+    # trial's lifetime so live progress never depends on a pipe reaching EOF.
+    : > "$log"
+    gosu testuser env REAL_AGENT_EVIDENCE_DIR="$evidence_dir" REAL_AGENT_TRIAL="$trial" ANTHROPIC_MODEL="$model" REAL_AGENT_MODEL_PIN="$model" bash "/tests/$script" <&0 >> "$log" 2>&1 &
+    trial_pid=$!
+    tail -n +1 -f -s 0.05 --pid="$trial_pid" "$log"
     rc=0
-    gosu testuser env REAL_AGENT_EVIDENCE_DIR="$evidence_dir" REAL_AGENT_TRIAL="$trial" ANTHROPIC_MODEL="$model" REAL_AGENT_MODEL_PIN="$model" bash "/tests/$script" > "$log" 2>&1 || rc=$?
-    cat "$log"
+    wait "$trial_pid" || rc=$?
     status=0
     python3 - "$script" "$trial" "$version" "$model" "$rc" "$log" <<'PY' || status=$?
 import json,sys

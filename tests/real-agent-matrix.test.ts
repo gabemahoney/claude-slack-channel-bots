@@ -310,15 +310,13 @@ ${setup}`
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
-test.each([false, true].flatMap(keepGoing => ['exit', 'missing report'].map(failure => [keepGoing, failure] as const)))('Claude entrypoint keep-going=%s handles %s and preserves failure status', (keepGoing, failure) => {
-  const root = mkdtempSync(join(tmpdir(), 'claude-job-loop-'))
-  try {
-    const entrypoint = readFileSync(join(import.meta.dir, '..', 'docker/real-agent-job.sh'), 'utf8')
-    const loop = entrypoint.slice(entrypoint.indexOf('failed=0\n')).replace('log="/tmp/real-agent-script.log"', 'log="$trial_log"').replace('evidence_root=/tmp/cscb-real-evidence', 'evidence_root="$HOME/evidence"')
-    expect(loop.startsWith('failed=0\n')).toBe(true)
-    // Execute the actual scenario/report loop. Only the scenario launch is
-    // stubbed; no install, Docker, agent, model or host state is involved.
-    const program = `set -euo pipefail
+// Execute the actual scenario/report loop. Only the scenario launch is
+// stubbed; no install, Docker, agent, model or host state is involved.
+function claudeTrialLoop() {
+  const entrypoint = readFileSync(join(import.meta.dir, '..', 'docker/real-agent-job.sh'), 'utf8')
+  const loop = entrypoint.slice(entrypoint.indexOf('failed=0\n')).replace('log="/tmp/real-agent-script.log"', 'log="$trial_log"').replace('evidence_root=/tmp/cscb-real-evidence', 'evidence_root="$HOME/evidence"')
+  expect(loop.startsWith('failed=0\n')).toBe(true)
+  return `set -euo pipefail
 keep_going="$1"
 failure="$2"
 visited="$3"
@@ -332,21 +330,104 @@ gosu() {
   [[ "$1" == testuser && "$2" == env && "$3" == "REAL_AGENT_EVIDENCE_DIR=$evidence_dir" && -d "$evidence_dir" ]] || return 9
   printf 'debug kept\\n' > "$evidence_dir/debug.log"
   printf '%s\\n' "$script" >> "$visited"
+  printf 'from stdout %s\\n' "$script"
+  printf 'from stderr %s\\n' "$script" >&2
+  if [[ "$failure" == handshake ]]; then
+    read -r -t 2 answer && [[ "$answer" == continue ]] || return 8
+  fi
   if [[ "$script" == *test-101-* && "$failure" == 'missing report' ]]; then return 0; fi
   printf 'duplicates: 0\\ntokens: {"input":1,"output":1,"cache_read":0,"cache_creation":0}\\n'
+  if [[ "$failure" == holder ]]; then
+    # In this subshell $$ still names the runner. Keep stdout open until
+    # that runner exits, including when the test backstop kills it.
+    timeout 4 tail -s 0.05 --pid="$$" -f /dev/null &
+    printf '%s\\n' "$!" > "$HOME/holder"
+    [[ -f /dev/stdout && /dev/stdout -ef "$trial_log" && /dev/stderr -ef "$trial_log" ]] || return 9
+    return 7
+  fi
   if [[ "$script" == *test-101-* && "$failure" == exit ]]; then return 7; fi
 }
+if [[ "$failure" == holder ]]; then
+  trap 'kill -0 "$(<"$HOME/holder")" && printf "holder alive at runner exit\\n"' EXIT
+fi
 ${loop}`
+}
+
+test('Claude runner finishes while a surviving trial child holds stdout open', () => {
+  const root = mkdtempSync(join(tmpdir(), 'claude-trial-holder-'))
+  try {
+    const script = 'real-agent/test-101-fmk-real-busy.sh'
+    const result = spawnSync('bash', ['-c', claudeTrialLoop(), 'job-loop', '0', 'holder', join(root, 'visited'),
+      join(root, 'trial.log'), script + ':1:default'], {
+      env: hostSafeChildEnv(root, { tools: ['bash', 'python3', 'tail', 'timeout', 'rm', 'mkdir'] }),
+      encoding: 'utf8', timeout: 2500, killSignal: 'SIGKILL',
+    })
+    expect(result.error).toBeUndefined()
+    expect(result.signal).toBeNull()
+    expect(result.status).toBe(1)
+    expect(result.stderr).toBe('')
+    const lines = result.stdout.trimEnd().split('\n')
+    expect(lines.at(-1)).toBe('holder alive at runner exit')
+    for (const stream of ['stdout', 'stderr']) expect(lines.filter(line => line === `from ${stream} ${script}`)).toHaveLength(1)
+    expect(lines.filter(line => /^(?:duplicates|tokens):/.test(line))).toHaveLength(2)
+    expect(lines.map(line => parseResultLine(line)).filter(Boolean)).toEqual([{
+      script, trial: 1, version: MIN_CLAUDE_CODE_VERSION, model: 'test/model', exit: 7, reported: true, duplicates: 0,
+      tokens: { input: 1, output: 1, cache_read: 0, cache_creation: 0 },
+    }])
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('Claude runner streams both channels once before the trial can finish and parses its report', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'claude-live-trial-'))
+  try {
+    const script = 'real-agent/test-101-fmk-real-busy.sh'
+    const child = Bun.spawn(['bash', '-c', claudeTrialLoop(), 'job-loop', '0', 'handshake', join(root, 'visited'),
+      join(root, 'trial.log'), script + ':1:default'], {
+      env: hostSafeChildEnv(root, { tools: ['bash', 'python3', 'tail', 'rm', 'mkdir'] }),
+      stdin: 'pipe', stdout: 'pipe', stderr: 'pipe', timeout: 4000, killSignal: 'SIGKILL',
+    })
+    const stderr = new Response(child.stderr).text()
+    let output = '', released = false
+    const progress = `from stdout ${script}\nfrom stderr ${script}\n`
+    for await (const chunk of child.stdout) {
+      output += Buffer.from(chunk).toString()
+      if (!released && output.includes(progress)) {
+        released = true
+        child.stdin.write('continue\n')
+        child.stdin.end()
+      }
+    }
+    expect(await child.exited).toBe(0)
+    expect(await stderr).toBe('')
+    expect(released).toBe(true)
+    expect(output.split(progress)).toHaveLength(2)
+    const lines = output.split('\n')
+    expect(lines.filter(line => /^(?:duplicates|tokens):/.test(line))).toHaveLength(2)
+    expect(lines.map(line => parseResultLine(line)).filter(Boolean)).toEqual([{
+      script, trial: 1, version: MIN_CLAUDE_CODE_VERSION, model: 'test/model', exit: 0, reported: true, duplicates: 0,
+      tokens: { input: 1, output: 1, cache_read: 0, cache_creation: 0 },
+    }])
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test.each([false, true].flatMap(keepGoing => ['exit', 'missing report'].map(failure => [keepGoing, failure] as const)))('Claude entrypoint keep-going=%s handles %s and preserves failure status', (keepGoing, failure) => {
+  const root = mkdtempSync(join(tmpdir(), 'claude-job-loop-'))
+  try {
     const scripts = ['test-101-fmk-real-busy.sh', 'test-102-fmk-real-replies.sh', 'test-104-fmk-real-idle-compact.sh'].map(name => `real-agent/${name}`)
     const visited = join(root, 'visited'), log = join(root, 'trial.log')
-    const child = spawnSync('bash', ['-c', program, 'job-loop', keepGoing ? '1' : '0', failure, visited, log,
-      ...scripts.map(script => `${script}:1:default`)], { env: hostSafeChildEnv(root, { tools: ['bash', 'python3', 'cat', 'rm', 'mkdir'] }), encoding: 'utf8', timeout: 10000 })
+    const child = spawnSync('bash', ['-c', claudeTrialLoop(), 'job-loop', keepGoing ? '1' : '0', failure, visited, log,
+      ...scripts.map(script => `${script}:1:default`)], { env: hostSafeChildEnv(root, { tools: ['bash', 'python3', 'tail', 'rm', 'mkdir'] }), encoding: 'utf8', timeout: 10000 })
     expect(child.error).toBeUndefined(); expect(child.signal).toBeNull(); expect(child.status).toBe(1)
     expect(child.stderr).toBe('')
     expect(readFileSync(visited, 'utf8').trim().split('\n')).toEqual(keepGoing ? scripts : scripts.slice(0, 1))
     const results = child.stdout.split('\n').map(line => parseResultLine(line)).filter(Boolean)
     expect(results).toHaveLength(keepGoing ? 3 : 1)
-    expect(results[0]).toMatchObject({ exit: failure === 'exit' ? 7 : 0, reported: failure === 'exit' })
+    expect(results[0]).toMatchObject(failure === 'exit'
+      ? { exit: 7, reported: true, duplicates: 0, tokens: { input: 1, output: 1, cache_read: 0, cache_creation: 0 } }
+      : { exit: 0, reported: false, duplicates: null, tokens: null })
+    for (const row of results) {
+      for (const stream of ['stdout', 'stderr']) expect(child.stdout.split(`from ${stream} ${row!.script}\n`)).toHaveLength(2)
+    }
     if (keepGoing) expect(results.slice(1).every(row => row!.exit === 0 && row!.reported)).toBe(true)
     expect(existsSync(log)).toBe(false)
     for (const script of (keepGoing ? scripts : scripts.slice(0, 1))) expect(readFileSync(join(root, 'evidence', `${script.split('/').at(-1)}-trial-1`, 'debug.log'), 'utf8')).toBe('debug kept\n')

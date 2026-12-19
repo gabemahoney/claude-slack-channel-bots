@@ -352,6 +352,44 @@ _real_wait_seed_stopped() {
     fail 'forced resume timed out waiting for the old session to stop'
 }
 
+_real_resume_step() {
+    printf 'recorded: resume step=%s at_ms=%s\n' "$1" "${2:-$(_scenario_now_ms)}"
+}
+
+_real_resume_driver() {
+    require_scenario_home _real_resume_driver
+    local instance="$1" capture="$2" delivery="$3" started finished
+    local _SCENARIO_BOUNDED_RC _SCENARIO_BOUNDED_TIMED_OUT
+    # Keep the driver itself as the recorded CSCB PID, as for cscb_run.
+    _scenario_register_state_dir "${SLACK_STATE_DIR}"
+    started="$(_scenario_now_ms)"
+    _real_resume_step driver_start "${started}"
+    _scenario_cscb_bounded "${REAL_LAUNCH_WAIT_S}" "${capture}/resume-driver.out" run \
+        env "DRIVER_PERSONA=${REAL_NAME}" "DRIVER_PERSONA_CHANNEL=${REAL_CHANNEL}" \
+        "DRIVER_WORKING_DIRECTORY=${REAL_WORK}" "DRIVER_AGENT_DELIVERY=${delivery}" "DRIVER_CONFIG_PATH=${SLACK_STATE_DIR}/config.json" \
+        bun "${SCENARIO_FIXTURES}/fmk-driver.ts" resume
+    finished="$(_scenario_now_ms)"
+    _real_resume_step driver_done "${finished}"
+    local rc="${_SCENARIO_BOUNDED_RC}" timed_out="${_SCENARIO_BOUNDED_TIMED_OUT}"
+    if (( rc != 0 )); then
+        printf 'recorded: forced resume driver rc=%s elapsed_ms=%s timed_out=%s\n' \
+            "${rc}" "$((finished - started))" "${timed_out}" >&2
+        # A wedged AD or diagnostic collector must not hide the driver failure.
+        timeout -k 1 2 "${SCENARIO_AD_ROOT}/bin/agent-director.real" get --instance-id "${instance}" \
+            >"${capture}/get.json" 2>/dev/null || printf 'recorded: resume AD get failed rc=%s\n' "$?" >&2
+        timeout -k 1 3 bun "${SCENARIO_FIXTURES}/../../real-agent/real-debug-log.ts" resume \
+            "${capture}" "${_SCENARIO_CLK_TCK}" >&2 2>/dev/null || printf 'recorded: resume diagnostics unavailable\n' >&2
+        _scenario_cscb_after || printf 'recorded: resume process record incomplete\n' >&2
+        if [[ "${timed_out}" == true ]]; then
+            fail "forced resume driver did not finish within ${REAL_LAUNCH_WAIT_S}s"
+        fi
+        fail "forced resume driver failed rc=${rc}"
+    fi
+    _scenario_cscb_after || fail 'forced resume could not update the CSCB process record'
+    grep -q '^DRIVER: FORCED resume called=true action=resumed ' "${capture}/resume-driver.out" \
+        || fail 'production forced resume failed; no fresh fallback is allowed'
+}
+
 real_prove_resume() {
     require_ci_image real_prove_resume
     require_scenario_home real_prove_resume
@@ -367,30 +405,37 @@ real_prove_resume() {
     bun "${SCENARIO_FIXTURES}/real-case-assertions.ts" delivery-launch "${SLACK_STATE_DIR}" "${key}" \
         "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${identity}" "${delivery}" "${timing}"
     real_ad_input send-keys "$(real_instance "${key}")" --text "${seed}" > /dev/null
+    _real_resume_step seed_sent
     wait_until 180 'resumable native setup turn did not complete' \
         _real_resume_seed_completed "${key}" "${identity}" "${before}" "${seed}"
+    _real_resume_step seed_completed
     real_wait_idle "${key}"
+    _real_resume_step idle
     stop_server --stop-bots
+    _real_resume_step stop_server_done
     if [[ "${route}" == forced-before-start ]]; then
-        _real_wait_seed_stopped "$(real_instance "${key}")" "${before}"
+        local instance
+        instance="$(real_instance "${key}")"
+        _real_wait_seed_stopped "${instance}" "${before}"
+        _real_resume_step seed_stopped
         # Only this driver owns the adjacent capture. Keep a failed attempt
         # for the existing private, failure-only EXIT collector.
         local capture="${SCENARIO_AD_SHIM_LOG}.forced-resume"
         mkdir -m 700 "${capture}" || fail 'cannot prepare private forced resume evidence'
-        cscb_run env "DRIVER_PERSONA=${REAL_NAME}" "DRIVER_PERSONA_CHANNEL=${REAL_CHANNEL}" \
-            "DRIVER_WORKING_DIRECTORY=${REAL_WORK}" "DRIVER_AGENT_DELIVERY=${delivery}" "DRIVER_CONFIG_PATH=${SLACK_STATE_DIR}/config.json" \
-            bun "${SCENARIO_FIXTURES}/fmk-driver.ts" resume > "${capture}/resume-driver.out" 2>&1
-        grep -q '^DRIVER: FORCED resume called=true action=resumed ' "${capture}/resume-driver.out" \
-            || fail 'production forced resume failed; no fresh fallback is allowed'
+        _real_resume_driver "${instance}" "${capture}" "${delivery}"
         real_wait_idle "${key}"
+        _real_resume_step idle_after_resume
     fi
     connection_line_base="$(wc -l < "${SLACK_STATE_DIR}/server.log")"
     start_server --live
+    _real_resume_step start_server_done
     real_wait_launch "${key}" '' "${connection_line_base}"
+    _real_resume_step launch_observed
     real_ad get --instance-id "$(real_instance "${key}")" > "${after}.candidate"
     jq '. + {fixture_observed_at_ms:(now*1000)}' "${after}.candidate" > "${after}"
     bun "${SCENARIO_FIXTURES}/real-case-assertions.ts" delivery-resume "${SLACK_STATE_DIR}" "${key}" \
         "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${before}" "${after}" "${delivery}" "${route}" "${timing}" || return $?
+    _real_resume_step assertions_done
     if [[ "${route}" == forced-before-start ]]; then rm -r -- "${capture}"; fi
 }
 real_wait_launch() {
