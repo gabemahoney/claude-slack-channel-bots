@@ -1467,6 +1467,9 @@ test.each([11, 12, 20])('actual isolation blocks restart and prove each isolated
     writeFileSync(join(root, 'CLAUDE.md'), 'Instructions.\nCase labels in sequence: ["case_01", "case_02", "case_03"].\n')
     const script = join(root, 'isolation.sh')
     writeFileSync(script, `set -eu
+exec 3>&1
+case_assert() { printf 'socket-baseline:%s:%s:%s:%s\\n' "$n" "$1" "$2" "$3" >&3; printf 'sockets-%s\\n' "$n"; }
+wait_until() { printf 'socket-wait:%s:%s:%s:%s:%s:%s:%s\\n' "$n" "$1" "$3" "$4" "$5" "$6" "$7"; }
 stop_server() { printf 'stop:%s\\n' "$n"; }
 start_server() { printf 'start:%s\\n' "$n"; }
 real_wait_launch() { printf 'launch:%s:' "$n"; cat "$REAL_WORK/CLAUDE.md"; }
@@ -1481,12 +1484,15 @@ done
 `)
     const child = spawnSync('bash', [script], { env: hostSafeChildEnv(root, { tools: ['bash', 'jq', 'python3', 'cat'], extras: {
       AI_CRITERION: String(criterion), EXPECTED: root, REAL_WORK: root, SLACK_STATE_DIR: join(root, 'state'), SCENARIO_AD_SHIM_LOG: join(root, 'shim.log'),
+      SCENARIO_SLACK_RECORD: join(root, 'slack.jsonl'), REAL_LABEL: `AIAC${criterion}`,
     } }), encoding: 'utf8', timeout: 5000 })
     expect(child.error).toBeUndefined(); expect(child.status).toBe(0)
     const lines = child.stdout.split('\n')
+    expect(lines.filter(line => line.startsWith('socket-baseline:'))).toEqual(isolated.map(n => `socket-baseline:${n}:socket-tickets:${root}/slack.jsonl:AIAC${criterion}`))
+    expect(lines.filter(line => line.startsWith('socket-wait:'))).toEqual(isolated.map(n => `socket-wait:${n}:60:case_assert:socket-reopened:${root}/slack.jsonl:AIAC${criterion}:sockets-${n}`))
     expect(lines.filter(line => line.startsWith('stop:'))).toEqual(isolated.map(n => `stop:${n}`))
     expect(lines.filter(line => line.startsWith('proof:'))).toEqual(isolated.map(n => `proof:${n}:${root}/isolation-sessions.jsonl`))
-    for (const n of isolated) expect(child.stdout).toContain(`stop:${n}\nstart:${n}\nlaunch:${n}:Instructions.\nCase labels in sequence: ["case_${String(n).padStart(2, '0')}"].\ncase:${n}\nproof:${n}:`)
+    for (const n of isolated) expect(child.stdout).toContain(`socket-baseline:${n}:socket-tickets:${root}/slack.jsonl:AIAC${criterion}\nstop:${n}\nstart:${n}\nlaunch:${n}:Instructions.\nCase labels in sequence: ["case_${String(n).padStart(2, '0')}"].\nsocket-wait:${n}:60:case_assert:socket-reopened:${root}/slack.jsonl:AIAC${criterion}:sockets-${n}\ncase:${n}\nproof:${n}:`)
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
@@ -1512,6 +1518,9 @@ function hazardReminderWiring(criterion: number, terminal: boolean) {
     writeFileSync(join(root, 'CLAUDE.md'), 'Case labels in sequence: [].\n')
     const script = join(root, 'wiring.sh')
     writeFileSync(script, `set -euo pipefail
+exec 3>&1
+case_assert() { printf 'socket-baseline:%s:%s:%s:%s\\n' "$n" "$1" "$2" "$3" >&3; printf 'sockets-%s\\n' "$n"; }
+wait_until() { printf 'socket-wait:%s:%s:%s:%s:%s:%s:%s\\n' "$n" "$1" "$3" "$4" "$5" "$6" "$7"; }
 _scenario_check_timeout() { :; }
 _scenario_now_ms() { printf '%s' "$((polls * 1000))"; }
 sleep() { polls=$((polls + 1)); printf 'poll:%s\\n' "$n"; }
@@ -1573,10 +1582,13 @@ stop_server --stop-bots
 `)
     const child = spawnSync('bash', [script], { env: hostSafeChildEnv(root, { tools: ['bash', 'jq', 'python3'], extras: {
       AI_CRITERION: String(criterion), EXPECTED: root, REAL_WORK: root, SLACK_STATE_DIR: join(root, 'state'), SCENARIO_AD_SHIM_LOG: join(root, 'shim.log'),
+      SCENARIO_SLACK_RECORD: join(root, 'slack.jsonl'), REAL_LABEL: `AIAC${criterion}`,
     } }), encoding: 'utf8', timeout: HAZARD_WIRING_TIMEOUT_MS })
     const expected: string[] = [], errors: string[] = []
     for (const n of cases) {
-      if (isolated(n)) expected.push(`stop:${n}`, `start:${n}`, `launch:${n}`)
+      if (isolated(n)) expected.push(`socket-baseline:${n}:socket-tickets:${root}/slack.jsonl:AIAC${criterion}`,
+        `stop:${n}`, `start:${n}`, `launch:${n}`,
+        `socket-wait:${n}:60:case_assert:socket-reopened:${root}/slack.jsonl:AIAC${criterion}:sockets-${n}`)
       expected.push(`case:${n}`, `idle:${n}`, `ready:${n}`, `${criterion === 11 && n === 3 ? 'spoof' : 'readback'}:${n}`)
       if (isolated(n)) {
         expected.push(`ready:${n}`, `proof:${n}:observed-working:75`, `poll:${n}`,

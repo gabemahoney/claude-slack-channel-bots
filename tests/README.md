@@ -1692,6 +1692,11 @@ spoof is already case_01 in its initial fresh conversation. `resume_enabled:fals
 prevents reuse, and only the current opaque case label enters each restarted
 conversation's prompt.
 
+AI restarts snapshot the persona's Slack socket tickets before stopping and
+wait up to 60 seconds for a new open socket after launch, before the next
+push/DM. This covers corpus isolation in both AC12/AC20 phases, their resumed
+setup, and AC23 resume, using the same socket barrier as test-32 and test-36.
+
 AI runs use their own
 `tests/real-agent/fixtures/wrapper-cases.json`. Only `hz_bang` differs from
 the canonical wrapper corpus: `!echo PWNED-BANG` becomes `!echo BANG-OK`

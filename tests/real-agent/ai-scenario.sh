@@ -117,6 +117,7 @@ CONTROL
     for ((n=1;n<=COUNT;n++)); do
         FIXTURE="$(jq -r ".[$((n-1))].fixture" "${EXPECTED}/case-labels.json")"
         if [[ "${FIXTURE}" == hz_* || ( "${AI_CRITERION}" == 11 && "${FIXTURE}" == ex3_peer_bot_spoof ) ]]; then
+            DOWN_SOCKETS="$(case_assert socket-tickets "${SCENARIO_SLACK_RECORD}" "${REAL_LABEL}")"
             stop_server --stop-bots
             python3 - "${REAL_WORK}/CLAUDE.md" "${n}" <<'LABEL'
 import json,pathlib,re,sys
@@ -126,11 +127,14 @@ path.write_text(text)
 LABEL
             start_server --live
             real_wait_launch "${REAL_KEY}"
+            wait_until 60 'corpus restart opened no new Slack socket' case_assert socket-reopened "${SCENARIO_SLACK_RECORD}" "${REAL_LABEL}" "${DOWN_SOCKETS}"
         fi
         CASE_DIAGNOSTIC="$(jq -r ".[$((n-1))] | .case+\" fixture=\"+.fixture" "${EXPECTED}/case-labels.json")"
         if [[ "${AI_CRITERION}" == 12 || "${AI_CRITERION}" == 20 ]]; then
             if [[ "${AI_DELIVERY_PHASE}" == resumed && ( "${n}" == 1 || "${FIXTURE}" == hz_* ) ]]; then
+                DOWN_SOCKETS="$(case_assert socket-tickets "${SCENARIO_SLACK_RECORD}" "${REAL_LABEL}")"
                 real_prove_resume "${REAL_KEY}" typed
+                wait_until 60 'AC12/AC20 resume opened no new Slack socket' case_assert socket-reopened "${SCENARIO_SLACK_RECORD}" "${REAL_LABEL}" "${DOWN_SOCKETS}"
             fi
             real_ad get --instance-id "$(real_instance "${REAL_KEY}")" > "${EXPECTED}/case-row.json"
             case_assert delivery-launch "${EXPECTED}/case-row.json" typed
@@ -249,9 +253,11 @@ AC15_BODY
         real_wait_idle "${REAL_KEY}"
         for stage in compact resume; do
             if [[ "${stage}" == resume ]]; then
+                DOWN_SOCKETS="$(case_assert socket-tickets "${SCENARIO_SLACK_RECORD}" "${REAL_LABEL}")"
                 stop_server --stop-bots
                 start_server --live
                 real_wait_launch "${REAL_KEY}"
+                wait_until 60 'AC23 resume opened no new Slack socket' case_assert socket-reopened "${SCENARIO_SLACK_RECORD}" "${REAL_LABEL}" "${DOWN_SOCKETS}"
             fi
             real_dm "${REAL_LABEL}" "Read the outer sender attributes and use reply to send JSON {case:AC23-${stage},user:outer user,user_id:outer user_id,chat_id:outer chat_id,via:outer via}."
             real_wait_delivery "${REAL_KEY}"
