@@ -4302,6 +4302,10 @@ The agent-director shim (`fixtures/agent-director-shim.sh`):
   `send-keys` calls, forwarding argv, standard streams and exit status.
   Match each `.send-exits` entry by call start time, shim PID and parent
   PID. A missing entry fails final verification.
+- also waits for the first forced resume when the driver requests capture.
+  AD writes stdout and stderr to separate private files. At AD exit the
+  shim copies each file to its original stream and returns AD's status.
+  This lets the client reach EOF while the resumed session is still alive.
 - reads no environment variable (the client's version probe runs it with cwd
   `/` and a scrubbed environment): it finds the real binary and its log from
   its own path;

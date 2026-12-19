@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { spawn, spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { captureDebugLog, captureScenarioEvidence, debugEvidenceIncomplete, debugLogRedactor, keepDebugLog, type DebugStatus } from './real-agent/real-debug-log.ts'
+import { captureDebugLog, captureScenarioEvidence, debugEvidenceIncomplete, debugLogRedactor, keepDebugLog, resumeDiagnostics, type DebugStatus } from './real-agent/real-debug-log.ts'
 import { assertNoLeak, fakeToken, writtenFile } from './test-helpers/credentials.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { writeAgentDirectorConfig } from './test-helpers/ad-settings.ts'
@@ -11,6 +11,21 @@ import { expectOverlapMasked, MASKING_OVERLAPS, maskingOverlap } from './test-he
 
 const roots: string[] = []
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
+
+test('resume process ages use boot time and start ticks even with shorter container uptime', () => {
+  const root = mkdtempSync(join(tmpdir(), 'resume-ages-')); roots.push(root)
+  const proc = join(root, 'proc')
+  mkdirSync(join(proc, '91'), { recursive: true })
+  writeFileSync(join(proc, 'stat'), 'cpu 10 20 30\nbtime 1700000000\nprocesses 42\n')
+  writeFileSync(join(proc, 'uptime'), '3.45 0.01\n')
+  // At 250 Hz the process started 100.5 s after boot. At 123.25 s
+  // its age is 22 whole seconds, even though uptime reports only 3.45 s.
+  writeFileSync(join(proc, '91/stat'), `91 (tmux: server) S 42 40 ${'0 '.repeat(16)}25125 0\n`)
+  const diagnostic = () => resumeDiagnostics(root, 250, {}, proc, 1_700_000_123_250)
+  expect(diagnostic()).toContain('pid ppid pgid stat etimes comm\n91 42 40 S 22 tmux: server')
+  writeFileSync(join(proc, 'stat'), 'cpu 10 20 30\n')
+  expect(diagnostic()).toContain('recorded: resume processes [unavailable]')
+})
 
 test.each([...MASKING_OVERLAPS])('CR1 shared masker preserves credential recognition across environment overlap: %s', kind => {
   const fixture = maskingOverlap(kind), redact = debugLogRedactor(fixture.env)

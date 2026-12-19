@@ -113,7 +113,7 @@ const RESUME_PROCESS_LIMIT = 256
 
 /** Live failure log only. Keep free-form AD notes, launch arguments and
  * environment out of the job log even when the row contains them. */
-export function resumeDiagnostics(capture: string, ticks: number, env: Record<string, string | undefined>, proc = '/proc'): string {
+export function resumeDiagnostics(capture: string, ticks: number, env: Record<string, string | undefined>, proc = '/proc', nowMs = Date.now()): string {
   const redact = debugLogRedactor(env)
   const lines: string[] = []
   const adFields = new Set(['instance_id', 'agent', 'state', 'displayed_state', 'session_id', 'process_liveness',
@@ -159,7 +159,11 @@ export function resumeDiagnostics(capture: string, ticks: number, env: Record<st
   // are needed. A process can exit between listing it and reading stat.
   lines.push('recorded: resume processes pid ppid pgid stat etimes comm')
   try {
-    const uptime = Number(readFileSync(join(proc, 'uptime'), 'utf8').split(' ')[0])
+    // Container uptime can be shorter than the start ticks in field 22.
+    // Use the same boot epoch and CLK_TCK as the scenario's PID records.
+    const boot = /^btime\s+(\d+)$/m.exec(readFileSync(join(proc, 'stat'), 'utf8'))
+    if (!boot || !Number.isSafeInteger(ticks) || ticks <= 0) throw new Error()
+    const sinceBootMs = nowMs - Number(boot[1]) * 1000
     const pids = readdirSync(proc).filter(pid => /^\d+$/.test(pid)).sort((a, b) => Number(b) - Number(a))
     for (const pid of pids.slice(0, RESUME_PROCESS_LIMIT)) {
       let stat: string
@@ -167,7 +171,7 @@ export function resumeDiagnostics(capture: string, ticks: number, env: Record<st
       const close = stat.lastIndexOf(')')
       const comm = stat.slice(stat.indexOf('(') + 1, close)
       const fields = stat.slice(close + 2).split(' ')
-      const elapsed = Math.max(0, Math.floor(uptime - Number(fields[19]) / ticks))
+      const elapsed = Math.max(0, Math.floor((sinceBootMs - Number(fields[19]) * 1000 / ticks) / 1000))
       lines.push(`${pid} ${fields[1]} ${fields[2]} ${fields[0]} ${elapsed} ${redact(comm)}`)
     }
     if (pids.length > RESUME_PROCESS_LIMIT) lines.push('recorded: resume processes [truncated]')

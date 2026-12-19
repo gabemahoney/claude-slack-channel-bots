@@ -26,8 +26,8 @@
 # For each invocation the shim appends one `call` line to its log, then
 # replaces itself with the real binary beside it (`exec`): the same process
 # (PID), argv (argv[0] included), standard input, output and error, and exit
-# status. Test 78 opts into a separate send-keys exit log: on that path
-# only, the shim waits for the real child so it can record its return code.
+# status. The shim waits for the real child when recording Test 78's
+# send-keys exit status or capturing the forced-resume driver's first reply.
 # When it cannot append the call it runs nothing, prints one line to
 # standard error and exits 70, so no invocation goes unlogged.
 #
@@ -64,8 +64,8 @@
 #           read as an invocation.
 #   time    the writer's clock when it wrote the line: seconds since the
 #           epoch with six decimals (bash's EPOCHREALTIME, `.` as the point).
-#   pid     the writer's PID. For `call` it is the agent-director process
-#           itself, since the exec keeps the PID.
+#   pid     the writer's PID. On the normal exec path it is also the
+#           agent-director process itself, since the exec keeps the PID.
 #   ppid    the writer's parent PID. For `call` it is the process that ran
 #           agent-director: the bot server, a CLI command, a driver, the
 #           scenario's own shell ($$ of the script) for a harness call, or a
@@ -527,13 +527,18 @@ if (( track_send )); then
     exit "$?"
 fi
 # The forced-resume driver alone creates this private directory. Claim its
-# first resume only. Tee both streams back to the client, retaining exec's
-# PID and exit status and keeping response bytes out of the shared log.
+# first resume only. AD can start long-lived descendants, so give it regular
+# files and replay them at exit. No descendant can delay the client's EOF.
 capture="${log}.forced-resume"
 if [[ "${call_verb}" == resume && -d "${capture}" && ! -L "${capture}" ]] \
     && /usr/bin/mkdir -m 700 "${capture}/reply" 2>/dev/null; then
-    exec -a "$0" "${real}" "$@" \
-        > >(umask 077; exec /usr/bin/tee "${capture}/reply/stdout") \
-        2> >(umask 077; exec /usr/bin/tee "${capture}/reply/stderr" >&2)
+    reply="${capture}/reply"
+    # Restrict the capture files without changing AD's own creation mask.
+    ( umask 077; : > "${reply}/stdout" && : > "${reply}/stderr" ) || exit 70
+    ( exec -a "$0" "${real}" "$@" ) > "${reply}/stdout" 2> "${reply}/stderr"
+    rc=$?
+    /usr/bin/cat "${reply}/stdout" || exit 70
+    /usr/bin/cat "${reply}/stderr" >&2 || exit 70
+    exit "${rc}"
 fi
 exec -a "$0" "${real}" "$@"

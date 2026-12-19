@@ -825,6 +825,109 @@ real_prove_resume seed ${route === 'server-start' ? 'busy_send' : 'typed'} ${rou
         }
       } finally { rmSync(root, { recursive: true, force: true }) }
     })
+  // Normally under 100 ms here. Allow 5 s for CLI exit, 4 s each for EOF,
+  // accept and probe, and 5 s for the later call. Even a child started at
+  // the CLI deadline hits its 25 s backstop with 6 s left for reaping.
+  const resumeShimControlMs = 36_000
+  test('forced resume shim returns both streams at CLI exit while a detached descendant lives', () => {
+    const home = mkdtempSync(join(tmpdir(), 'resume-shim-'))
+    try {
+      const capture = join(home, 'agent-director-shim.log.forced-resume')
+      mkdirSync(capture, { mode: 0o700 })
+      writeFileSync(join(home, 'agent-director'), readFileSync(join(import.meta.dir, 'integration/fixtures/agent-director-shim.sh')), { mode: 0o700 })
+      // Inherit any extra pipe writers the shim passed to AD. Hold them
+      // until the caller closes its socket (including on caller death).
+      writeFileSync(join(home, 'agent-director.real'), `#!/usr/bin/python3 -I
+import os, signal, socket, subprocess, sys
+if sys.argv[-1] == "hold":
+    signal.alarm(25)
+    with socket.socket(socket.AF_UNIX) as gate:
+        gate.connect("release.sock")
+        if gate.recv(1) == b"?":
+            gate.sendall(b"D" if os.getsid(0) == os.getpid() else b"N")
+            gate.recv(1)
+    sys.exit(0)
+if sys.argv[-1] == "later":
+    print("later")
+    sys.exit(0)
+subprocess.Popen([__file__, "hold"], start_new_session=True, close_fds=False,
+                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+print('{"instance_id":"seed"}')
+print("diagnostic", file=sys.stderr, end="")
+sys.exit(17)
+`, { mode: 0o700 })
+      // A private subreaper owns the detached child, the shim observer and
+      // any leaked helpers. Only a reply to the post-EOF probe proves the
+      // child is still alive. Report observations after unconditional cleanup.
+      const caller = `
+import ctypes, json, os, socket, subprocess
+assert ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0  # PR_SET_CHILD_SUBREAPER
+listener = socket.socket(socket.AF_UNIX)
+listener.bind("release.sock")
+listener.listen(1)
+listener.settimeout(4)
+gate = status = out = err = later = None
+eof = False
+probe = b""
+command = ["./agent-director", "--store-path", "fake", "resume", "--instance-id"]
+cli = subprocess.Popen(command + ["seed"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+try:
+    try:
+        status = cli.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+    if status is not None:
+        try:
+            out, err = cli.communicate(timeout=4)
+            eof = True
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            gate, _ = listener.accept()
+            gate.settimeout(4)
+            gate.sendall(b"?")
+            probe = gate.recv(1)
+        except OSError:
+            pass
+    if eof and probe == b"D":
+        result = subprocess.run(command + ["later"], capture_output=True, text=True, timeout=5)
+        later = [result.returncode, result.stdout, result.stderr]
+finally:
+    if gate is not None:
+        gate.close()
+    listener.close()
+    if cli.poll() is None:
+        cli.kill()
+    cli.wait()
+    try:
+        while True:
+            os.wait()
+    except ChildProcessError:
+        pass
+print(json.dumps(dict(status=status, eof=eof, alive=bool(probe), detached=probe == b"D",
+                      out=out, err=err, later=later)))
+`
+      const result = spawnSync('/usr/bin/python3', ['-I', '-c', caller], {
+        cwd: home, encoding: 'utf8', timeout: resumeShimControlMs, killSignal: 'SIGKILL', env: hostSafeChildEnv(home, { tools: [] }),
+      })
+      expect(result.error).toBeUndefined()
+      expect(result.status, result.stderr).toBe(0)
+      const observed = JSON.parse(result.stdout)
+      expect(observed.status, 'CLI did not exit within 5 s').not.toBeNull()
+      expect(observed.eof, `CLI exited but caller did not reach stdout and stderr EOF within 4 s (descendant alive=${observed.alive})`).toBe(true)
+      expect(observed.alive, 'descendant did not answer the liveness probe').toBe(true)
+      expect(observed.detached, 'descendant did not start its own session').toBe(true)
+      expect(observed.status).toBe(17)
+      const streams = { stdout: '{"instance_id":"seed"}\n', stderr: 'diagnostic' }
+      expect([observed.out, observed.err]).toEqual([streams.stdout, streams.stderr])
+      expect(observed.later).toEqual([0, 'later\n', ''])
+      for (const [name, bytes] of Object.entries(streams)) {
+        const path = join(capture, 'reply', name)
+        expect(readFileSync(path, 'utf8')).toBe(bytes)
+        expect(statSync(path).mode & 0o777).toBe(0o600)
+      }
+    } finally { rmSync(home, { recursive: true, force: true }) }
+  }, resumeShimControlMs + 5_000)
   // The actual watchdog has a 5 s TERM grace after our 1 s deadline. Bound
   // the shell separately and allow Bun another 3 s to drain and clean up.
   const driverControlMs = 12_000
@@ -837,7 +940,7 @@ real_prove_resume seed ${route === 'server-start' ? 'busy_send' : 'typed'} ${rou
       const secret = fakeToken('', 'driver')
       const launch = '[slack] forced-launch: forced resume of "seed" (key=seed) — no row state decides it (a test seam for tests/integration/fixtures/fmk-driver.ts)'
       for (const dir of ['bin', 'capture', 'integration/fixtures', 'real-agent', 'proc/91']) mkdirSync(join(root, dir), { recursive: true })
-      writeFileSync(join(root, 'proc/uptime'), '123.45 0.01\n')
+      writeFileSync(join(root, 'proc/stat'), 'btime 1700000000\n')
       writeFileSync(join(root, 'proc/91/stat'), `91 (tee) S 42 40 ${'0 '.repeat(16)}10000 0\n`)
       writeFileSync(join(root, 'proc/91/cmdline'), fakeToken('', 'args'))
       writeFileSync(join(root, 'bin/agent-director.real'), `#!/bin/bash
@@ -849,7 +952,7 @@ printf '%s\\n' '{"instance_id":"cscb_seed","state":"pending","extra_env":{"A":"$
       writeFileSync(join(root, 'real-agent/real-debug-log.ts'), `
 import { resumeDiagnostics } from ${JSON.stringify(join(import.meta.dir, 'real-agent/real-debug-log.ts'))}
 if (process.argv[2] !== 'resume') process.exit(2)
-console.log(resumeDiagnostics(process.argv[3], Number(process.argv[4]), process.env, process.env.HOME + '/proc'))
+console.log(resumeDiagnostics(process.argv[3], Number(process.argv[4]), process.env, process.env.HOME + '/proc', 1_700_000_123_450))
 `)
       const program = `set -euo pipefail
 SCENARIO_FMK=1; SCENARIO_POLL_S=0.05; _SCENARIO_CLK_TCK=100
