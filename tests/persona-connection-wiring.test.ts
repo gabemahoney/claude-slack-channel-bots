@@ -135,8 +135,9 @@ import {
 import type { PersonaRouting } from '../src/persona-routing.ts'
 import { createPersonaNotifier } from '../src/persona-notifier.ts'
 import { encodePermissionActionId } from '../src/permission-action-id.ts'
-import { handlePermissionClick } from '../src/permission-click-handler.ts'
-import { _resetPollerState, getLivePermission, stopPermissionPoller } from '../src/permission-poller.ts'
+import { ALREADY_ANSWERED_PROMPT_TEXT, NO_OPEN_REQUEST_TEXT, handlePermissionClick } from '../src/permission-click-handler.ts'
+import { RELAY_FALLEN_BACK_TEXT } from '../src/permission-notices.ts'
+import { SLACK_SECTION_TEXT_MAX, _resetPollerState, getLivePermission, stopPermissionPoller } from '../src/permission-poller.ts'
 import { _resetTrailFdForTests } from '../src/permission-trail.ts'
 import { _resetOutageState, initOutageState } from '../src/outage-state.ts'
 import {
@@ -177,7 +178,7 @@ import {
   waitFor,
 } from './test-helpers/persona-routing-harness.ts'
 import { initRestart } from '../src/restart.ts'
-import { cannedGetResultPlural, cannedListRow, cannedPermissionRequest } from './test-helpers/agent-director-stub.ts'
+import { cannedGetPermissionResponse, cannedGetResultPlural, cannedListRow, cannedPermissionRequest, errAlreadyDecided, errNoOpenPermissionRequest, errRelayFallenBack } from './test-helpers/agent-director-stub.ts'
 import {
   APP_TOKEN_PREFIX,
   BOT_TOKEN_PREFIX,
@@ -454,12 +455,12 @@ function recordingAck(): { ack: PersonaSocketEventPayload['ack']; count: () => n
 }
 
 /** An interactive `block_actions` payload with these action IDs. */
-function blockActions(actionIds: readonly string[], channel = CA): Record<string, unknown> {
+function blockActions(actionIds: readonly string[], channel = CA, messageBlocks?: unknown): Record<string, unknown> {
   return {
     type: 'block_actions',
     user: { id: CLICKER },
     channel: { id: channel },
-    message: { ts: PROMPT_TS },
+    message: { ts: PROMPT_TS, ...(messageBlocks === undefined ? {} : { blocks: messageBlocks }) },
     actions: actionIds.map((action_id) => ({ action_id })),
   }
 }
@@ -933,7 +934,8 @@ describe('interactive payloads reach the click handler with the receiving person
     const { trail } = plugRouter(h, recordingIntake(), { handleClick: click.handleClick })
     const permAction = encodePermissionActionId('allow', personaInstanceId(h.A.key), REQUEST_TOKEN)
 
-    await h.stub(h.A).socket.deliverInteractive(blockActions(['foreign_action', permAction]))
+    const messageBlocks = [{ type: 'section', text: { type: 'mrkdwn', text: '🤖🛠️ *Bash*\n`printf router-forwarding`' } }]
+    await h.stub(h.A).socket.deliverInteractive(blockActions(['foreign_action', permAction], CA, messageBlocks))
 
     expect(trail.events.map((e) => [e.event, e['raw_action_id'], e['channel'], e['message_ts'], e['user']])).toEqual([
       ['cscb.block_action.received', 'foreign_action', CA, PROMPT_TS, CLICKER],
@@ -944,7 +946,7 @@ describe('interactive payloads reach the click handler with the receiving person
       expect(call.deps.receivingPersonaKey).toBe(h.A.key)
       expect(call.deps.clientFor).toBe(h.clientFor)
       expect(call.deps.emitTrail).toBe(trail.emit)
-      expect(call.context).toEqual({ channel: CA, messageTs: PROMPT_TS, user: CLICKER })
+      expect(call.context).toEqual({ channel: CA, messageTs: PROMPT_TS, user: CLICKER, messageBlocks })
     }
     expect(h.stub(h.A).socket.acks).toHaveLength(1)
     expect(h.stub(h.B).socket.acks).toHaveLength(0)
@@ -1043,17 +1045,25 @@ describe('section 6 carry: a click is decided only through the persona whose con
    * on A's long-lived client via `clientFor`), and install an agent-director
    * fake whose `decide` calls are recorded.
    */
-  async function seedPromptForA() {
+  async function seedPromptForA(opts: { error?: Error; delivery?: 'delivered' | 'not_confirmed' } = {}) {
     const h = harness()
     await bringUpBoth(h)
     const decideCalls: DecideParams[] = []
-    const request = cannedPermissionRequest({ request_token: REQUEST_TOKEN })
+    const request = cannedPermissionRequest({ request_token: REQUEST_TOKEN, tool_name: 'Bash', tool_input: JSON.stringify({ command: 'printf restart-payload-request' }) })
+    const adCalls: string[] = []
+    let requestVisible = true
     const ad = {
-      list: async () => ({ spawns: [cannedListRow({ state: 'check_permission' }, h.A, dir)] }),
-      get: async () => cannedGetResultPlural({ state: 'check_permission', permission_requests: [request] }, h.A, dir),
+      list: async () => { adCalls.push('list'); return { spawns: [cannedListRow({ state: 'check_permission' }, h.A, dir)] } },
+      get: async () => { adCalls.push('get'); return cannedGetResultPlural({ state: 'check_permission', permission_requests: requestVisible ? [request] : [] }, h.A, dir) },
+      getPermission: async ({ request_token }: { request_token: string }) => {
+        adCalls.push(`getPermission:${request_token}`)
+        return cannedGetPermissionResponse({ request_token, decision: 'allow', delivery: 'delivered' })
+      },
       decide: async (params: DecideParams) => {
         decideCalls.push(params)
-        return cannedDecideResult()
+        adCalls.push('decide')
+        if (opts.error) throw opts.error
+        return cannedDecideResult(opts.delivery)
       },
     }
     initOutageState({ getClient: () => ad as unknown as AdClient, notify: () => {} })
@@ -1072,8 +1082,159 @@ describe('section 6 carry: a click is decided only through the persona whose con
     const live = getLivePermission(instanceA, REQUEST_TOKEN)
     expect(live).toBeDefined()
     const { trail } = plugRouter(h, recordingIntake())
-    return { h, decideCalls, instanceA, live: live!, trail }
+    return { h, decideCalls, instanceA, live: live!, trail, ad, adCalls, closeRequest: () => { requestVisible = false } }
   }
+
+  test.each([
+    { label: 'delivered allow', decision: 'allow' as const, text: '*Permission* — Allowed' },
+    { label: 'delivered deny', decision: 'deny' as const, text: '*Permission* — Denied by operator' },
+    { label: 'ErrAlreadyDecided', decision: 'deny' as const, error: errAlreadyDecided, text: ALREADY_ANSWERED_PROMPT_TEXT },
+    { label: 'ErrNoOpenPermissionRequest', decision: 'deny' as const, error: errNoOpenPermissionRequest, text: NO_OPEN_REQUEST_TEXT },
+    { label: 'ErrRelayFallenBack', decision: 'deny' as const, error: errRelayFallenBack, text: RELAY_FALLEN_BACK_TEXT },
+  ])('b.v34 restart: $label gets its request only from raw message.blocks through the real router', async ({ decision, text, error }) => {
+    const { h, instanceA, live, decideCalls, adCalls, trail } = await seedPromptForA({ error: error?.() })
+    const postedBlocks = structuredClone(posts(h.stub(h.A))[0]!.blocks) as Array<Record<string, unknown>>
+    const requestSection = structuredClone(postedBlocks[0])
+    // Arbitrary envelope and block fields are never reflected in updates or trail.
+    postedBlocks[0]!['accessory'] = { envelope_only: LEAK_SENTINEL }
+    postedBlocks[0]!['block_id'] = LEAK_SENTINEL
+    ;(postedBlocks[0]!['text'] as Record<string, unknown>)['envelope_only'] = LEAK_SENTINEL
+    stopPermissionPoller()
+    _resetPollerState()
+    expect(getLivePermission(instanceA, REQUEST_TOKEN)).toBeUndefined()
+    const beforeAd = adCalls.length
+    const bCalls = slackCalls(h.stub(h.B))
+    await h.stub(h.A).socket.deliverInteractive({
+      ...blockActions([encodePermissionActionId(decision, instanceA, REQUEST_TOKEN)], live.channelId),
+      message: { ts: live.messageTs, blocks: postedBlocks, metadata: { envelope_only: LEAK_SENTINEL } },
+      response_url: `https://example.test/?ticket=${LEAK_SENTINEL}`,
+      envelope_only: LEAK_SENTINEL,
+    })
+    expect(decideCalls).toEqual([{ instance_id: instanceA, request_token: REQUEST_TOKEN, decision }])
+    expect(adCalls.slice(beforeAd)).toEqual(['decide'])
+    expect(h.stub(h.A).socket.acks).toHaveLength(1)
+    expect(slackCalls(h.stub(h.B))).toBe(bCalls)
+    const expectedBlocks = [requestSection, { type: 'section', text: { type: 'mrkdwn', text } }]
+    expect(updates(h.stub(h.A))).toEqual([{ channel: live.channelId, ts: live.messageTs, text, blocks: expectedBlocks }])
+    const renders = trail.events.filter(e => e.event === 'cscb.chat_update.attempted')
+    expect(renders).toHaveLength(1)
+    expect(renders[0]!['blocks']).toEqual(expectedBlocks)
+    expect(posts(h.stub(h.A))).toHaveLength(1)
+    expect(h.stub(h.A).calls.conversationsOpen).toEqual([])
+    assertNoLeak({ consoleLines, trail: trail.events, updates: updates(h.stub(h.A)) })
+  })
+
+  test('b.v34 restart: a not_confirmed click retains the payload request until poller delivery without another decide', async () => {
+    const { h, instanceA, live, decideCalls, adCalls, ad, closeRequest, trail } = await seedPromptForA({ delivery: 'not_confirmed' })
+    const messageBlocks = structuredClone(posts(h.stub(h.A))[0]!.blocks) as unknown[]
+    stopPermissionPoller()
+    _resetPollerState()
+    const beforeAd = adCalls.length
+    await h.stub(h.A).socket.deliverInteractive({
+      ...blockActions([encodePermissionActionId('allow', instanceA, REQUEST_TOKEN)], live.channelId),
+      message: { ts: live.messageTs, blocks: messageBlocks },
+    })
+    expect(adCalls.slice(beforeAd)).toEqual(['decide'])
+    expect(updates(h.stub(h.A))).toEqual([])
+    expect(getLivePermission(instanceA, REQUEST_TOKEN)).toMatchObject({ handled: false, awaitingDelivery: true })
+    closeRequest()
+    const poller = startManualPoller({ serverLabelValue: '0123456789ab', getClient: () => ad as unknown as AdClient,
+      clientFor: h.clientFor, getPersona: key => h.getPersona(key), getPersonaConfig: () => h.config,
+      isPersonaUp: () => true, emitTrail: trail.emit })
+    await poller.tick()
+    expect(decideCalls).toEqual([{ instance_id: instanceA, request_token: REQUEST_TOKEN, decision: 'allow' }])
+    expect(adCalls.slice(beforeAd).filter(c => c.startsWith('getPermission:'))).toEqual([`getPermission:${REQUEST_TOKEN}`])
+    const text = '*Permission* — Allowed'
+    expect(updates(h.stub(h.A))).toEqual([{ channel: live.channelId, ts: live.messageTs, text,
+      blocks: [messageBlocks[0], { type: 'section', text: { type: 'mrkdwn', text } }] }])
+    expect(getLivePermission(instanceA, REQUEST_TOKEN)).toBeUndefined()
+    expect(posts(h.stub(h.A))).toHaveLength(1)
+    expect(updates(h.stub(h.B))).toEqual([])
+    assertNoLeak({ consoleLines, trail: trail.events, calls: h.stub(h.A).calls })
+  })
+
+  test.each([
+    { label: 'missing', flow: 'poller retry', blocks: () => undefined },
+    { label: 'malformed envelope', flow: 'click then poller', blocks: () => ({ envelope_only: LEAK_SENTINEL }) },
+    { label: 'malformed section', flow: 'poller then click', blocks: () => [{ type: 'section', text: { type: 'plain_text', text: '🤖🛠️ *Bash*' }, envelope_only: LEAK_SENTINEL }] },
+    { label: 'oversized', flow: 'click', blocks: () => [{ type: 'section', text: { type: 'mrkdwn', text: '🤖🛠️ *Bash*\n' + 'x'.repeat(SLACK_SECTION_TEXT_MAX) }, envelope_only: LEAK_SENTINEL }] },
+    { label: 'legacy notice only', flow: 'click', blocks: () => [{ type: 'section', text: { type: 'mrkdwn', text: RELAY_FALLEN_BACK_TEXT }, envelope_only: LEAK_SENTINEL }] },
+  ] as const)('b.v34 defensive restart: $label blocks render verdict only and log once across $flow', async ({ blocks, flow }) => {
+    // A second click in the reverse-order case gets a newer delivered result.
+    const decideOptions: { delivery: 'delivered' | 'not_confirmed' } = {
+      delivery: flow.startsWith('poller') ? 'not_confirmed' : 'delivered',
+    }
+    const { h, instanceA, live, decideCalls, adCalls, ad, closeRequest, trail } = await seedPromptForA(decideOptions)
+    const stub = h.stub(h.A)
+    const bCalls = slackCalls(h.stub(h.B))
+    stopPermissionPoller()
+    _resetPollerState()
+    const beforeAd = adCalls.length
+    const unavailableBlocks = blocks()
+    const payload = {
+      ...blockActions([encodePermissionActionId('allow', instanceA, REQUEST_TOKEN)], live.channelId),
+      message: { ts: live.messageTs, ...(unavailableBlocks === undefined ? {} : { blocks: unavailableBlocks }), envelope_only: LEAK_SENTINEL },
+      envelope_only: LEAK_SENTINEL,
+    }
+    const text = '*Permission* — Allowed'
+    const expectedUpdate = { channel: live.channelId, ts: live.messageTs, text,
+      blocks: [{ type: 'section', text: { type: 'mrkdwn', text } }] }
+    const requestLogs = () => consoleLines.filter(line => /request/i.test(line) && /section/i.test(line))
+    if (flow === 'click then poller') stub.script.update.push({ kind: 'network' })
+    await stub.socket.deliverInteractive(payload)
+    expect(decideCalls).toEqual([{ instance_id: instanceA, request_token: REQUEST_TOKEN, decision: 'allow' }])
+    expect(adCalls.slice(beforeAd)).toEqual(['decide'])
+    expect(stub.socket.acks).toHaveLength(1)
+    if (decideOptions.delivery === 'not_confirmed') {
+      expect(updates(stub)).toEqual([])
+      expect(requestLogs()).toEqual([]) // The poller must supply the first diagnostic.
+      expect(getLivePermission(instanceA, REQUEST_TOKEN)).toMatchObject({ awaitingDelivery: true, handled: false })
+    } else {
+      expect(updates(stub)).toEqual([expectedUpdate])
+      expect(requestLogs()).toHaveLength(1)
+    }
+    if (flow !== 'click') {
+      closeRequest()
+      const poller = startManualPoller({ serverLabelValue: '0123456789ab', getClient: () => ad as unknown as AdClient,
+        clientFor: h.clientFor, getPersona: key => h.getPersona(key), getPersonaConfig: () => h.config,
+        isPersonaUp: () => true, emitTrail: trail.emit })
+      if (flow.startsWith('poller')) stub.script.update.push({ kind: 'network' })
+      await poller.tick()
+      expect(requestLogs()).toHaveLength(1)
+      expect(adCalls.slice(beforeAd)).toEqual(['decide', 'list', 'get', `getPermission:${REQUEST_TOKEN}`])
+      if (flow.startsWith('poller')) {
+        expect(updates(stub)).toEqual([expectedUpdate])
+        expect(getLivePermission(instanceA, REQUEST_TOKEN)?.handled).toBe(false)
+        if (flow === 'poller retry') await poller.tick()
+        else {
+          decideOptions.delivery = 'delivered'
+          await stub.socket.deliverInteractive(payload)
+        }
+      }
+    }
+    const repeated = flow !== 'click'
+    const clickCount = flow === 'poller then click' ? 2 : 1
+    expect(decideCalls).toEqual(Array.from({ length: clickCount }, () => ({ instance_id: instanceA, request_token: REQUEST_TOKEN, decision: 'allow' })))
+    const closingCalls = flow === 'click' ? [] : ['list', 'get', `getPermission:${REQUEST_TOKEN}`]
+    expect(adCalls.slice(beforeAd)).toEqual(['decide', ...closingCalls,
+      ...(flow === 'poller retry' ? closingCalls : flow === 'poller then click' ? ['decide'] : [])])
+    expect(stub.socket.acks).toHaveLength(clickCount)
+    const expectedUpdates = repeated ? [expectedUpdate, expectedUpdate] : [expectedUpdate]
+    expect(updates(stub)).toEqual(expectedUpdates)
+    const renders = trail.events.filter(event => event.event === 'cscb.chat_update.attempted')
+    expect(renders.map(event => ({ channel: event.channel, ts: event['message_ts'], text: event['text'], blocks: event['blocks'] })))
+      .toEqual(expectedUpdates)
+    expect(renders.map(event => event['ok'])).toEqual(repeated ? [false, true] : [true])
+    expect(renders.map(event => event['triggered_by'])).toEqual(flow === 'poller retry' ? ['poller', 'poller']
+      : flow === 'poller then click' ? ['poller', 'click_handler'] : flow === 'click then poller' ? ['click_handler', 'poller'] : ['click_handler'])
+    expect(requestLogs()).toHaveLength(1)
+    expect(requestLogs()[0]).not.toContain('envelope_only')
+    expect(posts(stub)).toHaveLength(1)
+    expect(stub.calls.conversationsOpen).toEqual([])
+    expect(slackCalls(h.stub(h.B))).toBe(bCalls)
+    expect(updates(h.stub(h.B))).toEqual([])
+    assertNoLeak({ consoleLines, trail: trail.events, calls: stub.calls, decideCalls })
+  })
 
   test('a click on B\'s connection for A\'s prompt (action naming cscb_<A>) is logged and not decided; no message is updated and A\'s prompt stays live', async () => {
     const { h, decideCalls, instanceA, trail } = await seedPromptForA()

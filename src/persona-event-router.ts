@@ -121,6 +121,7 @@ export function createPersonaEventRouter(deps: PersonaEventRouterDeps): PersonaE
     // clicking user, shared by every action in this payload.
     const channelId = ((p['channel'] as { id?: string } | undefined)?.id) ?? undefined
     const messageTs = ((p['message'] as { ts?: string } | undefined)?.ts) ?? undefined
+    const messageBlocks = (p['message'] as { blocks?: unknown } | undefined)?.blocks
     const userId = ((p['user'] as { id?: string } | undefined)?.id) ?? undefined
 
     // The payload is acked exactly once, after handling, whatever happens.
@@ -142,7 +143,7 @@ export function createPersonaEventRouter(deps: PersonaEventRouterDeps): PersonaE
           const handled = await handleClick(
             actionId,
             { receivingPersonaKey: key, clientFor: deps.clientFor, getPersona: deps.getPersona, emitTrail: deps.emitTrail },
-            { channel: channelId, messageTs, user: userId },
+            { channel: channelId, messageTs, user: userId, ...(messageBlocks === undefined ? {} : { messageBlocks }) },
           )
           if (handled) {
             await ackOnce()
