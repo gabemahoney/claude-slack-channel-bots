@@ -44,7 +44,7 @@ chunk_text="${first_chunk}${second_chunk}"
 slack_stub_post_fail "${LABEL[p]}" "${chunk_channel}" error error=channel_not_found after=1
 chunk_mark="$(slack_post_mark)"
 # The two parts exceed one request line, so the reply's arguments go in a file.
-result="$(stub_session_call "${WORK[p]}" reply "$(jq -cn --arg c "${chunk_channel}" --arg t "${chunk_text}" '{chat_id:$c,text:$t}')" arguments-file)"
+result="$(stub_session_call "${WORK[p]}" reply "$(jq -cn --arg c "${chunk_channel}" --arg t "${chunk_text}" '{chat_id:$c,reply_in:"channel",text:$t}')" arguments-file)"
 printf '%s\n' "${result}" > "${EVIDENCE}/chunk-result.json"
 jq -e '.isError==true and (has("error")|not)' <<< "${result}" > /dev/null || fail 'later failed chunk falsely succeeded'
 wait_until 30 'later chunk fault not reached' has_record_after "${chunk_mark}" fault "label=${LABEL[p]}" method=chat.postMessage outcome=error
@@ -484,7 +484,7 @@ done
 shared_own_post_records "${KEY[p]}" > "${EVIDENCE}/undecided-post-before.jsonl"
 undecided_text="$(scenario_text undecided-stamp-confirmed-post)"
 undecided_mark="$(slack_post_mark)"
-result="$(stub_session_call "${WORK[p]}" reply "$(jq -cn --arg c "${B}" --arg text "${undecided_text}" '{chat_id:$c,text:$text}')")"
+result="$(stub_session_call "${WORK[p]}" reply "$(jq -cn --arg c "${B}" --arg text "${undecided_text}" '{chat_id:$c,reply_in:"channel",text:$text}')")"
 jq -e '.isError==false and (has("error")|not)' <<< "${result}" > /dev/null || fail 'unchanged post scope was unavailable during staged repair'
 undecided_post="$(slack_wait_successful_post "${LABEL[p]}" "${B}" "${undecided_mark}" "${undecided_text}")"
 undecided_root="$(jq -er .ts <<< "${undecided_post}")"

@@ -189,7 +189,7 @@ export const th1: CheckDef<CheckContext> = {
     const ask = await askAndWait(
       ctx,
       ctx.ids.aHome,
-      `Use your reply tool with chat_id ${coord} and thread_ts ${root} to post the word amber in that thread. Post nothing else there. Then reply here with the word posted.`,
+      `Use your reply tool with chat_id ${coord}, reply_in="thread" and thread_ts ${root} to post the word amber in that thread. Post nothing else there. Then reply here with the word posted.`,
       'a',
       'posted',
     )
@@ -225,7 +225,7 @@ export const th2: CheckDef<CheckContext> = {
     // A answers in A-home, so only the @mention can have put A in this thread.
     const root = await human.post(
       coord,
-      `${mention(ctx, 'a')} TH2: use your reply tool with chat_id ${ctx.ids.aHome} (A-home, not this channel) to post the word cedar. Post nothing in this channel or this thread.`,
+      `${mention(ctx, 'a')} TH2: use your reply tool with chat_id ${ctx.ids.aHome} and reply_in="channel" (A-home, not this channel) to post the word cedar. Post nothing in this channel or this thread.`,
     )
     f.add(`thread ${coord} ${root}`)
     await expectHeard(ctx, f, m, heard, 'a', coord, root, 'A: the channel @mention', { via: 'mention' })
@@ -273,7 +273,7 @@ export const th3: CheckDef<CheckContext> = {
       return f.result()
     }
     const m = await mark(ctx)
-    const root = await human.post(coord, `${mention(ctx, 'b')} TH3: reply in the thread of this message (reply tool with thread_ts set to this message) with the word grove.`)
+    const root = await human.post(coord, `${mention(ctx, 'b')} TH3: reply in the thread of this message (reply tool with reply_in="thread" and thread_ts set to this message) with the word grove.`)
     f.add(`thread ${coord} ${root}`)
     const grove = await human.waitForBotMessage(coord, bot(ctx, 'b'), root, (t, msg) => hasWord(t, 'grove') && msg.thread_ts === root, REPLY_TIMEOUT_MS)
     f.add(`B's "grove" in the thread: ${grove?.ts ?? '(none)'}`)
@@ -344,7 +344,7 @@ export const th5: CheckDef<CheckContext> = {
     const heard: Heard[] = []
     const again = await human.post(
       coord,
-      `${mention(ctx, 'a')} use your reply tool with chat_id ${ctx.ids.aHome} (A-home, not this channel) to post the word larch. Post nothing in this channel or this thread.`,
+      `${mention(ctx, 'a')} use your reply tool with chat_id ${ctx.ids.aHome} and reply_in="channel" (A-home, not this channel) to post the word larch. Post nothing in this channel or this thread.`,
       ment,
     )
     f.add(`new thread @mention ${again}`)

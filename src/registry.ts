@@ -1077,6 +1077,18 @@ function toolError(text: string) {
   return { content: [{ type: 'text', text }], isError: true }
 }
 
+export const REPLY_CHOICE_REFUSAL = 'Choose reply_in="channel" or reply_in="thread" with thread_ts. Nothing was posted.'
+export const REPLY_THREAD_REFUSAL = 'For reply_in="thread", provide thread_ts to name the thread. Nothing was posted.'
+export const REPLY_CHANNEL_REFUSAL = 'For reply_in="channel", omit thread_ts; for a thread, use reply_in="thread" with thread_ts. Nothing was posted.'
+
+/** Validate the explicit place before dry run or any Slack/file work. */
+function replyPlaceRefusal(args: Record<string, unknown>): string | undefined {
+  if (args.reply_in !== 'channel' && args.reply_in !== 'thread') return REPLY_CHOICE_REFUSAL
+  if (args.reply_in === 'channel') return Object.hasOwn(args, 'thread_ts') ? REPLY_CHANNEL_REFUSAL : undefined
+  if (typeof args.thread_ts !== 'string' || args.thread_ts.trim() === '') return REPLY_THREAD_REFUSAL
+  return undefined
+}
+
 /** What a `reply` had already posted when a later part failed; that prefix is never posted again. */
 export interface ReplyPostedPrefix {
   where: string
@@ -1404,24 +1416,20 @@ function firstUnsendableReason(
 
 /**
  * The `filesUploadV2` arguments for a reply's files: one upload sharing every
- * file in one message under its own name, in `threadTs` if given, otherwise
- * threaded under the reply's first message (`firstTs`, empty when none was
- * posted or Slack returned no ts), with the text's distinct mentions repeated
- * so mention-only bots get it. Pure.
+ * file in one message under its own name, at the explicitly chosen place,
+ * with the text's distinct mentions repeated so mention-only bots get it. Pure.
  */
 function replyUploadArgs(
   chatId: string,
   files: readonly string[],
   threadTs: string | undefined,
-  firstTs: string,
   text: string,
 ): Record<string, any> {
   const args: Record<string, any> = {
     channel_id: chatId,
     file_uploads: files.map((p) => ({ file: resolve(p), filename: basename(p) })),
   }
-  const uploadThreadTs = threadTs || firstTs
-  if (uploadThreadTs) args.thread_ts = uploadThreadTs
+  if (threadTs) args.thread_ts = threadTs
   const mentions = [...new Set(text.match(USER_MENTION_TOKEN_RE) ?? [])]
   if (mentions.length > 0) args.initial_comment = mentions.join(' ')
   return args
@@ -1450,17 +1458,17 @@ export function fetchMessagesCursorRefusal(): string {
 /** Every session receives these eleven points in order. */
 export const MCP_INSTRUCTIONS_MAX_CHARS = 2048
 export const MCP_INSTRUCTIONS = [
-  'The sender reads Slack, not your terminal. Answer with reply, using chat_id and thread_ts for a thread; end a turn with no terminal text unless a terminal reader needs it.',
-  'Messages arrive as the <channel> tag described in the system prompt, carrying channel_name and, for a long message, part.',
+  'The sender reads Slack, not your terminal. Every reply needs chat_id and reply_in: "channel" for the main conversation (DMs too), or "thread" with thread_ts. Choose deliberately; files follow it; end a turn with no terminal text unless a terminal reader needs it.',
+  'Messages arrive as the <channel> tag described in the system prompt, with channel_name and part for long messages.',
   'via: dm = a direct message; mention = you were @mentioned; broadcast = @here or @channel; thread = a reply in a thread the bot is in; receive_all_shared = a channel where you and another persona receive every message; receive_all = a channel where you, and no other persona on this server, receive every message.',
   '<@ID> mentions a Slack user or persona. Use <@ID> to address another persona.',
   'If attachment_count is present, use download_attachment(chat_id, message_id) to fetch attachments.',
   'In strict mode you may act in your configured non-off channels. In open mode Slack enforces channel access.',
   `${SET_CHANNEL_DELIVERY_TOOL} sets listening to off, mentions (@mentions and broadcasts), all (every message), or thread_hybrid ${THREAD_HYBRID_GLOSS}. Use when asked in that channel; new assignments need open mode. Retain attempt_id before submission; fresh assignments use fresh IDs. Retry keeps ID/channel/value and only reads history.`,
   'Thread Memory notices (including Joins lost) in your notice destination are for the operator; do not act on them.',
-  'With DMs on, you may reply, react, edit_message, fetch_messages and download_attachment in a DM you belong to (D... chat_id). To start a DM, reply takes a user ID (U... or W...) as chat_id and returns the D... ID for later calls. Other tools take no user ID. With DMs off you have no DM target. Any other target is refused.',
-  'To remove the ack reaction, reply with message_id (the triggering message ts) or react to that message.',
-  'reply accepts files: ["/abs/path.png"] for attachments. react adds emoji reactions; edit_message updates a sent message; fetch_messages reads Slack history; in a thread_hybrid channel, pass its next_cursor back as cursor to read a whole thread.',
+  'With DMs on, all Slack tools take a DM you belong to (D... chat_id). To start a DM, reply takes a user ID (U... or W...) as chat_id and returns its D... ID. Other tools take no user ID. With DMs off you have no DM target. Any other target is refused.',
+  'To remove the ack reaction, include message_id (the triggering message ts) in reply, or react to that message.',
+  'reply accepts files: ["/abs/path.png"]. react adds reactions; edit_message edits sent messages; fetch_messages reads history; in a thread_hybrid channel, pass its next_cursor back as cursor to read a whole thread.',
 ].join('\n')
 
 /**
@@ -1500,7 +1508,7 @@ export function createSessionServer(
       {
         name: 'reply',
         description:
-          'Send a message to a Slack channel or DM. Auto-chunks long text. Supports file attachments.',
+          'Send a message to a Slack channel or DM. Choose reply_in explicitly for every reply, including files-only replies. Auto-chunks long text; text and files use the chosen place.',
         inputSchema: {
           type: 'object' as const,
           properties: {
@@ -1510,22 +1518,27 @@ export function createSessionServer(
                 'A channel ID or a DM conversation ID (D...); with DMs on, a user ID (U... or W...) opens a DM with that user',
             },
             text: { type: 'string', description: 'Message text (mrkdwn supported)' },
+            reply_in: {
+              type: 'string',
+              enum: ['channel', 'thread'],
+              description: 'Required choice: "channel" posts in the main conversation (including a DM) without thread_ts; "thread" posts in the thread named by thread_ts. No default.',
+            },
             thread_ts: {
               type: 'string',
-              description: 'Thread timestamp to reply in-thread (optional)',
+              description: 'Thread timestamp required for reply_in="thread"; omit for reply_in="channel"',
             },
             files: {
               type: 'array',
               items: { type: 'string' },
               description:
-                'Absolute paths of files to upload (optional); relative paths resolve from the server\'s working directory. State-directory files outside inbox/ and persona credentials files named by the applied or current configuration are blocked, including through symlinks. All files share one message under their own names: in thread_ts if given, otherwise threaded under the text, or in the conversation when text is ""; the text\'s <@ID> mentions are repeated with them.',
+                'Absolute paths of files to upload (optional); relative paths resolve from the server\'s working directory. State-directory files outside inbox/ and persona credentials files named by the applied or current configuration are blocked, including through symlinks. All files share one message under their own names at the reply_in choice: top level for "channel", in the named thread for "thread", with or without text; the text\'s <@ID> mentions are repeated with them.',
             },
             message_id: {
               type: 'string',
-              description: 'Message timestamp (ts) of the triggering message — removes ack reaction when provided (optional)',
+              description: 'Message timestamp (ts) of the triggering message — removes ack reaction when provided (optional); never chooses a place or replaces reply_in',
             },
           },
-          required: ['chat_id', 'text'],
+          required: ['chat_id', 'text', 'reply_in'],
         },
       },
       {
@@ -1792,7 +1805,6 @@ export function createSessionServer(
         }
 
         let lastTs = ''
-        let firstTs = ''
         let firstChunk = true
         // The calling persona's own ack reaction, removed through its own
         // client at most once (first success), only when its own entry for
@@ -1844,7 +1856,6 @@ export function createSessionServer(
             deps.ownPosts?.end(op?.operation, ownPostAnswerOfPost(chatId, res))
           } catch { /* join bookkeeping cannot stop the remaining parts */ }
           const ts = typeof res.ts === 'string' && res.ts !== '' ? res.ts : undefined
-          if (sent === 0) firstTs = ts ?? ''
           sent++
           lastTs = ts ?? lastTs
           succeeded()
@@ -1854,8 +1865,7 @@ export function createSessionServer(
           // One upload shares every file in one message; each file is still
           // its own operation, under the parent the upload is threaded in and
           // digested by the name the upload sends.
-          const uploadParent = threadTs || firstTs
-          const fileTarget = { channel: chatId, ...(uploadParent ? { parent: uploadParent } : {}) }
+          const fileTarget = target
           const ops: (OwnPostStart | undefined)[] = []
           for (const filePath of files!) {
             let op: OwnPostStart | undefined
@@ -1898,7 +1908,7 @@ export function createSessionServer(
             if (completed) succeeded()
           }
           try {
-            const result: unknown = await withFileCompletions(onCompletion, () => web.filesUploadV2(replyUploadArgs(chatId, files!, threadTs, firstTs, text) as any))
+            const result: unknown = await withFileCompletions(onCompletion, () => web.filesUploadV2(replyUploadArgs(chatId, files!, threadTs, text) as any))
             // A client built without the observation reports its completions only in the aggregate.
             const responses = (result as { files?: unknown } | undefined)?.files
             if (!completed && Array.isArray(responses)) for (const response of responses) onCompletion(response)
@@ -2194,6 +2204,11 @@ export function createSessionServer(
     const target = typeof rawTarget === 'string' ? rawTarget : ''
     const scope = checkCurrentTarget(persona, target, toolTarget!.action, mode)
     if (!scope.allowed) return toolError(scope.message)
+
+    if (name === 'reply') {
+      const refusal = replyPlaceRefusal(args)
+      if (refusal) return toolError(refusal)
+    }
 
     if (isDryRun()) return dryRunResult(name, args, scope.kind)
 

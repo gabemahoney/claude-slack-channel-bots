@@ -203,7 +203,7 @@ pending_posts() {
         slack_stub_history_fault "${key}" history hang "channel=${HOLD_CHANNEL}" times=100000
         mark="$(slack_post_mark)"
         # MCP tool arguments are distinct from Slack event/control/config JSON.
-        args="$(jq -cn --arg c "${HOLD_CHANNEL}" --arg t "$(scenario_text "${CASE}-${key}-pending")" '{chat_id:$c,text:$t}')"
+        args="$(jq -cn --arg c "${HOLD_CHANNEL}" --arg t "$(scenario_text "${CASE}-${key}-pending")" '{chat_id:$c,reply_in:"channel",text:$t}')"
         request="$(stub_session_submit "${ROOT}/${key}" reply "${args}")"
         printf '%s\n' "${request}" > "${ROOT}/${key}.post-request"
         wait_until 30 'pending own post was not attempted' has_record_since "${mark}" fault \

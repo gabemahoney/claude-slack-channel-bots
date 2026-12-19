@@ -1201,16 +1201,16 @@ own_posts_phase() {
     # plain message is excluded, then the confirmed tool post joins it.
     matrix_message "${mode}-reply-root-unjoined" "${q}" "${DEST}" plain - not-mentioned
     root="${MATRIX_TS}"; text="$(scenario_text "${mode}-own-reply")"
-    successful_tool "${mode}-own-reply" "${dir}" reply "$(jq -cn --arg c "${DEST}" --arg r "${root}" --arg t "${text}" '{chat_id:$c,thread_ts:$r,text:$t}')"
+    successful_tool "${mode}-own-reply" "${dir}" reply "$(jq -cn --arg c "${DEST}" --arg r "${root}" --arg t "${text}" '{chat_id:$c,reply_in:"thread",thread_ts:$r,text:$t}')"
     wait_until "${EVENT_WAIT_S}" 'confirmed reply did not join once' joined_once "${key}" "${DEST}" "${root}"
     matrix_message "${mode}-reply-follow" "${q}" "${DEST}" plain "${root}" thread
-    successful_tool "${mode}-own-reply-again" "${dir}" reply "$(jq -cn --arg c "${DEST}" --arg r "${root}" --arg t "${text}" '{chat_id:$c,thread_ts:$r,text:$t}')"
+    successful_tool "${mode}-own-reply-again" "${dir}" reply "$(jq -cn --arg c "${DEST}" --arg r "${root}" --arg t "${text}" '{chat_id:$c,reply_in:"thread",thread_ts:$r,text:$t}')"
     [[ "$(join_count "${key}" "${DEST}" "${root}")" == 1 ]] || fail 'repeat own reply duplicated its join'
     matrix_message "${mode}-upload-root-unjoined" "${q}" "${DEST}" plain - not-mentioned
     root="${MATRIX_TS}"; file="${SCENARIO_ROOT}/${mode}-upload.txt"
     scenario_text "${mode}-uploaded-body" > "${file}"
     mark="$(slack_post_mark)"
-    successful_tool "${mode}-upload" "${dir}" reply "$(jq -cn --arg c "${DEST}" --arg r "${root}" --arg f "${file}" '{chat_id:$c,thread_ts:$r,text:"",files:[$f]}')"
+    successful_tool "${mode}-upload" "${dir}" reply "$(jq -cn --arg c "${DEST}" --arg r "${root}" --arg f "${file}" '{chat_id:$c,reply_in:"thread",thread_ts:$r,text:"",files:[$f]}')"
     [[ "$(slack_stub_records api "label=${q}" method=files.completeUploadExternal answer=ok | jq -s --argjson mark "${mark}" '[.[]|select(.seq>$mark)]|length')" == 1 ]] || fail 'upload has no successful completion'
     wait_until "${EVENT_WAIT_S}" 'confirmed upload did not join' joined_once "${key}" "${DEST}" "${root}"
     matrix_message "${mode}-upload-follow" "${q}" "${DEST}" plain "${root}" thread
@@ -1237,7 +1237,7 @@ own_posts_phase() {
         edit_input --arg who "${name}" --arg contact "${CONTACT}" '(.personas[]|select(.name==$who)|.dm)={enabled:true,contact:$contact}'
         review_assign "${mode}-enable-dm"
     fi
-    successful_tool "${mode}-own-dm" "${dir}" reply "$(jq -cn --arg c "${DM}" --arg t "$(scenario_text own-dm)" '{chat_id:$c,text:$t}')"
+    successful_tool "${mode}-own-dm" "${dir}" reply "$(jq -cn --arg c "${DM}" --arg t "$(scenario_text own-dm)" '{chat_id:$c,reply_in:"channel",text:$t}')"
     mark="$(log_mark)"
     push_message "${q}" "${GDM}" mpim "$(mention_text "${bot}")"
     wait_since "${mark}" "$(plain_drop "${THREAD_REF}" "${GDM}" group-dm)" "${EVENT_WAIT_S}" 'group DM did not drop'
@@ -1440,7 +1440,7 @@ ineligible_and_unverified() {
     wait_since "${mark}" "${unclaimed}" "${EVENT_WAIT_S}" 'external joined reply was not excluded'
     expect_queued external-joined-reply 0 "${ALPHA_DIR}" "${EXTERNAL}" "${PUSH_TS}"
     outside="$(scenario_ts)"
-    successful_tool external-own-post "${ALPHA_DIR}" reply "$(jq -cn --arg c "${EXTERNAL}" --arg r "${outside}" --arg t "$(scenario_text ineligible-post)" '{chat_id:$c,thread_ts:$r,text:$t}')"
+    successful_tool external-own-post "${ALPHA_DIR}" reply "$(jq -cn --arg c "${EXTERNAL}" --arg r "${outside}" --arg t "$(scenario_text ineligible-post)" '{chat_id:$c,reply_in:"thread",thread_ts:$r,text:$t}')"
     [[ "$(join_count "${ALPHA_KEY}" "${EXTERNAL}" "${outside}")" == 0 ]] || fail 'ineligible own post joined'
     [[ "$(channel_facts "${ALPHA_KEY}" "${EXTERNAL}")" == "${before}" ]] || fail 'ineligibility changed the saved choice/stamp'
     member_list alpha "${EXTERNAL}"
