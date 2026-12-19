@@ -230,7 +230,7 @@
  *   sharedConfigurationMatches <config-path> <record-path> <reviewed|applied>
  *       Validate the whole shared authority and exact reviewed input; applied
  *       also compares resolved applied configuration with that input.
- *   sharedConfigurationValue <config-path> <record-path> <port|resume_enabled|channel_mode>
+ *   sharedConfigurationValue <config-path> <record-path> <port|resume_enabled|channel_mode|stop_hook_bootstrap|messages_waiting_grace_period>
  *       Print only the named safe applied setting, never pending input;
  *       channel_mode through src/config.ts's channelModeOf.
  *   sharedAuthorityPreserved <config-path> <before-record> <after-record>
@@ -4458,7 +4458,7 @@ async function readSharedConfiguration(context: EntryContext, configPath: string
       membership: Record<string, { member: boolean; boundary: number; identity: string; isExtSharedChannel?: boolean; channelType?: string }>;
       membershipInventory?: { incarnation: string; identity: string };
     }>; retiredIdentities: unknown; pendingIntent?: unknown } | undefined>(context, 'shared-channels.ts', 'parseSharedChannelState')
-  const applied = await packageFunction<(state: object, path: string) => { port: number; resume_enabled: boolean }>(
+  const applied = await packageFunction<(state: object, path: string) => import('../../../src/config.ts').PersonaConfig>(
     context, 'shared-channels.ts', 'sharedAppliedConfig')
   let scratch: string | undefined, stage = 'copy'
   try {
@@ -4550,14 +4550,18 @@ const sharedThreadStamp: Entry = {
   },
 }
 
-// sharedConfigurationValue <config-path> <record-path> <port|resume_enabled|channel_mode>:
-// the applied view only, never the pending input or an arbitrary JSON path.
+// Project only these typed applied settings, never pending input or an arbitrary
+// JSON path: port is a safe integer, the switches are booleans, grace is finite
+// non-negative seconds (including fractions), and channel_mode is strict/open.
 const sharedConfigurationValue: Entry = {
-  synopsis: '<config-path> <record-path> <port|resume_enabled|channel_mode>',
+  synopsis: '<config-path> <record-path> <port|resume_enabled|channel_mode|stop_hook_bootstrap|messages_waiting_grace_period>',
   async print(args, context) {
     expectArguments('sharedConfigurationValue', args, ['config-path', 'record-path', 'setting'])
     const [configPath, recordPath, setting] = args
-    if (setting !== 'port' && setting !== 'resume_enabled' && setting !== 'channel_mode') usageFail('setting must be port, resume_enabled or channel_mode')
+    if (setting !== 'port' && setting !== 'resume_enabled' && setting !== 'channel_mode' &&
+        setting !== 'stop_hook_bootstrap' && setting !== 'messages_waiting_grace_period') {
+      usageFail('setting must be port, resume_enabled, channel_mode, stop_hook_bootstrap or messages_waiting_grace_period')
+    }
     const { applied } = await readSharedConfiguration(context, configPath, recordPath)
     if (setting === 'channel_mode') {
       const modeOf = await packageFunction<(config: object) => unknown>(context, 'config.ts', 'channelModeOf')
@@ -4566,7 +4570,10 @@ const sharedConfigurationValue: Entry = {
       return mode
     }
     const value = applied[setting]
-    if (setting === 'port' ? !Number.isSafeInteger(value) : typeof value !== 'boolean') {
+    const valid = setting === 'port' ? Number.isSafeInteger(value)
+      : setting === 'messages_waiting_grace_period' ? typeof value === 'number' && Number.isFinite(value) && value >= 0
+        : typeof value === 'boolean'
+    if (!valid) {
       throw new PrinterFailure('shared configuration setting has an unexpected type', PRINTER_FAIL_EXIT)
     }
     return String(value)

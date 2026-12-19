@@ -905,6 +905,11 @@ inventory "${FA}" "${alpha_page[@]}"
 ack "$(slack_push_member_joined "${LABEL[${FA}]}" "${ABSENT}" "$(scenario_ts)")"
 wait_until "${EVENT_WAIT_S}" 'live join changed the chosen value' choice_is "${FA}" "${ABSENT}" all
 selected "${FA}" "${ABSENT}" receive_all "$(scenario_text absent-now-joined)"
+# A successful startup arms pending-row recovery independently of automatic
+# restarts. Let that owner stop while alpha is live before deliberately ending
+# it for the full-grace destination proof, as case D's longer setup already does.
+wait_for_log "$(printed unavailableRetryStoppedHead "${FA}")" \
+    "$(( $(printed UNAVAILABLE_RETRY_BASE_S) + EVENT_WAIT_S ))" 'alpha startup retry did not settle before notice setup'
 messages_waiting "${FA}" "${DEST_A}" "${DEST_A}"
 no_changed_report "${FA}" "${start_mark}" f-first-start -
 

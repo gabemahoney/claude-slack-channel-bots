@@ -3583,7 +3583,7 @@ tracks live clear subscriptions.
 | Helper and arguments | Result or action |
 |---|---|
 | `configuration_record_matches config record [reviewed\|applied]` | Production-valid authority and exact reviewed bytes; applied also compares resolved settings. |
-| `configuration_applied_value config record setting`, `configuration_applied_is config record setting expected` | Project/compare applied `port`, `resume_enabled` or `channel_mode`, independently of pending edits. |
+| `configuration_applied_value config record setting`, `configuration_applied_is config record setting expected` | Project/compare applied `port` (safe integer), `resume_enabled` and `stop_hook_bootstrap` (booleans), `channel_mode` (`strict`/`open`), or `messages_waiting_grace_period` (finite non-negative seconds, including fractions), independently of pending edits. |
 | `configuration_request id action [arguments…]` | Publish an operator request and await that exact generation or cancellation; confirmation remains a separate rename. |
 | `configuration_application_preserved config before after` | Compare applied facts while permitting request/review history to advance. |
 | `wait_membership_complete persona`, `wait_membership_rescan persona label push-seq` | Await authenticated inventory, or a first-page request after the live event followed by completion, bounded at 30 s. |
@@ -6475,6 +6475,14 @@ duration-table entry.
 The runner uses it to balance the run's scheduling units across shards and to
 set each shard's wall-time limit. Scheduling reads the copy in the run's pinned
 test image.
+
+Test 35's estimate is 740 s: the prior 650 s, including one default Messages
+waiting grace, plus 60 s allowance for launch-retry settlement before deliberate
+pauses (30 s after the earlier launch and 30 s after its zero-grace restart),
+and up to 30 s for three bounded old-life exit barriers before native resumes.
+Test 47's estimate is 690 s: the prior 660 s, including two default notice
+graces, plus 30 s for case F's startup retry to stop before ending alpha.
+These are scheduling estimates pending a contained rerun.
 
 Every shard starts with test-1's estimate, since test-1 runs first in each,
 and a unit's estimate is the sum of its scripts' estimates. Ordinary units are
