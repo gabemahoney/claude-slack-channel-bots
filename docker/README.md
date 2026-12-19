@@ -132,7 +132,7 @@ by the mirrors not yet tried in that rotation; the last gets all that remains.
 The first rotation also reserves turns across the entire attempt, so successive
 network phases, local work and termination cannot starve later mirrors when
 the reserves fit. Let T be the configured total seconds, W the stall window,
-N the configured mirror count, and G = 7 s (5 s TERM/KILL, 1 s exit verification,
+N the configured mirror count, and G = 11 s (5 s TERM/KILL, 5 s exit verification,
 1 s boundary-clock allowance). Compute once, rounding down to centiseconds:
 
 ```text
@@ -149,14 +149,14 @@ and explicit/local caps still apply. Baseline sampling and each new phase
 recheck that work deadline; a phase with no time left starts no command and
 ends the attempt as share-ended.
 
-With T = 540 s and W = 30 s, M = 30 s and R = 37 s for two or three mirrors.
-With two mirrors, mirror 1's work stops by elapsed 503 s; allowing G leaves
-mirror 2 at least 30 s. With three, mirror 1 stops by 466 s; after cleanup,
-mirror 2 can work through 503 s and clean up before mirror 3's final 30 s.
+With T = 540 s and W = 30 s, M = 30 s and R = 41 s for two or three mirrors.
+With two mirrors, mirror 1's work stops by elapsed 499 s; allowing G leaves
+mirror 2 at least 30 s. With three, mirror 1 stops by 458 s; after cleanup,
+mirror 2 can work through 499 s and clean up before mirror 3's final 30 s.
 These are reserve limits in addition to the per-phase shares; a progressing
 325 s first attempt can still succeed without a whole-attempt equal-share cut.
 
-For an 8 s total and two mirrors, M = 0.5 s and R = 7.5 s, so mirror 1's
+For a 12 s total and two mirrors, M = 0.5 s and R = 11.5 s, so mirror 1's
 work stops by 0.5 s, allowing cleanup before mirror 2. If the reserves cannot
 fit, the existing total-budget rule takes precedence and may exhaust before
 every mirror is tried. For example, a 1 s total cannot hold a two-mirror
@@ -188,7 +188,8 @@ Every phase also respects the remaining invocation budget and any reserved-turn 
 
 Each phase runs in its own process group under `timeout -k 5s`. On abort,
 the helper supervises the group through TERM, KILL after at most 5 s, and up
-to 1 s to verify exit before starting another mirror.
+to 5 s to verify exit before starting another mirror. Verification ends as
+soon as no live group member remains.
 
 The helper clears lists, retaining completed and partial archives across
 attempts; apt's own
@@ -225,7 +226,7 @@ A recovered sample emits no extra diagnostic and never resets a deadline.
 The total budget starts at helper entry and never resets between
 phases or mirrors. Budget expiry takes precedence over phase failure, cap
 or stall and starts no further phase or mirror. Each invocation has a 540 s
-ceiling plus at most 5 s termination grace and 1 s exit verification.
+ceiling plus at most 5 s termination grace and 5 s exit verification.
 
 Retries consume those same deadlines; reserve another 1 s for samples at
 their boundaries, including the post-KILL sample that starts verification
@@ -236,7 +237,7 @@ requested-delay allowances, not bounds on OS scheduling or filesystem I/O.
 Every current kit calls the helper at most twice. Successful builds since
 2026-12-14T20:20Z took at most 572 s in total, apt included; using that whole
 build as a conservative allowance for other work gives
-`2 × (540 + 5 + 1 + 1) + 572 = 1666 s`, **134 s below the 1800 s build cap**.
+`2 × (540 + 5 + 5 + 1) + 572 = 1674 s`, **126 s below the 1800 s build cap**.
 
 Overrides change this allocation. The scheduler's per-job image cleanup
 usually removes the apt layer, so this budget assumes no cache reuse.

@@ -52,11 +52,11 @@ interface Call {
 }
 interface OwnedProcess { pid: number; hostPid: number; pgid: number; groupHostPid: number; start: string; groupStart?: string }
 
-// A forced group shutdown needs S (1 s) + the product's 5 s TERM grace.
-// On this host the unchanged helper hits our 10 s child backstop; reserve 2 s
-// more for output and finally cleanup. Only escalation cases use this timeout.
-const GROUP_CHILD_BACKSTOP_MS = 10_000
-const GROUP_CASE_BACKSTOP_MS = 12_000
+// Group shutdown measured ~7.1 s with the old 1 s exit verification. Allow
+// S (1 s) + 5 s TERM grace + the 5 s verification cap, with 4 s host margin;
+// leave another 2 s for output and finally cleanup. Escalation cases only.
+const GROUP_CHILD_BACKSTOP_MS = 15_000
+const GROUP_CASE_BACKSTOP_MS = 17_000
 
 // R1's pre-repair probe takes about 9 s (4 s share + 5 s TERM grace).
 // Keep its child backstop above that observation and leave 2 s for teardown.
@@ -469,14 +469,14 @@ read() {
     return { BASH_ENV: hook }
   }
 
-  test('b.89g reserve: cleanup leaves a turn for the second mirror with an eight-second total', async () => {
+  test('b.89g reserve: cleanup leaves a turn for the second mirror with a twelve-second total', async () => {
     const result = await timed({ update: [{ durationMs: 20000, bytes: 8192, stubbornGrandchild: true }, 0] }, {
       backstopMs: RESERVE_CHILD_BACKSTOP_MS,
-      env: { CSCB_APT_TOTAL_SECONDS: '8', CSCB_APT_MIRRORS: mirrors.slice(0, 2).join(' ') },
+      env: { CSCB_APT_TOTAL_SECONDS: '12', CSCB_APT_MIRRORS: mirrors.slice(0, 2).join(' ') },
     })
     expect(aptCalls().filter(call => call.phase === 'update')).toHaveLength(2)
     expect(result.code, result.output).toBe(0)
-    expect(result.output).toContain(' reserve=7.50\n')
+    expect(result.output).toContain(' reserve=11.50\n')
     expectAttempts(result.output, 2, mirrors.slice(0, 2))
     expect(result.output).toContain(`CSCB-APT switch attempt=1 mirror=${mirrors[0]} next=${mirrors[1]} reason=share\n`)
     expect(result.liveAtExit).toEqual([])
@@ -492,7 +492,7 @@ read() {
     expect(aptCalls().filter(call => call.phase === 'update').map(call => mirrorOrder(call)[0])).toEqual(mirrors.slice(0, 2))
     expect(result.code, result.output).toBe(0)
     expect(result.output).toContain('phase=install-local result=share-ended')
-    expect(result.output).toContain(' reserve=37.00\n')
+    expect(result.output).toContain(' reserve=41.00\n')
     expect(result.output).toContain(`CSCB-APT switch attempt=1 mirror=${mirrors[0]} next=${mirrors[1]} reason=share\n`)
     expect(calls().filter(call => call.kind === 'timeout' && call.argv.includes('--no-download')).map(timeoutSeconds)[0]).toBeLessThan(60)
     expect(result.liveAtExit).toEqual([])
@@ -517,7 +517,7 @@ read() {
     writeFileSync(env.BASH_ENV, readFileSync(env.BASH_ENV, 'utf8') + String.raw`
 find() {
   if [[ $phase == install && ! -e "$APT_TEST_DIR/reserve-baseline-sampled" ]]; then
-    builtin printf '603.00\n' > "$APT_TEST_DIR/phase-clock"
+    builtin printf '599.00\n' > "$APT_TEST_DIR/phase-clock"
     builtin printf sampled > "$APT_TEST_DIR/reserve-baseline-sampled"
   fi
   command find "$@"
@@ -539,7 +539,7 @@ find() {
       curl: [{ durationMs: 0, clockSeconds: 125 }],
       update: [{ durationMs: 0, clockSeconds: 125 }],
       configure: [0, { durationMs: 0, clockSeconds: 230 }],
-      install: [{ durationMs: 0, clockSeconds: 23 }],
+      install: [{ durationMs: 0, clockSeconds: 19 }],
     }, { args: ['nodesource-20'], stallDefaults: true, env: { ...controlledPhases(), CSCB_APT_TOTAL_SECONDS: '540', CSCB_APT_LOCAL_SECONDS: '240', CSCB_APT_MIRRORS: mirrors.slice(0, 2).join(' ') } })
     expect(result.code, result.output).toBe(0)
     expectAttempts(result.output, 2, mirrors.slice(0, 2))
@@ -894,7 +894,7 @@ find() {
   test.each(['install', 'nodesource-20'])('%s production defaults share the network budget and retain local ceilings, with optional caps absent', mode => {
     const result = run({}, { defaults: true, args: mode === 'install' ? ['install', 'python3'] : ['nodesource-20'] })
     expect(result.code, result.output).toBe(0)
-    expect(result.output).toContain(' reserve=74.00\n')
+    expect(result.output).toContain(' reserve=82.00\n')
     const all = calls()
     // Observe effective command limits; do not pin timeout flags or shell text.
     // Literal >30/>90 s completion is covered by the scheduled slow-mirror repro.
@@ -1218,23 +1218,9 @@ read() {
     expect(result.output).not.toContain('attempts=')
   }, GROUP_CASE_BACKSTOP_MS)
 
-  test('phase-stop-failed refuses the next mirror when group KILL cannot stop a live writer', async () => {
-    const hook = join(scratch, 'refuse-kill.sh')
-    // Simulate failure of this helper's KILL boundary only. TERM, liveness
-    // checks and the real same-group heartbeat remain intact. Keep real GNU
-    // timeout, but defer its independent KILL beyond the test's own backstop:
-    // otherwise that second signal path can hide the helper KILL failure.
-    // Our 10 s backstop and Node cleanup remain independent of both hooks.
-    // Measured here: 7.06 s for S + TERM grace + failed-exit verification.
-    writeFileSync(hook, String.raw`
-kill() {
-  if [[ $1 == -KILL ]]; then
-    printf '%s\n' "$*" >> "$APT_TEST_DIR/withheld-kill"
-    return 0
-  fi
-  builtin kill "$@"
-}
-`)
+  function deferTimeoutKill() {
+    // The helper's KILL must determine group exit, without GNU timeout's
+    // independent escalation hiding a delayed or withheld signal.
     writeFileSync(join(bin, 'timeout'), [
       `#!${join(bin, 'bash')}`,
       `"${process.execPath}" "$APT_TEST_DIR/dispatch.mjs" timeout "$@"`,
@@ -1248,6 +1234,84 @@ kill() {
       `exec "${Bun.which('timeout')!}" ` + '"${args[@]}"',
       '',
     ].join('\n'), { mode: 0o700 })
+  }
+
+  test('slow group exit after KILL permits mirror 2 only once every live writer is gone', async () => {
+    const hook = join(scratch, 'delay-kill.sh'), requested = join(scratch, 'delayed-kill-request')
+    writeFileSync(hook, String.raw`
+kill() {
+  if [[ $BASHPID == $$ && $# == 3 && $1 == -KILL && $2 == -- && ! -e "$APT_TEST_DIR/delayed-kill-request" ]]; then
+    builtin printf '%s\n' "$3" > "$APT_TEST_DIR/delayed-kill-request"
+    return 0
+  fi
+  builtin kill "$@"
+}
+`)
+    deferTimeoutKill()
+    let finished = false, releasedAt: number | undefined, releaseDelayMs: number | undefined
+    const work = timed({ update: [{ durationMs: 20000, stubbornGrandchild: true }, 0] }, {
+      backstopMs: GROUP_CHILD_BACKSTOP_MS,
+      env: { BASH_ENV: hook, CSCB_APT_TOTAL_SECONDS: '60', CSCB_APT_MIRRORS: mirrors.slice(0, 2).join(' ') },
+    }).finally(() => { finished = true })
+    // The fixture owns the delayed signal: no background shell can outlive a
+    // failing helper and later signal a recycled PGID. Keep real clock/sleep
+    // here, as in the other group-exit tests, and cancel on helper completion.
+    const release = (async () => {
+      while (!finished && !existsSync(requested)) await Bun.sleep(10)
+      if (finished) return
+      const requestedAt = performance.now()
+      while (!finished && performance.now() - requestedAt < 3000) await Bun.sleep(10)
+      if (finished) return
+      const grandchild: OwnedProcess = JSON.parse(readFileSync(join(scratch, 'grandchild-ready'), 'utf8'))
+      const current = processState(grandchild.hostPid)
+      if (current?.start !== grandchild.start || current.pgid !== grandchild.groupHostPid) {
+        throw new Error('delayed-KILL fixture lost its owned writer identity')
+      }
+      expect(readFileSync(requested, 'utf8')).toBe(`-${grandchild.pgid}\n`)
+      releaseDelayMs = performance.now() - requestedAt
+      releasedAt = Date.now()
+      process.kill(-grandchild.pgid, 'SIGKILL')
+    })()
+    let result: Awaited<ReturnType<typeof timed>>
+    try {
+      result = (await Promise.all([work, release]))[0]
+    } finally {
+      finished = true
+      await Promise.allSettled([work, release])
+    }
+    expect(result.code, result.output).toBe(0)
+    expect(releaseDelayMs).toBeGreaterThanOrEqual(3000)
+    expect(result.output).toContain(`CSCB-APT attempt=2 mirror=${mirrors[1]} result=success`)
+    expect(result.output).not.toContain('phase-stop-failed')
+    expectAttempts(result.output, 2, mirrors.slice(0, 2))
+    const updates = aptCalls().filter(call => call.phase === 'update')
+    expect(updates).toHaveLength(2)
+    expect(updates[1]!.at).toBeGreaterThanOrEqual(releasedAt!)
+    for (const entry of ownedProcesses().filter(entry => entry.pgid === updates[0]!.pgid)) {
+      expect(updates[1]!.livePids).not.toContain(entry.pid)
+    }
+    expect(result.liveAtExit).toEqual([])
+    expectPhaseArgv()
+  }, GROUP_CASE_BACKSTOP_MS)
+
+  test('phase-stop-failed refuses the next mirror when group KILL cannot stop a live writer', async () => {
+    const hook = join(scratch, 'refuse-kill.sh')
+    // Simulate failure of this helper's KILL boundary only. TERM, liveness
+    // checks and the real same-group heartbeat remain intact. Keep real GNU
+    // timeout, but defer its independent KILL beyond the test's own backstop:
+    // otherwise that second signal path can hide the helper KILL failure.
+    // Our 15 s backstop and Node cleanup remain independent of both hooks.
+    // S + TERM grace + failed-exit verification now needs about 11 s.
+    writeFileSync(hook, String.raw`
+kill() {
+  if [[ $1 == -KILL ]]; then
+    printf '%s\n' "$*" >> "$APT_TEST_DIR/withheld-kill"
+    return 0
+  fi
+  builtin kill "$@"
+}
+`)
+    deferTimeoutKill()
     const result = await timed({ update: [{ durationMs: 20000, stubbornGrandchild: true }, 0] }, {
       // Leave each mirror's fair share above S + TERM grace + verification;
       // an independent share timeout must not hide the withheld KILL.

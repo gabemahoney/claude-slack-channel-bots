@@ -4,8 +4,8 @@
 # Network phases rotate on failure, stall or their remaining-budget share.
 # Download packages separately from local dpkg/install work (240s per phase).
 # Each invocation has a 540s total ceiling, plus at most 5s to kill its group.
-# Allow 1s after KILL to verify exit and reserve 1s for boundary clock retries:
-# two invocations + the measured 572s whole-build allowance take <=1666s,
+# Allow 5s after KILL to verify exit and reserve 1s for boundary clock retries:
+# two invocations + the measured 572s whole-build allowance take <=1674s,
 # below 1800s. Override bounds for probes.
 set -euo pipefail
 
@@ -138,6 +138,7 @@ for suite in "$codename" "$codename-updates" "$codename-security"; do
     printf 'deb mirror+file:%s %s main restricted universe multiverse\n' "$mirror_list" "$suite"
 done > "$apt_dir/sources.list"
 
+POST_KILL_VERIFY_CS=500
 phase_pid= tick_pid= phase_deadline=0
 cancel_tick() {
     if [[ -n $tick_pid ]]; then
@@ -192,7 +193,7 @@ stop_phase() {
         # Signal delivery precedes process exit. Wait for live writers to stop
         # before reporting completion or giving the next mirror their files.
         clock || return 1
-        local reaped_by=$((now + 100))
+        local reaped_by=$((now + POST_KILL_VERIFY_CS))
         while kill -0 -- "-$phase_pid" 2>/dev/null && group_running; do
             clock || return 1
             if ((now >= reaped_by)); then
@@ -396,10 +397,10 @@ run_phase() {
 }
 
 mirror_count=${#mirror_urls[@]}
-# 5s TERM/KILL + 1s exit verification + 1s boundary-clock allowance. Scale
+# 5s TERM/KILL + 5s exit verification + 1s boundary-clock allowance. Scale
 # only the useful turn, using the original total and population, never the
 # shrinking remainder. Tiny totals can make a full reserve infeasible.
-reserve_cleanup=700
+reserve_cleanup=$((500 + POST_KILL_VERIFY_CS + 100))
 turn=$(((total_seconds * 100 - (mirror_count - 1) * reserve_cleanup) / mirror_count))
 if ((turn < 1)); then turn=1; fi
 if ((turn > stall_seconds * 100)); then turn=$((stall_seconds * 100)); fi
