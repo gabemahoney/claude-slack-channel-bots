@@ -3,6 +3,7 @@
  * profiler's failure containment over a fake inspector, the real preload
  * sampling a scratch Bun child, and each script's profile steps and opt-in
  * wiring in a stub shell. No scenario or server runs. */
+import { expectRejectionToThrow, expectResolution } from './test-helpers/promise-assertions.ts'
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { spawn, spawnSync } from 'node:child_process'
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -295,10 +296,10 @@ describe('membership member CPU diagnostic (synthetic samples and proc tree)', (
   })
   test('a failed periodic output cancels sampling and rejects to the CLI diagnostic handler', async () => {
     let tick!: () => void, cancelled = false, count = 0
-    await expect(memberCpuWindow({ read: () => sample(0, 0, 0, []), append: () => { if (++count > 1) throw new Error('disk') },
+    await expectRejectionToThrow(memberCpuWindow({ read: () => sample(0, 0, 0, []), append: () => { if (++count > 1) throw new Error('disk') },
       cpuMs: () => 0, stopped: new Promise(() => {}), every: fn => { tick = fn; return () => { cancelled = true } },
       ready: () => tick(),
-    }, 'later-rate')).rejects.toThrow('disk')
+    }, 'later-rate'), 'disk')
     expect(cancelled).toBe(true)
   })
   function memberCli(paths: MemberCpuPaths): string {
@@ -772,13 +773,13 @@ describe('cpu-profile profiler failures (fake inspector)', () => {
     const dir = join(root, 'cpu-profile')
     mkdirSync(dir)
     const fake = fakeIo(faults)
-    await expect(startCpuProfile(dir, fake.io)).resolves.toBeUndefined()
+    expect(await expectResolution(startCpuProfile(dir, fake.io))).toBeUndefined()
     expect(fake.timers).toHaveLength(waves ? 1 : 0)
     if (waves) {
       writeFileSync(join(dir, 'waves'), waves)
-      await expect(fake.timers[0]!.tick()).resolves.toBeUndefined()
+      expect(await expectResolution(fake.timers[0]!.tick())).toBeUndefined()
       // A later tick does nothing: profiling has ended.
-      await expect(fake.timers[0]!.tick()).resolves.toBeUndefined()
+      expect(await expectResolution(fake.timers[0]!.tick())).toBeUndefined()
     }
     expect(fake.timers.every(t => t.cancelled)).toBe(true)
     expect(fake.calls).toEqual([...calls])

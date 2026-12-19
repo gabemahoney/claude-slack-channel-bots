@@ -1,4 +1,5 @@
 /** b.tkq: synthetic failure evidence only. Never runs the image entrypoint. */
+import { expectResolution } from './test-helpers/promise-assertions.ts'
 import { afterEach, describe, expect, test } from 'bun:test'
 import { appendFileSync, chmodSync, chownSync, closeSync, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -489,7 +490,7 @@ describe('real caught scenario failures freeze evidence before cleanup (baseline
 
   test('CR1-1 cleanup-only undefined rejection retains the fallback record and snapshot and finishes cleanup', async () => {
     const d = await driver('ai', { stopFailure: true, stopError: undefined })
-    await expect(d.run(async () => {})).resolves.toBeUndefined()
+    expect(await expectResolution(d.run(async () => {}))).toBeUndefined()
     expect(d.status()).toBe(1)
     expect(d.cleanupCalls).toEqual(['stop', 'kill', 'close'])
     expect(d.gets()).toBe(1); expect(d.reads()).toBe(0); expect(d.elapsed()).toBe(0)
@@ -526,7 +527,7 @@ describe('real caught scenario failures freeze evidence before cleanup (baseline
   }
   test.each(cleanupCases)('CR1b cleanup-only %s publishes once before its %s record and finishes cleanup', async (step, stage, reason, detail, line) => {
     const d = await driver('ai', { cleanupFailures: [step] })
-    await expect(d.run(async () => {})).resolves.toBeUndefined()
+    expect(await expectResolution(d.run(async () => {}))).toBeUndefined()
     checkSingleFailure(d, failure(reason, detail), stage, [line])
     expect(d.snapshot()).toEqual({ ...safeSnapshot(), failure: failure(reason, detail) })
     expect(d.gets()).toBe(1); expect(d.reads()).toBe(0); expect(d.elapsed()).toBe(0)

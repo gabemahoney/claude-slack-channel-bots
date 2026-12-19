@@ -1,3 +1,4 @@
+import { expectResolution } from './test-helpers/promise-assertions.ts'
 import { describe, expect, spyOn, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import { appendFileSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
@@ -565,9 +566,9 @@ describe('test-only measurement records (Decision 25)', () => {
         stat: async () => ({ size: 0 }), statSync: () => ({ size: 0 }), truncate: async () => {}, truncateSync: () => {} } })
     expect(() => h.recorder.record({ kind: 'post-hold-resolved', key: 'reader', seq: 1, outcome: 'released', cause: 'restart' })).not.toThrow()
     expect(() => h.recorder.record(store())).not.toThrow()
-    await expect(h.recorder.flush()).resolves.toBeUndefined()
+    expect(await expectResolution(h.recorder.flush())).toBeUndefined()
     expect(() => h.recorder.record(store(2))).not.toThrow()
-    await expect(h.recorder.stop()).resolves.toBeUndefined()
+    expect(await expectResolution(h.recorder.stop())).toBeUndefined()
     expect(() => h.recorder.record(store(3))).not.toThrow()
   })
 

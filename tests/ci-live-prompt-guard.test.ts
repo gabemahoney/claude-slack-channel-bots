@@ -37,6 +37,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -794,9 +795,7 @@ describe('containerPromptGuardDeps: the container, the guard, the click as the c
     expect(await deps.readTrail(2)).toEqual({ lines: 4, posts: [], closed: ['t9'] })
     expect(t.scripts).toEqual([promptTrailScript(2)])
     const silent = container(() => ({ stdout: '' }))
-    await expect(containerPromptGuardDeps({ container: silent.c, clock: virtualClock(), ids: DRY_RUN_IDS, browser: null, human: null }, io).readTrail(0)).rejects.toThrow(
-      'the permission trail read printed no line count',
-    )
+    await expectRejectionToThrow(containerPromptGuardDeps({ container: silent.c, clock: virtualClock(), ids: DRY_RUN_IDS, browser: null, human: null }, io).readTrail(0), 'the permission trail read printed no line count')
   })
 
   test('the click is clickPrompt: Deny on the latest copy in the web client, then the message must show "Denied by operator"', async () => {
@@ -829,7 +828,7 @@ describe('containerPromptGuardDeps: the container, the guard, the click as the c
     // No copy in Slack: no click. No browser: clickPrompt throws, which the guard takes as a failed click.
     expect(await deps.click({ ...PROMPT, slackTs: null })).toEqual({ ok: false, why: 'no copy of it reached Slack' })
     const none = containerPromptGuardDeps({ container: container(() => ({})).c, clock, ids: DRY_RUN_IDS, browser: null, human: null }, io)
-    await expect(none.click(PROMPT)).rejects.toThrow('no browser')
+    await expectRejectionToThrow(none.click(PROMPT), 'no browser')
   })
 
   test('with no browser (the real deps), the guard falls back to agent-director decide', async () => {

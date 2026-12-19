@@ -1,4 +1,5 @@
 /** Prevent b.qky's get-shaped status fixtures from masking the regression. */
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import ts from 'typescript'
@@ -39,6 +40,6 @@ test.each(['builder', 'statusFn', 'statusResult', 'statusQueue'] as const)(
     }
     const client = makeStubClient(via === 'statusFn' ? { statusFn: () => invalid }
       : via === 'statusResult' ? { statusResult: invalid } : { statusQueue: [cannedOk(invalid)] })
-    await expect(client.status({ instance_id: 'cscb_alpha' })).rejects.toThrow('status fixture carries get-only state_changed_at')
+    await expectRejectionToThrow(client.status({ instance_id: 'cscb_alpha' }), 'status fixture carries get-only state_changed_at')
   },
 )

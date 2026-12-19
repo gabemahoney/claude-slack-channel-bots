@@ -1,3 +1,4 @@
+import { expectRejection } from './test-helpers/promise-assertions.ts'
 import { confirmedPendingReads } from './test-helpers/confirmed-pending-reads.ts'
 import { noticePost } from './test-helpers/server-post.ts'
 import type { RecoveryStubVerb } from './test-helpers/recovery-harness.ts'
@@ -6512,7 +6513,7 @@ describe('the exported after-clear sequence (runLatchClearSequence) and the buil
     const from = h.timedCalls.length
     const deps = sequenceDeps(h, { serialize: serialize as LatchClearSequenceDeps['serialize'] })
     const answer = runLatchClearSequence(p, LATCH_RECOVERY_REASON_CLEARED_BY_HAND, deps)
-    await expect(answer.cleared).rejects.toBe(SUBMISSION_ERROR)
+    expect(await expectRejection(answer.cleared)).toBe(SUBMISSION_ERROR)
     expect(await answer.done).toEqual({ kind: LATCH_CLEAR_SEQUENCE_RETRY_FAILED })
     expect(latchClearLinesIn(h)).toEqual([notRunInTurnLine(p, SUBMISSION_ERROR)])
     expect([isRestartPendingOrActive(p), h.latch.record(p), h.latchRecheck.isArmed(p), h.timedCalls.length - from]).toEqual([false, record, true, 0])
@@ -6529,7 +6530,7 @@ describe('the exported after-clear sequence (runLatchClearSequence) and the buil
       },
     })
     const answer = runLatchClearSequence(p, LATCH_RECOVERY_REASON_CLEARED_BY_HAND, deps)
-    await expect(answer.cleared).rejects.toBe(clearError)
+    expect(await expectRejection(answer.cleared)).toBe(clearError)
     expect(await answer.done).toEqual({ kind: LATCH_CLEAR_SEQUENCE_RETRY_FAILED })
     expect(latchClearLinesIn(h)).toEqual([clearFailedLine(p, clearError)])
     expect([deps.submitted, isRestartPendingOrActive(p), h.latch.record(p), h.timedCalls.length - from, h.episodeNotices.length]).toEqual([[p], false, record, 0, 1])

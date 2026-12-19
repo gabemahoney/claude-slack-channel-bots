@@ -1,3 +1,4 @@
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { expect, test } from 'bun:test'
 import * as fs from 'node:fs'
 import { join } from 'node:path'
@@ -276,8 +277,7 @@ test.each(['item', 'part', 'caller-case'] as const)('R9 durable observer rejects
   f.intent.caller_uuid = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
   const other = { ...f.intent, ...(owner === 'part' ? { part: 2 } : { seq: 3 }),
     ...(owner === 'caller-case' ? { caller_uuid: f.intent.caller_uuid.toUpperCase() } : {}) }
-  await expect(observeHeldResults({ async getDelivery(pair) { calls.push(pair); return f.results[0] } }, [f.intent, other]))
-    .rejects.toThrow('ambiguous confirmed pair ownership')
+  await expectRejectionToThrow(observeHeldResults({ async getDelivery(pair) { calls.push(pair); return f.results[0] } }, [f.intent, other]), 'ambiguous confirmed pair ownership')
   expect(calls).toEqual([])
 })
 
@@ -507,7 +507,7 @@ test('held receipt read-instability stays inside the actual existing 20-second s
       clock: { now: () => now }, bun: { sleep: async (ms: number) => { expect(ms).toBe(100); now += ms } },
       client: { get: async () => { adGets++; return {} } },
     })
-    await expect(control.waitForHeld()).rejects.toThrow('shared stub prerequisite or binding failed')
+    await expectRejectionToThrow(control.waitForHeld(), 'shared stub prerequisite or binding failed')
     expect(now).toBe(20000); expect(reads).toBe(201); expect(adGets).toBe(200)
     expect(control.facts).toMatchObject({ held_read: 'hooks', read_instability: 201, elapsed_ms: 20000 })
   } finally { fs.rmSync(root, { recursive: true, force: true }) }

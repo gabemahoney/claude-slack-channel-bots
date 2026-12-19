@@ -1,5 +1,6 @@
 
 
+import { expectRejectionToThrow, expectResolution } from './test-helpers/promise-assertions.ts'
 import { noticePost } from './test-helpers/server-post.ts'
 import { _assignFixture, fixtureThreadHybridSince } from './test-helpers/shared-channels.ts'
 import type { TemplateParamsByDelivery } from '../src/agent-director-template.ts'
@@ -770,7 +771,7 @@ describe('persona teardown: every step for the removed key only, in order', () =
       },
     })
 
-    await expect(f.lifecycle.teardown(f.b)).resolves.toBeUndefined()
+    expect(await expectResolution(f.lifecycle.teardown(f.b))).toBeUndefined()
 
     expect(f.trail.filter((c) => c.startsWith('killInstance:') || c.startsWith('forgetReplyReminders:'))).toHaveLength(2)
     expect(f.lines).toEqual([
@@ -868,7 +869,7 @@ describe('persona teardown: every step for the removed key only, in order', () =
       },
     })
 
-    await expect(f.lifecycle.teardown(f.b)).resolves.toBeUndefined()
+    expect(await expectResolution(f.lifecycle.teardown(f.b))).toBeUndefined()
 
     expect(f.trail).toEqual(fullTeardownTrail(f.b))
     expect(f.lines).toEqual([
@@ -883,7 +884,7 @@ describe('persona teardown: every step for the removed key only, in order', () =
   test('a deps object without the optional live-row sequence stop (a hand-built fixture) still tears B down: every other step runs, in order', async () => {
     const f = makeFixture({ overrides: { stopLiveRowSequence: undefined } })
 
-    await expect(f.lifecycle.teardown(f.b)).resolves.toBeUndefined()
+    expect(await expectResolution(f.lifecycle.teardown(f.b))).toBeUndefined()
 
     expect(f.trail).toEqual(fullTeardownTrail(f.b).filter((c) => !c.startsWith('stopLiveRowSequence:')))
     expect(f.lines).toEqual(cleanTeardownLines(f.b))
@@ -1124,7 +1125,7 @@ describe('persona teardown: every step for the removed key only, in order', () =
   ])('%s failing: its step is logged token-safely, every other step still runs, and the completion line counts the failed steps', async (dep, phrases) => {
     const f = makeFixture({ fail: [dep] })
 
-    await expect(f.lifecycle.teardown(f.b)).resolves.toBeUndefined()
+    expect(await expectResolution(f.lifecycle.teardown(f.b))).toBeUndefined()
 
     expect(f.trail).toEqual(fullTeardownTrail(f.b))
     const failedLine = (phrase: string) =>
@@ -1144,7 +1145,7 @@ describe('persona teardown: every step for the removed key only, in order', () =
   test('killInstance failing (it throws): its step is logged token-safely, no alert is raised, every other step still runs, and the completion line counts one failed step', async () => {
     const f = makeFixture({ fail: ['killInstance'] })
 
-    await expect(f.lifecycle.teardown(f.b)).resolves.toBeUndefined()
+    expect(await expectResolution(f.lifecycle.teardown(f.b))).toBeUndefined()
 
     expect(f.trail).toEqual(fullTeardownTrail(f.b))
     expect(f.lines).toEqual([
@@ -1233,7 +1234,7 @@ describe('persona teardown: every step for the removed key only, in order', () =
     const killResult = { ...KILL_RESULT_SUCCEEDED, alert } as unknown as PersonaTeardownKillResult
     const f = makeFixture({ killResult })
 
-    await expect(f.lifecycle.teardown(f.b)).resolves.toBeUndefined()
+    expect(await expectResolution(f.lifecycle.teardown(f.b))).toBeUndefined()
 
     expect(f.trail).toEqual(fullTeardownTrail(f.b))
     expect(f.trail.filter((c) => c.startsWith('raiseKillFailureAlert:'))).toEqual([])
@@ -1250,7 +1251,7 @@ describe('persona teardown: every step for the removed key only, in order', () =
     Object.defineProperty(killResult, 'alert', { get: () => { throw failure() }, enumerable: true })
     const f = makeFixture({ killResult: killResult as unknown as PersonaTeardownKillResult })
 
-    await expect(f.lifecycle.teardown(f.b)).resolves.toBeUndefined()
+    expect(await expectResolution(f.lifecycle.teardown(f.b))).toBeUndefined()
 
     expect(f.trail).toEqual(fullTeardownTrail(f.b))
     expect(f.lines).toEqual([
@@ -1277,7 +1278,7 @@ describe('persona teardown: every step for the removed key only, in order', () =
     const f = makeFixture({ killResult })
     const k = f.b.key
 
-    await expect(f.lifecycle.teardown(f.b)).resolves.toBeUndefined()
+    expect(await expectResolution(f.lifecycle.teardown(f.b))).toBeUndefined()
 
     const expected = fullTeardownTrail(f.b)
     const afterKill = expected.indexOf(`killInstance:${k}`) + 1
@@ -1349,7 +1350,7 @@ describe('persona teardown: every step for the removed key only, in order', () =
     if (stillApplied) f.applied.push(f.b)
     const k = f.b.key
 
-    await expect(f.lifecycle.teardown(f.b)).resolves.toBeUndefined()
+    expect(await expectResolution(f.lifecycle.teardown(f.b))).toBeUndefined()
 
     expect(notifyCalls(f)).toEqual(raised ? [`notifier.notify:${k}:${notSucceededText(f, killResult)}`] : [])
     if (raised) expect(f.trail.indexOf(`killInstance:${k}`) + 1).toBe(f.trail.indexOf(notifyCalls(f)[0]!))
@@ -1401,7 +1402,7 @@ describe('persona teardown: every step for the removed key only, in order', () =
       : makeFixture({ killResult, overrides: { notifier: { forget: () => undefined } } })
     const k = f.b.key
 
-    await expect(f.lifecycle.teardown(f.b)).resolves.toBeUndefined()
+    expect(await expectResolution(f.lifecycle.teardown(f.b))).toBeUndefined()
 
     // Every later step still ran: the timer stop after the kill, the forgets and reminder cancellation.
     const afterKill = f.trail.slice(f.trail.indexOf(`killInstance:${k}`) + 1).filter((c) => !c.startsWith('notifier.'))
@@ -1484,7 +1485,7 @@ describe('persona teardown: every step for the removed key only, in order', () =
     const f = makeFixture({ fail: [dep] })
     const k = f.b.key
 
-    await expect(f.lifecycle.teardown(f.b)).resolves.toBeUndefined()
+    expect(await expectResolution(f.lifecycle.teardown(f.b))).toBeUndefined()
 
     // A failed registration leaves no submit to end.
     const full = fullTeardownTrail(f.b)
@@ -1509,7 +1510,7 @@ describe('persona teardown: every step for the removed key only, in order', () =
   ])('%s returning a rejected promise: one token-safe line (%s failed) before the complete line, which counts it; every step still runs', async (dep, phrase, afterKill) => {
     const f = makeFixture({ fail: [dep], rejectFailures: true })
 
-    await expect(f.lifecycle.teardown(f.b)).resolves.toBeUndefined()
+    expect(await expectResolution(f.lifecycle.teardown(f.b))).toBeUndefined()
 
     expect(f.trail).toEqual(fullTeardownTrail(f.b))
     const failedLine = expect.stringMatching(new RegExp(`^${RegExp.escape(`${teardownPrefix(f.b)}: ${phrase} failed: Error`)}( |$)`))
@@ -1527,7 +1528,7 @@ describe('persona teardown: every step for the removed key only, in order', () =
     const f = makeFixture({ overrides: { serialize: () => Promise.reject(failure()) } })
     const k = f.b.key
 
-    await expect(f.lifecycle.teardown(f.b)).rejects.toThrow()
+    await expectRejectionToThrow(f.lifecycle.teardown(f.b))
 
     expect(f.trail).toEqual([...submitCancels(f.b), `notifier.settleTeardown:${k}`])
     expect(f.lines).toEqual([])
@@ -1551,7 +1552,7 @@ describe('persona teardown: every step for the removed key only, in order', () =
   test('a throwing logger does not stop the teardown', async () => {
     const f = makeFixture({ overrides: { log: () => { throw new Error('log sink exploded') } } })
 
-    await expect(f.lifecycle.teardown(f.b)).resolves.toBeUndefined()
+    expect(await expectResolution(f.lifecycle.teardown(f.b))).toBeUndefined()
     expect(f.trail).toEqual(fullTeardownTrail(f.b))
   })
 
@@ -1596,7 +1597,7 @@ describe('persona teardown: every step for the removed key only, in order', () =
       },
     })
 
-    await expect(f.lifecycle.teardown(f.b)).resolves.toBeUndefined()
+    expect(await expectResolution(f.lifecycle.teardown(f.b))).toBeUndefined()
 
     expect(f.trail).toEqual(fullTeardownTrail(f.b))
     const failedLine = (step: string) => expect.stringMatching(new RegExp(`^${RegExp.escape(`${teardownPrefix(f.b)}: ${step} failed: Error`)}( |$)`))
@@ -1847,7 +1848,7 @@ describe('persona teardown of a key still applied (the old half of a destructive
     )
     f.applied.push(f.b)
 
-    await expect(f.lifecycle.teardown(f.b)).resolves.toBeUndefined()
+    expect(await expectResolution(f.lifecycle.teardown(f.b))).toBeUndefined()
     await flush()
 
     expect(f.trail).toEqual(stillAppliedTeardownTrail(f.b))
@@ -1900,7 +1901,7 @@ describe('persona teardown of a key still applied (the old half of a destructive
   test('the applied set cannot be read: B counts as not applied and its teardown still completes', async () => {
     const f = makeFixture({ overrides: { appliedPersonas: () => { throw failure() } } })
 
-    await expect(f.lifecycle.teardown(f.b)).resolves.toBeUndefined()
+    expect(await expectResolution(f.lifecycle.teardown(f.b))).toBeUndefined()
 
     expect(f.trail).toEqual(fullTeardownTrail(f.b))
     expect(f.lines.slice(1)).toEqual([
@@ -3586,7 +3587,7 @@ describe('persona teardown over the real bounded-retry kill, outage state, notif
 describe('composite persona forget', () => {
   test('empty and successful composites resolve only after all asynchronous forgets settle', async () => {
     const { b } = makeFixture()
-    await expect(forgetPersonaState(b.key, [])).resolves.toBeUndefined()
+    expect(await expectResolution(forgetPersonaState(b.key, []))).toBeUndefined()
     const gate = Promise.withResolvers<void>()
     const calls: string[] = []
     const done = forgetPersonaState(b.key, [
@@ -3597,7 +3598,7 @@ describe('composite persona forget', () => {
     expect(await settled(done)).toBe(false)
     expect(calls).toEqual([`routing:${b.key}`, `threads:${b.key}`, `last:${b.key}`])
     gate.resolve()
-    await expect(done).resolves.toBeUndefined()
+    expect(await expectResolution(done)).toBeUndefined()
     expect(calls.at(-1)).toBe(`threads-done:${b.key}`)
   })
 
@@ -3656,7 +3657,7 @@ describe('composite persona forget', () => {
     expect(forgets).toEqual([`routing:${f.b.key}`, `failing:${f.b.key}`, `threads:${f.b.key}`])
     expect(f.trail.at(-1)).toBe(`routing.forget:${f.b.key}`)
     gate.resolve()
-    await expect(done).resolves.toBeUndefined()
+    expect(await expectResolution(done)).toBeUndefined()
     expect(forgets.at(-1)).toBe(`threads-done:${f.b.key}`)
     expect(f.trail).toEqual(fullTeardownTrail(f.b))
     expect(f.lines).toEqual([
@@ -3853,7 +3854,7 @@ describe('apply bring-up: storage check, bring-up, then a launch only when up', 
     const f = makeFixture({ fail: ['bringUps.bringUp'] })
 
     // The injected failure itself, not any error (a broken fixture would throw a TypeError).
-    await expect(f.lifecycle.bringUp(f.b, appliedOf(f))).rejects.toThrow(/^step exploded with /)
+    await expectRejectionToThrow(f.lifecycle.bringUp(f.b, appliedOf(f)), /^step exploded with /)
     expect(f.trail).toEqual([`storageCheck:${f.b.key}`, `bringUps.bringUp:${f.b.key}:[${f.a.key},${f.b.key}]`])
   })
 
@@ -4285,7 +4286,7 @@ describe('credentials change (step 4): the controller\'s change over the connect
   test('a rejecting change rejects the operation (the apply\'s fan-out reports it) with no line of the lifecycle\'s own', async () => {
     const f = makeFixture({ fail: ['bringUps.changeCredentials'] })
 
-    await expect(f.lifecycle.reconnectCredentials(f.b, appliedAB(f))).rejects.toThrow(/^step exploded with /)
+    await expectRejectionToThrow(f.lifecycle.reconnectCredentials(f.b, appliedAB(f)), /^step exploded with /)
     expect(f.lines).toEqual([])
   })
 })
@@ -4661,7 +4662,7 @@ describe('in-place update: forget the cached DM when its destination settings ch
     for (const dryRun of [false, true]) {
       const f = makeInPlaceFixture({ dryRun })
 
-      await expect(f.lifecycle.updateInPlace(change(f.b, settings))).resolves.toBeUndefined()
+      expect(await expectResolution(f.lifecycle.updateInPlace(change(f.b, settings)))).toBeUndefined()
 
       expect(f.trail).toEqual(forgets ? [`destinations.forget:${f.b.key}`] : [])
       expect(f.lines).toEqual([updatedLine(f.b, settings, forgets ? FORGOTTEN : '')])
@@ -4672,7 +4673,7 @@ describe('in-place update: forget the cached DM when its destination settings ch
   test('forgetting the cached DM throws: the line carries the token-safe failure suffix instead, and the update still resolves', async () => {
     const f = makeInPlaceFixture({ fail: ['destinations.forget'] })
 
-    await expect(f.lifecycle.updateInPlace(change(f.b, ['dm.contact']))).resolves.toBeUndefined()
+    expect(await expectResolution(f.lifecycle.updateInPlace(change(f.b, ['dm.contact'])))).toBeUndefined()
 
     expect(f.trail).toEqual([`destinations.forget:${f.b.key}`])
     expect(f.lines).toHaveLength(1)
@@ -4686,7 +4687,7 @@ describe('in-place update: forget the cached DM when its destination settings ch
   test('a key no longer applied when the update runs (removed by a later apply): nothing is forgotten and no line is logged', async () => {
     const f = makeFixture() // applied: [A]
 
-    await expect(f.lifecycle.updateInPlace(change(f.b, ['dm.contact']))).resolves.toBeUndefined()
+    expect(await expectResolution(f.lifecycle.updateInPlace(change(f.b, ['dm.contact'])))).toBeUndefined()
 
     expect(f.trail).toEqual([])
     expect(f.lines).toEqual([])
@@ -4711,7 +4712,7 @@ describe('in-place update: forget the cached DM when its destination settings ch
   test('reading the applied set throws: one token-safe failure line, nothing forgotten, and the update resolves (no rejection)', async () => {
     const f = makeInPlaceFixture({ overrides: { appliedPersonas: () => { throw failure() } } })
 
-    await expect(f.lifecycle.updateInPlace(change(f.b, ['dm.contact']))).resolves.toBeUndefined()
+    expect(await expectResolution(f.lifecycle.updateInPlace(change(f.b, ['dm.contact'])))).toBeUndefined()
 
     expect(f.trail).toEqual([])
     expect(f.lines).toHaveLength(1)

@@ -1,3 +1,4 @@
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js'
 import {
   responseWithoutId, addRawResponseEvidence, RAW_RESPONSE_SURFACES, deliveryAttempt, retryAttempt, botApplications, botAttemptRecord,
@@ -1455,7 +1456,7 @@ describe('actual MCP evidence sensitivity', () => {
       }
       if (path === 'history' || path === 'loss') await run.callTool('alpha', SET_CHANNEL_DELIVERY_TOOL, request)
       let cleanProjection: Awaited<ReturnType<typeof send>> = undefined
-      if (path === 'protocol-error') await expect(send()).rejects.toThrow()
+      if (path === 'protocol-error') await expectRejectionToThrow(send())
       else cleanProjection = await send()
       assertNoLeak(run.captured())
       expect(run.toolResponses().at(-1)!.message).toEqual(attempted!)
@@ -1469,7 +1470,7 @@ describe('actual MCP evidence sensitivity', () => {
       }
       marker = LEAK_SENTINEL
       // Success stays a fresh application; history/loss retain the same ID.
-      if (path === 'protocol-error') await expect(send()).rejects.toThrow()
+      if (path === 'protocol-error') await expectRejectionToThrow(send())
       else {
         const projection = await send()
         if (path === 'failure' || path === 'history') expect(projection).toEqual(cleanProjection)
