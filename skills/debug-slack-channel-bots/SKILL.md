@@ -9215,6 +9215,12 @@ CSCB accepts any `model` name it can pass. If Claude Code does not know the name
 2. [Confirm the change](../../docs/reload.md#reload) and wait for `reload-applied`.
 3. With the operator's say-so, run `claude-slack-channel-bots clean_restart <bot>` to relaunch the persona on a fresh conversation; run it from a terminal or another bot's session.
 
+### Symptom: `/compact` or auto-compaction does nothing
+
+- **Symptom:** `/compact` or auto-compaction does nothing. Claude's debug log shows HTTP 400 saying a `ttl='1h'` `cache_control` block must not come after a `ttl='5m'` block, followed by `Reactive compact: summarization returned API error`.
+- **Possible cause:** An API gateway in front of the model may add its own 1h prompt caching after Claude's cache markers. This cause is not proven.
+- **Workaround:** Tell the operator to set `"DISABLE_PROMPT_CACHING": "1"` in the `env` object of the Claude `settings.json` the persona runs with, preserving other settings, so Claude stops adding its own cache markers. With the operator's say-so, restart that persona to use the setting.
+
 ### Symptom: Acknowledgement reaction missing or stuck
 
 **Custom emoji must exist in the Slack workspace before you configure them.**

@@ -32,6 +32,8 @@ The `debug-slack-channel-bots` skill has an entry for every persona log class, e
 
 **A persona seems silent after its `model` was set or changed** Correct the name (or remove `model`) in `config.json`, confirm the change, then run `claude-slack-channel-bots clean_restart <bot>` to start the persona fresh. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-seems-silent-after-its-model-was-set-or-changed).
 
+**`/compact` or auto-compaction does nothing** For the cache TTL-order HTTP 400, set `"DISABLE_PROMPT_CACHING": "1"` in the persona's Claude settings `env` and restart the persona. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-compact-or-auto-compaction-does-nothing).
+
 **Acknowledgement reaction missing or stuck** Check the persona's own name or Off, otherwise its inherited default, enabled emoji availability, and whether the confirmed value reached its next Launch or server start. Use `message-delivered` to confirm delivery. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-acknowledgement-reaction-missing-or-stuck).
 
 **A Reaction Notice has no thread timestamp** Check for `reaction-message-unknown` and restore Slack read access; an unthreaded message also omits `thread_ts`. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-reaction-notice-has-no-thread-timestamp).
