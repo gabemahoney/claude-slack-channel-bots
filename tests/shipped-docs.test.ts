@@ -9005,10 +9005,10 @@ const README_DEO_ROWS: readonly DocRow[] = [
     ci('In both modes, listening follows the shared applied channel choices'),
     ci('and Tools for what its tools may target'),
   ]],
-['Tools: in strict mode a refused target sends nothing to Slack', unitOf(USER_DOCS_NAME, TOOLS_HEADING, '- **In strict mode,**'), [
+['Tools: in strict mode a refused target sends nothing to Slack', unitOf(REFERENCE_NAME, '### Symptom: A Slack tool refuses its target', 'In strict mode,'), [
     ci("a tool call with any other target, a channel the persona isn't configured into included, is refused with a tool error naming the persona and the target, and nothing is sent to Slack"),
   ]],
-["Tools: in open mode a target that is no channel ID or allowed DM target is refused before any Slack call (FUNGIBLE_TARGET_REFUSAL), and Slack's refusal of any other reaches the persona", unitOf(USER_DOCS_NAME, TOOLS_HEADING, '- **In open mode,**'), [
+["Tools: in open mode a target that is no channel ID or allowed DM target is refused before any Slack call (FUNGIBLE_TARGET_REFUSAL), and Slack's refusal of any other reaches the persona", unitOf(REFERENCE_NAME, '### Symptom: A Slack tool refuses its target', 'In open mode,'), [
     ci(`a target that ${FUNGIBLE_TARGET_REFUSAL.replace(/^it /, '').replace(/\.$/, '')} is refused before any Slack call, with a tool error naming the persona and the target`),
     ci('Any other channel target goes to Slack, which decides'),
     ci(`for example ${code('not_in_channel')} for a channel the persona's app is not in, reaches the persona as a tool error naming the persona, the channel and Slack's error code`),
@@ -10189,10 +10189,12 @@ Each decision is saved before the affected reply moves on, and a failed save is 
   [BOTS_DOC, '## Interject', 'each request is independent, even when sender and text repeat', [
     /each[^.]*request[^.]*(?:own|independent|separate)/i, /(?:same|identical)[^.]*sender[^.]*text/i, /never (?:merged|deduplicated)/i,
   ], 'Each request is its own item, even with the same sender and text. Requests are never merged.'],
-  [BOTS_DOC, '## Interject', 'HTTP success acknowledges storage and storage failure is 500', [
+  [BOTS_DOC, '## Interject', 'HTTP success acknowledges storage', [
     /200/, /(?:durable storage|durably stored)/i, /(?:not delivery|not a delivery)/i,
+  ], 'After durable storage, 200 acknowledges storage, not delivery.'],
+  [DEBUG_SKILL_FILE, '### Symptom: /interject returns an HTTP error', 'HTTP storage failure is 500 and unknown applied persona is 404', [
     /\| 500 \|/, 'Message not stored', /\| 404 \|[^\n]*applied configuration/,
-  ], 'After durable storage, 200 acknowledges storage, not delivery.\n| 500 | Message not stored |\n| 404 | No persona in the applied configuration |'],
+  ], '| 500 | Message not stored |\n| 404 | No persona in the applied configuration |'],
   [BOTS_DOC, '## Slack reply reminders', 'reminders use AD state and own reply or react calls for both agents, at most once per Slack delivery', [
     /agent-director row/i, /working[^.]*waiting/i, /no [`]?reply[`]? or [`]?react[`]? tool call since that delivery/i,
     /at most one reminder per delivered Slack message/i, /Claude and Codex/i, 'stop_hook_bootstrap',
@@ -10353,7 +10355,7 @@ describe('R44: queued-delivery documentation', () => {
   })
 
   test('the interject error table has exactly the supported responses and no session-unavailable answer', () => {
-    const section = requiredSection(operatorText(BOTS_DOC), '### Error conditions', BOTS_DOC)
+    const section = requiredSection(operatorText(DEBUG_SKILL_FILE), '### Symptom: /interject returns an HTTP error', DEBUG_SKILL_FILE)
     expect(firstTable(section).rows.map(row => Number(row[0])).sort((a, b) => a - b)).toEqual([400, 403, 404, 405, 413, 500])
     const lines = section.split('\n')
     const lastRow = lines.map((line) => line.startsWith('|')).lastIndexOf(true)
