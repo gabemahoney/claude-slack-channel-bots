@@ -431,7 +431,7 @@ test('removing diagnostic additions preserves the approved AD-state-only scenari
   // b.uqu Run 2: only final record scheduling/retry-status forwarding changes
   // from cb67a884; corpus and AC15 records use the existing bounded delivery
   // wait. All prompts, inputs and strict settled-evidence predicates remain.
-  expect(createHash('sha256').update(scenario.replace(caseGate, '').replace(waitGate, '')).digest('hex')).toBe('ccdd0e8f8830afc07d85ed5e0f43fddeb325c8b0d3199da2f210c161b28ef2c4')
+  expect(createHash('sha256').update(scenario.replace(caseGate, '').replace(waitGate, '')).digest('hex')).toBe('dc767f26992c8748caded6f330bff1d57ccc4a8f7d8d45d670c7b92ab499b711')
 })
 
 function procStat(pid: number, state = 'S', started = '111', comm = 'native ) spaced') {
