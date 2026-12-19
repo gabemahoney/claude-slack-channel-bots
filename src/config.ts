@@ -360,7 +360,7 @@ export interface ServerSettingsInput {
   port?: number
   session_restart_delay?: number
   health_check_interval?: number
-  /** Optional Slack channel for long handover hold alerts, in addition to the persona destination. */
+  /** Optional Slack channel for additional Handover alerts and exclusive unclean-stop Thread Memory notices. */
   box_admin_channel?: string
   exit_timeout?: number
   stop_timeout?: number

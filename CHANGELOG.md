@@ -6,6 +6,8 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ## Unreleased
 
+- After an unclean stop, *Thread Memory changed while stopped* goes only to `box_admin_channel` and `server.log`, once per affected persona; when unset or equal to the persona's own Notice Destination, it goes to the log only. The other, changed wording keeps its persona destination and log. See [server settings](docs/server-settings.md#server-wide-settings) (b.qr3).
+
 - Resume now handles AD's `ErrSessionInUse` refusal with the uncounted `session-in-use` retry cause, preserving the persona's row, conversation and queue. It never kills or attaches to the holder or starts a replacement in response. Covered reconnect defers through its existing retry owner.
 
   This needs AD executing the session guard: older AD retains the duplicate-session defect; older CSCB paired with guarded AD remains non-destructive but covered reconnect can reach its deadline and report `automatic reconnect disabled`. This refusal handling needs no further client-pin or AD-floor change. See [compatibility](docs/agent-director.md#resume-of-a-session-another-row-records) and [recovery](skills/debug-slack-channel-bots/SKILL.md#resume-refused-because-another-row-records-the-session).
