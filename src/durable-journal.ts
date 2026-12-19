@@ -4,7 +4,7 @@ import * as nodeFs from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { types } from 'node:util'
 import { durableUnlinkSync } from './atomic-write.ts'
-import { THREAD_MEMORY_REWRITE_FSYNC_BYTES } from './delivery-constants.ts'
+import { THREAD_MEMORY_REWRITE_CHUNK_BYTES, THREAD_MEMORY_REWRITE_FSYNC_BYTES } from './delivery-constants.ts'
 
 export interface AppendRollback { pendingRollback?: number }
 export interface JournalLine {
@@ -360,22 +360,35 @@ export function createDurableJournal(options: DurableJournalOptions) {
       throw error
     } finally { try { fs.closeSync(fd) } catch { /* fsync is the durability boundary */ } }
   }
-  /** Keep pieces contiguous across snapshot chunks, copying only boundary pieces. */
+  /** Keep pieces contiguous across snapshot chunks, borrowing contained views.
+   * The runner completes each write and all its retries before requesting the
+   * next piece, so a bounded rewrite can reuse its own assembly backing store. */
   function* rewritePieces(chunks: readonly Uint8Array[]): Generator<Uint8Array, void, void> {
     const size = options.rewriteChunkBytes ?? Infinity
     let parts: Uint8Array[] = [], length = 0
+    let assembly: Buffer | undefined
+    const piece = (): Uint8Array => {
+      if (parts.length === 1) return parts[0]!
+      // Preserve the legacy unchunked/custom-large-piece API without giving
+      // its assembled images an oversized reusable backing store.
+      if (size > THREAD_MEMORY_REWRITE_CHUNK_BYTES) return Buffer.concat(parts, length)
+      const bytes = assembly ??= Buffer.allocUnsafeSlow(length)
+      let offset = 0
+      for (const part of parts) { bytes.set(part, offset); offset += part.length }
+      return bytes.subarray(0, length)
+    }
     for (const bytes of chunks) {
       for (let offset = 0; offset < bytes.length;) {
         const end = Math.min(bytes.length, offset + size - length)
         parts.push(bytes.subarray(offset, end)); length += end - offset; offset = end
         if (length === size) {
-          const piece = parts.length === 1 ? parts[0]! : Buffer.concat(parts, length)
+          const bytes = piece()
           parts = []; length = 0
-          yield piece
+          yield bytes
         }
       }
     }
-    if (length) yield parts.length === 1 ? parts[0]! : Buffer.concat(parts, length)
+    if (length) yield piece()
   }
   function* rewriteSteps(path: string, chunks: readonly Uint8Array[], betweenPieces?: () => Promise<void>): DurableSteps {
     const temp = `${path}.${randomUUID()}.tmp`

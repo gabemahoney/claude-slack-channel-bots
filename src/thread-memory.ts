@@ -336,8 +336,9 @@ export interface ThreadMemory {
   isJoinSaved(key: string, fact: ThreadJoin): boolean
   hasSavedJoin(key: string, channel: string, root: string, stamp: ChannelStamp): boolean
   threadJoinSaved(key: string, channel: string, root: string, stamp: ChannelStamp, at: number): boolean
-  /** A synchronous queue-compaction pass shares one lazy held-stamp snapshot.
-   * Discard this predicate before awaiting or starting another pass. */
+  /** A queue-compaction pass shares one lazy held-stamp snapshot. After an
+   * await, reuse requires proof that its held-stamp inputs are unchanged;
+   * saved joins, readability and authority/stamp facts are read live. */
   threadJoinSavedForPass(key: string): (channel: string, root: string, stamp: ChannelStamp, at: number) => boolean
   joinedBy(key: string, channel: string, root: string, stamp: ChannelStamp, at: number): boolean | 'unknown'
   pruneHeldJoins(key: string): void
@@ -894,8 +895,9 @@ export function createThreadMemory(options: ThreadMemoryOptions): ThreadMemory {
     if (!memoryTime(at)) throw new Error('Invalid Thread Memory clock time')
     clocks.set(key, Math.max(clocks.get(key) ?? -Infinity, at))
   }
-  /** One synchronous pass owns this lazy snapshot, including nested walks.
-   * Retention can change without a stamp publication; never keep it across awaits. */
+  /** One pass owns this lazy snapshot, including nested walks. Retention can
+   * change without a stamp publication; cross-await reuse needs a separate
+   * proof that all held-stamp inputs are unchanged. */
   function heldStampLookup(key: string): (channel: string, stamp: ChannelStamp) => boolean {
     // Length prefixes separate arbitrary components without serializing a tuple
     // for every entry; the absent hybrid component cannot match a held stamp.

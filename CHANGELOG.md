@@ -46,7 +46,7 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ### Fixed
 
-- Development only: Ubuntu apt builds rotate on failure or insufficient apt-file growth, so a slow download can continue within the 540 s invocation budget. Package downloads and local installation have separate bounds; the optional update/download/setup caps are unset by default.
+- Development only: Ubuntu apt builds rotate on failure, insufficient apt-file progress or a network phase's fair share of the remaining 540 s invocation budget. When reserves fit, network and local phases also preserve later mirrors' turns, including termination time; tiny override budgets retain total-budget precedence. Mirrors stopped only for their share or reserve are retried after the others. Progress sums positive byte deltas and recognizes completed-file changes, so apt's file cleanup does not erase active setup work (b.89g). Package downloads and local installation have separate bounds; the optional update/download/setup caps are unset by default.
 
   The CI base moves to `cscb-ci-base:v18`; rebuild it on each host through the [base build procedure](docker/README.md#how-the-base-gets-the-release). Runtime/client pins stay unchanged. See [the helper and bounds](docker/README.md#bounded-ubuntu-apt-builds) (b.2i5).
 

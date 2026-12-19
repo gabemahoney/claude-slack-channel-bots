@@ -8382,6 +8382,7 @@ with their own Template. Each successful write logs
 `[slack] template refresh: rewrote the agent-director template '<name>' with the memory-read rules of the applied config directories (<n> rule(s)); its other arguments are the start's`.
 A failed write logs
 `[slack] template refresh: refreshing the agent-director template '<name>' failed (<detail>); its memory-read rules stay as last installed until the config directories change again or the server restarts`.
+
 Both refreshes are attempted even if one fails; either failure is non-fatal.
 The lines name the affected Template, and one success does not mean the pair
 succeeded.
@@ -8390,7 +8391,9 @@ The change is still applied and later apply steps run; no persona
 is disturbed. Fresh or reuse launches still save their own persona's
 memory-read allowance in their launch arguments. If a Template's write fails,
 reads of other personas' memory in newly added config directories may need
-permission because that Template keeps its previous shared rules.
+permission because that Template keeps its previous shared rules; independently
+configured permission rules still apply, and deny rules and managed restrictions
+still take priority.
 
 There is no pair rollback. Nothing retries the rewrite: a later confirmed change that alters the
 set of directories again, or a server restart, rewrites the rules. If the
@@ -9216,6 +9219,12 @@ CSCB accepts any `model` name it can pass. If Claude Code does not know the name
 2. [Confirm the change](../../docs/reload.md#reload) and wait for `reload-applied`.
 3. With the operator's say-so, run `claude-slack-channel-bots clean_restart <bot>` to relaunch the persona on a fresh conversation; run it from a terminal or another bot's session.
 
+### Symptom: `/compact` or auto-compaction does nothing
+
+- **Symptom:** `/compact` or auto-compaction does nothing. Claude's debug log shows HTTP 400 saying a `ttl='1h'` `cache_control` block must not come after a `ttl='5m'` block, followed by `Reactive compact: summarization returned API error`.
+- **Possible cause:** An API gateway in front of the model may add its own 1h prompt caching after Claude's cache markers. This cause is not proven.
+- **Workaround:** Tell the operator to set `"DISABLE_PROMPT_CACHING": "1"` in the `env` object of the Claude `settings.json` the persona runs with, preserving other settings, so Claude stops adding its own cache markers. With the operator's say-so, restart that persona to use the setting.
+
 ### Symptom: Acknowledgement reaction missing or stuck
 
 **Custom emoji must exist in the Slack workspace before you configure them.**
@@ -9315,6 +9324,33 @@ consider smaller files or splitting a large attachment.
 
 The initial check runs before any Slack call and nothing is sent if any file is refused. Every file is checked again before upload; if reply text was already posted, the error says `The reply text was already posted (…)` and `none of the <n> file(s) were uploaded.` Check that text before retrying to avoid posting it twice; without posted text the suffix is `None of the <n> file(s) were uploaded.`
 
+### Symptom: A Slack tool refuses its target
+
+See [Tools](../../docs/bots.md#tools) for allowed channel, DM-conversation and reply-only user-ID targets; DM targets require `dm.enabled: true`.
+
+In strict mode, a tool call with any other target, a channel the persona isn't configured into included, is refused with a tool error naming the persona and the target, and nothing is sent to Slack. Configured channel scope means a current non-off shared entry; off, removed and unresolved targets are refused before Slack. Check the persona's applied channel choice and membership before trying again.
+
+In open mode, a target that is neither a channel ID nor an allowed DM target is refused before any Slack call, with a tool error naming the persona and the target. Any other channel target goes to Slack, which decides: Slack's refusal, for example `not_in_channel` for a channel the persona's app is not in, reaches the persona as a tool error naming the persona, the channel and Slack's error code. Use an allowed target or restore the app's access; see [the tool failure reference](#other-lines-you-may-see) for the error text and Slack remedies.
+
+### Symptom: /interject returns an HTTP error
+
+Use the status to correct the request before retrying:
+
+| Status | Meaning and action |
+|---|---|
+| 400 | Invalid JSON, or a missing, empty or non-string `persona` or `message`. Send valid JSON with nonempty strings for both fields. |
+| 403 | Request did not originate from localhost. Call from `127.0.0.1` or `::1` on the CSCB host. |
+| 404 | No persona in the applied configuration has that name or key. Use an applied persona's name or key. |
+| 405 | Must use POST method. |
+| 413 | Request body exceeds 32KB. Reduce the body size. |
+| 500 | The message could not be stored (`Message not stored`). Repair the state directory's storage or permissions before retrying. |
+
+HTTP 200 acknowledges durable storage, even while the persona is down; it does not prove delivery. See [Interject](../../docs/bots.md#interject) for the request format.
+
+### Symptom: Memory-read rules did not refresh
+
+A `template refresh: … failed` line identifies a failed memory-read rule rewrite. Follow [Memory-note reads](#next-launch-and-server-wide-settings) for its consequences and recovery.
+
 ### Symptom: Messages in a channel no persona is configured into are not delivered
 
 See [`unclaimed-channel`](#unclaimed-channel).
@@ -9329,7 +9365,7 @@ See [`persona-destination-failed`](#persona-destination-failed).
 
 ### Symptom: A permission click shows *click not applied*
 
-agent-director refused the click with `ErrNoOpenPermissionRequest` and took no verdict. See [agent-director permission recovery](#agent-director-permission-recovery).
+agent-director refused the click with `ErrNoOpenPermissionRequest` and took no verdict. The buttons are replaced with "*Permission* — click not applied: agent-director refused it (no open request it will answer); watch this prompt for its verdict or a pane notice". Do not answer that request at the pane on the click's account; wait for its verdict or pane fallback notice, then follow [agent-director permission recovery](#agent-director-permission-recovery).
 
 ### Symptom: Bot appears dead / posts a "blocked on a native Claude Code permission prompt" warning
 

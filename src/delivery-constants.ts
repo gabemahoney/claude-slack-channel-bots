@@ -41,6 +41,10 @@ export const THREAD_MEMORY_NOTICE_MAX_CHARS = 4000
 export const THREAD_MEMORY_COMPACT_BACKLOG_MAX_MS = 100
 /** Bound each callback temp-image write before yielding to socket I/O. */
 export const THREAD_MEMORY_REWRITE_CHUNK_BYTES = 256 * 1024
+/** Queue preparation visits/comparisons before yielding to timers and socket I/O. */
+export const QUEUE_COMPACTION_WORK_SLICE = 256
+/** Bound a native UTF-8 encode input as well as the output chunk's byte limit. */
+export const QUEUE_COMPACTION_ENCODE_CHARS = THREAD_MEMORY_REWRITE_CHUNK_BYTES / 4
 /** Bound unsynced temp-image bytes with a separate async fsync every four pieces. */
 export const THREAD_MEMORY_REWRITE_FSYNC_BYTES = 4 * THREAD_MEMORY_REWRITE_CHUNK_BYTES
 /** Maximum requested quiet window between rewrite pieces during acceptance. */

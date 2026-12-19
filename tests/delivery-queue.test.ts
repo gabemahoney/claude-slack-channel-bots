@@ -9,9 +9,10 @@ import { makeDeliveryNoticeHarness, type DeliveryNoticeHarness } from './test-he
 import { MAX_RELOAD_FILE_BYTES } from '../src/config.ts'
 import { createFakeClock, type FakeClock } from './test-helpers/fake-clock.ts'
 import { durableIo, failFileSyncs, holdFirstSync, holdFirstRewriteWrite, heldStep, type DurableStep } from './test-helpers/durable-io.ts'
-import { THREAD_MEMORY_REWRITE_CHUNK_BYTES, THREAD_MEMORY_REWRITE_FSYNC_BYTES } from '../src/delivery-constants.ts'
+import { QUEUE_COMPACTION_ENCODE_CHARS, QUEUE_COMPACTION_WORK_SLICE, THREAD_MEMORY_REWRITE_CHUNK_BYTES, THREAD_MEMORY_REWRITE_FSYNC_BYTES } from '../src/delivery-constants.ts'
 import { yieldToEventLoop } from '../src/durable-journal.ts'
 import * as journal from '../src/durable-journal.ts'
+import * as attribution from '../src/test-stall-attribution.ts'
 import { createDeliveryPreparation } from '../src/delivery-intake.ts'
 import { _resetAckTracker, createQueuedAckCallback } from '../src/ack-tracker.ts'
 import { acceptedRecord, deliveredRecord, fixedRecord, heldSlackInput, HOLD_FIELDS, injectedInput, makeQueue, memoryHold, noticedRecord, parkedRecord, postHold, queuePath, reactionInput, readQueue, refusedRecord, releasedRecord, seedQueue, sentRecord, slackInput, tornRecord, unknownRootPostHold, withdrawnRecord, withoutItemIds } from './test-helpers/delivery-queue.ts'
@@ -21,6 +22,10 @@ import { recoverQueuedJoins } from '../src/thread-join-recovery.ts'
 import { createMemoryHoldResolver } from '../src/memory-holds.ts'
 import { createDeliveryQueue as createMainDeliveryQueue, isQueueRecord as isMainQueueRecord } from './fixtures/main-delivery-queue/delivery-queue.ts'
 import { QueueAppendCancelled, type QueueAcceptDecision } from '../src/delivery-queue.ts'
+import { createQueueItemReader, watchQueueItems } from '../src/delivery-queue.ts'
+import { COMPACTION_JOIN, COMPACTION_TIME, compactionControlRecords, compactionProbe, compactionSlack, compactionWorkCounter, largeCompactionRecords, pumpCompactionPreparation } from './test-helpers/delivery-queue-compaction.ts'
+import * as compactionHelpers from './test-helpers/delivery-queue-compaction.ts'
+import compactionGolden from './fixtures/delivery-queue-compaction-golden.json'
 
 let dir: string
 let queues: DeliveryQueue[]
@@ -4236,5 +4241,462 @@ describe('Reaction Item journal', () => {
     expect(q.item('alpha', 1)!.withdrawn).toEqual(withdrawn())
     expect(q.openCount('alpha')).toBe(1)
     assertNoLeak(events)
+  })
+})
+
+describe('b.wp5 queue compaction preparation', () => {
+  /** Load the original records without start() first compacting the evidence. */
+  async function loadFixture(records: QueueRecord[], options: Parameters<typeof open>[0] = {}) {
+    seedQueue(dir, records)
+    let maintain = false
+    const q = await open({ now: () => COMPACTION_TIME, ...options, canMaintain: () => maintain })
+    maintain = true
+    await q.loadForRecovery!('alpha', () => true)
+    expect(q.startupFindings()).toEqual([])
+    return q
+  }
+  /** Every held preparation yield is visited; disk waits use the work promise. */
+  async function pumpPreparation(probe: ReturnType<typeof compactionProbe>, work: Promise<unknown>, done: () => boolean,
+    paused: () => void | Promise<void> = () => {}) {
+    await pumpCompactionPreparation(probe, work, paused)
+    expect(done()).toBe(true)
+  }
+  const finish = (work: Promise<void>, state: { done: boolean; error?: unknown }) => work.then(
+    () => { state.done = true }, error => { state.error = error; state.done = true },
+  )
+
+  test('preparation pump bounds a preparation that keeps yielding', async () => {
+    const limit = 16 // Prove the exact per-call bound without exhausting the fixture-sized default.
+    let released = 0, yielded = 0, held = false
+    // This preparation never finishes. Each next() presents its next held
+    // yield without invoking an event-loop primitive or installing a spy.
+    const probe = {
+      async next() {
+        if (++yielded > limit + 4) throw new Error('endless preparation fixture fuse exceeded')
+        held = true; return 'paused' as const
+      },
+      release() { released++; held = false },
+      get paused() { return held },
+    }
+    const work = new Promise<void>(() => {})
+    await expectRejectionToThrow(pumpCompactionPreparation(probe, work, undefined, limit), 'compaction preparation yield limit exceeded')
+    expect(released).toBe(limit)
+    expect(yielded).toBe(limit + 1)
+    expect(probe.paused).toBe(true)
+  })
+
+  test.each(['immediate', 'shared-export', 'hook-shared-export'] as const)('foreign immediates run while preparation is held without changing its release count (%s)', async kind => {
+    const probe = compactionProbe()
+    let immediate: ReturnType<typeof setImmediate> | undefined, work: Promise<void> | undefined
+    try {
+      let startForeignFromHook: (() => void) | undefined
+      const q = await loadFixture(largeCompactionRecords().slice(0, 128), {
+        threadJoinSaved() { probe.outside(() => startForeignFromHook?.()); return () => false },
+      })
+      const counts: number[] = []
+      for (const background of [false, true]) {
+        let released = 0, ticks = 0
+        const foreignDone = Promise.withResolvers<void>(), state = { done: false }
+        const schedule = () => { if (kind === 'immediate') immediate = setImmediate(tick); else void journal.yieldToEventLoop().then(tick) }
+        const tick = () => { if (++ticks === 2) foreignDone.resolve(); else schedule() }
+        let started = false
+        startForeignFromHook = () => {
+          if (kind === 'hook-shared-export' && background && !started) { started = true; schedule() }
+        }
+        probe.arm(); work = finish(probe.run(() => q.compact('alpha')), state)
+        await pumpPreparation(probe, work, () => state.done, async () => {
+          if (background && released === 0) {
+            if (kind !== 'hook-shared-export') probe.outside(schedule)
+            await foreignDone.promise
+            expect(probe.paused).toBe(true)
+            expect(released).toBe(0)
+          }
+          released++
+        })
+        expect(state).not.toHaveProperty('error')
+        if (background) expect(ticks).toBe(2)
+        counts.push(released)
+      }
+      expect(counts[0]).toBeGreaterThan(0)
+      expect(counts[1]).toBe(counts[0])
+    } finally { if (immediate) clearImmediate(immediate); probe.restore(); await work }
+  })
+
+  test('preparation pump awaits a deferred native fsync callback without spending preparation turns', async () => {
+    const probe = compactionProbe()
+    const fsyncReached = Promise.withResolvers<void>(), workJoined = Promise.withResolvers<void>(), pollAttempted = Promise.withResolvers<void>()
+    let armed = false, deferred = false, delivered = false, held = false, joined = false, released = 0, releasedAtHold = 0, polls = 0
+    let release: (() => void) | undefined, work: Promise<void> | undefined, pumping: Promise<void> | undefined
+    const turn = compactionHelpers.compactionTurn
+    const poll = spyOn(compactionHelpers, 'compactionTurn').mockImplementation(() => {
+      if (held) { polls++; pollAttempted.resolve() }
+      return turn()
+    })
+    const io = durableIo({ base: { ...fs, fsync(fd: number, callback: (error: NodeJS.ErrnoException | null) => void) {
+      if (!armed || deferred || !fs.fstatSync(fd).isFile()) { fs.fsync(fd, callback); return }
+      deferred = true
+      fs.fsync(fd, error => {
+        if (!armed) { callback(error); return }
+        let done = false
+        release = () => { if (done) return; done = true; delivered = true; held = false; callback(error) }
+        held = true; releasedAtHold = released; fsyncReached.resolve()
+      })
+    } } as typeof fs })
+    try {
+      const q = await loadFixture(largeCompactionRecords(), { fs: io.fs })
+      const state = { done: false }
+      armed = true; probe.arm(); work = finish(probe.run(() => q.compact('alpha')), state)
+      // A transparent promise-compatible observer records joining the actual
+      // pending rewrite. Await must use its then method, not Promise's native
+      // fast path. The original poller ignores this work argument entirely.
+      const observed: Promise<void> = {
+        then(resolve, reject) {
+          if (probe.writing) { joined = true; workJoined.resolve() }
+          return work!.then(resolve, reject)
+        },
+        catch: reject => work!.catch(reject),
+        finally: callback => work!.finally(callback),
+        [Symbol.toStringTag]: 'Promise',
+      }
+      pumping = pumpPreparation(probe, observed, () => state.done, () => { released++ })
+      await Promise.race([fsyncReached.promise, pumping])
+      expect(held).toBe(true)
+      // Delivery stays held until this scheduling oracle has run. A slower
+      // poll cannot release I/O and turn the broken poller into a passing case.
+      await Promise.race([workJoined.promise, pollAttempted.promise, pumping])
+      expect(polls).toBe(0)
+      expect(joined).toBe(true)
+      expect(released).toBe(releasedAtHold)
+      expect(delivered).toBe(false)
+      expect(state.done).toBe(false)
+      release!()
+      await pumping
+      expect(state).not.toHaveProperty('error')
+      expect(released).toBeGreaterThan(0)
+      expect(deferred).toBe(true)
+      expect(delivered).toBe(true)
+      expect(probe.images).toHaveLength(1)
+      const bytes = fs.readFileSync(queuePath(dir))
+      expect(bytes).toEqual(Buffer.concat(probe.images[0]!.chunks))
+      expect(q.items('alpha')).toHaveLength(4096)
+      expect(io.paths.size).toBe(0)
+      assertNoLeak({ bytes })
+    } finally {
+      armed = false; release?.(); probe.restore(); poll.mockRestore()
+      await work; await pumping?.catch(() => {}); await io.idle()
+    }
+  })
+
+  test('a peer acceptance started during large selection is durable before alpha enters rewrite', async () => {
+    const probe = compactionProbe()
+    let startPeer = false, peerDone = false, peerDoneAtRewrite = false
+    let peer: ReturnType<DeliveryQueue['accept']> | undefined
+    // Real scratch-file sync, with deterministic microtask callback delivery:
+    // the discriminator is scheduling order, never kernel latency or elapsed ms.
+    const io = durableIo({ base: { ...fs, fsync(fd: number, cb: (error: NodeJS.ErrnoException | null) => void) {
+      try { fs.fsyncSync(fd); queueMicrotask(() => cb(null)) } catch (error) { queueMicrotask(() => cb(error as NodeJS.ErrnoException)) }
+    } } as typeof fs })
+    let work: Promise<void> | undefined
+    try {
+      const records = largeCompactionRecords()
+      records.push(acceptedRecord(5000, { ...compactionSlack(5000), via: 'mention', thread_join: COMPACTION_JOIN }, 1000), fixedRecord(5000), deliveredRecord(5000))
+      const q = await loadFixture(records, { fs: io.fs, threadJoinSaved(key) {
+        probe.outside(() => {
+          if (startPeer && key === 'alpha' && !peer) peer = q.accept('beta', injectedInput({ text: 'independent peer' })).then(result => { peerDone = result.status === 'accepted'; return result })
+        })
+        return () => false
+      } })
+      const state = { done: false }
+      startPeer = true
+      probe.arm(() => { peerDoneAtRewrite = peerDone })
+      work = finish(probe.run(() => q.compact('alpha')), state)
+      await pumpPreparation(probe, work, () => state.done, async () => {
+        // A fixed microtask allowance lets the independent append finish while
+        // alpha is paused at its own yield, without giving alpha extra work.
+        for (let i = 0; i < 64; i++) await Promise.resolve()
+      })
+      expect(state).not.toHaveProperty('error')
+      expect(probe.images).toHaveLength(1)
+      expect(peerDoneAtRewrite).toBe(true)
+      expect(await peer).toMatchObject({ status: 'accepted', seq: 1 })
+    } finally { probe.restore(); await work; await peer }
+  })
+
+  test('serialization supplies bounded encoded chunks to the journal instead of one whole-image buffer', async () => {
+    const probe = compactionProbe()
+    let work: Promise<void> | undefined
+    try {
+      const q = await loadFixture(largeCompactionRecords())
+      const state = { done: false }
+      probe.arm(); work = finish(probe.run(() => q.compact('alpha')), state)
+      await pumpPreparation(probe, work, () => state.done)
+      expect(state).not.toHaveProperty('error')
+      expect(probe.images).toHaveLength(1)
+      const image = probe.images[0]!, bytes = fs.readFileSync(queuePath(dir))
+      expect(bytes.length).toBeGreaterThan(THREAD_MEMORY_REWRITE_CHUNK_BYTES)
+      expect(image.chunked).toBe(true)
+      expect(image.chunks.length).toBeGreaterThan(1)
+      expect(Math.max(...image.chunks.map(chunk => chunk.byteLength))).toBeLessThanOrEqual(THREAD_MEMORY_REWRITE_CHUNK_BYTES)
+      expect(Buffer.concat(image.chunks)).toEqual(bytes)
+    } finally { probe.restore(); await work }
+  })
+
+  test.each([
+    ['fragment-surrogate', QUEUE_COMPACTION_ENCODE_CHARS - 1, '🙂'],
+    ['chunk-surrogate', THREAD_MEMORY_REWRITE_CHUNK_BYTES - 2, '🙂'],
+    ['chunk-multibyte', THREAD_MEMORY_REWRITE_CHUNK_BYTES - 1, '中'],
+  ] as const)('encoding preserves exact UTF-8 at the %s boundary and escapes a lone surrogate', async (_, boundary, scalar) => {
+    const probe = compactionProbe()
+    let work: Promise<void> | undefined
+    try {
+      const record = { ...acceptedRecord(1, compactionSlack(1), COMPACTION_TIME), attempt_high_watermark: 0 }
+      const prefix = JSON.stringify({ ...record, text: '' }).indexOf('"text":"') + '"text":"'.length
+      record.text = 'a'.repeat(boundary - prefix) + scalar + 'é中🙂'.repeat(QUEUE_COMPACTION_ENCODE_CHARS) + '\ud800'
+      const allocation: QueueRecord = { v: 1, kind: 'accepted', seq: 1, compact: 'allocation' }
+      // Deliberately use an independent whole-line encoder as the byte oracle.
+      const lines = [record, allocation].map(record => JSON.stringify(record) + '\n')
+      const expected = Buffer.from(lines.join(''))
+      expect(lines[0]!.slice(boundary, boundary + scalar.length)).toBe(scalar)
+      expect(lines[0]).toContain('\\ud800')
+      const q = await loadFixture([record])
+      const state = { done: false }
+      probe.arm(); work = finish(probe.run(() => q.compact('alpha')), state)
+      await pumpPreparation(probe, work, () => state.done)
+      expect(state).not.toHaveProperty('error')
+      expect(probe.images).toHaveLength(1)
+      const chunks = probe.images[0]!.chunks
+      expect(chunks.length).toBeGreaterThan(1)
+      expect(chunks.every(chunk => chunk.byteLength <= THREAD_MEMORY_REWRITE_CHUNK_BYTES)).toBe(true)
+      expect(Buffer.concat(chunks)).toEqual(expected)
+      expect(fs.readFileSync(queuePath(dir))).toEqual(expected)
+      expect(readQueue(dir).find(record => record.kind === 'accepted' && !('compact' in record))).toEqual(record)
+    } finally { probe.restore(); await work }
+  })
+
+  test('selection visits and ordering keys, and encoding records and fragments, obey the imported work-slice bound', async () => {
+    const probe = compactionProbe()
+    let counter: ReturnType<typeof compactionWorkCounter> | undefined, work: Promise<void> | undefined
+    try {
+      const records = largeCompactionRecords()
+      records.push(acceptedRecord(5000, { ...compactionSlack(5000), text: 'x'.repeat(2 * QUEUE_COMPACTION_ENCODE_CHARS) }, COMPACTION_TIME))
+      const q = await loadFixture(records)
+      counter = compactionWorkCounter()
+      const state = { done: false }
+      probe.arm(); work = finish(probe.run(() => q.compact('alpha')), state)
+      await pumpPreparation(probe, work, () => state.done)
+      counter.restore()
+      expect(state).not.toHaveProperty('error')
+      const selection = counter.samples.filter(sample => sample.phase === 'queue-compact-selection')
+      const encoding = counter.samples.filter(sample => sample.phase === 'queue-compact-stringify')
+      expect(selection.length).toBeGreaterThan(1)
+      expect(encoding.length).toBeGreaterThan(1)
+      // An outer item/intent is visited before its yielding history scan and
+      // charged afterwards: at most one visit leads the budget's unit count.
+      // Each merge output reads at most two keys; item retention can add two
+      // seq reads across a yielding history.
+      expect(Math.max(...selection.map(sample => sample.visits))).toBeLessThanOrEqual(QUEUE_COMPACTION_WORK_SLICE + 1)
+      expect(Math.max(...selection.map(sample => sample.itemKeys))).toBeLessThanOrEqual(2 * QUEUE_COMPACTION_WORK_SLICE + 2)
+      expect(Math.max(...selection.map(sample => sample.positionKeys))).toBeLessThanOrEqual(2 * QUEUE_COMPACTION_WORK_SLICE)
+      expect(selection.some(sample => sample.visits >= QUEUE_COMPACTION_WORK_SLICE)).toBe(true)
+      expect(selection.some(sample => sample.itemKeys >= QUEUE_COMPACTION_WORK_SLICE)).toBe(true)
+      expect(selection.some(sample => sample.positionKeys >= QUEUE_COMPACTION_WORK_SLICE)).toBe(true)
+      expect(Math.max(...encoding.map(sample => sample.records))).toBe(QUEUE_COMPACTION_WORK_SLICE)
+      expect(Math.max(...encoding.map(sample => sample.fragments))).toBeLessThanOrEqual(QUEUE_COMPACTION_WORK_SLICE)
+      expect(Math.max(...encoding.map(sample => sample.maxFragment))).toBe(QUEUE_COMPACTION_ENCODE_CHARS)
+      expect(encoding.reduce((sum, sample) => sum + sample.records, 0)).toBe(readQueue(dir).length)
+    } finally { counter?.restore(); probe.restore(); await work }
+  })
+
+  test('a caller ending at an encoding-phase yield writes nothing and preserves the complete reader state', async () => {
+    const probe = compactionProbe()
+    const end = attribution.testSyncWorkEnd
+    let phase = '', alive = true, cancelledDuringEncoding = false, work: Promise<void> | undefined
+    const markers = spyOn(attribution, 'testSyncWorkEnd').mockImplementation((...args) => {
+      if (args[1] === 'queue-compact-selection' || args[1] === 'queue-compact-stringify') phase = args[1]
+      return end(...args)
+    })
+    try {
+      const q = await loadFixture(largeCompactionRecords())
+      const bytes = fs.readFileSync(queuePath(dir)), before = q.items('alpha')
+      const reader = createQueueItemReader(q, 'alpha'); reader()
+      const state = { done: false }
+      phase = ''; probe.arm(); work = finish(probe.run(() => q.compact('alpha', () => alive)), state)
+      await pumpPreparation(probe, work, () => state.done, () => {
+        if (phase === 'queue-compact-stringify') { alive = false; cancelledDuringEncoding = true }
+      })
+      expect(state).not.toHaveProperty('error')
+      expect(cancelledDuringEncoding).toBe(true)
+      expect(probe.images).toEqual([])
+      expect(fs.readFileSync(queuePath(dir))).toEqual(bytes)
+      expect(q.items('alpha')).toEqual(before)
+      expect(q.item('alpha', 1)).toBe(before[0])
+      expect(reader()).toEqual({ reset: false, items: [] })
+    } finally { markers.mockRestore(); probe.restore(); await work }
+  })
+
+  test.each(['empty', 'allocation', 'injected-allocation'] as const)('%s journal compacts to the same allocation-only JSONL', async shape => {
+    const allocation: QueueRecord = { v: 1, kind: 'accepted', seq: shape === 'empty' ? 0 : 17, compact: 'allocation',
+      ...(shape === 'injected-allocation' ? { injected_ts: '1700000009.999999' } : {}),
+    }
+    const q = await loadFixture(shape === 'empty' ? [] : [allocation])
+    await q.compact('alpha')
+    expect(fs.readFileSync(queuePath(dir))).toEqual(Buffer.from(JSON.stringify(allocation) + '\n'))
+    expect(q.items('alpha')).toEqual([])
+  })
+
+  test.each(compactionGolden.cases)('b31b530a JSONL is byte-identical: injected=$injected, submitted Pairs=$pairs', async fixture => {
+    const q = await loadFixture(compactionControlRecords(fixture.injected, fixture.pairs), { threadJoinSaved: () => () => false })
+    await q.compact('alpha')
+    expect(fs.readFileSync(queuePath(dir))).toEqual(Buffer.from(fixture.jsonl))
+    expect(q.item('alpha', 6)!.fixed!.parts).toEqual(['first outcome\né🙂'])
+    expect(q.item('alpha', 6)!.abandoned).toBeDefined()
+    expect(q.lookupSlackKey('alpha', compactionSlack(9).key!)).toMatchObject({ status: 'duplicate', seq: 9 })
+    expect(q.lookupReactionKey('alpha', reactionInput().reaction_key)).toMatchObject({ status: 'duplicate', seq: 8 })
+    expect(q.item('alpha', 13)!.nextAttempt).toBe(5)
+    if (fixture.pairs) expect(q.submittedPairs!('alpha').map(pair => pair.seq)).toEqual([2, 3, 1])
+    expect(await q.accept('alpha', injectedInput())).toMatchObject({ status: 'accepted', seq: 21,
+      ...(fixture.injected ? { item: { accepted: { ts: '1700000010.000000' } } } : {}),
+    })
+  })
+
+  test.each([true, false])('retention lookups refresh across preparation awaits: initially saved=%s', async initialSaved => {
+    const probe = compactionProbe()
+    let saved = false, lookups = 0, changed = false, work: Promise<void> | undefined
+    try {
+      const records = largeCompactionRecords()
+      records.push(acceptedRecord(5000, { ...compactionSlack(5000), via: 'mention', thread_join: COMPACTION_JOIN }, 1000), fixedRecord(5000), sentRecord(5000), deliveredRecord(5000))
+      const q = await loadFixture(records, { threadJoinSaved() {
+        lookups++
+        const snapshot = saved // Deliberately pass-local, like Thread Memory's held-stamp Set.
+        return () => snapshot
+      } })
+      // Loading can compact. Preserve the full join copy throughout setup,
+      // then apply the requested initial answer only to the measured pass.
+      expect(q.item('alpha', 5000)?.accepted.thread_join).toEqual(COMPACTION_JOIN)
+      saved = initialSaved; lookups = 0
+      const state = { done: false }
+      probe.arm(); work = finish(probe.run(() => q.compact('alpha')), state)
+      await pumpPreparation(probe, work, () => state.done, () => {
+        if (!changed && lookups) { saved = !saved; changed = true }
+      })
+      expect(state).not.toHaveProperty('error')
+      const actual = fs.readFileSync(queuePath(dir))
+      probe.restore()
+      const freshDir = join(dir, 'fresh-retention')
+      seedQueue(freshDir, records)
+      const fresh = await makeQueue(freshDir, { now: () => COMPACTION_TIME, threadJoinSaved: () => () => saved }); queues.push(fresh)
+      expect(q.item('alpha', 5000) !== undefined).toBe(!saved)
+      expect(actual).toEqual(fs.readFileSync(queuePath(freshDir)))
+      expect(changed).toBe(true)
+      expect(lookups).toBeGreaterThan(1)
+    } finally { probe.restore(); await work }
+  })
+
+  test('a caller ending at a preparation yield cancels without rewriting or publishing', async () => {
+    const probe = compactionProbe()
+    let alive = true, cancelled = false, work: Promise<void> | undefined
+    try {
+      const q = await loadFixture(largeCompactionRecords())
+      const bytes = fs.readFileSync(queuePath(dir)), before = q.item('alpha', 1)
+      const reader = createQueueItemReader(q, 'alpha'); reader()
+      const state = { done: false }
+      probe.arm(); work = finish(probe.run(() => q.compact('alpha', () => alive)), state)
+      await pumpPreparation(probe, work, () => state.done, () => { alive = false; cancelled = true })
+      expect(state).not.toHaveProperty('error')
+      if (cancelled) {
+        expect(probe.images).toEqual([])
+        expect(fs.readFileSync(queuePath(dir))).toEqual(bytes)
+        expect(q.item('alpha', 1)).toBe(before)
+        expect(reader()).toEqual({ reset: false, items: [] })
+      }
+    } finally { probe.restore(); await work }
+  })
+
+  test.each(['accept', 'hold', 'reminder', 'publication', 'stop', 'write-failure'] as const)('complete indexes and serialized facts survive %s racing every preparation yield', async race => {
+    const probe = compactionProbe(), gate = heldStep(), durabilityReached = Promise.withResolvers<void>()
+    let holding = false, failWrite = false, atDurability = false, badSnapshot = false, notifications = 0
+    let queued = false, work: Promise<void> | undefined, raced: Promise<unknown> | undefined
+    let unwatch: (() => void) | undefined
+    const published: number[][] = []
+    const io = durableIo({ beforeWrite(write) {
+      if (failWrite && write.path.endsWith('.tmp')) throw new Error('EIO compaction preparation control')
+    }, before(step) {
+      if (holding && step.op === 'fsync' && step.path.endsWith('.tmp')) { atDurability = true; durabilityReached.resolve(); return gate.promise }
+    } })
+    try {
+      const records = compactionControlRecords(true)
+      // Keep the semantic controls and add enough independent items to slice.
+      for (let seq = 21; seq <= 4116; seq++) records.push(acceptedRecord(seq, injectedInput({ ts: `1700000001.${String(seq).padStart(6, '0')}` }), 1000))
+      records.push(acceptedRecord(5000, heldSlackInput(memoryHold(1000), compactionSlack(5000)), 1000))
+      records.push({ v: 1, kind: 'reply-reminder', seq: 7, at: 1000, delivered_at: 1000, state: 'observed', delivery_attempts: [1] })
+      let saved = false
+      const q = await loadFixture(records, { fs: io.fs, threadJoinSaved: () => { const value = saved; return () => value } })
+      const before = q.items('alpha'), reader = createQueueItemReader(q, 'alpha'); reader()
+      unwatch = watchQueueItems(q, 'alpha', () => { notifications++; published.push(q.items('alpha').map(item => item.accepted.seq)) })
+      const beforeBytes = fs.readFileSync(queuePath(dir))
+      const check = () => {
+        const change = reader()
+        if (change.reset || change.items.length || q.openCount('alpha') !== before.filter(isOpenItem).length || q.item('alpha', 6) !== before.find(item => item.accepted.seq === 6) || q.item('alpha', 5000)?.hold?.state !== 'unresolved' || notifications) badSnapshot = true
+      }
+      const enqueue = () => probe.outside(() => {
+        if (queued) return
+        queued = true
+        if (race === 'accept') raced = q.accept('alpha', compactionSlack(6000))
+        else if (race === 'hold') raced = q.resolveHolds('alpha', [{ seq: 5000, outcome: 'released', at: 1001 }])
+        else if (race === 'reminder') raced = q.recordReplyCall('alpha', [{ seq: 7 }])
+        else if (race === 'publication') saved = true
+        else if (race === 'stop') raced = q.stop()
+        else failWrite = true
+      })
+      const state: { done: boolean; error?: unknown } = { done: false }
+      holding = true; probe.arm(); work = finish(probe.run(() => q.compact('alpha')), state)
+      // Before-fix has no preparation yields; fall back to the durability hold
+      // for unchanged atomicity controls. With slicing, visit EVERY yield.
+      await pumpPreparation(probe, Promise.race([work, durabilityReached.promise]), () => state.done || atDurability, () => {
+        check(); enqueue()
+      })
+      if (atDurability) { check(); enqueue() }
+      expect(badSnapshot).toBe(false)
+      expect(fs.readFileSync(queuePath(dir))).toEqual(beforeBytes)
+      if (race === 'write-failure' && atDurability) gate.fail(new Error('EIO compaction preparation control'))
+      else gate.release()
+      await work
+      expect(state.done).toBe(true)
+      if (race === 'write-failure') {
+        expect(String(state.error)).toContain('EIO compaction preparation control')
+        expect(q.items('alpha')).toEqual(before)
+        expect(fs.readFileSync(queuePath(dir))).toEqual(beforeBytes)
+        expect(reader()).toEqual({ reset: false, items: [] })
+        expect(notifications).toBe(0)
+      } else {
+        expect(state.error).toBeUndefined()
+        await raced
+        const change = reader()
+        expect(change.reset).toBe(true)
+        expect(change.items).toEqual(q.items('alpha'))
+        // A stray await inside rebuild would notify with a partial new index.
+        // The later serialized acceptance may add exactly its own sequence.
+        const normalized = (seqs: number[]) => seqs.filter(seq => race !== 'accept' || seq !== 5001)
+        expect(published.length).toBeGreaterThan(0)
+        for (const seqs of published) expect(normalized(seqs)).toEqual(normalized(q.items('alpha').map(item => item.accepted.seq)))
+        expect(q.submittedPairs!('alpha').map(pair => pair.seq)).toEqual([2, 3, 1])
+        expect(q.item('alpha', 6)!.fixed!.parts).toEqual(['first outcome\né🙂'])
+        expect(q.lookupSlackKey('alpha', compactionSlack(9).key!)).toMatchObject({ seq: 9 })
+        expect(q.lookupReactionKey('alpha', reactionInput().reaction_key)).toMatchObject({ seq: 8 })
+        if (race === 'accept') expect(q.lookupSlackKey('alpha', compactionSlack(6000).key!)).toMatchObject({ seq: 5001 })
+        if (race === 'hold') expect(q.item('alpha', 5000)!.hold!.state).toBe('released')
+        if (race === 'reminder') expect(readQueue(dir).filter(record => record.kind === 'reply-reminder' && record.seq === 7)).toContainEqual({ v: 1, kind: 'reply-reminder', seq: 7, at: COMPACTION_TIME, state: 'replied' })
+        if (race === 'publication') {
+          // Re-run at the final publication to compare complete end state;
+          // the freshness matrix above also compares the first image itself.
+          probe.arm(); work = probe.run(() => q.compact('alpha'))
+          await pumpCompactionPreparation(probe, work)
+          expect(q.item('alpha', 4)).toBeUndefined()
+        }
+        if (race !== 'stop') expect(await q.accept('alpha', injectedInput())).toMatchObject({ status: 'accepted', seq: race === 'accept' ? 5002 : 5001 })
+      }
+      expect(io.paths.size).toBe(0)
+      expect(fs.readdirSync(join(dir, 'queue')).some(name => name.endsWith('.tmp'))).toBe(false)
+    } finally { unwatch?.(); gate.release(); probe.restore(); await work; await raced }
   })
 })
