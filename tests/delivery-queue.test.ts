@@ -4279,7 +4279,7 @@ describe('b.wp5 queue compaction preparation', () => {
       get paused() { return held },
     }
     const work = new Promise<void>(() => {})
-    await expect(pumpCompactionPreparation(probe, work, undefined, limit)).rejects.toThrow('compaction preparation yield limit exceeded')
+    await expectRejectionToThrow(pumpCompactionPreparation(probe, work, undefined, limit), 'compaction preparation yield limit exceeded')
     expect(released).toBe(limit)
     expect(yielded).toBe(limit + 1)
     expect(probe.paused).toBe(true)
