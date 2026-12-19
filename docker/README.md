@@ -109,8 +109,9 @@ Each `install` attempt runs update (`apt-get --error-on=any update`),
 configure (`dpkg --configure -a`), install (download-only), then install-local
 (`--no-download`). Both install steps receive the same package arguments.
 Each `nodesource-20` attempt first runs a separate configure phase and the
-whole upstream NodeSource 20 setup pipeline, then clears setup indexes and
-runs that same update/configure/download/local sequence for `nodejs`.
+whole upstream NodeSource 20 setup pipeline, then runs that same
+update/configure/download/local sequence for `nodejs`. Successful setup's
+indexes remain available to the helper's mandatory strict update.
 
 The helper accepts Ubuntu's `VERSION_CODENAME`, writes
 `mirror+file:/etc/apt/mirrors/ubuntu.list` sources for the base, updates and
@@ -123,11 +124,41 @@ The default mirror order is `http://mirrors.mit.edu/ubuntu`,
 Each attempt lists all mirrors with priorities 1 through N, lowest first.
 APT falls through per file on errors or inactivity.
 
-A failed or stalled phase, an explicit phase cap, a network phase's budget
-share or a reserved-turn limit moves to the next attempt, rotating priority
-and clearing indexes.
-For each network phase, the share is the remaining invocation budget divided
-by the mirrors not yet tried in that rotation; the last gets all that remains.
+A failed or stalled phase, an explicit phase cap, an unextended network share
+or a reserved-turn limit moves to the next attempt, rotating priority.
+When multiple mirrors remain in a rotation, each network phase's soft share
+is the remaining invocation budget divided by those mirrors. A single or
+last mirror has no soft share. A progressing `update` or download-only
+`install` phase can extend its share once when an apt acquisition forecast
+fits within its hard time left. The hard edge is the
+earliest of the invocation deadline, the reserved-turn work deadline below,
+and any explicit phase cap; it never moves.
+
+The helper reads apt's acquisition status on a private regular-file fd 3,
+separate from stdout/stderr and the watched apt trees, with `LC_ALL=C` for
+these two commands. It removes the status percentage's completed-item credit
+to estimate byte progress, and uses the slower of the rate since the first
+usable observation and the rolling-window rate. Both rates require positive
+growth over at least a full stall window; cached initial percentages confer
+no rate.
+The remaining-time estimate rounds up to centiseconds, and equality with the
+hard time left qualifies. Unknown/discovering work, absent or unsupported
+records, acquisition resets and changing item counts discard the estimate
+until a usable history exists again. No estimate means the ordinary share.
+The whole NodeSource setup pipeline has unknown later work, so a nested apt
+acquisition cannot extend its share. Local phases have no acquisition forecast.
+
+An admitted extension emits exactly one line:
+
+```text
+CSCB-APT attempt=<n> phase=<update|install> result=share-extended source=apt-status eta=<s.cc> remaining=<s.cc>
+```
+
+`eta` is the forecast time left; `remaining` is time to the immutable hard
+edge at admission. Both have two decimal places. The same apt process keeps
+running, with the existing stall watchdog and hard timeout still enforced;
+a later slowdown can still exhaust that allowance. Every switch retains
+`CSCB-APT switch attempt=<n> mirror=<old> next=<new> reason=<reason>`.
 
 The first rotation also reserves turns across the entire attempt, so successive
 network phases, local work and termination cannot starve later mirrors when
@@ -144,8 +175,8 @@ At an attempt's start, with r later untried mirrors, keep the reserve only
 if the remaining budget is greater than r * R. That decision stays fixed for
 all phases of that attempt. Network and local work stop by the invocation
 deadline minus r * R; the existing cleanup then consumes at most G of that
-allocation, leaving a useful turn for the next mirror. Earlier network shares
-and explicit/local caps still apply. Baseline sampling and each new phase
+allocation, leaving a useful turn for the next mirror. Unextended network
+shares and explicit/local caps still apply. Baseline sampling and each new phase
 recheck that work deadline; a phase with no time left starts no command and
 ends the attempt as share-ended.
 
@@ -153,7 +184,7 @@ With T = 540 s and W = 30 s, M = 30 s and R = 41 s for two or three mirrors.
 With two mirrors, mirror 1's work stops by elapsed 499 s; allowing G leaves
 mirror 2 at least 30 s. With three, mirror 1 stops by 458 s; after cleanup,
 mirror 2 can work through 499 s and clean up before mirror 3's final 30 s.
-These are reserve limits in addition to the per-phase shares; a progressing
+These reserve limits also bind share extensions; a progressing
 325 s first attempt can still succeed without a whole-attempt equal-share cut.
 
 For a 12 s total and two mirrors, M = 0.5 s and R = 11.5 s, so mirror 1's
@@ -186,14 +217,27 @@ counted, and setup's internal local work shares its watched window.
 Configure and install-local have separate 240 s limits and no progress test.
 Every phase also respects the remaining invocation budget and any reserved-turn work deadline.
 
-Each phase runs in its own process group under `timeout -k 5s`. On abort,
+Each phase runs in its own process group under `timeout -k 5s` at its hard
+edge. The watcher enforces an earlier soft share and explicitly sends TERM
+when it cannot extend that share. On abort,
 the helper supervises the group through TERM, KILL after at most 5 s, and up
 to 5 s to verify exit before starting another mirror. Verification ends as
 soon as no live group member remains.
 
-The helper clears lists, retaining completed and partial archives across
-attempts; apt's own
-hooks or changed package versions/sources can still prevent their reuse.
+The helper clears lists before the first attempt and before any attempt
+following a failure, stall or explicit cap. Across an attempt boundary it
+retains completed and partial indexes only after a `share-ended` result,
+including a reserved-turn ending. Successful NodeSource setup also keeps its
+indexes for that attempt's strict update. The stable `mirror+file:`
+source URI keeps Ubuntu index identities unchanged when mirror priorities
+rotate; third-party files retain their own source identities. Every attempt
+still runs `apt-get --error-on=any update` before installation. Apt validates
+retained data against release/index integrity checks and can refetch changed
+files. A failed strict refresh starts no install and restores clean-list
+behavior for the next mirror. Retention does not promise HTTP Range resume.
+
+Completed and partial archives remain available across all attempts; apt's
+own hooks or changed package versions/sources can still prevent their reuse.
 Dockerfiles retain responsibility for final index cleanup.
 
 | Override | Default | Meaning |
@@ -245,8 +289,8 @@ usually removes the apt layer, so this budget assumes no cache reuse.
 Good-mirror measurement job `j20261214185902-31ee67` recorded updates at most
 6.4 s, base installs at most 19 s, NodeSource setup at most 19.3 s and nodejs
 download at most 40.2 s. These are sizing context, not network phase caps;
-local work has its own limit and each network phase has its share of the
-remaining budget. The helper retains the job-scheduler README's “Bounded apt in job
+local work has its own limit and network soft shares use the remaining
+invocation budget. The helper retains the job-scheduler README's “Bounded apt in job
 builds” mirror and recovery mechanism.
 
 The ordinary base build reads the helper from the repository context.
@@ -268,8 +312,8 @@ decimal places. An absent `reserve` means no reserve is kept for that attempt.
 The mirror field is the attempt's first choice, not proof of which host served
 a file.
 
-Phase starts, failures, stalls, share endings, mirror switches and success go to stdout; terminal exhaustion
-and invalid results go to stderr:
+Phase starts, failures, stalls, share endings and extensions, mirror switches
+and success go to stdout; terminal exhaustion and invalid results go to stderr:
 
 ```text
 CSCB-APT attempt=N phase=P result=failed exit=RC

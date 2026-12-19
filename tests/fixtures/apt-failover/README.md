@@ -94,3 +94,22 @@ mirror at that time. It does not prove every public mirror healthy,
 install-error fallback, production budget adequacy, `/ci` or TLA certification.
 Dry-check Python with `python3 -I -m py_compile`, the scenario script and
 Dockerfile RUN bodies with `bash -n`; syntax checks are not runtime proof.
+
+## Controlled acquisition unit fixture
+
+`live-progress.ts` supports `tests/ubuntu-apt-install.test.ts` with an inert
+acquisition process. It is separate from the real-apt scheduler probe above
+and is not copied into the context by `prepare.py`.
+
+Each requested sample writes real growth under the scratch lists or archives
+tree, optionally writes apt `dlstatus` records to fd 3, and advances the
+child-only clock before acknowledging the helper's traversal. The helper
+still runs its real watcher, process groups and GNU timeout.
+
+Completed and partial Ubuntu/third-party index markers and archive markers
+let the tests observe retention across attempts.
+
+The cases cover slow-everywhere completion, one extension per acquisition,
+hard-edge and stall enforcement, unusable forecasts, retained-list refresh
+and status-file cleanup. The fixture uses no network or host apt; retained
+marker assertions do not prove native cross-mirror reuse or HTTP Range resume.

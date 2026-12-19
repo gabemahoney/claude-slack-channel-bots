@@ -44,6 +44,14 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ### Fixed
 
+- Development only: Ubuntu apt builds can finish when every mirror is slow but a progressing download is projected to finish within its hard allowance. An `update` or download-only `install` phase can extend its soft share once, using apt acquisition status; the 540 s total, later mirrors' reserves, explicit caps and stall checks still apply.
+
+  Share rotation keeps completed and partial indexes, and successful NodeSource setup keeps its indexes; every attempt still requires a strict refresh. The informational `CSCB-APT attempt=<n> phase=<update|install> result=share-extended source=apt-status eta=<s.cc> remaining=<s.cc>` line records an extension. See [the helper and bounds](docker/README.md#bounded-ubuntu-apt-builds) (b.ief).
+
+- Development only: the apt helper gives a KILLed process group up to 5 s to exit before starting the next mirror, ending verification as soon as no live member remains. With default bounds and two or three mirrors, cleanup allowance `G=11 s` and reserve per later mirror `R=41 s` leave work edges at 499 s for two mirrors and 458 s for three.
+
+  The conservative build total is now `2 × (540 + 11) + 572 = 1674 s`, leaving 126 s below the 1800 s build cap. See [termination and reserve bounds](docker/README.md#bounded-ubuntu-apt-builds) (b.wbu).
+
 - Development only: Ubuntu apt builds rotate on failure, insufficient apt-file progress or a network phase's fair share of the remaining 540 s invocation budget. When reserves fit, network and local phases also preserve later mirrors' turns, including termination time; tiny override budgets retain total-budget precedence. Mirrors stopped only for their share or reserve are retried after the others. Progress sums positive byte deltas and recognizes completed-file changes, so apt's file cleanup does not erase active setup work (b.89g). Package downloads and local installation have separate bounds; the optional update/download/setup caps are unset by default.
 
   The CI base moves to `cscb-ci-base:v18`; rebuild it on each host through the [base build procedure](docker/README.md#how-the-base-gets-the-release). Runtime/client pins stay unchanged. See [the helper and bounds](docker/README.md#bounded-ubuntu-apt-builds) (b.2i5).

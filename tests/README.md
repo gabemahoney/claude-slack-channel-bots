@@ -112,6 +112,14 @@ build-time threshold.
 Separate progress/stall and slow-mirror evidence is
 needed for the production watchdog and its invocation budget.
 
+The unit cases in `ubuntu-apt-install.test.ts` use the separate
+[`live-progress.ts` fixture](fixtures/apt-failover/README.md#controlled-acquisition-unit-fixture)
+to drive file growth and apt status records under a controlled clock. They
+check soft-share extensions within hard deadlines, forecast rejection,
+continued stall enforcement and conditional index retention. These inert
+cases establish helper behavior; native apt reuse and slow-mirror throughput
+still need scheduler evidence.
+
 Historical evidence: the Main Agent ran job `j20261214194247-f9f1bd` successfully with helper
 SHA-256 `f73c2def1a7d4ce690425420e7864d7d0ecf0e0062567dac65f6a8b80e4ccff0`:
 control 7 s, rotation 67 s (update exit 124 on attempts 1 and 2, success on

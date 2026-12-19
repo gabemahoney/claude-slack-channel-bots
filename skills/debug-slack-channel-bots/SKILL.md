@@ -6749,6 +6749,8 @@ agent-director get --instance-id <id>
 
 ## Other lines you may see
 
+In image-build logs, `CSCB-APT attempt=<n> phase=<update|install> result=share-extended source=apt-status eta=<s.cc> remaining=<s.cc>` means a progressing apt acquisition earned one extension beyond its soft share because its forecast time left (`eta`) fits its immutable hard allowance (`remaining`). The total budget, later mirrors' reserves, explicit caps and stall watchdog still apply. You need take no action for this informational line; if the build fails, read the ensuing `CSCB-APT switch` and terminal result to identify the failure.
+
 `ErrDeliveryMissing` and `ErrDeliveryUnsupported` are non-transient launch failures. Their diagnostics are name-only: the lines and notices retain the error name and no supplied or rejected value. These are defects under CSCB's explicit Claude delivery contract, distinct from [configuration refusals](#persona-agent-refused) and the `ErrInvalidFlags` [*Cannot launch* hold](#a-persona-posts-a-cannot-launch-notice); see their focused entries below.
 
 | Line | Meaning |
