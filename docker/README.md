@@ -123,27 +123,68 @@ The default mirror order is `http://mirrors.mit.edu/ubuntu`,
 Each attempt lists all mirrors with priorities 1 through N, lowest first.
 APT falls through per file on errors or inactivity.
 
-A failed or stalled phase, or an explicit phase cap, moves to the next
-attempt, rotating the entire order left once and clearing indexes. There is at most one attempt
-per mirror; the first success ends the loop, and the invocation-wide budget
-can end it sooner.
+A failed or stalled phase, an explicit phase cap, a network phase's budget
+share or a reserved-turn limit moves to the next attempt, rotating priority
+and clearing indexes.
+For each network phase, the share is the remaining invocation budget divided
+by the mirrors not yet tried in that rotation; the last gets all that remains.
+
+The first rotation also reserves turns across the entire attempt, so successive
+network phases, local work and termination cannot starve later mirrors when
+the reserves fit. Let T be the configured total seconds, W the stall window,
+N the configured mirror count, and G = 7 s (5 s TERM/KILL, 1 s exit verification,
+1 s boundary-clock allowance). Compute once, rounding down to centiseconds:
+
+```text
+useful turn M = min(W, max(0.01 s, (T - (N - 1) * G) / N))
+reserve per later mirror R = G + M
+```
+
+At an attempt's start, with r later untried mirrors, keep the reserve only
+if the remaining budget is greater than r * R. That decision stays fixed for
+all phases of that attempt. Network and local work stop by the invocation
+deadline minus r * R; the existing cleanup then consumes at most G of that
+allocation, leaving a useful turn for the next mirror. Earlier network shares
+and explicit/local caps still apply. Baseline sampling and each new phase
+recheck that work deadline; a phase with no time left starts no command and
+ends the attempt as share-ended.
+
+With T = 540 s and W = 30 s, M = 30 s and R = 37 s for two or three mirrors.
+With two mirrors, mirror 1's work stops by elapsed 503 s; allowing G leaves
+mirror 2 at least 30 s. With three, mirror 1 stops by 466 s; after cleanup,
+mirror 2 can work through 503 s and clean up before mirror 3's final 30 s.
+These are reserve limits in addition to the per-phase shares; a progressing
+325 s first attempt can still succeed without a whole-attempt equal-share cut.
+
+For an 8 s total and two mirrors, M = 0.5 s and R = 7.5 s, so mirror 1's
+work stops by 0.5 s, allowing cleanup before mirror 2. If the reserves cannot
+fit, the existing total-budget rule takes precedence and may exhaust before
+every mirror is tried. For example, a 1 s total cannot hold a two-mirror
+reserve. The last untried mirror and deferred retries keep no reserve.
+
+After the rotation, mirrors stopped only for their share or reserve are retried with
+the remaining budget. Failed or stalled mirrors are not retried. The first
+success ends the loop; budget expiry ends it without starting further work.
 
 APT retries are zero, HTTP and HTTPS inactivity limits are 10 s, and
 `Dpkg::Use-Pty` is zero. Update, download-only install and the setup pipeline
 are watched about once a second.
 
 A phase stalls when its rolling 30 s window shows less than 262144 bytes
-(256 KiB) of growth in the summed regular-file
-sizes under `/var/lib/apt/lists` and `/var/cache/apt/archives`, including
-`partial/`. Equality meets the floor; cached bytes and an old burst do not
-keep a silent phase alive.
+(256 KiB) of progress and no new or changed completed file under
+`/var/lib/apt/lists` or `/var/cache/apt/archives`. Progress sums positive
+changes between consecutive samples of the regular-file byte total in both
+trees, including `partial/`; decreases never subtract earlier progress.
+Completed-file activity excludes `partial/` and includes same-size rewrites.
+Equality meets the floor; unchanged cached files and an old burst do not
+keep a silent phase alive, and a sub-floor partial-file trickle still stalls.
 
 This measures apt-file growth, including decompressed indexes, rather than
 wire throughput. Setup script/key downloads outside those trees are not
 counted, and setup's internal local work shares its watched window.
 
 Configure and install-local have separate 240 s limits and no progress test.
-Every phase also respects the remaining invocation budget.
+Every phase also respects the remaining invocation budget and any reserved-turn work deadline.
 
 Each phase runs in its own process group under `timeout -k 5s`. On abort,
 the helper supervises the group through TERM, KILL after at most 5 s, and up
@@ -158,7 +199,7 @@ Dockerfiles retain responsibility for final index cleanup.
 |---|---|---|
 | `CSCB_APT_MIRRORS` | The three URLs above | Single line of HTTP(S) mirrors separated by spaces/tabs, in initial priority order |
 | `CSCB_APT_STALL_SECONDS` | `30` | Rolling progress window in seconds for update, download and setup |
-| `CSCB_APT_STALL_BYTES` | `262144` | Minimum apt-file byte growth over that window |
+| `CSCB_APT_STALL_BYTES` | `262144` | Minimum sum of positive apt-file byte deltas over that window, unless a completed file changed |
 | `CSCB_APT_TOTAL_SECONDS` | `540` | Total per invocation, shared across all phases and mirrors |
 | `CSCB_APT_LOCAL_SECONDS` | `240` | Wall limit for each configure and install-local phase |
 | `CSCB_APT_HTTP_SECONDS` | `10` | HTTP/HTTPS inactivity limit |
@@ -203,8 +244,8 @@ usually removes the apt layer, so this budget assumes no cache reuse.
 Good-mirror measurement job `j20261214185902-31ee67` recorded updates at most
 6.4 s, base installs at most 19 s, NodeSource setup at most 19.3 s and nodejs
 download at most 40.2 s. These are sizing context, not network phase caps;
-local work has its own limit and progressing network work can use the total
-budget. The helper retains the job-scheduler README's “Bounded apt in job
+local work has its own limit and each network phase has its share of the
+remaining budget. The helper retains the job-scheduler README's “Bounded apt in job
 builds” mirror and recovery mechanism.
 
 The ordinary base build reads the helper from the repository context.
@@ -220,16 +261,20 @@ existing apt recipe (follow-up b.4ix).
 
 `CSCB-APT` diagnostics name `attempt`, its priority-1 `mirror`, and `phase`
 (`setup`, `update`, `configure`, `install`, `install-local`); each attempt's
-first phase line adds `order=` (configure in NodeSource mode, update otherwise).
+first phase line adds `order=` (configure in NodeSource mode, update otherwise)
+and, when a reserve fits, `reserve=` with the total reserved seconds to two
+decimal places. An absent `reserve` means no reserve is kept for that attempt.
 The mirror field is the attempt's first choice, not proof of which host served
 a file.
 
-Phase starts, failures, stalls and success go to stdout; terminal exhaustion
+Phase starts, failures, stalls, share endings, mirror switches and success go to stdout; terminal exhaustion
 and invalid results go to stderr:
 
 ```text
 CSCB-APT attempt=N phase=P result=failed exit=RC
 CSCB-APT attempt=N phase=P result=stalled bytes_window=B seconds=S
+CSCB-APT attempt=N phase=P result=share-ended share=S.ss elapsed=E.ee
+CSCB-APT switch attempt=N mirror=M next=M2 reason=REASON
 CSCB-APT attempt=N mirror=M result=success
 CSCB-APT result=exhausted attempts=N
 CSCB-APT result=exhausted reason=budget elapsed=E
@@ -240,6 +285,14 @@ CSCB-APT result=invalid reason=CAUSE
 Success exits 0; exhaustion or budget expiry exits 1. A stall emits no
 duplicate failed record; budget expiry emits no `attempts=` terminal record.
 `elapsed` is integer seconds at expiry observation, before group cleanup.
+On a share ending, `share` and `elapsed` are seconds with two decimal places;
+elapsed is measured before cleanup. Every mirror switch names the previous
+attempt and its reason (`failed`, `stalled` or `share`), including second-pass
+switches. A share ending emits no duplicate failed record. `attempts=N`
+counts all attempts, including retries of share-ended mirrors.
+The `share` field is the effective network or reserve allowance. A reserved
+phase that cannot start logs `share=0.00 elapsed=0.00`; its mirror is eligible
+for a deferred retry, and the following switch uses `reason=share`.
 
 A finished result keeps its exit status through EXIT cleanup, which needs no
 clock once its phase has stopped.
