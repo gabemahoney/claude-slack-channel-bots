@@ -1,3 +1,4 @@
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from 'bun:test'
 import { chmodSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
@@ -326,7 +327,7 @@ describe('b.4uo exclusive timing batch regressions', () => {
     const s = state(), output = scratch(), calls: string[] = []
     s.burstIsolation = isolation
     expect(() => submitArgs(output, s, s.plan.jobs[0]!, BURST_HOSTS[0])).toThrow()
-    await expect(runJobs(output, s, forbiddenScheduler(calls), () => {})).rejects.toThrow()
+    await expectRejectionToThrow(runJobs(output, s, forbiddenScheduler(calls), () => {}))
     expect(calls).toEqual([])
     expect(s.jobs).toEqual({})
   })
@@ -415,11 +416,11 @@ describe('b.4uo exclusive timing batch regressions', () => {
       async submit(args) { calls.push(args); throw new Error('lost selected batch reply') },
     }
     const save = () => saveJson(join(output, 'jobs.json'), s)
-    await expect(runJobs(output, s, scheduler, save)).rejects.toThrow('lost selected batch reply')
+    await expectRejectionToThrow(runJobs(output, s, scheduler, save), 'lost selected batch reply')
     const saved: RunState = JSON.parse(readFileSync(join(output, 'jobs.json'), 'utf8'))
     expect(saved.jobs[batch.key]!.phase).toBe('submitting')
     expect(saved.canaries[batch.key]).toBe(canary)
-    await expect(runJobs(output, saved, scheduler, () => {})).rejects.toThrow('Unconfirmed submission')
+    await expectRejectionToThrow(runJobs(output, saved, scheduler, () => {}), 'Unconfirmed submission')
     expect(calls).toHaveLength(1)
     expect(calls[0]).toContain(`SCHED_CANARY=${canary}`)
     assertNoLeak({ saved, calls })
@@ -497,7 +498,7 @@ describe('b.4uo TR-2 submission boundary matrix', () => {
           expect(args.slice(args.indexOf('--') + 1)).toEqual(f.target.scripts)
           assertNoLeak(args)
         }
-      } else if (refused) await expect(runJobs(f.output, f.s, f.scheduler, f.save)).rejects.toThrow(reason)
+      } else if (refused) await expectRejectionToThrow(runJobs(f.output, f.s, f.scheduler, f.save), reason)
       else {
         await runJobs(f.output, f.s, f.scheduler, f.save)
         expect(f.submitted).toHaveLength(f.jobs.length)
@@ -728,7 +729,7 @@ describe('submit-once host lanes', () => {
         ? [{ id: 'jOTHER', error: 'private-record-error-bvan' }] : mode === 'unreadable-null' ? null : mode === 'unreadable-object' ? {} : 'invalid' }
       return mode === 'not-json' ? 'not json' : mode === 'missing-jobs' ? {} : { jobs: [null] }
     }
-    await expect(runJobs(output, s, f.scheduler, () => {})).rejects.toThrow('--resume')
+    await expectRejectionToThrow(runJobs(output, s, f.scheduler, () => {}), '--resume')
     expect(f.submissions.some(args => args.includes('--exclusive'))).toBe(false)
     expect(s.jobs[s.plan.jobs[0]!.key]).toBeUndefined()
   })
@@ -740,7 +741,7 @@ describe('submit-once host lanes', () => {
       ...['succeeded', 'failed', 'out-of-memory', 'timed-out', 'disk-exceeded', 'cancelled', 'build-failed', 'rejected', 'infrastructure-error'].map(state => ({ ...row, state })),
     ] })
     f.interrupt()
-    await expect(runJobs(output, s, f.scheduler, () => {})).rejects.toThrow('interrupted')
+    await expectRejectionToThrow(runJobs(output, s, f.scheduler, () => {}), 'interrupted')
     expect(f.submissions.filter(args => args.includes('--exclusive'))).toHaveLength(1)
     f.scheduler.list = async () => { throw new Error('must not list for an already recorded batch') }
     await runJobs(output, s, f.scheduler, () => {})
@@ -776,7 +777,7 @@ describe('submit-once host lanes', () => {
       return id
     }
     f.interrupt()
-    await expect(runJobs(output, s, f.scheduler, save)).rejects.toThrow('interrupted')
+    await expectRejectionToThrow(runJobs(output, s, f.scheduler, save), 'interrupted')
     expect(f.submissions).toHaveLength(limit + 3) // burst slots and all three non-exclusive heavy jobs
     expect(f.submissions.filter(args => !args.includes('--exclusive'))).toHaveLength(3)
     s = JSON.parse(readFileSync(join(output, 'jobs.json'), 'utf8'))
@@ -822,10 +823,10 @@ describe('submit-once host lanes', () => {
           if (f.submissions.length === limit) throw new Error('lost reply')
           return id
         }
-        await expect(runJobs(output, s, f.scheduler, save)).rejects.toThrow('lost reply')
+        await expectRejectionToThrow(runJobs(output, s, f.scheduler, save), 'lost reply')
         const saved: RunState = JSON.parse(readFileSync(join(output, 'jobs.json'), 'utf8'))
         expect(Object.values(saved.jobs).filter(record => record.phase === 'submitting')).toHaveLength(1)
-        await expect(runJobs(output, saved, f.scheduler, save)).rejects.toThrow('Unconfirmed submission')
+        await expectRejectionToThrow(runJobs(output, saved, f.scheduler, save), 'Unconfirmed submission')
         expect(f.submissions).toHaveLength(limit)
       } else {
         const wait = f.scheduler.wait
@@ -836,9 +837,9 @@ describe('submit-once host lanes', () => {
           if (mode === 'unconfirmed-stop') status.reason = 'remote stop unconfirmed'
         }
         if (mode === 'unconfirmed-stop') {
-          await expect(runJobs(output, s, f.scheduler, save)).rejects.toThrow('host lane remains held')
+          await expectRejectionToThrow(runJobs(output, s, f.scheduler, save), 'host lane remains held')
           const saved: RunState = JSON.parse(readFileSync(join(output, 'jobs.json'), 'utf8'))
-          await expect(runJobs(output, saved, f.scheduler, save)).rejects.toThrow('host lane remains held')
+          await expectRejectionToThrow(runJobs(output, saved, f.scheduler, save), 'host lane remains held')
           expect(f.submissions).toHaveLength(limit + 3)
         } else {
           await runJobs(output, s, f.scheduler, () => {})
@@ -854,7 +855,7 @@ describe('submit-once host lanes', () => {
     second.key = 'forged-bursts'
     s.plan.jobs.push(second)
     s.canaries[second.key] = 'b'.repeat(32)
-    await expect(runJobs(output, s, f.scheduler, () => {})).rejects.toThrow()
+    await expectRejectionToThrow(runJobs(output, s, f.scheduler, () => {}))
     expect(f.submissions).toEqual([])
   })
   test.each(['exclusive-per-host'] as const)('%s: one exclusive batch survives partial waits and resume; no second submits', async isolation => {
@@ -862,7 +863,7 @@ describe('submit-once host lanes', () => {
     s.burstIsolation = isolation
     let saves = 0
     f.interrupt()
-    await expect(runJobs(output, s, f.scheduler, () => { saves++ })).rejects.toThrow('interrupted')
+    await expectRejectionToThrow(runJobs(output, s, f.scheduler, () => { saves++ }), 'interrupted')
     expect(f.submissions).toHaveLength(4)
     expect(Object.values(s.jobs).every(r => r.phase === 'submitted' && r.id)).toBe(true)
     const firstStatus = f.statuses.values().next().value!
@@ -875,20 +876,20 @@ describe('submit-once host lanes', () => {
   test('lost submit reply keeps intent and refuses automatic retry on resume', async () => {
     const s = state(), output = scratch(), f = fake(s, output)
     f.scheduler.submit = async () => { throw new Error('lost reply') }
-    await expect(runJobs(output, s, f.scheduler, () => {})).rejects.toThrow('lost reply')
+    await expectRejectionToThrow(runJobs(output, s, f.scheduler, () => {}), 'lost reply')
     expect(Object.values(s.jobs)[0]?.phase).toBe('submitting')
-    await expect(runJobs(output, s, f.scheduler, () => {})).rejects.toThrow('Unconfirmed submission')
+    await expectRejectionToThrow(runJobs(output, s, f.scheduler, () => {}), 'Unconfirmed submission')
   })
   test.each(['wrong-request', 'wrong-remote', 'similar-prefix', 'missing-request'])('host placement refuses %s', async bad => {
     const s = state(), output = scratch(), f = fake(s, output)
     f.interrupt()
-    await expect(runJobs(output, s, f.scheduler, () => {})).rejects.toThrow('interrupted')
+    await expectRejectionToThrow(runJobs(output, s, f.scheduler, () => {}), 'interrupted')
     const status = f.statuses.values().next().value!
     if (bad === 'wrong-request') status.requested_host = 'another-host'
     if (bad === 'missing-request') delete status.requested_host
     if (bad === 'wrong-remote') status.remote_host = 'another-host.example.invalid'
     if (bad === 'similar-prefix') status.remote_host = status.requested_host + '2.example.invalid'
-    await expect(runJobs(output, s, f.scheduler, () => {})).rejects.toThrow('Burst placed on a different host')
+    await expectRejectionToThrow(runJobs(output, s, f.scheduler, () => {}), 'Burst placed on a different host')
     expect(f.submissions).toHaveLength(4)
   })
   test('terminal build failure with no run exit frees its host lane', async () => {
@@ -905,7 +906,7 @@ describe('submit-once host lanes', () => {
   test('pinned AD failure precedes every submit; success runs once across resume', async () => {
     const s = state(), output = scratch(), f = fake(s, output); s.latestChecked = false
     let checks = 0
-    await expect(admitAndRun(output, repo, s, f.scheduler, () => {}, async () => { checks++; throw new Error('stale AD') })).rejects.toThrow('stale AD')
+    await expectRejectionToThrow(admitAndRun(output, repo, s, f.scheduler, () => {}, async () => { checks++; throw new Error('stale AD') }), 'stale AD')
     expect(f.submissions).toHaveLength(0)
     await admitAndRun(output, repo, s, f.scheduler, () => {}, async () => { checks++ })
     await admitAndRun(output, repo, s, f.scheduler, () => {}, async () => { throw new Error('second lookup') })
@@ -1509,7 +1510,7 @@ describe('clean commit and collab1 operator boundary', () => {
     mkdirSync(runDir, { recursive: true })
     if (started) writeFileSync(join(runDir, 'started'), '')
     if (manifestAt === 0) writeFileSync(join(runDir, 'manifest.json'), manifest)
-    await expect(collectCollab({ async call(argv) { calls.push(argv); return { code: 255, text: '' } } }, remote, root)).rejects.toThrow()
+    await expectRejectionToThrow(collectCollab({ async call(argv) { calls.push(argv); return { code: 255, text: '' } } }, remote, root))
     // Only sleep is accelerated; execute the actual captured wait unchanged.
     // Record the final count once, including explicit exits, rather than doing
     // filesystem I/O on every poll. The EXIT trap preserves the wait's status.
@@ -1608,7 +1609,7 @@ describe('clean commit and collab1 operator boundary', () => {
       return { code: 0, text: JSON.stringify(manifest) }
     } }, remote, output)
     if (stripPreserve) {
-      await expect(collection).rejects.toThrow('Incomplete collab1 evidence transfer')
+      await expectRejectionToThrow(collection, 'Incomplete collab1 evidence transfer')
       expect(treeDigest(destination)).not.toBe(manifest.exportHash)
     } else {
       expect(await collection).toEqual(manifest)
@@ -2784,7 +2785,7 @@ describe('per-script selection regression', () => {
       },
     }
     const save = () => saveJson(join(output, 'jobs.json'), s)
-    await expect(runJobs(output, s, scheduler, save)).rejects.toThrow('selection fixture interrupted wait')
+    await expectRejectionToThrow(runJobs(output, s, scheduler, save), 'selection fixture interrupted wait')
     expect(submissions).toHaveLength(limit)
     await runJobs(output, s, scheduler, save)
     expect(peak).toBeLessThanOrEqual(limit)
@@ -2805,7 +2806,7 @@ describe('per-script selection regression', () => {
     s.jobs = { [job.key]: { phase: 'submitted', id: row.id, host: BURST_HOSTS[0] } }
     Object.assign(row.status!, { requested_host: UNPINNED_ISOLATIONS.includes(isolation) ? null : BURST_HOSTS[0], exclusive: true, remote_host: 'outside-host.example.invalid' })
     const scheduler: Scheduler = { ...forbiddenScheduler([]), async status() { return row.status! } }
-    await expect(runJobs(output, s, scheduler, () => {})).rejects.toThrow(/different host/)
+    await expectRejectionToThrow(runJobs(output, s, scheduler, () => {}), /different host/)
     const verdict = mergeVerdict(output, p, rows, modules, goodCollab, s)
     expect(verdict.outcome).toBe('FAIL')
     expect(verdict.reasons).toContain(`${job.key}: Burst placed on a different host`)
@@ -4265,7 +4266,7 @@ describe('terminal placement verdict', () => {
       const problem = placementProblem(p.jobs[0]!, first.status!, s)
       expect(problem === null).toBe(good)
       if (good) await runJobs(root, s, deps.scheduler, () => { throw new Error('completed hosts already recorded') })
-      else await expect(runJobs(root, s, deps.scheduler, () => {})).rejects.toThrow(problem!)
+      else await expectRejectionToThrow(runJobs(root, s, deps.scheduler, () => {}), problem!)
       saveJson(join(root, 'jobs.json'), s)
       const saved = readFileSync(join(root, 'jobs.json'), 'utf8')
       for (const action of ['resume', 'merge', 'proof']) {

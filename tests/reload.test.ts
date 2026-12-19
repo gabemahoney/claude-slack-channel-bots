@@ -1,3 +1,4 @@
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { readAppliedPersonaConfig } from '../src/reload.ts'
 import { requireSupportedPersona } from './test-helpers/persona-config.ts'
 import { reviewLedger, reviewOutcomeLine, RELOAD_REVIEW_OUTCOME } from '../src/reload-review.ts'
@@ -856,7 +857,7 @@ describe('a start with a record runs the record', () => {
     await until(() => failing.lifecycle.keys('launch').length === 1)
     expect(failing.startDetection()).toBe(false)
     hold.fail(new Error('the start pass failed'))
-    await expect(failingPass).rejects.toThrow('the start pass failed')
+    await expectRejectionToThrow(failingPass, 'the start pass failed')
     expect(failing.startDetection()).toBe(true)
     const beforeFirst = failing.checkpoint()
     await failing.ticks.tick()
@@ -1019,7 +1020,7 @@ describe('the controller enforces the start call order', () => {
     h.writeConfig(configOf(...personas))
     const run = h.build()
 
-    await expect(run.controller.runStartBringUp()).rejects.toThrow(BRING_UP_ONCE)
+    await expectRejectionToThrow(run.controller.runStartBringUp(), BRING_UP_ONCE)
     expect(run.resolveStart().kind).toBe('applied')
     expect(() => run.resolveStart()).toThrow(RESOLVE_ONCE)
     const release = run.lifecycle.holdStartPass()
@@ -1028,8 +1029,8 @@ describe('the controller enforces the start call order', () => {
     const during = run.controller.runStartBringUp()
     release()
     await pass
-    await expect(during).rejects.toThrow(BRING_UP_ONCE)
-    await expect(run.controller.runStartBringUp()).rejects.toThrow(BRING_UP_ONCE)
+    await expectRejectionToThrow(during, BRING_UP_ONCE)
+    await expectRejectionToThrow(run.controller.runStartBringUp(), BRING_UP_ONCE)
 
     expect(run.lifecycle.startPasses).toHaveLength(1)
     expect(broughtUp(run)).toEqual(keysOf('alpha'))
@@ -1040,7 +1041,7 @@ describe('the controller enforces the start call order', () => {
     h.remove(h.paths.config)
     const refused = h.build()
     expect(refused.resolveStart().kind).toBe('refused')
-    await expect(refused.controller.runStartBringUp()).rejects.toThrow(BRING_UP_ONCE)
+    await expectRejectionToThrow(refused.controller.runStartBringUp(), BRING_UP_ONCE)
     expect(() => refused.resolveStart()).toThrow(RESOLVE_ONCE)
     expect(refused.logs).toHaveLength(1)
     expect(refused.lifecycle.startPasses).toEqual([])

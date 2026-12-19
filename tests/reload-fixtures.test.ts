@@ -1,4 +1,5 @@
 /** Execute the integration printer bodies with real package modules and scratch files. */
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { readFileSync, writeFileSync, mkdirSync, rmSync, existsSync, symlinkSync, copyFileSync, mkdtempSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -51,25 +52,25 @@ test.each([...config.DELIVERY_MODES])('integration request printer builds valid 
   expect(request).toEqual(requests.buildReviewRequest('fixture', 0, 'request', [requests.buildOperatorAssignment(persona, state.incarnation('alpha')!, channel, delivery)]))
   h.writeRequestBytes(text); await tick()
   expect(await print('operatorReviewPending', h.paths.config, h.paths.lastApplied, h.paths.pending, 'fixture')).toBe('')
-  await expect(print('operatorReviewPending', h.paths.config, h.paths.lastApplied, h.paths.pending, 'unknown')).rejects.toThrow()
+  await expectRejectionToThrow(print('operatorReviewPending', h.paths.config, h.paths.lastApplied, h.paths.pending, 'unknown'))
   run.request('refresh', [], 'new-review'); await tick()
-  await expect(print('operatorReviewPending', h.paths.config, h.paths.lastApplied, h.paths.pending, 'fixture')).rejects.toThrow()
+  await expectRejectionToThrow(print('operatorReviewPending', h.paths.config, h.paths.lastApplied, h.paths.pending, 'fixture'))
   expect(await print('operatorReviewPending', h.paths.config, h.paths.lastApplied, h.paths.pending, 'new-review')).toBe('')
   const before = join(h.root, 'before-authority'); writeFileSync(before, h.readRecord()!)
   run.request('cancel'); await tick()
-  await expect(print('operatorReviewPending', h.paths.config, h.paths.lastApplied, h.paths.pending, 'fixture')).rejects.toThrow()
+  await expectRejectionToThrow(print('operatorReviewPending', h.paths.config, h.paths.lastApplied, h.paths.pending, 'fixture'))
   expect(await print('sharedApplicationPreserved', h.paths.config, before, h.paths.lastApplied)).toBe('')
-  await expect(print('sharedAuthorityPreserved', h.paths.config, before, h.paths.lastApplied)).rejects.toThrow()
+  await expectRejectionToThrow(print('sharedAuthorityPreserved', h.paths.config, before, h.paths.lastApplied))
   expect(_assignFixture(state, 'alpha', state.incarnation('alpha')!, channel, delivery, state.revision,
     fixtureThreadHybridSince(state.snapshot()))).toMatchObject({ kind: 'applied' })
-  await expect(print('sharedApplicationPreserved', h.paths.config, before, h.paths.lastApplied)).rejects.toThrow()
+  await expectRejectionToThrow(print('sharedApplicationPreserved', h.paths.config, before, h.paths.lastApplied))
 })
 
 test('test10 consumed-review oracle rejects missing, merely previewed, attempted and superseded outcomes while accepting exactly the applied gesture', async () => {
   run.request('request'); await tick()
   const review = join(h.root, 'rotation.review'); writeFileSync(review, h.readPending()!)
   const fp = h.pendingFingerprint()!, current = h.readRecord()!
-  await expect(print('sharedReviewConsumed', h.paths.config, h.paths.lastApplied, review)).rejects.toThrow()
+  await expectRejectionToThrow(print('sharedReviewConsumed', h.paths.config, h.paths.lastApplied, review))
   assertNoLeak(run.captured()); h.confirm(); await tick()
   expect(await print('sharedReviewConsumed', h.paths.config, h.paths.lastApplied, review)).toBe('')
   const consumed = h.readRecord()!
@@ -77,13 +78,13 @@ test('test10 consumed-review oracle rejects missing, merely previewed, attempted
     const state = shared.parseSharedChannelState(consumed, h.paths.lastApplied)!
     reviews.reviewLedger(state)!.outcomes[fp]!.status = status
     writeFileSync(h.paths.lastApplied, shared.serializeSharedChannelState(state))
-    await expect(print('sharedReviewConsumed', h.paths.config, h.paths.lastApplied, review)).rejects.toThrow()
+    await expectRejectionToThrow(print('sharedReviewConsumed', h.paths.config, h.paths.lastApplied, review))
   }
   writeFileSync(h.paths.lastApplied, current)
-  await expect(print('sharedReviewConsumed', h.paths.config, h.paths.lastApplied, review)).rejects.toThrow()
+  await expectRejectionToThrow(print('sharedReviewConsumed', h.paths.config, h.paths.lastApplied, review))
   writeFileSync(h.paths.lastApplied, consumed)
   writeFileSync(review, fingerprints.composePendingFile('0'.repeat(64), 'foreign review'))
-  await expect(print('sharedReviewConsumed', h.paths.config, h.paths.lastApplied, review)).rejects.toThrow()
+  await expectRejectionToThrow(print('sharedReviewConsumed', h.paths.config, h.paths.lastApplied, review))
 })
 
 test.each([
@@ -167,11 +168,11 @@ restore_stopped_downgrade
 
 test('test40 baseline refuses resume=true and unconsumed operator intent instead of discarding it', async () => {
   run.request('request'); await tick()
-  await expect(print('stoppedDowngradeBaseline', h.paths.config, h.paths.lastApplied)).rejects.toThrow()
+  await expectRejectionToThrow(print('stoppedDowngradeBaseline', h.paths.config, h.paths.lastApplied))
   run.request('cancel'); await tick()
   const input = JSON.parse(h.readConfig()!.toString()); input.resume_enabled = true; h.writeConfig(input)
   await tick(); h.confirm(); await tick()
-  await expect(print('stoppedDowngradeBaseline', h.paths.config, h.paths.lastApplied)).rejects.toThrow()
+  await expectRejectionToThrow(print('stoppedDowngradeBaseline', h.paths.config, h.paths.lastApplied))
 })
 
 test('test9 unchanged-persona isolation counts every runtime line, excluding only review lines', () => {

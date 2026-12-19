@@ -1,5 +1,6 @@
 /** Local TLC runtime decision replay after the cardinal-rule model migration.
  * Local evidence keeps its own provenance; it is never a scheduler certificate. */
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { afterEach, expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -104,7 +105,7 @@ test.each([
   const c = coverage()
   const envelope = decodeDeliveryFixture(join(fixtures, name), c.fixtures[name])
   await replayDeliveryFixture(envelope)
-  await expect(replayDeliveryFixture(envelope, mutant)).rejects.toThrow('production choice/target mismatch')
+  await expectRejectionToThrow(replayDeliveryFixture(envelope, mutant), 'production choice/target mismatch')
   expect(readFileSync(join(repo, 'src/delivery-policy.ts'), 'utf8')).toBe(original)
 })
 
@@ -132,9 +133,9 @@ test.each([
     // fault retains them as ordinary accepted items: in `accepted`, not listed as withdrawn.
     return { ...k, p: { ...k.p, accepted: [...new Set([...k.p.accepted, ...withdrawn])], withdrawn: [] } }
   }
-  await expect(replayDeliveryFixture(envelope, {
+  await expectRejectionToThrow(replayDeliveryFixture(envelope, {
     decideEngine: k => decideEngine(knowledge(k)),
     decideGate: k => decideGate(knowledge(k)),
     selectDeliveryTarget: k => selectDeliveryTarget(knowledge(k)),
-  })).rejects.toThrow('production choice/target mismatch')
+  }), 'production choice/target mismatch')
 })

@@ -24,6 +24,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+import { expectResolution } from './test-helpers/promise-assertions.ts'
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
@@ -574,18 +575,18 @@ describe('cron-scheduler — dispatcher error isolation', () => {
     scheduler.start()
 
     // tick() must resolve, never reject, even though fire() threw.
-    await expect(scheduler.tick()).resolves.toBeUndefined()
+    expect(await expectResolution(scheduler.tick())).toBeUndefined()
     expect(attempts).toHaveLength(1)
 
     // Same minute again: the at-most-once map already recorded this minute for
     // the instance, and the monotonic guard skips the whole pass → no re-dispatch.
-    await expect(scheduler.tick()).resolves.toBeUndefined()
+    expect(await expectResolution(scheduler.tick())).toBeUndefined()
     expect(attempts).toHaveLength(1)
 
     // Advance one minute: the tick fires again despite the prior rejection (the
     // failure did not poison the chain or the bookkeeping).
     clock.advanceMinutes(1)
-    await expect(scheduler.tick()).resolves.toBeUndefined()
+    expect(await expectResolution(scheduler.tick())).toBeUndefined()
     expect(attempts).toHaveLength(2)
     expect(attempts[1]!.promptPath).toBe('/p/a.md')
   })
@@ -611,7 +612,7 @@ describe('cron-scheduler — dispatcher error isolation', () => {
     const scheduler = build(clock, flakyDispatcher)
     scheduler.start()
 
-    await expect(scheduler.tick()).resolves.toBeUndefined()
+    expect(await expectResolution(scheduler.tick())).toBeUndefined()
 
     // All three were attempted in line order — the middle throw did not abort the
     // pass or skip the third schedule.

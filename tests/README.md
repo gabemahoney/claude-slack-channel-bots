@@ -145,6 +145,10 @@ Those are the canonical queue/shared-authority input contracts; the inventory
 also describes exact byte/shutdown assertions and isolated jq projections.
 See [Bounded costs](../docs/testing-guide.md#bounded-costs) for the own-root skew pin.
 
+For promise outcomes, use the helpers in
+`tests/test-helpers/promise-assertions.ts`; their usage rules are in the
+[Assertions guidance](../docs/testing-guide.md#assertions).
+
 During the Agent Delivery overlay window, Compile, Unit Tests, Lint (none)
 and commit checks require the Main Agent's uncommitted scratch client overlay,
 recorded on Epic 3 Progress: b.7ff before freeze, the exact RC client afterward.

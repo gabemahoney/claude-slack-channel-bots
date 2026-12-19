@@ -1,3 +1,4 @@
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { makeEngineHarness } from './test-helpers/delivery-engine.ts'
 import { makeRecoveryHarness } from './test-helpers/recovery-harness.ts'
 import { afterEach, expect, test } from 'bun:test'
@@ -48,7 +49,7 @@ test.each(['next_step', 'after_turn'] as const)('%s applies to both the first se
   const h = await makeBusyHarness()
   try {
     h.script.sendKeysError = errCallTimeout('send-keys')
-    await expect(h.step({ busySendTiming: timing })).rejects.toThrow()
+    await expectRejectionToThrow(h.step({ busySendTiming: timing }))
     const first = h.calls.sendKeysCalls[0]!
     h.script.sendKeysError = undefined
     h.script.getDeliveryResult = cannedDeliveryLookup(undefined, 'unknown')
@@ -68,7 +69,7 @@ test('launched timing persists across reconnecting CSCB and stays independent by
   await launchWithBusySendTiming('alpha', 'after_turn', async () => {}, () => false)
   expect(openBusySendTimingStore(root).timing('alpha')).toBe('after_turn')
   expect(store.timing('bravo')).toBe('next_step')
-  await expect(launchWithBusySendTiming('alpha', 'next_step', async () => { throw Error('collision') }, () => false)).rejects.toThrow('collision')
+  await expectRejectionToThrow(launchWithBusySendTiming('alpha', 'next_step', async () => { throw Error('collision') }, () => false), 'collision')
   expect(store.timing('alpha')).toBe('after_turn')
   assertNoLeak(writtenFile(join(root, 'busy-send-timing.json')))
 })
@@ -76,11 +77,11 @@ test('launched timing persists across reconnecting CSCB and stays independent by
 test('timing is recorded before dispatch and retained on an uncertain Launch without a pending marker', async () => {
   const root = scratch(), store = openBusySendTimingStore(root)
   setBusySendTimingStore(store)
-  await expect(launchWithBusySendTiming('alpha', 'after_turn', async () => {
+  await expectRejectionToThrow(launchWithBusySendTiming('alpha', 'after_turn', async () => {
     expect(openBusySendTimingStore(root).timing('alpha')).toBe('after_turn')
     expect(JSON.parse(readFileSync(join(root, 'busy-send-timing.json'), 'utf8'))).toEqual({ alpha: { timing: 'after_turn' } })
     throw Error('timeout')
-  }, () => true)).rejects.toThrow('timeout')
+  }, () => true), 'timeout')
   expect(store.timing('alpha')).toBe('after_turn')
   assertNoLeak(writtenFile(join(root, 'busy-send-timing.json')))
 })
@@ -211,7 +212,7 @@ test('a definite refusal during a read failure preserves the previously unreadab
   let broken = true
   const store = createBusySendTimingStore({ read() { if (broken) throw Error('inert read failure'); return '{"alpha":{"timing":"after_turn"}}' }, write() {} })
   setBusySendTimingStore(store)
-  await expect(launchWithBusySendTiming('alpha', 'next_step', async () => { throw Error('definite refusal') }, () => false)).rejects.toThrow('definite refusal')
+  await expectRejectionToThrow(launchWithBusySendTiming('alpha', 'next_step', async () => { throw Error('definite refusal') }, () => false), 'definite refusal')
   broken = false
   expect(store.timing('alpha')).toBe('after_turn')
 })

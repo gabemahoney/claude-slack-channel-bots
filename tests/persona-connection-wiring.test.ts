@@ -1,3 +1,4 @@
+import { expectResolution } from './test-helpers/promise-assertions.ts'
 import { personaInputOf, requireSupportedPersona } from './test-helpers/persona-config.ts'
 import { createPersonaUpPredicate } from '../src/persona-start.ts'
 
@@ -635,7 +636,7 @@ describe('a throwing logger never skips an intake, an action or an ack (b.aos)',
     const event = build({ channel: CS })
     const ack = recordingAck()
 
-    await expect(router(h.A.key, eventName, { ack: ack.ack, event })).resolves.toBeUndefined()
+    expect(await expectResolution(router(h.A.key, eventName, { ack: ack.ack, event }) as Promise<void>)).toBeUndefined()
 
     expect(intake.calls).toEqual([{ event, key: h.A.key }])
     expect(ack.count()).toBe(1)
@@ -649,7 +650,7 @@ describe('a throwing logger never skips an intake, an action or an ack (b.aos)',
     const { router, logs } = plugThrowing(h, intake)
     const ack = recordingAck()
 
-    await expect(router(h.A.key, 'channel_created' as PersonaSocketEventName, { ack: ack.ack })).resolves.toBeUndefined()
+    expect(await expectResolution(router(h.A.key, 'channel_created' as PersonaSocketEventName, { ack: ack.ack }) as Promise<void>)).toBeUndefined()
 
     expect(ack.count()).toBe(1)
     expect(intake.calls).toEqual([])
@@ -679,10 +680,10 @@ describe('a throwing logger never skips an intake, an action or an ack (b.aos)',
     })
     const { router, logs } = plugThrowing(h, recordingIntake(), { handleClick: click.handleClick })
 
-    await expect(router(h.A.key, 'interactive', {
+    expect(await expectResolution(router(h.A.key, 'interactive', {
       ack: async () => void order.push('ack'),
       body: blockActions(['first_action', 'second_action']),
-    })).resolves.toBeUndefined()
+    }) as Promise<void>)).toBeUndefined()
 
     expect(order).toEqual(['first_action', 'second_action', 'ack'])
     expect(logs.filter((l) => l.includes('interactive action 1 of 2 handling failed'))).toHaveLength(1)
