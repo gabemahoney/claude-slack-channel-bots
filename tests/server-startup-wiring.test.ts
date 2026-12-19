@@ -1,3 +1,4 @@
+import { expectRejection, expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { botSystemPromptPath, SystemPromptWriteError } from '../src/bot-system-prompt.ts'
 import { buildDeliveryDiagnostic, queueErrorCode, SYSTEM_PROMPT_UNWRITABLE } from '../src/persona-diagnostics.ts'
 import { redactSlackLogText } from '../src/slack-log-redaction.ts'
@@ -7543,7 +7544,7 @@ describe('delivery ownership wiring', () => {
         expect(accepted.status).toBe('accepted')
         if (accepted.status === 'failed') throw new Error('fixture acceptance failed')
         io.fail('fsync', 'alpha', { match: path => path === queuePath(root) })
-        await expect(queue.append('alpha', sentRecord(accepted.seq))).rejects.toThrow('fixture fsync refused')
+        await expectRejectionToThrow(queue.append('alpha', sentRecord(accepted.seq)), 'fixture fsync refused')
       }
       const unsafe = fault === 'durability-pending' || fault === 'writer-blocked'
       expect(queue.isWritable!('alpha')).toBe(!unsafe)
@@ -8957,7 +8958,7 @@ describe('Thread Memory failure wiring', () => {
     expect(calls).toEqual([`retry:${key}`, `lookup:${key}`, `resolver:${key}`, `post-holds:${key}`])
     pending.resolve()
     if (failure === 'none') await done
-    else await expect(done).rejects.toThrow(`fixture ${failure} forget failed`)
+    else await expectRejectionToThrow(done as Promise<void>, `fixture ${failure} forget failed`)
   })
 
   test('production gate fences submitted/open windows, cancels late reads, and rearms only the next life', async () => {
@@ -9706,7 +9707,7 @@ describe('Memory Hold server wiring', () => {
         forget: (received: string) => { expect(received).toBe(key); calls.push(name); if (name === failed) throw error },
       }])),
     })
-    await expect(routing.forget(key)).rejects.toBe(error)
+    expect(await expectRejection(routing.forget(key))).toBe(error)
     expect(calls).toEqual(owners)
   })
 
@@ -9725,7 +9726,7 @@ describe('Memory Hold server wiring', () => {
         threadMemoryRetries: { forget: (...args: unknown[]) => calls.push(['retries', ...args]) },
         threadMemory: { remove: async (key: string) => { calls.push(['remove', key]) } },
       })
-      await expect(run({ key })).rejects.toBe(error)
+      expect(await expectRejection(run({ key }))).toBe(error)
     }
     expect(calls).toEqual([['lookup', key], ['own-post', key], ['post-holds', key], ['forget', key], ['retries', key, 'removal'], ['remove', key]])
   })
@@ -9743,7 +9744,7 @@ describe('Memory Hold server wiring', () => {
       threadMemoryRetries: { forget: (...args: unknown[]) => calls.push(['retries', ...args]) },
       threadMemory: { remove: async (key: string) => { calls.push(['remove', key]) } },
     })
-    await expect(run({ key })).rejects.toBe(error)
+    expect(await expectRejection(run({ key }))).toBe(error)
     expect(calls).toEqual([['lookup', key], ['own-post', key], ['post-holds', key], ['forget', key], ['retries', key, 'removal'], ['remove', key]])
   })
 

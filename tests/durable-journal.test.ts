@@ -1,3 +1,4 @@
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import * as fs from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -300,11 +301,11 @@ describe('directory durability and modes', () => {
     const r = recordingFs(), j = journal(r.fs), rollback: AppendRollback = {}
     seed('old\n'); fs.chmodSync(path, 0o666)
     r.control.fail = op => op.step === 'fchmod'
-    await expect(j.durableAppend(path, Buffer.from('unaccepted\n'), rollback)).rejects.toThrow('EIO injected fchmod')
+    await expectRejectionToThrow(j.durableAppend(path, Buffer.from('unaccepted\n'), rollback), 'EIO injected fchmod')
     expect(read()).toEqual(Buffer.from('old\n'))
     expect(r.ops.filter(op => op.step === 'write')).toEqual([])
     r.control.fail = op => op.path === path && (op.step === 'sync' || op.step === 'truncate')
-    await expect(j.durableAppend(path, Buffer.from('unaccepted\n'), rollback)).rejects.toThrow()
+    await expectRejectionToThrow(j.durableAppend(path, Buffer.from('unaccepted\n'), rollback))
     expect(rollback.pendingRollback).toBe(4)
     r.control.fail = () => false
     await j.durableAppend(path, Buffer.from('retry\n'), rollback)
@@ -360,7 +361,7 @@ describe('directory durability and modes', () => {
   test.each(['mkdir', 'stat', 'chmod', 'open', 'sync'] as const)('a failed ensure at %s stays retryable before append', async step => {
     const r = recordingFs(), j = journal(r.fs)
     r.control.fail = op => op.step === step
-    await expect(j.durableAppend(path, Buffer.from('new\n'))).rejects.toThrow(`EIO injected ${step}`)
+    await expectRejectionToThrow(j.durableAppend(path, Buffer.from('new\n')), `EIO injected ${step}`)
     expect(fs.existsSync(path)).toBe(false)
     r.control.fail = () => false; r.ops.length = 0
     await j.durableAppend(path, Buffer.from('new\n'))
@@ -387,7 +388,7 @@ describe('directory durability and modes', () => {
       else r.control.before = op => { if (op.step === 'mkdir') r.control.stat = identity }
     }
     r.control.fail = op => op.step === 'sync' && op.path === root
-    await expect(j.ensureDir()).rejects.toThrow('EIO injected sync')
+    await expectRejectionToThrow(j.ensureDir(), 'EIO injected sync')
     r.control.fail = () => false; r.ops.length = 0
     await j.ensureDir()
     expect(r.ops.filter(op => op.step === 'sync').map(op => op.path)).toEqual([root])
@@ -429,7 +430,7 @@ describe('directory durability and modes', () => {
     // The recreation reuses the old identity; its own parent sync fails.
     r.control.hold = () => undefined; r.control.stat = identity
     r.control.fail = op => op.step === 'sync' && op.path === root
-    await expect(j.ensureDir()).rejects.toThrow('EIO injected sync')
+    await expectRejectionToThrow(j.ensureDir(), 'EIO injected sync')
     r.control.fail = () => false
     gate.release(); await older
     r.ops.length = 0
@@ -487,7 +488,7 @@ describe('directory sync only while a file entry may not be durable', () => {
     ['a rewrite whose rename onto the missing file fails, then another path\'s directory sync', 'and the directory', async (j: Journal, r: Recording) => {
       fs.rmSync(path)
       r.control.fail = op => op.step === 'rename'
-      await expect(j.rewrite(path, Buffer.from('new\n'))).rejects.toThrow('EIO injected rename')
+      await expectRejectionToThrow(j.rewrite(path, Buffer.from('new\n')), 'EIO injected rename')
       r.control.fail = () => false
       expect(fs.existsSync(path)).toBe(false)
       await otherSync(j)
@@ -528,7 +529,7 @@ describe('directory sync only while a file entry may not be durable', () => {
       await quiesce(r)
       expect(dirGates).toHaveLength(2)
       dirGates[1]!.fail(Object.assign(new Error('EIO held directory sync'), { code: 'EIO' }))
-      await expect(rewriting).rejects.toThrow('EIO held directory sync')
+      await expectRejectionToThrow(rewriting, 'EIO held directory sync')
     }
     dirGates[0]!.release(); await older
     // The append checks its entry only after the older sync has returned.
@@ -554,7 +555,7 @@ describe('directory sync only while a file entry may not be durable', () => {
     expect(r.io.held()).toBe(1)
     r.control.hold = () => undefined
     if (outcome === 'succeeds') { gate.release(); await synced }
-    else { gate.fail(Object.assign(new Error('EIO held directory sync'), { code: 'EIO' })); await expect(synced).rejects.toThrow('EIO held directory sync') }
+    else { gate.fail(Object.assign(new Error('EIO held directory sync'), { code: 'EIO' })); await expectRejectionToThrow(synced, 'EIO held directory sync') }
     r.ops.length = 0
     await j.durableAppend(path, Buffer.from('alpha\n'))
     expect(syncs(r.ops)).toEqual(outcome === 'succeeds' ? [path] : [path, dir])
@@ -613,7 +614,7 @@ describe('append and rollback', () => {
     const r = recordingFs(), j = journal(r.fs), rollback: AppendRollback = {}
     await j.durableAppend(path, Buffer.from('saved\n'), rollback)
     r.control.fail = op => op.path === path && (op.step === 'sync' || op.step === 'truncate')
-    await expect(j.durableAppend(path, Buffer.from('unaccepted'), rollback)).rejects.toThrow()
+    await expectRejectionToThrow(j.durableAppend(path, Buffer.from('unaccepted'), rollback))
     expect(rollback.pendingRollback).toBe(6)
     r.control.fail = () => false
     await j.reconcileRollback(path, rollback)
@@ -714,7 +715,7 @@ describe('append and rollback', () => {
       return false
     }
     if (failure === 'zero write' || failure === 'negative write') r.control.maxChunk = failure === 'zero write' ? 0 : -1
-    await expect(j.durableAppend(path, Buffer.from('failed\n'), rollback)).rejects.toThrow()
+    await expectRejectionToThrow(j.durableAppend(path, Buffer.from('failed\n'), rollback))
     expect(read()).toEqual(old)
     expect(rollback.pendingRollback).toBeUndefined()
     r.control.fail = () => false; r.control.maxChunk = 2; r.ops.length = 0
@@ -732,13 +733,13 @@ describe('append and rollback', () => {
     const r = recordingFs(), j = journal(r.fs), rollback: AppendRollback = {}, old = Buffer.from('old\n')
     seed(old); await j.ensureDir()
     r.control.fail = op => (op.step === 'sync' || op.step === 'truncate') && op.path === path
-    await expect(j.durableAppend(path, Buffer.from('unaccepted\n'), rollback)).rejects.toThrow()
+    await expectRejectionToThrow(j.durableAppend(path, Buffer.from('unaccepted\n'), rollback))
     expect(read()).toEqual(Buffer.from('old\nunaccepted\n'))
     expect(rollback.pendingRollback).toBe(old.length)
     r.control.fail = op => op.path === path && op.step === failure
-    await expect(j.durableAppend(path, Buffer.from('also unaccepted\n'), rollback)).rejects.toThrow()
+    await expectRejectionToThrow(j.durableAppend(path, Buffer.from('also unaccepted\n'), rollback))
     expect(rollback.pendingRollback).toBe(old.length)
-    await expect(j.reconcileRollback(path, rollback)).rejects.toThrow()
+    await expectRejectionToThrow(j.reconcileRollback(path, rollback))
     expect(rollback.pendingRollback).toBe(old.length)
     r.control.fail = () => false; r.ops.length = 0
     await j.reconcileRollback(path, rollback)
@@ -754,7 +755,7 @@ describe('append and rollback', () => {
     const r = recordingFs(), j = journal(r.fs), rollback: AppendRollback = {}
     seed('old\n'); await j.ensureDir()
     r.control.fail = op => op.path === path && ['sync', 'truncate'].includes(op.step)
-    await expect(j.durableAppend(path, Buffer.from('unaccepted\n'), rollback)).rejects.toThrow()
+    await expectRejectionToThrow(j.durableAppend(path, Buffer.from('unaccepted\n'), rollback))
     r.control.fail = () => false; r.ops.length = 0
     r.control.before = op => { if (op.step === 'write') expect(read()).toEqual(Buffer.from('old\n')) }
     await j.durableAppend(path, Buffer.from('retry\n'), rollback)
@@ -784,7 +785,7 @@ describe('Thread Memory torn-tail removal', () => {
     expect(rollback.pendingRollback).toBe(old.length)
     const act = () => operation === 'append' ? j.durableAppend(path, Buffer.from('new\n'), rollback) : j.reconcileRollback(path, rollback)
     r.control.fail = op => op.step === 'truncate'
-    await expect(act()).rejects.toThrow('EIO injected truncate')
+    await expectRejectionToThrow(act(), 'EIO injected truncate')
     expect(read()).toEqual(Buffer.concat([old, fragment]))
     expect(rollback.pendingRollback).toBe(old.length)
     r.control.fail = () => false
@@ -934,7 +935,7 @@ describe('whole-file rewrite', () => {
         const [step, target] = failure.split('-')
         return op.step === step && (target === 'temp' ? temp : op.path === dir)
       }
-      await expect(j.rewrite(path, next)).rejects.toThrow('EIO injected')
+      await expectRejectionToThrow(j.rewrite(path, next), 'EIO injected')
       if (failure === 'partial-write') expect(r.ops.filter(op => op.step === 'write' && op.path.endsWith('.tmp')).map(op => op.form)).toEqual(['callback', 'callback'])
       expect(read()).toEqual(failure.endsWith('-directory') ? next : old)
       expect(fs.readdirSync(dir)).toEqual(['alpha.jsonl'])
@@ -1490,7 +1491,7 @@ describe('disk waits run on the I/O pool; only read-time quarantine blocks', () 
     const r = recordingFs(), j = journal(r.fs), rollback: AppendRollback = {}
     seed('old\n')
     r.control.fail = op => op.path === path && (op.step === 'sync' || op.step === 'truncate')
-    await expect(j.durableAppend(path, Buffer.from('unaccepted\n'), rollback)).rejects.toThrow()
+    await expectRejectionToThrow(j.durableAppend(path, Buffer.from('unaccepted\n'), rollback))
     expect(rollback.pendingRollback).toBe('old\n'.length)
     r.control.fail = () => false
     await j.reconcileRollback(path, rollback)
@@ -1632,7 +1633,7 @@ describe('disk waits run on the I/O pool; only read-time quarantine blocks', () 
     await yieldToEventLoop()
     expect(read()).toEqual(Buffer.from('old\nunaccepted\n'))
     gate.fail(Object.assign(new Error('EIO held sync'), { code: 'EIO' }))
-    await expect(held).rejects.toThrow('EIO held sync')
+    await expectRejectionToThrow(held, 'EIO held sync')
     expect(read()).toEqual(Buffer.from('old\n'))
     expect(rollback.pendingRollback).toBeUndefined()
     expect(r.paths.size).toBe(0)
@@ -1704,7 +1705,7 @@ describe('test-only append timing', () => {
     seed('old\n'); await j.ensureDir()
     setDurableAppendTimer(h.timer)
     h.r.control.fail = op => op.path === path && (op.step === 'sync' || op.step === 'truncate')
-    await expect(j.durableAppend(path, Buffer.from('unaccepted\n'), rollback)).rejects.toThrow()
+    await expectRejectionToThrow(j.durableAppend(path, Buffer.from('unaccepted\n'), rollback))
     expect(h.timings).toEqual([])
     h.r.control.fail = () => false
     await j.durableAppend(path, Buffer.from('retry\n'), rollback)

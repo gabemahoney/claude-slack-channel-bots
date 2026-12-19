@@ -50,6 +50,7 @@
  * every line and recorded failure.
  */
 
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { SERVER_POST_METADATA } from './test-helpers/server-post.ts'
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -842,7 +843,7 @@ describe('the gate (begin)', () => {
     await deliver(C, 'n1')
     expect(hold.view(C.key).heldNotices).toBe(1)
     resolverThrows = 1
-    await expect(retry.post(C, client(C), prompt('p'))).rejects.toThrow('resolver threw')
+    await expectRejectionToThrow(retry.post(C, client(C), prompt('p')), 'resolver threw')
 
     // No release: `post` itself ended the attempt.
     const again = hold.begin(C.key)

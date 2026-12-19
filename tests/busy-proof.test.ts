@@ -1,3 +1,4 @@
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { combineBusyTimingReports } from './real-agent/busy-timing-reports.ts'
 import { expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
@@ -235,14 +236,14 @@ test('a terminal record that never arrives fails at 180 s and retains the exact 
   try {
     const clock = fakeClock(), secret = fakeToken('sk-'), output: string[] = []
     let reads = 0, finalSnapshot: BusyProofSnapshot | undefined
-    await expect(pollBusyProof(async () => { reads++; return snapshot(false, 'PRIVATE ' + secret) }, prove,
+    await expectRejectionToThrow(pollBusyProof(async () => { reads++; return snapshot(false, 'PRIVATE ' + secret) }, prove,
       (value, timing, error) => {
         finalSnapshot = value
         emitBusyProofFailure(value, 2, timing, error, line => {
           output.push(line)
           retainFailureLine(directory, line, value => value)
         })
-      }, clock)).rejects.toThrow('completed tool turn evidence missing')
+      }, clock), 'completed tool turn evidence missing')
     expect(clock.now()).toBe(BUSY_PROOF_WAIT_MS)
     expect(BUSY_PROOF_WAIT_MS).toBe(180_000)
     expect(reads).toBe(1801)
@@ -271,7 +272,7 @@ test.each([0, 1])('completion at the deadline plus %s ms obeys the existing boun
     expect(await result).toMatchObject({ turn: 'same' })
     expect(failures).toEqual([])
   } else {
-    await expect(result).rejects.toThrow('after the 180 s bound')
+    await expectRejectionToThrow(result, 'after the 180 s bound')
     expect(failures).toHaveLength(1)
   }
 })
@@ -279,12 +280,12 @@ test.each([0, 1])('completion at the deadline plus %s ms obeys the existing boun
 test('polling does not accept an earlier terminal record or an unrelated tool result', async () => {
   for (const mutation of ['earlier', 'unrelated']) {
     const clock = fakeClock()
-    await expect(pollBusyProof(async () => {
+    await expectRejectionToThrow(pollBusyProof(async () => {
       const value = snapshot(true)
       if (mutation === 'earlier') value.own.at(-1)!.at = 300
       else value.own[1]!.value.message.content[0].tool_use_id = 'other-tool'
       return value
-    }, prove, () => {}, clock)).rejects.toThrow(mutation === 'earlier' ? 'completed tool turn evidence missing' : 'no unique matching result')
+    }, prove, () => {}, clock), mutation === 'earlier' ? 'completed tool turn evidence missing' : 'no unique matching result')
     expect(clock.now()).toBe(BUSY_PROOF_WAIT_MS)
   }
 })

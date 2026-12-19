@@ -10,6 +10,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+import { expectRejection } from './test-helpers/promise-assertions.ts'
 import { describe, expect, test } from 'bun:test'
 import { createPersonaSerializer, type PersonaSerializer } from '../src/persona-serializer.ts'
 
@@ -112,8 +113,8 @@ describe('createPersonaSerializer: one persona', () => {
     const returned = s.run('alpha', () => { order.push('returns'); return 42 })
     const after = s.run('alpha', async () => { order.push('after'); return 'still runs' })
 
-    await expect(rejected).rejects.toBe(rejection)
-    await expect(threw).rejects.toBe(thrown)
+    expect(await expectRejection(rejected)).toBe(rejection)
+    expect(await expectRejection(threw)).toBe(thrown)
     expect(await returned).toBe(42)
     expect(await after).toBe('still runs')
     expect(order).toEqual(['rejects', 'throws', 'returns', 'after'])

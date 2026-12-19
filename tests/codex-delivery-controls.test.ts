@@ -1,5 +1,6 @@
 /** D1 refusal and evidence controls only. Every rollout below is synthetic;
  * these controls perform no login access, model call or native launch. */
+import { expectRejection, expectRejectionToThrow, expectResolution } from './test-helpers/promise-assertions.ts'
 import { describe, expect, test } from 'bun:test'
 import { isAdErrorInstance } from '../src/ad-error-class.ts'
 import { ErrDialogMaybeOpen, ErrInvalidFlags, ErrSendKeysWhileRelayed, ErrRelayFallenBack } from 'agent-director'
@@ -52,21 +53,21 @@ describe('round 3 Codex cleanup after a fatal scenario (synthetic; no native pro
     }) as { latch(error: Error): never; stage(): string; cleanup(): Promise<boolean>; scenario(): Promise<boolean> }
     expect(() => d.latch(firstError)).toThrow(firstError.message)
     if (outcome === 'sweep-failure') {
-      await expect(d.cleanup()).rejects.toBe(cleanupError)
+      expect(await expectRejection(d.cleanup())).toBe(cleanupError)
       expect(calls).toEqual(['kill', 'sweep']); expect(at).toBe(0); expect(records).toEqual([])
     } else if (outcome === 'still-live') {
-      await expect(d.cleanup()).rejects.toThrow('row retirement: observation incomplete within bound')
+      await expectRejectionToThrow(d.cleanup(), 'row retirement: observation incomplete within bound')
       expect(at).toBe(30000)
       expect(calls.filter(call => call === 'sweep')).toHaveLength(120)
       expect(calls.filter(call => call === 'get')).toHaveLength(120)
       expect(records).toEqual([{ label: 'bound', value: { step: 'row retirement', milliseconds: 30000 } }])
     } else {
-      await expect(d.cleanup()).resolves.toBe(true)
+      expect(await expectResolution(d.cleanup())).toBe(true)
       expect(calls).toEqual(['kill', 'sweep', 'get']); expect(at).toBe(0); expect(records).toEqual([])
     }
     expect(d.stage()).toBe(failureStage)
     const priorCalls = [...calls]
-    await expect(d.scenario()).rejects.toBe(firstError)
+    expect(await expectRejection(d.scenario())).toBe(firstError)
     expect(d.stage()).toBe(failureStage); expect(calls).toEqual(priorCalls)
     assertNoLeak({ calls, records })
   })
@@ -126,7 +127,7 @@ describe('Codex driver late AD readiness (synthetic; no native process)', () => 
   })
   test.each(['', 123])('times out without declaring readiness or building for session %j', async session_id => {
     const d = driver([{ session_id }])
-    await expect(d.begin('case-one', 'synthetic instructions')).rejects.toThrow('AD waiting row: observation incomplete within bound')
+    await expectRejectionToThrow(d.begin('case-one', 'synthetic instructions'), 'AD waiting row: observation incomplete within bound')
     const bound = d.records.find(r => r.label === 'bound')!
     expect(bound.value.step).toBe('AD waiting row'); expect(d.elapsed()).toBe(bound.value.milliseconds)
     expect([...d.sessions]).toEqual([]); expect(d.builds()).toBe(0)
@@ -134,7 +135,7 @@ describe('Codex driver late AD readiness (synthetic; no native process)', () => 
   })
   test('rejects a foreign instance even with a nonempty waiting session', async () => {
     const d = driver([{ instance_id: 'foreign' }])
-    await expect(d.begin('case-one', 'synthetic instructions')).rejects.toThrow('wrong native row identity')
+    await expectRejectionToThrow(d.begin('case-one', 'synthetic instructions'), 'wrong native row identity')
     expect(d.records).toEqual([]); expect([...d.sessions]).toEqual([]); expect(d.builds()).toBe(0)
   })
   test.each(['', 'unvalidated-session'])('begin retains the validated row when a later read would have session %j', async session_id => {
@@ -145,7 +146,7 @@ describe('Codex driver late AD readiness (synthetic; no native process)', () => 
   test('rejects a previously used conversation before building the next case', async () => {
     const d = driver([{}])
     await d.begin('case-one', 'synthetic instructions')
-    await expect(d.begin('case-two', 'synthetic instructions')).rejects.toThrow('AI case did not get a fresh native conversation')
+    await expectRejectionToThrow(d.begin('case-two', 'synthetic instructions'), 'AI case did not get a fresh native conversation')
     expect([...d.sessions]).toEqual([session]); expect(d.builds()).toBe(1)
   })
 })
@@ -251,7 +252,7 @@ describe('D1 crash-worker checkpoints and durable-pair boundary (synthetic; no n
   ] as const)('%s preserves only projected status before cleanup', async (_name, exit, signal) => {
     const f = fixture(); f.checkpointAt({ stage: 'client-ready' })
     f.child.exitCode = exit; f.child.signalCode = signal
-    await expect(f.run()).rejects.toThrow('exited before text boundary')
+    await expectRejectionToThrow(f.run(), 'exited before text boundary')
     expect(f.diagnostics[0]).toMatchObject({ progress: { stage: 'client-ready' }, exit, signal: signal === 'foreign-signal' ? 'other' : signal })
     expect(f.order).toEqual(['diagnostic', 'cleanup'])
   })
@@ -262,7 +263,7 @@ describe('D1 crash-worker checkpoints and durable-pair boundary (synthetic; no n
       if (['missing marker', 'missing successor', 'late successor'].includes(kind)) f.boundary()
       if (kind === 'missing marker') unlinkSync(f.marker)
       if (kind === 'late successor') f.advance = at => { if (at >= 180000) f.successor() }
-      await expect(f.run()).rejects.toThrow('observation incomplete within bound')
+      await expectRejectionToThrow(f.run(), 'observation incomplete within bound')
       expect(f.at()).toBe(180000); expect(f.order).toEqual(['bound', 'diagnostic', 'cleanup'])
       expect(f.diagnostics).toHaveLength(1)
       if (kind === 'transport rejection') expect(f.diagnostics[0].progress).toMatchObject({ stage: 'text-call-start', errors: 4, error: 'ErrRelayFallenBack', textReturned: false })
@@ -280,7 +281,7 @@ describe('D1 crash-worker checkpoints and durable-pair boundary (synthetic; no n
       if (kind === 'unreturned text') publishCrashProgress(f.marker, progress())
       if (kind === 'oversize') writeFileSync(f.marker, token.repeat(1000))
       if (kind === 'symlink') { unlinkSync(f.marker); symlinkSync(f.checkpoint, f.marker) }
-      await expect(f.run()).rejects.toThrow(/invalid crash protocol|does not match successful text boundary/)
+      await expectRejectionToThrow(f.run(), /invalid crash protocol|does not match successful text boundary/)
       expect(f.order).toEqual(['diagnostic', 'cleanup']); assertNoLeak(f.diagnostics)
     })
   test('checkpoint publication leaves the target absent or complete during a partial temporary write', () => {
@@ -346,7 +347,7 @@ describe('D1 crash-worker checkpoints and durable-pair boundary (synthetic; no n
       } else {
         const error = kind === 'transport rejection' ? new transport.ErrRelayFallenBack('send-keys', 'ErrRelayFallenBack', token) : new Error(token)
         reject(error)
-        await expect(sending).rejects.toBe(error)
+        expect(await expectRejection(sending)).toBe(error)
         captured.options.onError('synthetic', error)
         expect(readCrashProgress(join(root, 'crash-progress.json'), 321, 'cscb_codex_gate').value).toMatchObject({
           stage: 'text-call-start', textReturned: false, errors: 1, error: kind === 'transport rejection' ? 'ErrRelayFallenBack' : 'other' })

@@ -199,10 +199,10 @@ export interface ClaudeEnv {
   names: string[]
 }
 
-/** Map the host's `CI_ANTHROPIC_*` to the container's `ANTHROPIC_*`. */
+/** Map the Claude credentials and disable client prompt caching in the container. */
 export function claudeChildEnv(hostEnv: Record<string, string | undefined>): ClaudeEnv {
-  const childEnv: Record<string, string> = {}
-  const names: string[] = []
+  const childEnv: Record<string, string> = { DISABLE_PROMPT_CACHING: '1' }
+  const names: string[] = ['DISABLE_PROMPT_CACHING']
   for (const [inner, outer] of CLAUDE_ENV_MAP) {
     const value = hostEnv[outer]
     if (value !== undefined && value !== '') {

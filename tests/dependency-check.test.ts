@@ -51,6 +51,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+import { expectRejection, expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test'
 
 import * as fs from 'node:fs'
@@ -1488,11 +1489,11 @@ describe('runAgentDirectorStartupGate', () => {
 
   test.each(['1.3.12', '1.4.0'])('CSCB Bun %s refuses before constructing an AD client', async bunVersion => {
     let constructions = 0
-    await expect(runAgentDirectorStartupGate(makePassingGateDeps({
+    expect(await expectRejection(runAgentDirectorStartupGate(makePassingGateDeps({
       bunVersion,
       createClient: async () => { constructions++; return makeStubClient({ binaryVersion: AGENT_DELIVERY_VERSION }) },
       ...capture,
-    }))).rejects.toBeInstanceOf(ExitCalled)
+    })))).toBeInstanceOf(ExitCalled)
     expect(constructions).toBe(0)
     expect(exits).toEqual([1])
     expect(records).toEqual([{ classLabel: CSCB_BUN_VERSION_TOO_OLD, message: cscbBunTooOldMessage(bunVersion) }])
@@ -1511,9 +1512,7 @@ describe('runAgentDirectorStartupGate', () => {
   })
 
   test('DEV_PLACEHOLDER_VERSION → one record naming the floor label and both versions, one non-zero exit', async () => {
-    await expect(
-      runAgentDirectorStartupGate(makePassingGateDeps({ createClient: clientAt(DEV_PLACEHOLDER_VERSION), ...capture })),
-    ).rejects.toBeInstanceOf(ExitCalled)
+    expect(await expectRejection(runAgentDirectorStartupGate(makePassingGateDeps({ createClient: clientAt(DEV_PLACEHOLDER_VERSION), ...capture })))).toBeInstanceOf(ExitCalled)
     expect(records.length).toBe(1)
     expect(records[0]!.classLabel).toBe(AD_BELOW_PHASE1_FLOOR)
     expect(records[0]!.message).toContain(DEV_PLACEHOLDER_VERSION)
@@ -1523,23 +1522,19 @@ describe('runAgentDirectorStartupGate', () => {
   })
 
   test('client too old → one record with the too-old label', async () => {
-    await expect(
-      runAgentDirectorStartupGate(makePassingGateDeps({
+    expect(await expectRejection(runAgentDirectorStartupGate(makePassingGateDeps({
         createClient: makeStubCreateClient({ error: errSystemInstallTooOld(STALE_VERSION, CLIENT_MIN_VERSION) }),
         ...capture,
-      })),
-    ).rejects.toBeInstanceOf(ExitCalled)
+      })))).toBeInstanceOf(ExitCalled)
     expect(records.map((r) => r.classLabel)).toEqual([AD_SYSTEM_INSTALL_TOO_OLD])
     expect(exits.length).toBe(1)
   })
 
   test.each([...REQUIRED_ERR_NAMES])('dist text lacking %s → one catalogue record naming it, one non-zero exit', async (name) => {
-    await expect(
-      runAgentDirectorStartupGate(makePassingGateDeps({
+    expect(await expectRejection(runAgentDirectorStartupGate(makePassingGateDeps({
         probeErrorCatalog: () => checkErrorCatalog(distText([name], { metadata: true })),
         ...capture,
-      })),
-    ).rejects.toBeInstanceOf(ExitCalled)
+      })))).toBeInstanceOf(ExitCalled)
     expect(records.map((r) => r.classLabel)).toEqual([AD_SHIM_CATALOG_INCOMPLETE])
     expect(records[0]!.message).toContain(name)
     expect(exits.length).toBe(1)
@@ -1556,13 +1551,11 @@ describe('runAgentDirectorStartupGate', () => {
   test('real recordStartupError writes one startup-errors.log entry with the floor label and both versions', async () => {
     const logDir = fs.mkdtempSync(join(tmpdir(), 'cscb-dependency-check-'))
     tempDirs.push(logDir)
-    await expect(
-      runAgentDirectorStartupGate(makePassingGateDeps({
+    expect(await expectRejection(runAgentDirectorStartupGate(makePassingGateDeps({
         createClient: clientAt(DEV_PLACEHOLDER_VERSION),
         recordStartupError: (classLabel, message) => recordStartupError(classLabel, message, undefined, { logDir }),
         exit: capture.exit,
-      })),
-    ).rejects.toBeInstanceOf(ExitCalled)
+      })))).toBeInstanceOf(ExitCalled)
     const lines = fs.readFileSync(join(logDir, 'startup-errors.log'), 'utf-8').split('\n').filter((l) => l.length > 0)
     expect(lines.length).toBe(1)
     expect(lines[0]).toContain(`[${AD_BELOW_PHASE1_FLOOR}]`)
@@ -1706,9 +1699,7 @@ describe('buildPersonaClient and buildPersonaClientOrExit', () => {
 
   test('OrExit, below the floor: one record with the floor label and version, one non-zero exit, the gate\'s client kept', async () => {
     const persona = makeCloseCountingStubClient({ binaryVersion: DEV_PLACEHOLDER_VERSION })
-    await expect(
-      buildPersonaClientOrExit(DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS, personaDeps(makeStubCreateClient({ client: persona.client }))),
-    ).rejects.toBeInstanceOf(ExitCalled)
+    expect(await expectRejection(buildPersonaClientOrExit(DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS, personaDeps(makeStubCreateClient({ client: persona.client }))))).toBeInstanceOf(ExitCalled)
     expect(records.map((r) => r.classLabel)).toEqual([AD_BELOW_PHASE1_FLOOR])
     expect(records[0]!.message).toContain(DEV_PLACEHOLDER_VERSION)
     expect(records[0]!.message).toContain(PHASE1_FLOOR_VERSION)
@@ -1719,9 +1710,7 @@ describe('buildPersonaClient and buildPersonaClientOrExit', () => {
   })
 
   test('OrExit, construct error: one record with the gate\'s label, one non-zero exit', async () => {
-    await expect(
-      buildPersonaClientOrExit(DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS, personaDeps(makeStubCreateClient({ error: errSystemInstallNotFound() }))),
-    ).rejects.toBeInstanceOf(ExitCalled)
+    expect(await expectRejection(buildPersonaClientOrExit(DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS, personaDeps(makeStubCreateClient({ error: errSystemInstallNotFound() }))))).toBeInstanceOf(ExitCalled)
     expect(records.map((r) => r.classLabel)).toEqual([AD_SYSTEM_INSTALL_NOT_FOUND])
     expect(exits.length).toBe(1)
     expect(exits[0]).not.toBe(0)
@@ -1775,7 +1764,7 @@ describe('delivery client factory', () => {
     await factory.close()
     await factory.close()
     expect(closed).toEqual(clients.map(client => client.client))
-    await expect(factory.clientFor('C')).rejects.toThrow('Delivery clients are closed')
+    await expectRejectionToThrow(factory.clientFor('C'), 'Delivery clients are closed')
   })
 
   test('a failed construction is retried for that persona without changing another persona', async () => {
@@ -1785,7 +1774,7 @@ describe('delivery client factory', () => {
       createClient: async () => { if (++attempts === 1) throw errSystemInstallNotFound(); return good.client },
       closeClient: () => {},
     })
-    await expect(factory.clientFor('A')).rejects.toThrow()
+    await expectRejectionToThrow(factory.clientFor('A'))
     expect(await factory.clientFor('B') as unknown).toBe(good.client)
     expect(await factory.clientFor('B') as unknown).toBe(good.client)
     expect(attempts).toBe(2)
@@ -1852,7 +1841,7 @@ describe('Agent Delivery floor at startup and serving client construction', () =
     })
     const message = buildBelowAgentDeliveryFloorMessage({ foundVersion: PRE_AGENT_DELIVERY_AD_VERSION, binaryPath: rejected.client.binaryPath })
     if (site === 'persona-or-exit') {
-      await expect(buildPersonaClientOrExit(DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS, deps)).rejects.toThrow('floor-exit')
+      await expectRejectionToThrow(buildPersonaClientOrExit(DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS, deps), 'floor-exit')
       expect(records).toEqual([[AD_BELOW_AGENT_DELIVERY_FLOOR, message]])
       expect(exits).toEqual([1])
     } else {
@@ -1887,7 +1876,7 @@ describe('Agent Delivery floor at startup and serving client construction', () =
     })
     try {
       expect(await factory.clientFor('A') as unknown).toBe(first.client)
-      await expect(factory.clientFor('B')).rejects.toThrow(buildBelowAgentDeliveryFloorMessage({ foundVersion: PRE_AGENT_DELIVERY_AD_VERSION, binaryPath: rejected.client.binaryPath }))
+      await expectRejectionToThrow(factory.clientFor('B'), buildBelowAgentDeliveryFloorMessage({ foundVersion: PRE_AGENT_DELIVERY_AD_VERSION, binaryPath: rejected.client.binaryPath }))
       expect(await factory.clientFor('A') as unknown).toBe(first.client)
       expect([first.closes(), rejected.closes(), prior.closes()]).toEqual([0, 1, 0])
       expect(await factory.clientFor('B') as unknown).toBe(retried.client)

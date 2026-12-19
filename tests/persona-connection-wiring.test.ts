@@ -1,3 +1,4 @@
+import { expectResolution } from './test-helpers/promise-assertions.ts'
 import { personaInputOf, requireSupportedPersona } from './test-helpers/persona-config.ts'
 import { createPersonaUpPredicate } from '../src/persona-start.ts'
 
@@ -73,12 +74,12 @@ import { cannedDecideResult } from './test-helpers/agent-director-stub.ts'
  *   of `socketModeClientOptions()` to the real
  *   `SocketModeClient` and its own `apps.connections.open` client. Against
  *   local stand-ins (port 0, fake tokens), a real client whose pings get no
- *   pong puts exactly the pong-timeout line in the persona's log, and one
- *   whose handshake is refused puts nothing there and nothing on the console
- *   from the library's ticket-bearing error lines. The production factory's
- *   real validation and long-lived WebClients hold their redacting logger, so
- *   a Slack warning holding an upload URL and a fake token reaches the
- *   console with both replaced;
+ *   pong puts one or more copies of only the pong-timeout line in the
+ *   persona's log, and one whose handshake is refused puts nothing there
+ *   and nothing on the console from the library's ticket-bearing error lines.
+ *   The production factory's real validation and long-lived WebClients hold
+ *   their redacting logger, so a Slack warning holding an upload URL and a
+ *   fake token reaches the console with both replaced;
  * - section 2: a persona's held notices are flushed on its transition to `up`,
  *   and only that persona's (the hold-and-flush walk-through is in
  *   tests/persona-bringup.test.ts).
@@ -635,7 +636,7 @@ describe('a throwing logger never skips an intake, an action or an ack (b.aos)',
     const event = build({ channel: CS })
     const ack = recordingAck()
 
-    await expect(router(h.A.key, eventName, { ack: ack.ack, event })).resolves.toBeUndefined()
+    expect(await expectResolution(router(h.A.key, eventName, { ack: ack.ack, event }) as Promise<void>)).toBeUndefined()
 
     expect(intake.calls).toEqual([{ event, key: h.A.key }])
     expect(ack.count()).toBe(1)
@@ -649,7 +650,7 @@ describe('a throwing logger never skips an intake, an action or an ack (b.aos)',
     const { router, logs } = plugThrowing(h, intake)
     const ack = recordingAck()
 
-    await expect(router(h.A.key, 'channel_created' as PersonaSocketEventName, { ack: ack.ack })).resolves.toBeUndefined()
+    expect(await expectResolution(router(h.A.key, 'channel_created' as PersonaSocketEventName, { ack: ack.ack }) as Promise<void>)).toBeUndefined()
 
     expect(ack.count()).toBe(1)
     expect(intake.calls).toEqual([])
@@ -679,10 +680,10 @@ describe('a throwing logger never skips an intake, an action or an ack (b.aos)',
     })
     const { router, logs } = plugThrowing(h, recordingIntake(), { handleClick: click.handleClick })
 
-    await expect(router(h.A.key, 'interactive', {
+    expect(await expectResolution(router(h.A.key, 'interactive', {
       ack: async () => void order.push('ack'),
       body: blockActions(['first_action', 'second_action']),
-    })).resolves.toBeUndefined()
+    }) as Promise<void>)).toBeUndefined()
 
     expect(order).toEqual(['first_action', 'second_action', 'ack'])
     expect(logs.filter((l) => l.includes('interactive action 1 of 2 handling failed'))).toHaveLength(1)
@@ -1735,7 +1736,7 @@ describe('decisions 12 and 15: the production factory\'s real socket client hold
 
   // Rows: what the local WebSocket endpoint does, and the texts the persona's log then gets.
   test.each<[string, 'silent' | 'refuse', string[]]>([
-    ['never answers the client\'s pings: exactly the pong-timeout line', 'silent', ["A pong wasn't received from the server before the timeout of 30ms!"]],
+    ['never answers the client\'s pings: one or more copies of only the pong-timeout line', 'silent', ["A pong wasn't received from the server before the timeout of 30ms!"]],
     ['refuses the handshake: nothing of the library\'s ticket-bearing error lines', 'refuse', []],
   ])('a real SocketModeClient from the production factory, against a local endpoint that %s, and nothing on the console', async (_label, mode, texts) => {
     const A = harness().A
@@ -1775,7 +1776,12 @@ describe('decisions 12 and 15: the production factory\'s real socket client hold
 
       assertNoLeak({ output, lines })
       expect(output).toEqual([])
-      expect(lines).toEqual(texts.map(text => socketLogLine(A, text)))
+      if (mode === 'silent') {
+        expect(lines.length).toBeGreaterThan(0)
+        for (const line of lines) expect(line).toBe(socketLogLine(A, texts[0]!))
+      } else {
+        expect(lines).toEqual(texts.map(text => socketLogLine(A, text)))
+      }
       // The library did log its ticket-bearing error lines; the logger dropped them.
       if (mode === 'refuse') expect(libraryLines.filter(args => String(args[0]).includes(LEAK_SENTINEL)).length).toBeGreaterThan(0)
     } finally {

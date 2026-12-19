@@ -1,3 +1,4 @@
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { expect, test } from 'bun:test'
 import { captureLiveLife, waitForLifeExit, pidAlive, processState, sessionPresent, tmuxNoServer, tmuxDiagnostic, runTmux,
   ExitBarrierError, TMUX_QUERY_TIMEOUT_MS } from './integration/fixtures/ended-life.ts'
@@ -101,7 +102,7 @@ test.each(['session', 'process'])('a held %s fails explicitly without a resume a
   const f = fixture(), life = captureLiveLife(f.row, f.probes)
   if (held === 'session') f.state.sessionGoneAt = Infinity
   else f.state.processGoneAt = Infinity
-  await expect(waitForLifeExit(life, f.probes)).rejects.toThrow('old life never exited')
+  await expectRejectionToThrow(waitForLifeExit(life, f.probes), 'old life never exited')
   expect(f.probes.now()).toBe(10000)
 })
 
@@ -201,14 +202,14 @@ test('an empty recorded socket is the default socket, as runTmux runs it', () =>
 test('the deadline failure names what still held', async () => {
   const f = fixture(), life = captureLiveLife(f.row, f.probes)
   f.state.sessionGoneAt = Infinity
-  await expect(waitForLifeExit(life, f.probes)).rejects.toThrow('old life never exited within 10000 ms (session present, process dead)')
+  await expectRejectionToThrow(waitForLifeExit(life, f.probes), 'old life never exited within 10000 ms (session present, process dead)')
 })
 
 test('no recorded socket uses the caller socket, and unexpected tmux errors fail closed', async () => {
   const f = fixture(), life = captureLiveLife({ tmux_session_name: 'exact-session' }, f.probes)
   expect(f.calls.every(call => call.socket === null)).toBe(true)
   f.state.status = 70
-  await expect(waitForLifeExit(life, f.probes)).rejects.toThrow('tmux query failed')
+  await expectRejectionToThrow(waitForLifeExit(life, f.probes), 'tmux query failed')
   expect(f.probes.now()).toBe(0)
 })
 
