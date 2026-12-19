@@ -5649,7 +5649,7 @@ ${command}`], {
 
   // test-67 Phase 19's reply: two parts that exceed the default reply chunk
   // limit together, too long for one request line.
-  const longReply = { chat_id: 'C0CHUNK0001', text: `${'abcdefgh'.repeat(375)}\n${'ijklmnop'.repeat(375)}` }
+  const longReply = { chat_id: 'C0CHUNK0001', reply_in: 'channel', text: `${'abcdefgh'.repeat(375)}\n${'ijklmnop'.repeat(375)}` }
   test('an oversized inline tool request is still refused before anything is written, and the refusal never quotes its arguments', async () => {
     const args = { ...longReply, text: `${longReply.text} ${fakeToken(BOT_TOKEN_PREFIX, 'inline-refusal')}` }
     const result = await exchange('stub_session_call "$ALPHA_DIR" reply "$CALL_ARGS"', dispatcher({}), { CALL_ARGS: JSON.stringify(args) })

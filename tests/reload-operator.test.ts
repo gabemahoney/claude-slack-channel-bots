@@ -559,10 +559,10 @@ test('exact recovered removal holds its acquired retiring guard through teardown
   h.writeConfig({ personas: [alpha, beta] }); await tick(run); await confirm(run)
   expect(run.channelDelivery.isRetiring('alpha')).toBe(false)
   expect(run.slackPosts()).toEqual([])
-  expect((await run.callTool('alpha', 'reply', { chat_id: 'U0OPERATOR', text: 'old life' }, old)).isError).toBe(true)
+  expect((await run.callTool('alpha', 'reply', { reply_in: 'channel', chat_id: 'U0OPERATOR', text: 'old life' }, old)).isError).toBe(true)
   run.registerSession('alpha')
   allowedPosts.set(run, [replyPost(stubOpenedDmId('U0OPERATOR'), 'current life')])
-  expect((await run.callTool('alpha', 'reply', { chat_id: 'U0OPERATOR', text: 'current life' })).isError).toBe(false)
+  expect((await run.callTool('alpha', 'reply', { reply_in: 'channel', chat_id: 'U0OPERATOR', text: 'current life' })).isError).toBe(false)
 })
 
 test.each(['off', 'replacement', 'unchanged'] as const)('reply callback await refreshes authority after %s and retains the invocation fact', async change => {
@@ -572,7 +572,7 @@ test.each(['off', 'replacement', 'unchanged'] as const)('reply callback await re
   const calls: string[] = []
   const run = await start({ dryRun: false, onReplyCall: async key => { calls.push(key); entered(); await held } })
   const original = run.registerSession('alpha'), life = authority(run).incarnation('alpha')
-  const replying = run.callTool('alpha', 'reply', { chat_id: A, text: '  original reply 😀\n' }, original)
+  const replying = run.callTool('alpha', 'reply', { reply_in: 'channel', chat_id: A, text: '  original reply 😀\n' }, original)
   await started
   expect(run.stub('alpha').calls.postMessage).toEqual([])
   if (change === 'off') {
@@ -602,7 +602,7 @@ test.each(['dm-open', 'dm-disabled', 'successful-post'] as const)('replacement d
   else stub.script.post.push(deferred.outcome)
   const target = boundary !== 'successful-post' ? 'U0OPERATOR' : A
   if (boundary === 'successful-post') allowedPosts.set(run, [replyPost(A, '  preserved reply 😀\n')])
-  const replying = run.callTool('alpha', 'reply', { chat_id: target, text: '  preserved reply 😀\n', message_id: '1700000000.000001' })
+  const replying = run.callTool('alpha', 'reply', { reply_in: 'channel', chat_id: target, text: '  preserved reply 😀\n', message_id: '1700000000.000001' })
   await until(() => (boundary !== 'successful-post' ? stub.calls.conversationsOpen : stub.calls.postMessage).length === 1)
   const life = authority(run).incarnation('alpha')
   const replacement = boundary === 'dm-disabled' ? { ...alpha, dm: { enabled: false, contact: 'U0OPERATOR' }, permission_prompts: A } :

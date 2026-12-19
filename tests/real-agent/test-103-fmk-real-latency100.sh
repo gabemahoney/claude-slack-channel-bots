@@ -9,7 +9,7 @@ case_assert() { bun "${CASE_ASSERT}" "$1" "${SLACK_STATE_DIR}" "${REAL_KEY}" "${
 real_prepare
 # Real reply calls resolve candidates before the next measured DM. This
 # replaces real_persona's default no-tool acknowledgement instruction.
-real_persona latency100 'For every relayed Slack message, call the Slack reply tool with text exactly OK and copy chat_id and message_id from the message; include thread_ts only when present.'
+real_persona latency100 'For every relayed Slack message, call the Slack reply tool with text exactly OK and copy chat_id and message_id from the message; choose reply_in="thread" with its thread_ts for a thread, or reply_in="channel" without thread_ts for the main conversation (DMs too).'
 real_write_config
 real_start_stub
 # Admission requires this launch's own connection after this cursor.

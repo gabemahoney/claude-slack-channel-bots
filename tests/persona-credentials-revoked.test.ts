@@ -156,7 +156,7 @@ async function expectBravoServes(run: ReloadRun, bravo: PersonaInput, tag: strin
   await run.deliver('bravo', makeChannelMessage({ channel: channelOf(bravo), text: `to bravo ${tag}` }))
   expect(run.deliveries('bravo').slice(delivered).map((d) => [d.chat_id, d.content])).toEqual([[channelOf(bravo), `to bravo ${tag}`]])
   const posts = run.stub('bravo').calls.postMessage.length
-  const reply = await run.callTool('bravo', 'reply', { chat_id: channelOf(bravo), text: `from bravo ${tag}` })
+  const reply = await run.callTool('bravo', 'reply', { reply_in: 'channel', chat_id: channelOf(bravo), text: `from bravo ${tag}` })
   expect(reply.isError).toBe(false)
   expect(run.stub('bravo').calls.postMessage.slice(posts)).toMatchObject([{ channel: channelOf(bravo), text: `from bravo ${tag}` }])
 }
@@ -258,7 +258,7 @@ describe('a Web API call refused with token_revoked marks the persona broken at 
     expect(run.admitSession('alpha')).toEqual({ kind: 'not-up' })
     expect(run.session('alpha')).toBeUndefined()
     run.registerSession('alpha')
-    const reply = await run.callTool('alpha', 'reply', { chat_id: channelOf(alpha), text: 'a reply while alpha is broken' })
+    const reply = await run.callTool('alpha', 'reply', { reply_in: 'channel', chat_id: channelOf(alpha), text: 'a reply while alpha is broken' })
     expect(reply.isError).toBe(true)
     expect(reply.text).toContain('not available')
     expect(postsCarrying([stubA, run.stub('bravo')], 'a reply while alpha is broken')).toEqual([])
@@ -353,7 +353,7 @@ describe('recovery through the confirmed credentials change', () => {
     const text = 'to alpha after the recovery'
     await newStub.socket.deliver(makeChannelMessage({ channel: channelOf(alpha), text }))
     expect(run.deliveries('alpha').map((d) => [d.chat_id, d.content])).toEqual([[channelOf(alpha), text]])
-    const reply = await run.callTool('alpha', 'reply', { chat_id: channelOf(alpha), text: 'from alpha after the recovery' })
+    const reply = await run.callTool('alpha', 'reply', { reply_in: 'channel', chat_id: channelOf(alpha), text: 'from alpha after the recovery' })
     expect(reply.isError).toBe(false)
     expect(postsCarrying([newStub], 'from alpha after the recovery')).toHaveLength(1)
     // The notice held while A was broken is posted once, through the new client.

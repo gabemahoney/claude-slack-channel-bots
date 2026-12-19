@@ -143,7 +143,7 @@ describe('reload MCP request timer cleanup', () => {
       expect(f.timers.handles.length).toBeGreaterThan(0)
       expect(f.timers.state()).toEqual({ live: 0, uncleared: 0 })
       const before = f.timers.handles.length
-      const result = await f.watch(run.callTool('alpha', 'reply', {
+      const result = await f.watch(run.callTool('alpha', 'reply', { reply_in: 'channel',
         chat_id: f.h.persona('alpha').channels![0]!.id, text: 'timer control',
       }))
       assertNoLeak(result)

@@ -196,7 +196,7 @@ export const rn2: CheckDef<CheckContext> = {
     const f = new Findings()
     const m = await mark(ctx)
     const human = needHuman(ctx)
-    const top = await human.post(ctx.ids.aHome, 'Reply in the thread of this message (reply tool with thread_ts set to this message) with the word cobalt.')
+    const top = await human.post(ctx.ids.aHome, 'Reply in the thread of this message (reply tool with reply_in="thread" and thread_ts set to this message) with the word cobalt.')
     const reply = await human.waitForBotMessage(ctx.ids.aHome, bot(ctx, 'a'), top, (t, msg) => hasWord(t, 'cobalt') && threadOf(msg) === top, REPLY_TIMEOUT_MS)
     f.add(`asked ${ctx.ids.aHome} ${top}${reply ? `; A's threaded post ${reply.ts} in thread ${reply.thread_ts}` : ''}`)
     if (!f.expect(reply !== null, 'A did not answer with "cobalt" in the thread in time')) return f.result()
@@ -226,7 +226,7 @@ export const rn3: CheckDef<CheckContext> = {
     if (!f.expect(made.ok && made.code === 0, `could not write ~/cscb-live/a/${RN3_FILE}`)) return f.result()
     const asked = await human.post(
       ctx.ids.aHome,
-      `Use the reply tool to post the existing file ${RN3_FILE} from your working directory to this channel (files parameter, absolute path) with the text quartz. Do not create or change any file.`,
+      `Use the reply tool to post the existing file ${RN3_FILE} from your working directory to this channel (files parameter, absolute path) with reply_in="channel" and the text quartz. Do not create or change any file.`,
     )
     const filePost = await human.waitForBotMessage(ctx.ids.aHome, bot(ctx, 'a'), asked, (_t, msg) => (msg.files?.length ?? 0) > 0, REPLY_TIMEOUT_MS)
     f.add(`asked ${ctx.ids.aHome} ${asked}${filePost ? `; A's file post ${filePost.ts}${threadOf(filePost) ? ` in thread ${threadOf(filePost)}` : ''}` : ''}`)
