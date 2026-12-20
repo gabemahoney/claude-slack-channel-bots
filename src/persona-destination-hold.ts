@@ -7,8 +7,8 @@
  * `missing_scope`; the bot is not in the channel (`not_in_channel`), a
  * destination channel the app was never invited to included, in either
  * mode; Slack cannot be reached. Such a failure is a destination failure
- * and opens an episode for the persona. While the episode is open the
- * persona is held: nothing is attempted for it before its next retry is due,
+ * and opens an episode for the persona/audience. While the episode is open
+ * that audience is held: nothing is attempted for it before its next retry is due,
  * on its own schedule (5 s doubling to 300 s, no give-up, never
  * shorter than a `retryAfter` the error carries). Nothing is lost and nothing
  * is spammed.
@@ -53,10 +53,11 @@
  *   reported by a re-derived item also ends the episode, and the held notices
  *   are then attempted at once, in order, with no wait for a timer.
  *
- * Ordinary prompts/notices share one retry entry per persona. Only the
- * Handover held onset/clear copies use a separate box-admin entry, resolved
- * from box_admin_channel through the same resolver. Both entries share the
- * unchanged aggregate MAX_HELD_NOTICES_PER_PERSONA cap; the oldest notice
+ * Ordinary prompts/notices share one retry entry per persona. The
+ * Handover held onset/clear copies and unclean-stop Thread Memory notices
+ * use a separate box-admin entry, resolved from box_admin_channel through
+ * the same resolver. Both entries share the unchanged aggregate
+ * MAX_HELD_NOTICES_PER_PERSONA cap; the oldest notice
  * not being attempted in either entry is evicted. Each retains its own retry
  * schedule, so a failed box-admin copy cannot block ordinary notices.
  *

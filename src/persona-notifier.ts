@@ -5,8 +5,9 @@
  * (the channel the one destination rule names, or its DM with `dm.contact`),
  * under its identity. The long handover hold's optional box-admin copy uses
  * that same client and shared resolver/hold with a separate retry entry.
- * Only Handover held and its clear have this extra audience; the destination
- * hold's notice cap remains aggregate per persona across both audiences.
+ * The unclean-stop Thread Memory notice uses only that box-admin audience;
+ * unset or identical destinations leave it log-only. The destination hold's
+ * notice cap remains aggregate per persona across both audiences.
  * Every post goes through the persona's own Web client, as
  * one top-level message with no `thread_ts` and no username or icon override.
  * The destination is resolved, and a DM opened when needed, by the shared
@@ -162,7 +163,7 @@ export { MAX_HELD_NOTICES_PER_PERSONA }
 
 /** Per-notice options. */
 export interface PersonaNoticeOptions {
-  /** Long handover hold only: a separate copy at the optional server-wide channel. */
+  /** Select the optional server-wide channel: a Handover copy or the sole unclean-stop Thread Memory notice. */
   boxAdmin?: boolean
   /** Joins lost only: the builder's escaped full reference or approved name
    * excerpt, budgeted together with the body. Retained with a held notice. */

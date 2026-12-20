@@ -4,9 +4,10 @@
  *
  * A persona's required `permission_prompts` selects one common destination
  * in strict and open modes, read through `personaDestinationOf` at each
- * attempt. Only Handover held and its clear may additionally select the
- * optional server-wide box_admin_channel through the same resolver/client.
- * That copy has an independent destination-hold retry entry; the aggregate
+ * attempt. Handover held and its clear additionally select the optional
+ * server-wide box_admin_channel; the unclean-stop Thread Memory notice uses
+ * only that audience, through the same resolver/client.
+ * That audience has an independent destination-hold retry entry; the aggregate
  * per-persona notice cap is unchanged. A channel destination stays that channel even after verified
  * removal from the shared list. A `dm` destination uses the persona's own
  * client and configured `dm.contact`, obtained with
@@ -220,7 +221,7 @@ export interface DestinationMessageTracking {
 /** The message to post: a top-level message, with no username or icon override. */
 export interface DestinationMessage {
   text: string
-  /** Only the long handover hold's additional server-wide copy. */
+  /** The server-wide audience for additional Handover copies and exclusive unclean-stop Thread Memory notices. */
   audience?: DestinationAudience
   blocks?: unknown[]
   tracking?: DestinationMessageTracking

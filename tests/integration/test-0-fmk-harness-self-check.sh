@@ -1875,7 +1875,7 @@ mcp_drop_for_early() {
 # regression is tests/server.test.ts, 'native reconnect mapping (b.a4b)'.
 mcp_start_early() {
     local dir="$1" text="$2" args config
-    args="$(jq -cn --arg text "${text}" '{chat_id:"C0T0MCP01",text:$text}')"
+    args="$(jq -cn --arg text "${text}" '{chat_id:"C0T0MCP01",reply_in:"channel",text:$text}')"
     MCP_EARLY_ID="$(stub_session_submit "${dir}" reply "${args}")"
     printf -v config '{"mcpServers":{"slack-channel-router":{"type":"http","url":"http://127.0.0.1:%s/mcp"}}}' "${SCENARIO_PORT}"
     bun "${SCENARIO_BIN}/stub-mcp-session.ts" "${config}" "${dir}" --early-call "${MCP_EARLY_ID}" \
