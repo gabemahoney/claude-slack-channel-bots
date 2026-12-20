@@ -413,6 +413,8 @@ async function heldReceiptControl(root: string) {
   const file = join(root, 'held-control.ts')
   fs.writeFileSync(file, [
     "import * as fs from 'node:fs'",
+    `import { readReceiptRow, isStoreBusyEnvelope } from ${JSON.stringify(join(import.meta.dir, 'integration/fixtures/ad-read-retry.ts'))}`,
+    `import { AgentDirectorError } from ${JSON.stringify(import.meta.resolve('agent-director'))}`,
     `import { pairReceipt, auditSubmissions, formatSubmissionIssues } from ${JSON.stringify(join(import.meta.dir, 'integration/fixtures/stub-submission-audit.ts'))}`,
     `export function readers(statForRead = fs.fstatSync) { ${readers}; return { fixtureRows, readStubHooks } }`,
     'export function control(deps) { const { root, id, first, observe, queue, readStubHooks, archive = true, target, auditSubmissions: audit = auditSubmissions, pairReceipt: pair = pairReceipt } = deps',

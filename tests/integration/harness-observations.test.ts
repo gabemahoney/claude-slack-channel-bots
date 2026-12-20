@@ -5,6 +5,7 @@ import { spawnSync } from 'node:child_process'
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { hostSafeChildEnv } from '../test-helpers/host-safe-env.ts'
+import { retryAdRead } from './fixtures/ad-read-retry.ts'
 import * as killResumeProof from './fixtures/busy-kill-resume-proof.ts'
 
 const scenario = readFileSync(join(import.meta.dir, 'lib/scenario.sh'), 'utf8')
@@ -94,7 +95,7 @@ function timedDriver(replyDelay: number, start = 0, lateFinal = false) {
     },
     async sleep(ms: number) { now += ms },
   }
-  const context = new Function('Bun', 'performance', 'record', 'proof', 'rows', 'takes', 'sleepUntil', `
+  const context = new Function('retryAdRead', 'Bun', 'performance', 'record', 'proof', 'rows', 'takes', 'sleepUntil', `
     const binary='inert', identity=[], caller='caller', request='request', initial={pid:1,path:'old'}, session='s', delay=0, statFile='stat', control='control', textHash='hash';
     let lastAnswer=null, newWatch, launch, receipted=false;
     const observer={exitCode:null};
@@ -103,7 +104,7 @@ function timedDriver(replyDelay: number, start = 0, lateFinal = false) {
     const resolve=x=>x, join=(...x)=>x.join('/'), basename=x=>x.split('/').at(-1), dirname=x=>x.slice(0,x.lastIndexOf('/'));
     const process={env:{HOME:'/scratch'}}, appendFileSync=()=>{};
     ${code}
-  `)(fakeBun, { now: () => now }, (event: string, fields: any) => events.push({ event, ...fields }),
+  `)(retryAdRead, fakeBun, { now: () => now }, (event: string, fields: any) => events.push({ event, ...fields }),
     killResumeProof,
     () => [], () => now >= start + 250 ? [take] : [], async (at: number) => { now = Math.max(now, at) })
   return { context, events, clock: () => now, advance: (ms: number) => { now += ms } }
@@ -239,7 +240,7 @@ test.each([
     },
     async sleep() { sleeps++ },
   }
-  const ad = new Function('Bun', 'binary', 'record', `${js}\nreturn ad`)(fakeBun, 'inert', (_: string, event: any) => events.push(event))
+  const ad = new Function('retryAdRead', 'Bun', 'binary', 'record', `${js}\nreturn ad`)(retryAdRead, fakeBun, 'inert', (_: string, event: any) => events.push(event))
   if (failures < expected) await ad(verb)
   else await expectRejectionToThrow(ad(verb), 'failed')
   expect(attempts).toBe(expected)
