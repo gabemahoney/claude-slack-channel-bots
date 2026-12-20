@@ -1,4 +1,5 @@
 import { expectRejection, expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
+import { RESUME_PREPARATION_CAUSES, resumeRefusal } from './test-helpers/agent-director-stub.ts'
 import * as sessionInUseOutage from '../src/outage-state.ts'
 import * as sessionInUseRetry from '../src/unavailable-retry.ts'
 /**
@@ -3286,6 +3287,18 @@ describe('UNCLASSIFIED is reported to the unclassified sink in P\'s attempt only
 
     expect(recording).toEqual(without)
     expect(throwing).toEqual(without)
+  })
+
+  test.each([...RESUME_PREPARATION_CAUSES])('resume preparation %s is rethrown without reporting an outage or retry', async cause => {
+    const { error, descriptionReads } = resumeRefusal(cause)
+    const { emissions, arms, reports, starts, ends, cleared } = makeUnclassifiedHarness()
+    const { result, lastError } = await runIn("inside P's attempt", () => rejectionFrom(withSpawnDetection, P1, 'resume', error))
+    expect(descriptionReads()).toEqual({ errDescription: 0, message: 0 })
+    expect(result).toBe(error)
+    expect(lastError).toEqual({ verb: 'resume', armed: false })
+    expect([reports, arms, emissions, starts, ends, cleared]).toEqual([[], [], [], [], [], []])
+    expect(getOutageFlags(P1).size).toBe(0)
+    assertNoLeak([emissions, starts, ends, cleared, lastError])
   })
 
   test('the error text reaches no notice, flag or attempt record, and the sink gets the value itself (leak check)', async () => {

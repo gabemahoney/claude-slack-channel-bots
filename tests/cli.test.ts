@@ -136,11 +136,15 @@ import { tmpdir } from 'node:os'
 import { CLAUDE_PROFILE, CODEX_PROFILE, agentProfileFor, type SupportedAgent } from '../src/agent-profiles.ts'
 import { createLaunchPromptPreparer } from '../src/bot-system-prompt.ts'
 import { agentSwitchFreshStartLine } from '../src/live-row-sequence.ts'
-import { launchSession, setSystemPromptPreparer } from '../src/session-manager.ts'
-import type { LaunchSessionResult } from '../src/restart.ts'
-import { cannedListResult, cannedSpawnResult, errInstanceIdCollision, CONFLICT_CASES, KILL_FAILED_DESCRIPTIONS, SAMPLE_LAUNCH_START_DEFAULT, SAMPLE_LAUNCH_START_NONE, SAMPLE_LAUNCH_START_WHOLE, STUB_SURVIVOR_PIDS, STUB_TMUX_SOCKET_PATH, UNAVAILABLE_FORMS, UNUSABLE_NAME_FAULTS, cannedGetResult, cannedKillResult, cannedListRow, cannedStatusResult, errCallTimeout, errConfigMalformed, errCwdNotFound, errGeneric, errInternal, errInvalidFlags, errPauseTimeout, errRelayModeOff, errSchemaMismatch, errSpawnNotFound, errSpawnNotInteractive, errSpawnNotPausable, errSystemInstallDisappeared, errSystemInstallNotFound, errSystemInstallTooOld, errTmuxCaptureFailed, errTmuxKillFailed, errTmuxNotAvailable, errTmuxNotAvailableDifferentServer, errTmuxSendKeys, errTmuxSessionConflict, errTmuxSessionCreate, errTmuxUnresponsive, errUnknownErrorName, errUnusableName, makePassingGateDeps, makeStubCallLog, makeStubClient, makeStubCreateClient, provenanceNote, stubCallCount, type StubClientOptions, type StubCreateClientOptions } from './test-helpers/agent-director-stub.ts'
+import { BOT_MCP_URL_LABEL_KEY, botMcpUrl, botMcpUrlLabelValue } from '../src/bot-mcp-url.ts'
+import { startLabelsOf } from './test-helpers/start-values.ts'
+import { recordFailure, nextBackoffDelay } from '../src/backoff.ts'
+import { UNAVAILABLE_RETRY_CEILING_S } from '../src/unavailable-retry.ts'
+import { launchSession, setSystemPromptPreparer, startupSessionManager } from '../src/session-manager.ts'
+import { type LaunchSessionResult, _setRestartNow, _setRestartTimerClock, scheduleRestart } from '../src/restart.ts'
+import { resumeRefusal, cannedListResult, cannedSpawnResult, errInstanceIdCollision, CONFLICT_CASES, KILL_FAILED_DESCRIPTIONS, SAMPLE_LAUNCH_START_DEFAULT, SAMPLE_LAUNCH_START_NONE, SAMPLE_LAUNCH_START_WHOLE, STUB_SURVIVOR_PIDS, STUB_TMUX_SOCKET_PATH, UNAVAILABLE_FORMS, UNUSABLE_NAME_FAULTS, cannedGetResult, cannedKillResult, cannedListRow, cannedStatusResult, errCallTimeout, errConfigMalformed, errCwdNotFound, errGeneric, errInternal, errInvalidFlags, errPauseTimeout, errRelayModeOff, errSchemaMismatch, errSpawnNotFound, errSpawnNotInteractive, errSpawnNotPausable, errSystemInstallDisappeared, errSystemInstallNotFound, errSystemInstallTooOld, errTmuxCaptureFailed, errTmuxKillFailed, errTmuxNotAvailable, errTmuxNotAvailableDifferentServer, errTmuxSendKeys, errTmuxSessionConflict, errTmuxSessionCreate, errTmuxUnresponsive, errUnknownErrorName, errUnusableName, makePassingGateDeps, makeStubCallLog, makeStubClient, makeStubCreateClient, provenanceNote, stubCallCount, type StubClientOptions, type StubCreateClientOptions } from './test-helpers/agent-director-stub.ts'
 import { makeQueue } from './test-helpers/delivery-queue.ts'
-import { makeRecoveryHarness, personaOf as harnessPersonaOf, personaRow, type RecoveryHarness } from './test-helpers/recovery-harness.ts'
+import { callCounts, expectPrivateResume, expectResumeHeld, RESUME_REFUSALS, makeRecoveryHarness, personaOf as harnessPersonaOf, personaRow, type RecoveryHarness } from './test-helpers/recovery-harness.ts'
 import { endedTurn, writeTranscript } from './test-helpers/working-row-panes.ts'
 import { basename, join, relative, resolve } from 'node:path'
 import {
@@ -2219,16 +2223,21 @@ describe('b.c13 CLI child environments', () => {
     process.env.AGENT_DIRECTOR_INSTANCE_ID = 'cscb_starter'
   })
 
-  // A finally block runs before the file's afterEach restores spies/removes
-  // the scratch tree, including when a behavioral assertion fails.
+  function childLogCapture() {
+    const paths = readdirSync(stateDir).filter(name => name.endsWith('.log')).map(name => join(stateDir, name))
+    return {
+      stderr, consoleErrorArgs: errorSpy.mock.calls, redirectedLogs, redirectedErrorArgs,
+      files: paths.map(path => writtenFile(path)),
+      // The private body/detail check also needs the file contents after redaction.
+      logText: paths.map(path => readFileSync(path, 'utf8')),
+    }
+  }
+
+  // Run before the file's afterEach restores spies and removes the scratch tree,
+  // including when a behavioral assertion fails.
   function leakChecked(run: () => void | Promise<void>) {
     return async () => {
-      try { await run() } finally {
-        assertNoLeak({
-          stderr, consoleErrorArgs: errorSpy.mock.calls, redirectedLogs, redirectedErrorArgs,
-          files: readdirSync(stateDir).filter(name => name.endsWith('.log')).map(name => writtenFile(join(stateDir, name))),
-        })
-      }
+      try { await run() } finally { assertNoLeak(childLogCapture()) }
     }
   }
   afterEach(() => {
@@ -2279,7 +2288,7 @@ describe('b.c13 CLI child environments', () => {
   // never starts a process or imports server.ts. The fixture deps remain fake.
   // Extracting the whole body keeps the marker's dispatch and removal ordering
   // under test, without making the runner a real detached session leader.
-  async function runTrustedDaemon(env: NodeJS.ProcessEnv) {
+  async function runTrustedDaemon(env: NodeJS.ProcessEnv, startServer?: () => Promise<void>) {
     const code = stripComments(readFileSync(CLI_SOURCE, 'utf8'))
     const startAt = code.indexOf('async function start()')
     expect(startAt).toBeGreaterThan(0)
@@ -2287,7 +2296,7 @@ describe('b.c13 CLI child environments', () => {
     const js = new Bun.Transpiler({ loader: 'ts' }).transformSync(`async function start() {${body.replaceAll('import.meta.filename', JSON.stringify(CLI_SOURCE))}}`)
     const b = makeDeps()
     let observedMarker: string | undefined = 'not-called'
-    b.deps.startServer = async () => { observedMarker = env._CLI_DAEMON_CHILD }
+    b.deps.startServer = async () => { observedMarker = env._CLI_DAEMON_CHILD; await startServer?.() }
     const run = new Function('deps', 'process', 'isSessionLeader', 'join', 'reloadFilePaths',
       `${js}; return start();`)
     await run(b.deps, { env }, () => true, join, reloadFilePaths)
@@ -2296,6 +2305,89 @@ describe('b.c13 CLI child environments', () => {
     expect(env._CLI_DAEMON_CHILD).toBeUndefined()
     expect(b.startServerCalled).toBe(false) // only the replacement callback ran
   }
+
+  test.each(RESUME_REFUSALS.flatMap(([cause]) =>
+    (['start', 'clean_restart --server', 'clean_restart <bot>'] as const).map(route => [cause, route] as const),
+  ))('resume preparation %s via %s holds the same Conversation on the server', async (cause, route) => {
+    const refusal = resumeRefusal(cause)
+    const terminal = console.error
+    const h = makeRecoveryHarness({
+      personas: [{ name: 'alpha', agent: CODEX_PROFILE.agent }], resumeEnabled: true, latchRecheck: true, sessionRestartDelay: 1,
+    })
+    try {
+      // The recovery harness installs a text-only console sink. Keep the CLI
+      // spy in front of it until initLogging redirects both text and arguments.
+      const recoveryError = console.error
+      console.error = (...args) => { terminal(...args); recoveryError(...args) }
+      const key = h.keys[0]!, named = route === 'clean_restart <bot>'
+      setSystemPromptPreparer(createLaunchPromptPreparer({ appliedConfig: () => h.config, stateDir: h.stateDir, removeLegacyReplyHooks: () => {}, log: line => h.errors.push(line) }))
+      const ended = personaRow(h, key, {
+        agent: CODEX_PROFILE.agent, state: 'ended', session_id: 'kept-by-cli',
+        labels: { ...personaRow(h, key).labels, ...startLabelsOf(harnessPersonaOf(h, key)), [BOT_MCP_URL_LABEL_KEY]: botMcpUrlLabelValue(botMcpUrl(h.config)) },
+      })
+      let row = route === 'start' ? ended : { ...ended, state: 'waiting' as const }
+      h.script({
+        listResult: { spawns: [cannedListRow(ended, 'light')] }, getFn: () => row,
+        statusFn: () => cannedStatusResult({ state: row.state }),
+        spawnError: errInstanceIdCollision(), resumeError: refusal.error,
+      })
+      recordFailure(key)
+      _setRestartNow(h.clock.now)
+      _setRestartTimerClock(h.clock)
+      const startServer = async () => {
+        await h.startSweep()
+        const result = await startupSessionManager(h.config, { concurrency: 1 })
+        expect(result.perPersona).toEqual([{ key, action: 'latched' }])
+      }
+      const b = makeDeps({
+        config: h.config, initClient: async () => {}, initLogging: redirectTo(redirectedLogs, redirectedErrorArgs),
+        ...(named ? { serverPid: 4242, isProcessRunning: () => true } : {}),
+        directorGet: async () => ({ state: row.state }), directorStatus: async () => ({ state: row.state }),
+        directorPause: async () => { row = ended },
+        dialNamedRelaunch: async (_port, target) => {
+          const response = await handleNamedRelaunch(new Request('http://localhost', {
+            method: 'POST', body: JSON.stringify({ persona: target }),
+          }), '127.0.0.1', {
+            getPersonaConfig: () => h.config, isShuttingDown: () => false,
+            scheduleRestart: k => scheduleRestart(k, harnessPersonaOf(h, k).working_directory),
+          })
+          await h.advance(nextBackoffDelay(target, h.config.session_restart_delay) * 1000)
+          await h.serializer.whenIdle(target)
+          return { status: response.status, body: await response.text() }
+        },
+      })
+      const cli = createCli(b.deps)
+      if (route === 'start') await settled(cli.start())
+      else await settled(cli.clean_restart(named ? [key] : ['--server']))
+      expect(b.pauseCalls).toEqual(route === 'start' ? [] : [ended.instance_id])
+      expect(b.killCalls).toEqual([])
+      expect(b.exitCodes).toEqual(named ? [1] : route === 'start' ? [0] : []) // named polling never sees a new life
+      if (!named) {
+        // Follow the CLI's requested child in process, without starting a daemon.
+        if (route !== 'start') {
+          expect(b.spawnCalls.map(c => c.args.at(-1))).toEqual(['stop', 'start'])
+          for (const call of b.spawnCalls) expectClean(call.env)
+          await settled(cli.start())
+        }
+        expect(b.daemonSpawns).toHaveLength(1)
+        expectClean(b.daemonSpawns[0]!.opts.env, true)
+        await runTrustedDaemon({ _CLI_DAEMON_CHILD: b.daemonSpawns[0]!.opts.env._CLI_DAEMON_CHILD }, startServer)
+      }
+      await h.settle()
+      expect(row).toEqual(ended)
+      if (named) expect(b.relaunchCalls).toEqual([[23456, key]])
+      expect(h.stub.calls.resumeCalls.map(c => c.instance_id)).toEqual([ended.instance_id])
+      const before = callCounts(h)
+      expect(before).toEqual(named ? { statusCalls: 1, spawnCalls: 1, getCalls: 1, resumeCalls: 1 }
+        : { listCalls: 1, getCalls: 2, spawnCalls: 1, resumeCalls: 1 })
+      await h.advance(2 * UNAVAILABLE_RETRY_CEILING_S * 1000)
+      expect(callCounts(h)).toEqual(before)
+      expectResumeHeld(h, key, cause, refusal, 1)
+    } finally {
+      try { expectPrivateResume(h, refusal, childLogCapture()) }
+      finally { setSystemPromptPreparer(undefined); h.cleanup() }
+    }
+  })
 
   test('a trusted daemon removes the marker before calling startServer', leakChecked(async () => {
     await runTrustedDaemon({ _CLI_DAEMON_CHILD: '1', GH_TOKEN: 'fake-not-a-token' })

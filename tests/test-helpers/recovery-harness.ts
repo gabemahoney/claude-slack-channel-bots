@@ -12,7 +12,7 @@ import { cannedReadPaneResult } from './ad-results.ts'
 import { IDLE_PANE } from './working-row-panes.ts'
 
 import { expect } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -30,8 +30,12 @@ import {
   type AdSettingsInEffect,
   type NeverEarlyWaitClock,
 } from '../../src/ad-settings.ts'
-import { _resetBackoffState, doublingBackoffDelay, forgetFailures, isAtCap } from '../../src/backoff.ts'
+import { _resetBackoffState, doublingBackoffDelay, forgetFailures, getFailureCount, isAtCap } from '../../src/backoff.ts'
 import {
+  LATCH_CASE_GOAL_HELPER_CLEANUP_UNVERIFIED,
+  LATCH_CASE_LAUNCH_ADAPTER_UNAVAILABLE,
+  goalHelperCleanupUnverifiedNoticeText,
+  launchAdapterUnavailableNoticeText,
   bindConflictLatchHolds,
   bindConflictNotice,
   bindLatchRecheck,
@@ -88,6 +92,8 @@ import type { PersonaLifecycleDeps } from '../../src/persona-lifecycle.ts'
 import type { PersonaConnectionStatus } from '../../src/persona-connections.ts'
 import {
   createKillFailureAlerts,
+  PERSONA_EPISODE_KIND_GOAL_HELPER_CLEANUP_UNVERIFIED,
+  PERSONA_EPISODE_KIND_LAUNCH_ADAPTER_UNAVAILABLE,
   createPersonaEpisodes,
   createTmuxUnresponsiveCondition,
   createUnclassifiedErrorEpisodes,
@@ -248,12 +254,16 @@ import {
   type FindMissingHold,
   type PersonaGetResultOverrides,
   type StubCallAnswer,
+  PRIVATE_RESUME_DESCRIPTION,
+  PRIVATE_RESUME_DETAIL,
+  RESUME_PREPARATION_CAUSES,
+  type resumeRefusal,
   type StubCallLog,
   type StubClientOptions,
   type StubResolveSystemBinaryOutcome,
   type StubSpawnPath,
 } from './agent-director-stub.ts'
-import { LEAK_SENTINEL, writtenFile } from './credentials.ts'
+import { assertNoLeak, LEAK_SENTINEL, writtenFile } from './credentials.ts'
 import { createFakeClock, type FakeClock } from './fake-clock.ts'
 import { builtAround } from './line-parts.ts'
 import { makeNotifierStack } from './persona-notifier.ts'
@@ -2624,6 +2634,42 @@ export function personaOf(h: RecoveryHarness, key: string): Persona {
  */
 export { putAtRestartCap } from './persona-routing-harness.ts'
 
+// Shared expectations for the independently driven ladder, sequence, re-check and reconnect routes.
+export const RESUME_REFUSALS = [
+  [RESUME_PREPARATION_CAUSES[0], LATCH_CASE_LAUNCH_ADAPTER_UNAVAILABLE, launchAdapterUnavailableNoticeText, PERSONA_EPISODE_KIND_LAUNCH_ADAPTER_UNAVAILABLE],
+  [RESUME_PREPARATION_CAUSES[1], LATCH_CASE_GOAL_HELPER_CLEANUP_UNVERIFIED, goalHelperCleanupUnverifiedNoticeText, PERSONA_EPISODE_KIND_GOAL_HELPER_CLEANUP_UNVERIFIED],
+] as const
+
+export function expectPrivateResume(h: RecoveryHarness, refusal: ReturnType<typeof resumeRefusal>, extra?: unknown) {
+  expect(refusal.descriptionReads()).toEqual({ errDescription: 0, message: 0 })
+  const captured = [h.captured(), extra]
+  assertNoLeak(captured)
+  const files = readdirSync(h.stateDir, { recursive: true, withFileTypes: true })
+    .filter(entry => entry.isFile()).map(entry => readFileSync(join(entry.parentPath, entry.name), 'utf8'))
+  const output = JSON.stringify([captured, files])
+  expect(output).not.toContain(PRIVATE_RESUME_DESCRIPTION)
+  expect(output).not.toContain(PRIVATE_RESUME_DETAIL)
+}
+
+export function expectResumeHeld(
+  h: RecoveryHarness, key: string, cause: (typeof RESUME_REFUSALS)[number][0],
+  refusal: ReturnType<typeof resumeRefusal>, failures: number, priorNotices = 0,
+) {
+  const [, latchCase, notice, episode] = RESUME_REFUSALS.find(([raw]) => raw === cause)!
+  expect(h.latch.record(key)).toMatchObject({ latchCase, refusedOperation: 'none' })
+  expect(h.episodeNotices.slice(priorNotices)).toEqual([{ key, text: notice() }])
+  expect(h.episodes.isOpen(key, episode)).toBe(true)
+  expect(h.unclassifiedErrorOpen(key)).toBe(false)
+  expect(h.notices).toEqual([])
+  expect(h.startupErrors()).toEqual([])
+  expect(h.outageNotices).toEqual([])
+  expect(getOutageFlags(key).size).toBe(0)
+  expect(getFailureCount(key)).toBe(failures)
+  expect(h.controller.isArmed(key)).toBe(false)
+  expect(h.latchRecheck.isArmed(key)).toBe(false)
+  expectPrivateResume(h, refusal)
+}
+
 /**
  * The latch re-check's at-the-cap lines (`latchRecheckAtCapLine`
  *) logged to `errors` for persona `key`, whatever call they
@@ -2816,6 +2862,16 @@ export async function expectLostMessageReports(
   const instance = { instance_id: personaInstanceId(key) }
   expect(h.stub.calls.statusCalls.slice(statusBefore)).toEqual(Array.from({ length: calls['statusCalls'] ?? 0 }, () => instance))
   return outcome
+}
+
+/** Accept two messages without starting recovery, then keep an independent FIFO snapshot. */
+export async function preacceptRecoveryFifo(h: RecoveryHarness, key: string) {
+  h.setUp(key, false)
+  for (let i = 0; i < 2; i++) await expectLostMessageReports(h, key, 'not-up')
+  h.setUp(key, true)
+  const retained = structuredClone(h.queued(key))
+  expect(retained).toHaveLength(2)
+  return retained
 }
 
 /**

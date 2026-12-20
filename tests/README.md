@@ -576,7 +576,7 @@ tests/
     test-22-fmk-wrong-server.sh
                                    # HO §7 scenario 10, fmk: a find-missing from another tmux environment marks nothing; the own-id conflict latches
                                    # and clears (see fmk scenario list). It writes the scenario HOME's `[tmux]` table and runs about ten minutes
-    test-23-fmk-latch-recheck.sh  # original Typed latch table; covered provenance hold/cadence and conditional recovery after clearance
+    test-23-fmk-latch-recheck.sh  # Typed latch rounds and two manual resume holds, plus covered provenance hold/cadence and conditional recovery after clearance
                                    # From AD 0.18.0 PN uses the shared absent-pane fixture with its worker kept; once its session ends, the first CSCB active read
                                    # selecting its row (one unambiguous caller) marks it missing, and its clearing round's status reads it missing.
                                    # Observation reads are passive; R1/R2 marks are attributed to CSCB or the loop; NS has no launch-start latch,
@@ -1449,6 +1449,8 @@ recovery or delivery can complete. A covered leg never skips that proof.
 | `delay=3000` | Delay the real call by the given milliseconds |
 | `unknown-typed` | Run the binary, then answer the captured unresponsive envelope |
 | `unknown-untyped` | Answer that envelope without running the binary |
+| `resume-refuse-adapter` | On a named CSCB instance’s `resume`, return `ErrInternal` with cause `launch_adapter_unavailable` before running the binary. |
+| `resume-refuse-cleanup` | Use the same targeted `resume` fault with cause `goal_helper_cleanup_unverified`. Both actions require exactly one matching instance ID. |
 
 Real-agent actions wait on AD `waiting` and typed refusals. Explicit `/compact` trials use the [coverage-aware trigger and hook proof](#explicit-compact-trials) before verifying later exact receipts and durable queue progress. AD supplies lifecycle state; diagnostics omit pane text. No pane or native compaction marker establishes lifecycle state. Admission-timeout pane files are opaque and for human inspection only (see [Delivery audits](#delivery-audits)).
 
@@ -3011,7 +3013,7 @@ contracts to satisfy a zero-match audit.
 | 17 | server-backed fmk scripts | `assert_no_server_tmux`: no bot server makes a tmux call of its own (see Closing assertions) |
 | 18 | `test-19-fmk-reuse.sh` | A persona removed and re-added comes back fresh by reuse, never resumed |
 | 19 | `test-16-fmk-conflict.sh` | Each kind of leftover session latches its persona, and each clears once it ends |
-| 20 | `test-23-fmk-latch-recheck.sh` | Every latch case is re-checked every interval (45 s here, by a test-only override; 120 s in production) with exactly its call; from AD 0.18.0 observations read the store, the note clears on the next CSCB get after its cause is removed, PN keeps a live worker with an absent recorded pane, relabelled rows may be marked by CSCB or the loop (each leg's store read is taken before the legs' events, so a mark cannot race it), and the no-launch-start row has no launch-start latch (other latches recorded under S8) |
+| 20 | `test-23-fmk-latch-recheck.sh` | The automatic cases use exactly their prescribed calls each interval (45 s by test override, 120 s in production). Neither preparation hold has automatic rounds. From AD 0.18.0 observations read the store, the note clears on the next CSCB get after its cause is removed, PN keeps a live worker with an absent recorded pane, relabelled rows may be marked by CSCB or the loop (each leg's store read is taken before the legs' events, so a mark cannot race it), and the no-launch-start row has no launch-start latch (other latches recorded under S8) |
 | 21 | `test-24-fmk-stuck-launch.sh` | A launch stuck at an unrecognised prompt is aborted once at B and resumed |
 | 22 | `test-25-fmk-pre-trust.sh` | Each launch's `pre_trust` is only logged; default/custom config-dir env isolation |
 | 23 | `test-20-fmk-old-binary.sh` | The next patch above the Codex Bots floor launches with an `-rc.1` tag and development builds are refused; see Scenarios 8, 23 and 24 |
@@ -3019,10 +3021,42 @@ contracts to satisfy a zero-match audit.
 | 25 | `test-27-fmk-unusable-name.sh` | An unusable recorded name latches with no tmux call and clears once the row is gone |
 | 26 | `test-28-fmk-provenance.sh` | CSCB never touches `@ad_owner`/`@ad_pane`, whatever the tmux server's state; see fmk scenario list |
 
-In `test-23-fmk-latch-recheck.sh`, sweep-latched `labelnote` and `nostart`
-require exactly one bot-server Full Row `get --instance-id <id>` strictly
-between the sweep list and latch, by shim position and time; every other
-instance call follows the latch. The round timer still starts at that list.
+In `test-23-fmk-latch-recheck.sh`, a sweep-latched `labelnote` requires one
+server Full Row `get --instance-id <id>`. A sweep-latched `nostart` requires
+two, including confirmation at zero settle time. Shim order and timestamps
+must place those reads strictly between `list` and latch, with all other
+calls for that instance after the latch.
+
+For those cases, Test 23 measures the first automatic interval from the
+sweep's `list` timestamp. The server arms the timer when it sets the latch.
+
+**Manual resume holds (Typed).** The [shim](integration/fixtures/agent-director-shim.sh)
+uses one [counted refusal rule](#counted-key-faults) per stub persona, one for
+each cause. Match each refused `resume` to its fault by PID, parent and shim
+position. Both attempts must preserve the finished row, Conversation and two
+queued interjections in their original order with the same item IDs.
+
+- The [forced driver](integration/fixtures/fmk-driver.ts) may call only `version`
+  and one `resume`, with no pre-read or latch-time read. It uses production
+  classification without installing a persistent latch and reports `called=true`,
+  `action=latched`, `counted=false` and `latched=true`. The error contains
+  only `ErrInternal`, `STATE` and the validated cause.
+- The server's shared `list --label service=cscb` precedes both Bots' calls. For each held
+  Bot require a sweep `get` before the sweep summary, a transcript-persistence
+  `get` at or after the summary, one plain collision `spawn`, a provenance
+  `get` and the refused `resume`, in that order. Reject any other call for
+  that Bot through stop, including a positional `get-many` read.
+
+The stopped-server baseline and driver must leave both items unprepared.
+Server recovery must add exactly one matching `fixed` preparation per original
+sequence, in either completion order. Both items stay queued without a delivery
+attempt, receipt or closure.
+
+The server must post each fixed notice once and retain both holds past the
+retry and re-check deadlines. The [text fixture](integration/fixtures/fmk-texts.ts)
+reads the expected causes, notices and diagnostic from the installed package.
+Reject counted failures and private output. A recovered sibling must ACK one
+event and earn its exact receipt in the original Conversation.
 
 Scenario 14 has no script by decision, not as a gap: the `/ci` suite covers
 every §7 scenario except scenario 14.

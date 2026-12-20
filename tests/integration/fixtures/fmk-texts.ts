@@ -610,6 +610,12 @@
  *   conflictNoticeText <case> <session-name> [<description>]
  *                                                src/conflict-latch.ts, the whole CONFLICT
  *                                                notice body (a CONFLICT case only)
+ *   launchAdapterUnavailableNoticeText           fixed resume hold notice body
+ *   goalHelperCleanupUnverifiedNoticeText        fixed resume hold notice body
+ *   RESUME_CAUSE_LAUNCH_ADAPTER_UNAVAILABLE, RESUME_CAUSE_GOAL_HELPER_CLEANUP_UNVERIFIED
+ *                                                src/ad-error-class.ts, forced outcome labels
+ *   resumePreparationRefusedLine <key> <cause> <outcome>
+ *                                                src/session-manager.ts, fixed diagnostic
  *   conflictNoticeFirstLine <case> <session-name>
  *                                                its first line (head, the quoted session,
  *                                                the case sentence when the case has one,
@@ -1739,6 +1745,8 @@ const LATCH_CONSTANT_NAMES: readonly string[] = [
   'LATCH_CASE_UNRECOGNISED',
   'LATCH_CASE_UNUSABLE_RECORDED_NAME',
   'LATCH_CASE_LAUNCH_START_NOT_RECORDED',
+  'LATCH_CASE_LAUNCH_ADAPTER_UNAVAILABLE',
+  'LATCH_CASE_GOAL_HELPER_CLEANUP_UNVERIFIED',
   'REFUSED_OPERATION_PLAIN_SPAWN',
   'REFUSED_OPERATION_REUSE_SPAWN',
   'REFUSED_OPERATION_RESUME',
@@ -6333,6 +6341,11 @@ const ENTRIES: Readonly<Record<string, Entry>> = joinEntryTables({
   conflictCaseSentence,
   unusableNameNoticeText,
   launchStartNotRecordedNoticeText,
+  launchAdapterUnavailableNoticeText: builderEntry('conflict-latch.ts', 'launchAdapterUnavailableNoticeText', []),
+  goalHelperCleanupUnverifiedNoticeText: builderEntry('conflict-latch.ts', 'goalHelperCleanupUnverifiedNoticeText', []),
+  RESUME_CAUSE_LAUNCH_ADAPTER_UNAVAILABLE: constantEntry('ad-error-class.ts', 'RESUME_CAUSE_LAUNCH_ADAPTER_UNAVAILABLE'),
+  RESUME_CAUSE_GOAL_HELPER_CLEANUP_UNVERIFIED: constantEntry('ad-error-class.ts', 'RESUME_CAUSE_GOAL_HELPER_CLEANUP_UNVERIFIED'),
+  resumePreparationRefusedLine: builderEntry('session-manager.ts', 'resumePreparationRefusedLine', ['key', 'cause', 'outcome']),
   conflictRecoveryText,
   holdRecoveryText,
   conflictLatchSetLine,

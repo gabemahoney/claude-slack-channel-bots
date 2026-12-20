@@ -201,7 +201,9 @@
  * condition-end entry's `pending` and kill-failure exceptions never keep a
  * latched persona's timer. A timer armed after the latch stops at its first
  * retry on the latched query, with no agent-director call, and a full-mode
- * retry whose restart work answers `latched` stops the same way.
+ * retry whose restart work answers `latched` stops the same way. A latch
+ * stop still lets an already dispatched resume report a preparation refusal
+ * to the manual hold. The stopped retry never regains authority to act.
  *
  * The latch re-check scope. A latched persona's re-check
  * runs through `runInLatchRecheck(scope, fn)`, a third context beside the
@@ -329,7 +331,12 @@ import { SYSTEM_PERSONA_CONNECTION_CLOCK, type PersonaConnectionClock } from './
 import type { RestartRetryOutcome } from './restart.ts'
 
 /** Authority follows a retry entry or an independently owned recovery across awaits. */
-const ownRowRetryContext = new AsyncLocalStorage<{ readonly key: string; readonly goes: () => boolean; readonly owner: object }>()
+const ownRowRetryContext = new AsyncLocalStorage<{
+  readonly key: string
+  readonly goes: () => boolean
+  readonly owner: object
+  readonly stoppedByLatch?: () => boolean
+}>()
 /** Install lifecycle authority after leaving the initiating attempt/retry. Accepted detached work leaves this scope too. */
 export function runWithOwnRowRecoveryScope<T>(key: string, scope: { readonly owner: object; readonly goes: () => boolean }, fn: () => T): T {
   return ownRowRetryContext.run({ key, ...scope }, fn)
@@ -342,6 +349,12 @@ export function ownRowRetryReadScope(key: string): { readonly owner: object; rea
 export function ownRowRetryReadGoes(key: string): boolean {
   const owner = ownRowRetryContext.getStore()
   try { return owner === undefined || owner.key !== key || owner.goes() } catch { return false }
+}
+
+/** Only for a dispatched resume's two manual refusals. Never admits a call or re-arms a retry. */
+export function retryStoppedByLatch(key: string): boolean {
+  const frame = ownRowRetryContext.getStore()
+  return frame?.key === key && frame.stoppedByLatch?.() === true
 }
 
 // ---------------------------------------------------------------------------
@@ -384,8 +397,8 @@ export const UNAVAILABLE_RETRY_CAUSE_ENVIRONMENT = 'environment'
 export const UNAVAILABLE_RETRY_CAUSE_CONFIG = 'config'
 
 /**
- * The cause of an UNCLASSIFIED outcome (an `ErrInternal` other
- * than an unusable recorded name, a store-open name, `ErrSystemInstallDisappeared`
+ * The cause of an UNCLASSIFIED outcome (an `ErrInternal` outside the
+ * unusable-name and manual resume holds, a store-open name, `ErrSystemInstallDisappeared`
  * or any name CSCB gives no handling) from any verb but `status`, `get` and
  * `list`, inside a launch or recovery attempt for the persona. A read's UNCLASSIFIED answer keeps the read-error cause. Never
  * counted, it arms nothing outside an attempt for the persona, and it never
@@ -1261,8 +1274,9 @@ export interface UnavailableRetryController extends UnavailableRetryTriggerSink 
   /**
    * Stop persona `key`'s timer: clear the pending timer and forget the
    * persona, logging one stopped line with `reason` (CSCB-written text).
-   * A no-op, with no line, when it is not armed. A run in flight finishes,
-   * but its answer is dropped.
+   * No line when unarmed. A run in flight finishes, but its retry answer
+   * is dropped. A later non-latch stop also cancels any outstanding
+   * resume refusal from a latch-stopped run.
    */
   stop(key: string, reason: string): void
   /** Stop every persona's timer, as `stop` does for each. */
@@ -1329,6 +1343,9 @@ export function createUnavailableRetryController(deps: UnavailableRetryDeps): Un
   const entries = new Map<string, RetryEntry>()
   /** Each persona's latest retry run, until it settles. Kept apart from `entries` so a run outlives a stop. */
   const runs = new Map<string, Promise<void>>()
+  /** Only the interrupted run may still report its resume refusal, until
+   * it settles, a new entry takes over or another stop revokes it. */
+  const latchedRuns = new Map<string, RetryEntry>()
   /** Set by `close`: why every later `arm` is refused. */
   let closedReason: string | undefined
 
@@ -1416,6 +1433,7 @@ export function createUnavailableRetryController(deps: UnavailableRetryDeps): Un
       }))
     runs.set(entry.key, run)
     void run.then(() => {
+      if (latchedRuns.get(entry.key) === entry) latchedRuns.delete(entry.key)
       if (runs.get(entry.key) === run) runs.delete(entry.key)
     })
   }
@@ -1437,7 +1455,10 @@ export function createUnavailableRetryController(deps: UnavailableRetryDeps): Un
     let outcome: UnavailableRetryOutcome | undefined
     let failure: string | undefined
     try {
-      outcome = await ownRowRetryContext.run({ key: entry.key, goes: () => isCurrent(entry), owner: entry }, () => deps.action(entry.key, { retry, causes: [...entry.causes], mode }))
+      outcome = await ownRowRetryContext.run({
+        key: entry.key, owner: entry, goes: () => isCurrent(entry),
+        stoppedByLatch: () => latchedRuns.get(entry.key) === entry,
+      }, () => deps.action(entry.key, { retry, causes: [...entry.causes], mode }))
     } catch (err) {
       failure = `the retry failed: ${describeThrownValue(err)}`
     }
@@ -1583,6 +1604,7 @@ export function createUnavailableRetryController(deps: UnavailableRetryDeps): Un
 
   /** A fresh, unscheduled entry for persona `key` in `mode`, its wait count at 0. */
   function newEntry(key: string, mode: UnavailableRetryMode): RetryEntry {
+    latchedRuns.delete(key)
     return {
       key,
       timer: undefined,
@@ -1736,16 +1758,20 @@ export function createUnavailableRetryController(deps: UnavailableRetryDeps): Un
 
     stop(key, reason) {
       const entry = entries.get(key)
+      if (reason !== UNAVAILABLE_RETRY_STOP_LATCHED) latchedRuns.delete(key)
+      else if (entry && entry.timer === undefined) latchedRuns.set(key, entry)
       if (entry !== undefined) stopEntry(entry, reason)
     },
 
     stopAll(reason) {
+      latchedRuns.clear()
       for (const entry of [...entries.values()]) stopEntry(entry, reason)
     },
 
     close(reason) {
       if (closedReason !== undefined) return
       closedReason = reason
+      latchedRuns.clear()
       for (const entry of [...entries.values()]) stopEntry(entry, reason)
     },
 
@@ -2353,7 +2379,8 @@ function describeCause(cause: UnavailableRetryCause): string {
  * - any other `status`, `get` or `list` error: a `read-error` cause, except
  *   `ErrSpawnNotFound` (each site keeps its meaning) and an UNUSABLE NAME
  * answer (its own handling);
- * - `undefined` (nothing arms) otherwise.
+ * - `undefined` (nothing arms) otherwise, including a resume preparation
+ *   refusal classified as STATE. Its manual hold stops any earlier timer.
  *
  * The ENVIRONMENT and CONFIG causes (`UNAVAILABLE_RETRY_ANY_CONTEXT_CAUSES`)
  * arm in any context; every other cause arms only inside a launch or

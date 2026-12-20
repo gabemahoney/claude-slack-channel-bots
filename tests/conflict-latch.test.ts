@@ -1,5 +1,6 @@
 import { expectRejection } from './test-helpers/promise-assertions.ts'
 import { confirmedPendingReads } from './test-helpers/confirmed-pending-reads.ts'
+import { stubOpenedDmId } from './test-helpers/slack-stub.ts'
 import { noticePost } from './test-helpers/server-post.ts'
 import { type RecoveryStubVerb, callCounts, callCountsSince, callsBeforeSequenceKill, collided, conditionEndedLine, conditionRecoveryLine, expectLostMessageReports, expectPendingOnlyWatch, killFailureLines, makeRecoveryHarness, pastSampleGrace, personaCallCounts, personaOf, personaRow, putAtRestartCap, recheckAtCapLinesOf, recordCallOrder, retryNow, reuseSpawnOf, scriptSequenceKillFailure, startSequenceHeldAtRun, unclassifiedEndedLine, unclassifiedLines, unclassifiedStartedLine, type RecoveryHarness, type RecoveryHarnessOptions, type RecoveryStubScript, type RecoveryTimedCall } from './test-helpers/recovery-harness.ts'
 import { CLEAR_LATCH_ROUTE, handleClearLatch } from '../src/clear-latch.ts'
@@ -40,12 +41,17 @@ import {
 import { classifyAdError } from '../src/ad-error-class.ts'
 import { adAlertThresholdMsInEffect, adLaunchBoundMsInEffect } from '../src/ad-settings.ts'
 import { ERR_TMUX_SESSION_CONFLICT_NAME, ErrTmuxSessionConflict } from '../src/agent-director-errors.ts'
-import { getFailureCount, isAtCap } from '../src/backoff.ts'
+import { getFailureCount, isAtCap, recordFailure } from '../src/backoff.ts'
+import { setOwnRowSettleServices } from '../src/own-row-settle.ts'
+import { RESUME_REFUSALS, expectResumeHeld } from './test-helpers/recovery-harness.ts'
 import { killOutcomeOf } from '../src/checked-kill.ts'
 import {
   CONFLICT_CASE_ORDER,
   CONFLICT_CASE_SENTENCES,
   CONFLICT_LATCH_SET_LATCHED,
+  CONFLICT_LATCH_SET_MANUAL_HOLD_KEPT,
+  launchAdapterUnavailableNoticeText,
+  goalHelperCleanupUnverifiedNoticeText,
   CONFLICT_LATCH_SET_RELATCHED,
   CONFLICT_LATCH_SET_SAME_CASE,
   CONFLICT_NOTICE_ANOTHER_STORE_MUST_NOT_END_LINE,
@@ -237,6 +243,10 @@ import {
   type StartLabelKey,
 } from '../src/persona-identity.ts'
 import { formatPersonaNotice } from '../src/persona-notifier.ts'
+import { destinationSettingOf } from '../src/persona-destination.ts'
+import { destinationFailedCause, destinationClearedCause } from '../src/persona-destination-hold.ts'
+import { formatPersonaDiagnostic, PERSONA_DESTINATION_FAILED } from '../src/persona-diagnostics.ts'
+import { PERSONA_RETRY_BASE_S } from '../src/persona-retry-schedule.ts'
 import type { PersonaSerialize, PersonaSerializer } from '../src/persona-serializer.ts'
 import {
   RESTART_FAILURE_CAP,
@@ -286,6 +296,7 @@ import {
   errConfigMalformed,
   errInstanceIdCollision,
   errInternal,
+  resumeRefusal,
   errInvalidFlags,
   errNoSessionId,
   errSpawnNotFound,
@@ -394,7 +405,7 @@ import {
   type PendingRowModelOptions
 } from './test-helpers/pending-row-model.ts'
 import { posts } from './test-helpers/permission-relay-harness.ts'
-import { makeNotifierHarness } from './test-helpers/persona-notifier.ts'
+import { makeNotifierHarness, type NotifierHarness } from './test-helpers/persona-notifier.ts'
 import { confirmValues, freshStartLinesIn, startLabelsIn, startLabelsOf, type StartValues } from './test-helpers/start-values.ts'
 
 
@@ -403,6 +414,16 @@ import { confirmValues, freshStartLinesIn, startLabelsIn, startLabelsOf, type St
 // ---------------------------------------------------------------------------
 
 /** The persona latched in most cases; its own session differs from the stub's quoted one. */
+test('resume preparation notices pin distinct remedies and launch guarantees', () => {
+  expect(launchAdapterUnavailableNoticeText()).toBe(
+    'The Agent Manager refused to resume this Bot because its launch adapter is unavailable. Automatic recovery is on hold for the Operator. The Conversation and queued work are kept. Correct the Agent Manager installation so its launch adapter is available. Check the reported outcome and the current row before retrying. A late refusal can require launch restoration.',
+  )
+  expect(goalHelperCleanupUnverifiedNoticeText()).toBe(
+    'The Agent Manager could not verify goal lookup helper cleanup. This resume attempt launched no Agent. Automatic recovery is on hold for the Operator. The Conversation and queued work are kept. Check for and remove any surviving goal lookup helpers before retrying.',
+  )
+  assertNoLeak([launchAdapterUnavailableNoticeText(), goalHelperCleanupUnverifiedNoticeText()])
+})
+
 test('the unobserved resume hold notice states uncertainty and conversation retention', () => {
   const text = resumeOutcomeUnobservedNoticeText()
   expect(text).toBe('Connected resumes ended before agent-director was observed reporting them live. Their outcome is uncertain. Automatic recovery is held for operator resolution; the conversation is kept.')
@@ -955,6 +976,23 @@ interface NoticeRun extends LatchRun {
 
 /** Every notice run of this test, checked in `afterEach`. */
 let noticeRuns: NoticeRun[] = []
+
+const notifierRuns: NotifierHarness[] = []
+
+function latchNotifier(config: Parameters<typeof makeNotifierHarness>[0], validated = true) {
+  const notifier = makeNotifierHarness(config, { validated, leakMarker: LEAK_SENTINEL })
+  notifierRuns.push(notifier)
+  return notifier
+}
+
+afterEach(() => {
+  for (const notifier of notifierRuns.splice(0)) {
+    try {
+      notifier.hold.cancelAll()
+      assertNoLeak([notifier.allPosts(), notifier.logs, notifier.startupEntries()])
+    } finally { notifier.cleanup() }
+  }
+})
 
 /**
  * One latch with the latch notices bound to a real episodes instance over a
@@ -1645,6 +1683,7 @@ describe('the CONFLICT notice\'s episode', () => {
       [KEY, LATCH_CASE_UNUSABLE_RECORDED_NAME, PERSONA_EPISODE_KIND_UNUSABLE_RECORDED_NAME],
       [OTHER, LATCH_CASE_LAUNCH_START_NOT_RECORDED, PERSONA_EPISODE_KIND_LAUNCH_START_NOT_RECORDED],
       ['third-persona', LATCH_CASE_RESUME_OUTCOME_UNOBSERVED, PERSONA_EPISODE_KIND_RESUME_OUTCOME_UNOBSERVED],
+      ...RESUME_REFUSALS.map(([cause, latchCase, , kind]) => [cause, latchCase, kind] as const),
     ] as const
     expect(new Set(holds.map(([, latchCase]) => latchCase))).toEqual(new Set(HOLD_LATCH_CASES))
     for (const [key, latchCase] of holds) {
@@ -1656,6 +1695,80 @@ describe('the CONFLICT notice\'s episode', () => {
     expect(run.posts.filter(([key]) => key === KEY)).toEqual([[KEY, unusableNameNoticeText(KEY, description)]])
     expect(run.posts.filter(([, text]) => text.startsWith(CONFLICT_NOTICE_FIRST_LINE_HEAD))).toEqual([])
   })
+
+  test.each(RESUME_REFUSALS.flatMap(([cause, ...rest]) => [false, true].map(dm => [cause, dm, ...rest] as const)))(
+    'resume preparation %s retains exactly one failed notice until recovery and forget starts a new episode (dm=%s)',
+    async (_cause, dm, latchCase, notice, episode) => {
+      const dir = mkdtempSync(join(tmpdir(), 'resume-notifier-'))
+      try {
+        const config = makeMultiPersonaConfig([dm
+          ? { name: 'Alpha DM', dm: { enabled: true, contact: 'U0ALPHA01' }, permission_prompts: 'dm' }
+          : { name: 'Alpha Channel' }, {}], dir)
+        const persona = config.personas[0]!, key = persona.key
+        const target = dm ? stubOpenedDmId(persona.dm.contact!) : persona.permission_prompts!
+        const sent: Promise<void>[] = []
+        const notifier = latchNotifier(config, false)
+        const stub = notifier.stub(key), sibling = notifier.stub(config.personas[1]!.key)
+        const post = noticePost(target, formatPersonaNotice(persona, notice()))
+        const at = { setting: destinationSettingOf(), destination: persona.permission_prompts! }
+        const failure = { step: 'chat.postMessage', code: 'not_in_channel' } as const
+        const diagnostic = (cause: string) => formatPersonaDiagnostic({
+          class: PERSONA_DESTINATION_FAILED, name: persona.name, key, index: persona.index, cause,
+        })
+        const opening = diagnostic(destinationFailedCause(at, failure))
+        const clearing = diagnostic(destinationClearedCause(at, failure))
+        const base = PERSONA_RETRY_BASE_S * 1000
+        const run = makeNoticeRun((k, text) => sent.push(notifier.notifier.notify(k, text)))
+        const latch = () => run.latch.set(key, { latchCase, refusedOperation: REFUSED_OPERATION_NONE, rowState: ENDED })
+        try {
+          expect(latch()).toBe(CONFLICT_LATCH_SET_LATCHED)
+          expect(latch()).toBe(CONFLICT_LATCH_SET_SAME_CASE)
+          await Promise.all(sent)
+          expect(stub.callLog).toEqual([])
+          const rejected = { kind: 'platform', error: failure.code } as const
+          stub.script.post.push(rejected, rejected)
+          notifier.validate(key)
+          await notifier.notifier.flush(key)
+          expect(stub.callLog.map(c => c.method)).toEqual(dm ? ['conversations.open', 'chat.postMessage'] : ['chat.postMessage'])
+          expect(notifier.posts(key)).toEqual([post])
+          expect(notifier.logs).toEqual([opening])
+          expect(notifier.hold.view(key)).toEqual({ held: true, heldNotices: 1, nextDueAt: base })
+          expect(latch()).toBe(CONFLICT_LATCH_SET_SAME_CASE)
+
+          await notifier.clock.runNext()
+          expect(notifier.posts(key)).toEqual([post, post])
+          expect(notifier.logs).toEqual([opening])
+          expect(notifier.hold.view(key)).toEqual({ held: true, heldNotices: 1, nextDueAt: 3 * base })
+
+          await notifier.clock.runNext()
+          expect(notifier.logs).toEqual([opening, clearing])
+          expect(notifier.hold.view(key)).toEqual({ held: false, heldNotices: 0, nextDueAt: undefined })
+          expect(notifier.posts(key)).toEqual([post, post, post])
+          expect(notifier.clock.pendingCount()).toBe(0)
+          expect(run.episodes.hasPosted(key, episode)).toBe(true)
+          expect(run.posts).toEqual([[key, notice()]])
+
+          run.latch.forget(key)
+          run.episodes.forget(key)
+          expect(latch()).toBe(CONFLICT_LATCH_SET_LATCHED)
+          await Promise.all(sent)
+          run.episodes.close()
+          run.latch.forget(key)
+          latch()
+          await Promise.all(sent)
+          expect(run.posts).toEqual([[key, notice()], [key, notice()]])
+          expect(notifier.posts(key)).toEqual([post, post, post, post])
+          expect(notifier.logs).toEqual([opening, clearing])
+          expect(sibling.callLog).toEqual([])
+          expect(notifier.clock.pendingCount()).toBe(0)
+        } finally {
+          run.unbind()
+          run.episodes.close()
+          assertNoLeak([stub.callLog, sibling.callLog, run.lines])
+        }
+      } finally { rmSync(dir, { recursive: true, force: true }) }
+    },
+  )
 
   test('after the episodes close (shutdown) a latch opens and posts nothing; an unbound reaction posts nothing', () => {
     const closed = makeNoticeRun()
@@ -1710,7 +1823,7 @@ describe('the recovery notice', () => {
     expect(text.split(CONFLICT_NOTICE_LINE_SEPARATOR).flatMap(cscbOwnLineForbiddenIn)).toEqual([])
   })
 
-  test('each case maps to its latch kind: the two hold cases to hold, every other case to conflict', () => {
+  test('each hold case maps to hold and every other latch case maps to conflict', () => {
     expect(LATCH_CASES.map((latchCase) => [latchCase, latchKindOf(latchCase)])).toEqual(
       LATCH_CASES.map((latchCase) => [latchCase, isHoldLatchCase(latchCase) ? LATCH_KIND_HOLD : LATCH_KIND_CONFLICT]),
     )
@@ -1803,7 +1916,7 @@ describe('the unusable-recorded-name hold: notice, the record and the episode', 
     try {
       const config = makeMultiPersonaConfig([{}, {}], dir)
       const [persona, other] = config.personas as [(typeof config.personas)[number], (typeof config.personas)[number]]
-      const notifier = makeNotifierHarness(config, { leakMarker: LEAK_SENTINEL })
+      const notifier = latchNotifier(config)
       const sent: Array<Promise<void>> = []
       const run = makeNoticeRun((key, text) => {
         sent.push(notifier.notifier.notify(key, text))
@@ -3492,7 +3605,7 @@ describe('notice for a launch start not recorded', () => {
     try {
       const config = makeMultiPersonaConfig([{}, {}], dir)
       const [persona, other] = config.personas as [(typeof config.personas)[number], (typeof config.personas)[number]]
-      const notifier = makeNotifierHarness(config, { leakMarker: LEAK_SENTINEL })
+      const notifier = latchNotifier(config)
       const sent: Array<Promise<void>> = []
       const run = makeNoticeRun((key, text) => {
         sent.push(notifier.notifier.notify(key, text))
@@ -6691,12 +6804,138 @@ const CLEAR_BY_HAND_ROWS = RECHECK_TABLE.filter(
 /** An "another agent-director store" latch at a plain spawn over P's row read `ended`: the launch the retry at once makes over such a row. */
 const anotherStorePlainSpawnRow = launchRow(REFUSED_OPERATION_PLAIN_SPAWN, LATCH_CASE_ANOTHER_STORE)
 
+describe('resume preparation manual holds', () => {
+  test.each(RESUME_REFUSALS)('%s replaces the conflict during a real re-check and only clear-by-hand resumes the same Conversation', async (cause, latchCase, notice, episode) => {
+    const { h, p } = latchForRecheck(launchRow(REFUSED_OPERATION_RESUME, LATCH_CASE_NO_VALID_ID)(), { state: 'ended' }, { resumeEnabled: true })
+    const refusal = resumeRefusal(cause)
+    recordFailure(p)
+    const row = personaRow(h, p, { state: 'ended', session_id: 'kept-session' })
+    h.script({ statusFn: () => cannedStatusResult({ state: 'ended' }), getFn: () => row, resumeFn: () => { throw refusal.error } })
+    expect((await recheckRound(h, p)).verbs).toEqual(['status', 'get', 'resume'])
+    expectResumeHeld(h, p, cause, refusal, 1, 1)
+    const record = h.latch.record(p)!
+    expect(record.rowState).toEqual(latchRowStateRead('ended'))
+    expect(h.episodes.isOpen(p, PERSONA_EPISODE_KIND_CONFLICT)).toBe(false)
+    const before = callCounts(h)
+    for (const reading of [
+      RECHECK_READING_NO_ROW_VALUE, RECHECK_READING_FAILED_VALUE,
+      ...['waiting', 'working', 'pending', 'ended', 'missing'].map(state => ({ kind: RECHECK_READING_STATE, state } as const)),
+    ]) {
+      expect(decideLatchRecheck({ record, reading, retiredKeyRecorded: false })).toEqual({
+        step: RECHECK_STEP_NO_INFORMATION, action: RECHECK_ACTION_NONE, call: RECHECK_CALL_NONE,
+      })
+    }
+    expect(h.latchSet.set(p, record)).toBe(CONFLICT_LATCH_SET_SAME_CASE)
+    expect(h.latchSet.set(p, { ...record, latchCase: LATCH_CASE_NO_VALID_ID })).toBe(CONFLICT_LATCH_SET_MANUAL_HOLD_KEPT)
+    await expectLostMessageReports(h, p, 'held-for-human')
+    await h.advance(3 * Math.max(LATCH_RECHECK_INTERVAL_MS, UNAVAILABLE_RETRY_CEILING_S * 1000))
+    expect(callCounts(h)).toEqual(before)
+    expect(h.episodeNotices.slice(1)).toEqual([{ key: p, text: notice() }])
+    expect(h.latch.record(p)?.latchCase).toBe(latchCase)
+    expect(h.clock.pendingCount()).toBe(0)
+
+    const retained = structuredClone(h.queued(p))
+    expect(retained).toHaveLength(1)
+    h.script({ spawnFn: () => { throw errInstanceIdCollision() }, resumeFn: () => ({ instance_id: row.instance_id }) })
+    const order = recordCallOrder(h)
+    const reply = await requestClearLatch(h, p).response
+    expect(await reply.json()).toEqual(clearLatchBody(h, p, true))
+    await settleClearJob(h, p)
+    expect(order).toEqual(['findMissing', 'status', 'spawn', 'get', 'resume'])
+    expect(h.stub.calls.resumeCalls.map(call => call.instance_id)).toEqual([row.instance_id, row.instance_id])
+    expect(h.reuseSpawns()).toEqual([])
+    expect(h.queued(p)).toEqual(retained)
+    expect(h.episodes.isOpen(p, episode)).toBe(false)
+    expect(h.latch.isLatched(p)).toBe(false)
+    expect(getFailureCount(p)).toBe(0)
+    expect(h.episodeNotices.slice(2)).toEqual([recoveryPost(p, record, LATCH_RECOVERY_REASON_CLEARED_BY_HAND)])
+    expect(refusal.descriptionReads()).toEqual({ errDescription: 0, message: 0 })
+  })
+
+  test.each(RESUME_REFUSALS.flatMap(([cause, hold]) =>
+    (['status', 'get', 'finished', 'provenance', 'confirmation', 'evidence', 'independent'] as const)
+      .map(site => [cause, site, hold] as const),
+  ))('%s revokes a superseded round at %s without cancelling another reader', async (cause, site, hold) => {
+    const interval = 10, settle = 20
+    const h = makeRecheckHarness({ latchRecheckIntervalMs: interval, resumeEnabled: true })
+    const p = h.keys[0]!, refusal = resumeRefusal(cause)
+    const entered = Promise.withResolvers<void>(), refuse = Promise.withResolvers<void>(), late = Promise.withResolvers<void>()
+    const pending = { state: 'pending', launch_started_at: null } as const
+    const finished = site === 'finished' || site === 'provenance'
+    let checking = false, statuses = 0
+    setOwnRowSettleServices({ clock: h.clock, effectiveWaitMs: () => settle })
+    h.script({
+      spawnError: errInstanceIdCollision(),
+      getFn: () => personaRow(h, p, checking ? pending : { state: 'ended' }),
+      statusFn: () => {
+        statuses++
+        if (site === 'independent' && statuses === 3) return cannedStatusResult({ state: 'waiting' })
+        return cannedStatusResult(finished ? { state: 'ended' } : pending)
+      },
+      resumeFn: async () => { entered.resolve(); await refuse.promise; throw refusal.error },
+    })
+    const { client } = h.stub
+    const get = client.get.bind(client), status = client.status.bind(client)
+    client.get = async params => {
+      const row = await get(params)
+      if (checking && site === 'evidence') await late.promise
+      return row
+    }
+    client.status = async params => {
+      const row = await status(params)
+      if (site === 'confirmation' && statuses === 2) await late.promise
+      return row
+    }
+    try {
+      // A registered in-flight launch fences provenance itself. For that site, install
+      // the competing hold directly after the round has entered its qualification wait.
+      const launch = site === 'provenance' ? undefined : h.launch(p)
+      if (launch) {
+        await Promise.race([entered.promise, launch])
+        expect(h.stub.calls.resumeCalls).toHaveLength(1)
+      }
+      checking = true
+      const latchCase = site === 'get' ? LATCH_CASE_CONFLICTING_LABELS
+        : site === 'finished' ? LATCH_CASE_NOT_THIS_LAUNCH : LATCH_CASE_NO_VALID_ID
+      h.latchSet.set(p, { latchCase, refusedOperation: REFUSED_OPERATION_RESUME, rowState: latchRowStateRead('ended'), sessionName: personaTmuxSessionName(p) })
+      const from = h.timedCalls.length
+      await h.clock.advance(interval)
+      const other = site === 'independent' ? readPersonaOwnRowStatus(p, { site: 'health-check', what: 'independent' }) : undefined
+      if (other) await h.clock.flush()
+      const inFlight = site === 'confirmation' || site === 'evidence'
+      if (inFlight) await h.clock.advance(settle)
+      const calls = () => h.timedCalls.slice(from).map(c => c.verb)
+      expect(calls()).toEqual(site === 'get' ? ['get'] : finished ? ['status', 'get']
+        : site === 'evidence' ? ['status', 'status', 'get'] : inFlight || other ? ['status', 'status'] : ['status'])
+      expect(h.clock.pendingCount()).toBe(inFlight ? 0 : other ? 2 : 1)
+      const before = calls()
+      refuse.resolve()
+      if (launch) expect(await launch).toEqual({ key: p, action: 'latched' })
+      else h.latchSet.set(p, { latchCase: hold, refusedOperation: REFUSED_OPERATION_NONE, rowState: latchRowStateRead('ended') })
+      expect(h.clock.pendingCount()).toBe(other ? 1 : 0)
+      late.resolve()
+      await h.advance(3 * LATCH_RECHECK_INTERVAL_MS)
+      if (other) expect(await other).toMatchObject({ kind: OWN_ROW_STATUS_STATE, state: 'waiting' })
+      expect(calls()).toEqual(other ? [...before, 'status'] : before)
+      expectResumeHeld(h, p, cause, refusal, 0, 1)
+      expect(h.clock.pendingCount()).toBe(0)
+    } finally {
+      refuse.resolve()
+      late.resolve()
+      await h.clock.advance(settle * 2)
+      await h.settle()
+      setOwnRowSettleServices()
+    }
+  })
+})
+
 describe('the clear by hand (clear-latch): in P\'s serializer turn, one "cleared by hand" post, one bypassing find-missing before P\'s next row read, P retried at once; the route answers once the clear has run (recovery harness)', () => {
   test('the rows cover every latch kind and case once: every CONFLICT case, unrecognised text included, the "conflicting labels" note latch, the unusable recorded name and the launch start not recorded', () => {
     expect(CLEAR_BY_HAND_ROWS.filter(([, row]) => row.record(KEY).latchCase !== row.latchCase).map(([name]) => name)).toEqual([])
     const cases = new Set(CLEAR_BY_HAND_ROWS.map(([, row]) => row.record(KEY).latchCase))
-    // The operator-only resume hold has no automatic re-check row. Its
-    // serialized clear/recovery is exercised with real accounting in restart.test.
+    // Manual resume holds have no automatic round. The serialized clear runs
+    // above for preparation refusals and in restart.test for unobserved outcomes.
+    for (const [, latchCase] of RESUME_REFUSALS) cases.add(latchCase)
     expect(LATCH_CASES.filter((latchCase) => latchCase !== LATCH_CASE_NEVER_REPORTED_IN && latchCase !== LATCH_CASE_RESUME_OUTCOME_UNOBSERVED && !cases.has(latchCase))).toEqual([])
     expect(CLEAR_BY_HAND_ROWS.some(([name]) => name.startsWith('the provenance_conflict note '))).toBe(true)
     expect(new Set(CLEAR_BY_HAND_ROWS.map(([, row]) => `${row.source}|${row.latchCase}`)).size).toBe(CLEAR_BY_HAND_ROWS.length)

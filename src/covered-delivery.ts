@@ -8,7 +8,7 @@ import type { GetResult, SendKeysParams, SendKeysResult } from 'agent-director'
 import { createHash } from 'node:crypto'
 import type { BusySendClient, BusyDeliveryResult, BusyDeliveryLookup, CantSendDetails } from './ad-busy-send-types.ts'
 import type { DeliveryQueue, QueueItem, SentRecord, SubmittedRecord, UnknownSentRecord } from './delivery-queue.ts'
-import { AD_ERROR_CLASS_LAUNCH_FAILURE, cantSendDetailsOf, classifyAdError, isAdErrorInstance, isInvalidFlagsError, notPausableCauseOf } from './ad-error-class.ts'
+import { AD_ERROR_CLASS_LAUNCH_FAILURE, cantSendDetailsOf, classifyAdError, isAdErrorInstance, isInvalidFlagsError, notPausableCauseOf, resumePreparationCauseOf, type ResumePreparationCause } from './ad-error-class.ts'
 import { ErrSpawnNotPausable } from './agent-director-errors.ts'
 import type { CoveredReconnectRun, DeliveryRowBinding, DeliveryRowObservation } from './delivery-lifecycle.ts'
 import { COVERED_RECONNECT_RECONCILE_MS, NOT_NOW_RETRY_MS } from './delivery-constants.ts'
@@ -883,8 +883,11 @@ export type CoveredPauseDecision = 'ready' | 'deferred' | 'restart-required'
 /**
  * `replacement`: the paused session was not resumed and its owner replaces
  * the row with a new session; never a reconnect of the old session.
+ * `resume-refused`: only the caller that still owns the attempt may take
+ * the refusal, even when a newer request is waiting on the same run.
  */
 export type CoveredReconnectAction = 'legacy' | 'ok' | 'deferred' | 'restart-required' | 'profile-skipped' | typeof COVERED_RESUME_REPLACEMENT
+  | 'resume-refused'
 /** Session IDs guard conversation changes, not launches. A fresh finished
  * row permits resume; an unknown resume requires replacement-launch evidence.
  * The resume callback decides on that row: it resumes, asks for a
@@ -906,8 +909,11 @@ export function createCoveredReconnect(options: { onlyIfWaiting?: boolean } = {}
     /** Decide on the fresh finished same-session row read after the pause, and resume only when it permits. */
     resume(row: GetResult): Promise<CoveredResumeDecision>
     ready(): boolean
-    /** The initiating operation's lifetime, independent of a newer route request. */
+    /** Whether the original route can still consume an ordinary answer. */
     current?(): boolean
+    /** A dispatched refusal still belongs to its caller across a route change. */
+    resumeCallerCurrent?(): boolean
+    onResumeRefused?(take: () => ResumePreparationCause | undefined): void
     onPauseRefused?(cause: string): void
     onPauseAccepted?(): void
     log(reason: string): void; notify(text: string): void
@@ -1009,6 +1015,20 @@ export function createCoveredReconnect(options: { onlyIfWaiting?: boolean } = {}
           continuation.replacementLaunch = priorReplacementLaunch
         }
         throw error
+      }
+      const cause = resumePreparationCauseOf(error)
+      if (cause !== undefined) {
+        // A newer request can share this run. Check the dispatched attempt
+        // here and again when its caller takes the refusal after the await.
+        const ownsAttempt = () => states.get(input.key) === current && !continuation.exhausted &&
+          continuation.resumeAttempt === resumeAttempt && (input.resumeCallerCurrent ?? input.current)?.() !== false
+        if (ownsAttempt()) input.onResumeRefused?.(() => {
+          if (!ownsAttempt()) return undefined
+          continuation.resumeAttempt = undefined
+          continuation.resumePending = false
+          return cause
+        })
+        return 'resume-refused'
       }
       if (input.current?.() === false) return 'deferred'
       // A definite create failure permits a later checked resume; the caller

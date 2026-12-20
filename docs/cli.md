@@ -132,27 +132,24 @@ Needs `bash` and `curl`; exit codes are `0` when written, `2` without exactly on
 
 ## `claude-slack-channel-bots clear-latch`
 
-Ends one persona's hold on the running server, whichever of these held it: a *Held: tmux session conflict*, *Held: unusable tmux session name* or *Held: launch start not recorded* notice, or the [unobserved connected-resume outcome notice](../skills/debug-slack-channel-bots/SKILL.md#an-unobserved-connected-resume-outcome) (see "How a hold ends" under [Troubleshooting](troubleshooting.md#troubleshooting)). A *Cannot launch* hold is not one of these: `clear-latch` does not end it and answers that the persona `was not latched` (see "A persona posts a *Cannot launch* notice" under [Troubleshooting](troubleshooting.md#troubleshooting)).
-
+Only a human operator should [clear a hold](../skills/debug-slack-channel-bots/SKILL.md#clearing-a-hold-by-hand-clear-latch), after resolving its cause. Use the persona's name or key on the running server and quote a name with spaces.
 ```sh
 claude-slack-channel-bots clear-latch <persona>
 ```
 
-`<persona>` is the persona's name or its key in the configuration the server runs; quote a name with spaces for your shell. Only that persona's hold is cleared.
+**Manual resume holds** cover an [unobserved connected-resume outcome](../skills/debug-slack-channel-bots/SKILL.md#an-unobserved-connected-resume-outcome) and [launch preparation refusals involving the launch adapter or goal lookup helpers](../skills/debug-slack-channel-bots/SKILL.md#resume-refused-during-launch-preparation). These holds have no automatic check and stay in place even if the bot reports in. After following the remedy, explicitly clear the hold to start recovery for the retained conversation.
 
-Use it once a human has resolved the hold's cause through the "Operator actions" section of agent-director's README: it brings the persona back at once instead of at the server's own check every 2 minutes, and it ends a hold that check cannot clear, such as one on a description the server does not recognise. It is for a human only: no bot is offered it. No restart is needed. The connected-resume outcome hold has no automatic check: after review, explicitly clear it to retry the retained conversation.
+You can also clear *Held: tmux session conflict*, *Held: unusable tmux session name* and *Held: launch start not recorded* without waiting for the next check. A [*Cannot launch* hold](../skills/debug-slack-channel-bots/SKILL.md#a-persona-posts-a-cannot-launch-notice) stays in place and the command reports `was not latched`.
 
-When the persona was held, its destination gets one recovery notice, *Conflict cleared* or *Hold cleared*, and the server brings the persona up at once. If the cause is still there, the persona is held again, with one new notice. Ending a hold also resets resume recovery history and the persona's restart limit, so a held persona that had reached the limit is brought up too (see "A held persona at the restart limit" under "How a hold ends" in [Troubleshooting](troubleshooting.md#troubleshooting)). For a persona that is not held, `clear-latch` changes nothing, its restart limit included.
+Clearing a latched persona posts *Conflict cleared* or *Hold cleared* and starts recovery; a successful reset clears resume recovery history and the restart limit. A reset failure is logged, and a refused recovery check, a new hold or running work can prevent an immediate retry or launch: check `server.log` for the recovery result, timer arm, re-arm or stop lines and latest hold notice (`case=` and `cause=`). For an unlatched persona nothing changes.
 
-It prints one line on stderr without repeating the argument: `cleared the latch of persona "<name>" (key=<key>)` or `persona "<name>" (key=<key>) was not latched; nothing changed`, prefixed `clear-latch:`. Both exit 0; invalid usage exits 2, and no server, bad port record, unknown persona, refusal or a 30-second unconfirmed wait exits 1. A timed-out clear may still run: check the persona's latch in `server.log` before retrying. [Every output and remedy](../skills/debug-slack-channel-bots/SKILL.md#clearing-a-hold-by-hand-clear-latch).
+The command prints one line on stderr prefixed `clear-latch:` without repeating the argument. It exits 0 for `cleared the latch of persona "<name>" (key=<key>)` or `persona "<name>" (key=<key>) was not latched; nothing changed`.
 
-It reaches the server at `127.0.0.1`, at the port the running server recorded in `server.port`, not at the `port` of `config.json`. It connects directly and ignores proxy environment variables such as `HTTP_PROXY`, so its argument never leaves the host. So the server's `bind` must be `127.0.0.1` (the default) or `0.0.0.0`.
+Invalid usage exits 2. The command exits 1 for a missing server, a bad port record, an unknown persona, a refusal or a 30-second timeout. A timed-out clear may still run, so check `server.log` before retrying.
 
-On any other `bind` the command cannot reach the server. An ordinary reported-in observation can still clear a *Held: launch start not recorded* hold without that listener; see [how that hold clears](../skills/debug-slack-channel-bots/SKILL.md#a-persona-posts-a-held-launch-start-not-recorded-notice).
+It reaches the server at `127.0.0.1` on the port recorded in `server.port`, ignoring proxies. The server's `bind` must be `127.0.0.1` (the default) or `0.0.0.0`. The CLI needs no agent-director, reads no configuration and changes no files.
 
-The connected-resume outcome hold stays held even after incidental live evidence. For other automatically checked latch kinds, a hold ends only by the server's own check every 2 minutes, by the persona's teardown (removing it, or a destructive change to it), or by a server restart, which drops every hold.
-
-It needs no agent-director, reads no configuration file and writes or removes no file.
+With any other `bind`, the command cannot connect, but a [launch-start hold](../skills/debug-slack-channel-bots/SKILL.md#a-persona-posts-a-held-launch-start-not-recorded-notice) can still clear when the bot reports in. For other automatically checked cases, a hold ends only by the server's own check every 2 minutes, by the persona's teardown (removal or a destructive change), or by a server restart, which drops every hold.
 
 ---
 

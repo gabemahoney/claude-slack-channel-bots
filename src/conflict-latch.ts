@@ -5,8 +5,9 @@
  * What latches. An `ErrTmuxSessionConflict` from any verb for persona P
  * latches P; so do a `provenance_conflict` note on P's own row
  * (case "conflicting labels"), an unusable recorded name and a
- * `pending` row with no launch start. While P is latched CSCB's
- * automated paths attempt nothing for it beyond the re-check. One
+ * `pending` row with no launch start. Manual resume holds also latch P,
+ * without a re-check. While P is latched CSCB's automated paths attempt
+ * nothing for it beyond any permitted re-check. One
  * latch per persona, held in server memory only: a restart drops every latch
  * with the process, and a persona's teardown forgets its latch silently
  *
@@ -21,7 +22,8 @@
  *     redacted; the unredacted name is never kept;
  * - the case ({@link LatchCase}): one of the contract nine CONFLICT cases,
  *     unrecognised text, or a hold: "unusable recorded name", "launch start
- *     not recorded" or "resume outcome unobserved";
+ *     not recorded", "resume outcome unobserved" or a resume preparation
+ *     refusal (launch adapter unavailable or goal helper cleanup unverified);
  *   - the refused operation ({@link RefusedOperation}): a plain spawn, a
  *     reuse spawn or a `resume`; P's bring-up by the restart path's decision
  *     (a note latch); P's next check or recovery (a pane verb or a kill);
@@ -45,8 +47,8 @@
  *
  * The latch ({@link createConflictLatch}): one instance per server, built in
  * `main()`. `set` latches a persona, relatches it with a different case
- * (replacing the record), or, with the same case, keeps it with the record
- * unchanged, and answers which ({@link ConflictLatchSetOutcome});
+ * (replacing the record), or keeps the record for the same case or an
+ * existing preparation hold. It returns a {@link ConflictLatchSetOutcome}.
  * `setFromConflict` builds the record from a thrown CONFLICT value,
  * `setFromUnusableName` from a thrown UNUSABLE NAME value, and
  * `setLaunchStartNotRecorded` for a `pending` row with no launch start. Every set
@@ -84,10 +86,12 @@
  * this input. The re-check's step-1 read latches through the same shared
  * reads, so through the same input.
  *
- * The resume outcome unobserved hold records repeated admitted resumes
- * that ended without an observed AD report-in. It posts its own notice and
- * requires an explicit operator clear; no automatic re-check is armed, and
- * relatching into it cancels any older re-check timer.
+ * Manual resume holds cover repeated admitted resumes that ended without an
+ * observed AD report-in and the two structured preparation refusals. Each
+ * posts its own fixed notice and needs an explicit operator clear. Setting
+ * one stops any older re-check. A preparation hold stays in the latch across
+ * ordinary observations. Session management separately retains unobserved
+ * outcomes until the Operator clears them.
  *
  * The notices: {@link conflictNoticeText}
  * builds the CONFLICT notice's body from a CONFLICT latch's record, from the
@@ -130,7 +134,8 @@
  * ({@link LatchRecoveryReason}); the clear entry posts it.
  *
  * The clear: {@link createLatchClear} builds the one clear entry,
- * which takes a persona and a reason: it removes the record, stops the
+ * which takes a persona and a reason. Only a clear by hand can release a
+ * resume preparation hold. A clear removes the record, stops the
  * persona's re-check timer, posts the recovery notice once in the episode of
  * the latch's kind, ends that episode (and any other latch kind's) and logs
  * one line with the reason. Every clear goes through it: the re-check's
@@ -222,6 +227,8 @@ import {
 } from './persona-connection-errors.ts'
 import {
   PERSONA_EPISODE_KIND_CONFLICT,
+  PERSONA_EPISODE_KIND_GOAL_HELPER_CLEANUP_UNVERIFIED,
+  PERSONA_EPISODE_KIND_LAUNCH_ADAPTER_UNAVAILABLE,
   PERSONA_EPISODE_KIND_LAUNCH_START_NOT_RECORDED,
   PERSONA_EPISODE_KIND_RESUME_OUTCOME_UNOBSERVED,
   PERSONA_EPISODE_KIND_UNUSABLE_RECORDED_NAME,
@@ -232,6 +239,7 @@ import { personaInstanceId, personaTmuxSessionName } from './persona-identity.ts
 import { redactSlackLogText } from './slack-log-redaction.ts'
 import { escapeSlackControlCharacters } from './slack-text-escape.ts'
 import { runOutsideAttempts } from './unavailable-retry.ts'
+import { cancelOwnRowSettles } from './own-row-settle.ts'
 
 // ---------------------------------------------------------------------------
 // Cases
@@ -273,6 +281,10 @@ export const LATCH_CASE_LAUNCH_START_NOT_RECORDED = 'launch-start-not-recorded'
 /** Local accounting uncertainty, requiring an operator clear and no polling. */
 export const LATCH_CASE_RESUME_OUTCOME_UNOBSERVED = 'resume-outcome-unobserved'
 
+/** Native resume preparation refusals. No AD description belongs in either record. */
+export const LATCH_CASE_LAUNCH_ADAPTER_UNAVAILABLE = 'launch-adapter-unavailable'
+export const LATCH_CASE_GOAL_HELPER_CLEANUP_UNVERIFIED = 'goal-helper-cleanup-unverified'
+
 /**
  * The CONFLICT case words in the contract order: the first whose phrase a
  * description contains decides its case. "no pane 0.0" is withdrawn (HO rev
@@ -302,6 +314,8 @@ export const HOLD_LATCH_CASES = Object.freeze([
   LATCH_CASE_UNUSABLE_RECORDED_NAME,
   LATCH_CASE_LAUNCH_START_NOT_RECORDED,
   LATCH_CASE_RESUME_OUTCOME_UNOBSERVED,
+  LATCH_CASE_LAUNCH_ADAPTER_UNAVAILABLE,
+  LATCH_CASE_GOAL_HELPER_CLEANUP_UNVERIFIED,
 ] as const)
 
 /** A hold case. */
@@ -309,6 +323,17 @@ export type HoldLatchCase = (typeof HOLD_LATCH_CASES)[number]
 
 /** Any case a latch records. */
 export type LatchCase = ConflictLatchCase | HoldLatchCase
+
+/** A later row observation cannot establish that the Operator has resolved either refusal. */
+function isResumePreparationHold(latchCase: LatchCase): boolean {
+  return latchCase === LATCH_CASE_LAUNCH_ADAPTER_UNAVAILABLE ||
+    latchCase === LATCH_CASE_GOAL_HELPER_CLEANUP_UNVERIFIED
+}
+
+/** None of these cases permits an automatic re-check. */
+export function isManualResumeHold(latchCase: LatchCase): boolean {
+  return latchCase === LATCH_CASE_RESUME_OUTCOME_UNOBSERVED || isResumePreparationHold(latchCase)
+}
 
 /** Every case a latch records: CONFLICT cases in contract order, unrecognised text, then holds. */
 export const LATCH_CASES: readonly LatchCase[] = Object.freeze([
@@ -531,12 +556,15 @@ export const CONFLICT_LATCH_SET_LATCHED = 'latched'
 export const CONFLICT_LATCH_SET_RELATCHED = 'relatched'
 /** A latched persona met its own case again: still latched, the record unchanged. */
 export const CONFLICT_LATCH_SET_SAME_CASE = 'same-case'
+/** A different case cannot displace a resume preparation hold. */
+export const CONFLICT_LATCH_SET_MANUAL_HOLD_KEPT = 'manual-hold-kept'
 
 /** What one set did. */
 export type ConflictLatchSetOutcome =
   | typeof CONFLICT_LATCH_SET_LATCHED
   | typeof CONFLICT_LATCH_SET_RELATCHED
   | typeof CONFLICT_LATCH_SET_SAME_CASE
+  | typeof CONFLICT_LATCH_SET_MANUAL_HOLD_KEPT
 
 /** What a set observer receives. */
 export interface ConflictLatchSetEvent {
@@ -562,7 +590,7 @@ export interface ConflictLatch {
   /**
    * Latch persona `key`, relatch it with a different case (the record
    * replaced: case, refused operation, recorded state, session and
-   * description), or keep it with the record unchanged for the same case.
+   * description), or keep the record for the same case or a preparation hold.
    * Logs a latched or relatched line, then calls each set observer once.
    */
   set(key: string, input: ConflictLatchSetInput): ConflictLatchSetOutcome
@@ -665,13 +693,17 @@ export function createConflictLatch(deps: ConflictLatchDeps): ConflictLatch {
 
   function set(key: string, input: ConflictLatchSetInput): ConflictLatchSetOutcome {
     const previous = records.get(key)
-    if (previous !== undefined && previous.latchCase === input.latchCase) {
-      notify({ key, outcome: CONFLICT_LATCH_SET_SAME_CASE, record: previous, previous })
-      return CONFLICT_LATCH_SET_SAME_CASE
+    if (previous && (previous.latchCase === input.latchCase || isResumePreparationHold(previous.latchCase))) {
+      const outcome = previous.latchCase === input.latchCase ? CONFLICT_LATCH_SET_SAME_CASE : CONFLICT_LATCH_SET_MANUAL_HOLD_KEPT
+      notify({ key, outcome, record: previous, previous })
+      return outcome
     }
     const record = buildRecord(key, input)
     records.set(key, record)
     advance(key)
+    // Only a re-check of the replaced record owns waits under this object.
+    // Ordinary reads of the same persona keep their own qualification.
+    if (previous) cancelOwnRowSettles(previous)
     if (previous === undefined) {
       safeLog(deps.log, conflictLatchSetLine(key, record))
       notify({ key, outcome: CONFLICT_LATCH_SET_LATCHED, record })
@@ -712,7 +744,10 @@ export function createConflictLatch(deps: ConflictLatchDeps): ConflictLatch {
 
     forget(key) {
       lifecycles.delete(key)
-      if (!records.delete(key)) return false
+      const previous = records.get(key)
+      if (!previous) return false
+      records.delete(key)
+      cancelOwnRowSettles(previous)
       for (const observer of [...forgetObservers]) {
         try {
           observer(key)
@@ -836,11 +871,9 @@ function safeLog(log: (line: string) => void, line: string): void {
 /**
  * True when `value` classifies as UNUSABLE NAME (an
  * `ErrInternal` whose description carries "the recorded tmux session name"),
- * decided by the classifier (`classifyAdError`, by the `ErrUnknownErrorName`
- * class and its `unknownName`). For a site that
- * must branch before it knows the row state to record. Every other
- * `ErrInternal` is UNCLASSIFIED and answers false. Pure; never
- * throws.
+ * decided by the classifier after excluding structured resume preparation
+ * refusals. For a site that must branch before it knows the row state to
+ * record. Pure and never throws.
  */
 export function isUnusableNameError(value: unknown): boolean {
   return classifyAdError(value).errorClass === AD_ERROR_CLASS_UNUSABLE_NAME
@@ -1370,15 +1403,21 @@ export interface HoldNotice {
 }
 
 /**
- * Each hold case's notice: its own episode kind
- * and its text. "unusable recorded name" posts
- * ({@link unusableNameNoticeText}); "launch start not recorded" posts
- * ({@link launchStartNotRecordedNoticeText}).
+ * Each hold case has its own episode and text. Manual resume notices use
+ * only fixed text, with the persona prefix supplied by the notifier.
  */
 export const HOLD_NOTICES: Readonly<Record<HoldLatchCase, HoldNotice>> = Object.freeze({
   [LATCH_CASE_RESUME_OUTCOME_UNOBSERVED]: Object.freeze({
     episodeKind: PERSONA_EPISODE_KIND_RESUME_OUTCOME_UNOBSERVED,
-    text: () => resumeOutcomeUnobservedNoticeText(),
+    text: resumeOutcomeUnobservedNoticeText,
+  }),
+  [LATCH_CASE_LAUNCH_ADAPTER_UNAVAILABLE]: Object.freeze({
+    episodeKind: PERSONA_EPISODE_KIND_LAUNCH_ADAPTER_UNAVAILABLE,
+    text: launchAdapterUnavailableNoticeText,
+  }),
+  [LATCH_CASE_GOAL_HELPER_CLEANUP_UNVERIFIED]: Object.freeze({
+    episodeKind: PERSONA_EPISODE_KIND_GOAL_HELPER_CLEANUP_UNVERIFIED,
+    text: goalHelperCleanupUnverifiedNoticeText,
   }),
   [LATCH_CASE_UNUSABLE_RECORDED_NAME]: Object.freeze({
     episodeKind: PERSONA_EPISODE_KIND_UNUSABLE_RECORDED_NAME,
@@ -1393,6 +1432,20 @@ export const HOLD_NOTICES: Readonly<Record<HoldLatchCase, HoldNotice>> = Object.
 /** This local policy hold claims neither successful nor failed transcript loading. Pure. */
 export function resumeOutcomeUnobservedNoticeText(): string {
   return 'Connected resumes ended before agent-director was observed reporting them live. Their outcome is uncertain. Automatic recovery is held for operator resolution; the conversation is kept.'
+}
+
+const RESUME_PREPARATION_HOLD_TEXT = 'Automatic recovery is on hold for the Operator. The Conversation and queued work are kept.'
+
+/** A late adapter refusal leaves the launch outcome for the Operator to check. */
+export function launchAdapterUnavailableNoticeText(): string {
+  return `The Agent Manager refused to resume this Bot because its launch adapter is unavailable. ${RESUME_PREPARATION_HOLD_TEXT} ` +
+    'Correct the Agent Manager installation so its launch adapter is available. Check the reported outcome and the current row before retrying. A late refusal can require launch restoration.'
+}
+
+/** Only this preparation refusal establishes that the attempt launched no Agent. */
+export function goalHelperCleanupUnverifiedNoticeText(): string {
+  return `The Agent Manager could not verify goal lookup helper cleanup. This resume attempt launched no Agent. ${RESUME_PREPARATION_HOLD_TEXT} ` +
+    'Check for and remove any surviving goal lookup helpers before retrying.'
 }
 
 /**
@@ -1421,10 +1474,8 @@ export function latchNoticeEpisodeKindOf(latchCase: LatchCase): PersonaEpisodeKi
  *         case is the same, and posts {@link conflictNoticeText} in it at
  *         most once: a new case's episode is new, so it posts once more;
  *       - for a hold case, it begins (or keeps) P's episode of that case's
- *         kind ({@link HOLD_NOTICES}) and posts that case's text in it at
- * most once (or). is never posted for a
- *         hold case;
- *   - a same-case set (`same-case`) keeps the episode and posts nothing.
+ *         kind ({@link HOLD_NOTICES}) and posts that case's text at most once.
+ *   - A same-case set or a retained manual hold keeps the episode and posts nothing.
  *
  * Every post goes through the episodes' sink (the persona notifier), never
  * straight to Slack, and reads no other notice's latch
@@ -1435,7 +1486,7 @@ export function latchNoticeEpisodeKindOf(latchCase: LatchCase): PersonaEpisodeKi
  */
 export function createConflictNoticeObserver(episodes: ConflictNoticeEpisodes): ConflictLatchSetObserver {
   return ({ key, outcome, record }) => {
-    if (outcome === CONFLICT_LATCH_SET_SAME_CASE) return
+    if (outcome === CONFLICT_LATCH_SET_SAME_CASE || outcome === CONFLICT_LATCH_SET_MANUAL_HOLD_KEPT) return
     const latchCase = record.latchCase
     const kind = latchNoticeEpisodeKindOf(latchCase)
     for (const other of LATCH_NOTICE_EPISODE_KINDS) {
@@ -1559,6 +1610,7 @@ export function createLatchClear(deps: LatchClearDeps): LatchClear {
     let forgotten = false
     try {
       record = deps.latch.record(key)
+      if (record && isResumePreparationHold(record.latchCase) && reason.kind !== LATCH_RECOVERY_REASON_KIND_CLEARED_BY_HAND) return false
       forgotten = record !== undefined && deps.latch.forget(key)
     } catch (thrown) {
       safeLog(deps.log, `[slack] conflict-latch: persona=${key} clear step failed (forget): ${describeThrownValue(thrown)}`)
@@ -1831,7 +1883,7 @@ function retiredAware(call: LatchRecheckCall, retiredKeyRecorded: boolean): Latc
 /**
  * The re-check's decision for one latched persona, from its
  * latch record, step 1's reading and whether its key is retired. Pure; makes
- * no call.
+ * no call. Manual resume holds skip both steps, even on a gone or live row.
  *
  * Step 1:
  *   - a failed read gives no information: no call;
@@ -1880,7 +1932,7 @@ function retiredAware(call: LatchRecheckCall, retiredKeyRecorded: boolean): Latc
 export function decideLatchRecheck(input: LatchRecheckDecisionInput): LatchRecheckDecision {
   const { record, reading, retiredKeyRecorded } = input
   const { latchCase, refusedOperation } = record
-  if (latchCase === LATCH_CASE_RESUME_OUTCOME_UNOBSERVED) return decided(RECHECK_STEP_NO_INFORMATION, RECHECK_ACTION_NONE)
+  if (isManualResumeHold(latchCase)) return decided(RECHECK_STEP_NO_INFORMATION, RECHECK_ACTION_NONE)
   if (reading.kind === RECHECK_READING_FAILED) return decided(RECHECK_STEP_NO_INFORMATION, RECHECK_ACTION_NONE)
   if (reading.kind === RECHECK_READING_NO_ROW) {
     if (latchCase === LATCH_CASE_NOT_THIS_LAUNCH) {
@@ -2070,6 +2122,7 @@ function commonPaneVerdict(answer: LatchRecheckPaneAnswer): LatchRecheckVerdict 
  * Pure.
  */
 export function decideLatchRecheckProbe(latchCase: LatchCase, answer: LatchRecheckPaneAnswer): LatchRecheckVerdict {
+  if (isManualResumeHold(latchCase)) return RECHECK_VERDICT_KEPT
   const probed = latchCase === LATCH_CASE_OWN_ID || latchCase === LATCH_CASE_PANE_NOT_FOUND
   switch (answer.kind) {
     case PANE_READ_PANE:
@@ -2094,6 +2147,7 @@ export function decideLatchRecheckProbe(latchCase: LatchCase, answer: LatchReche
  * Pure.
  */
 export function decideLatchRecheckPendingReadPane(latchCase: LatchCase, answer: LatchRecheckPaneAnswer): LatchRecheckVerdict {
+  if (isManualResumeHold(latchCase)) return RECHECK_VERDICT_KEPT
   switch (answer.kind) {
     case PANE_READ_PANE:
     case PANE_READ_GONE:
@@ -2236,7 +2290,7 @@ export interface LatchRecheckControllerDeps {
 
 /** One server's re-check timers, one per latched persona. */
 export interface LatchRecheckController {
-  /** The latch's set observer: a persona that goes from unlatched to latched gets its timer; a relatch or a same-case set changes nothing. */
+  /** A manual resume hold stops any earlier timer. Only a new automatic latch arms one. */
   readonly observer: ConflictLatchSetObserver
   /** Arm `key`'s timer, its first round one interval from now. Answers false, doing nothing, when it is armed already or after `stopAll`. */
   arm(key: string): boolean
@@ -2269,7 +2323,8 @@ interface LatchRecheckEntry {
  * the next is due one interval after that round settles, so rounds never
  * overlap; a fire, and a round when its turn comes, do nothing when the
  * persona is no longer latched, its timer was stopped, or `stopAll` ran. A
- * relatch neither restarts the timer nor adds one. Stops: `stop` (the clear
+ * relatch neither restarts the timer nor adds one. A manual resume hold
+ * stops the timer even when it replaces a different case. Stops: `stop` (the clear
  * hand-off; a teardown's forget, bound beside it), and `stopAll` at
  * shutdown. No line for an arm or a stop; nothing runs at creation.
  */
@@ -2349,7 +2404,7 @@ export function createLatchRecheckController(deps: LatchRecheckControllerDeps): 
 
   return {
     observer: ({ key, outcome, record }) => {
-      if (record.latchCase === LATCH_CASE_RESUME_OUTCOME_UNOBSERVED) { stop(key); return }
+      if (isManualResumeHold(record.latchCase)) { stop(key); return }
       if (outcome === CONFLICT_LATCH_SET_LATCHED) arm(key)
     },
     arm,

@@ -3,7 +3,8 @@ import { AD_BELOW_CODEX_BOTS_FLOOR } from '../src/install-check-labels.ts'
 import { CI_AD_RUNTIME_VERSION, INSTALL_PAIR_AD_VERSION, PRE_CODEX_BOTS_AD_VERSION } from './test-helpers/agent-director-versions.ts'
 import { CLAUDE_PROFILE, CODEX_PROFILE, SUPPORTED_AGENTS, CODEX_READINESS_EXECUTABLE_UNAVAILABLE_LINE, CODEX_READINESS_VERSION_UNQUALIFIED_LINE, CODEX_READINESS_RESUME_GOAL_LINE, CODEX_READINESS_UNKNOWN_LINE, agentProfileFor } from '../src/agent-profiles.ts'
 import { AGENT_DELIVERY_TEMPLATE_NAMES, DEFAULT_STORE_PATH } from '../src/agent-director-client.ts'
-import { deliveryLaunchFailureNameOf, AD_ERROR_CLASS_CONFLICT, AD_ERROR_CLASS_UNAVAILABLE } from '../src/ad-error-class.ts'
+import { RESUME_REFUSALS } from './test-helpers/recovery-harness.ts'
+import { RESUME_CAUSE_LAUNCH_ADAPTER_UNAVAILABLE, deliveryLaunchFailureNameOf, AD_ERROR_CLASS_CONFLICT, AD_ERROR_CLASS_UNAVAILABLE } from '../src/ad-error-class.ts'
 import { errDeliveryMissing, errDeliveryUnsupported, errTmuxKillFailed, KILL_FAILED_DESCRIPTIONS, STUB_SURVIVOR_PIDS } from './test-helpers/agent-director-stub.ts'
 import { deliveryResultSamples, deliveryCurrentSamples } from './test-helpers/shared-channels.ts'
 import * as recoveryClauses from '../src/reload-preview-clauses.ts'
@@ -7711,6 +7712,92 @@ const HELD_LAUNCH_START_SKILL_HEADING = '## A persona posts a Held: launch start
 const LAUNCH_STUCK_SKILL_HEADING = '## A persona posts a Launch stuck or Session not starting notice'
 const AD_REFUSES_SKILL_HEADING = '## agent-director refuses a persona: it is retried on its own'
 const NOT_ANSWERING_SKILL_HEADING = '## A persona posts a Not answering notice'
+
+const RESUME_REFUSAL_HEADING = '## Resume refused during launch preparation'
+const RESUME_LATCH_SECTION = '#### Session conflict latch'
+const RESUME_CLASS_SECTION = '### Agent-director error classes'
+const resumeRows: (readonly [string, DocRow])[] = [
+  [DEBUG_SKILL_FILE, ['manual recovery and disclosure', sectionOf(DEBUG_SKILL_FILE, RESUME_REFUSAL_HEADING), [
+    /only a human operator may follow/i, /leave the installation, helpers and hold alone/i,
+    /native `ErrInternal` on `resume`/, /by `errDetails.cause` alone, without reading the error description/,
+    /posted once for that persona.s hold/, /keeps the persona.s row and counts no launch failure/,
+    /no automatic re-check, retry, kill, replacement or fresh start/i,
+    /forced resumes and both direct and forced reuse stay blocked until the operator clears/i,
+    /operator must resolve the cause before .?clearing the hold by hand/i,
+  ]]],
+  [DEBUG_SKILL_FILE, ['ordinary retry exceptions', unitOf(DEBUG_SKILL_FILE, AD_REFUSES_SKILL_HEADING,
+    "**agent-director returns an error the server can't classify."), [
+    /`ErrInternal` follows the unclassified retry rules unless it signals one of the two resume preparation refusals or an unusable recorded session name/i,
+    /missing, malformed or unknown cause details leave the usual handling/i,
+  ]]],
+  [TROUBLESHOOTING_DOC, ['manual exceptions to automatic retry',
+    unitOf(TROUBLESHOOTING_DOC, TROUBLESHOOTING_HEADING, '**A persona posts an *Unclassified agent-director error* notice**'), [
+      /retries unclassified errors automatically/i, /launch adapter and goal lookup helper holds above require an Operator/i,
+    ]]],
+  [ARCHITECTURE_FILE, ['native identity, fallback and safe diagnostic', sectionOf(ARCHITECTURE_FILE, RESUME_CLASS_SECTION), [
+    /native `ErrInternal` with `verb` equal to `resume` and a non-array object in `errDetails`/,
+    /before reading any description, it checks `errDetails.cause` for an exact match/i,
+    /missing, malformed, unreadable or unknown details and other verbs keep the usual/i,
+    /`ErrInternal` outside the resume preparation and unusable-name cases/,
+    /renders only `ErrInternal cause=<cause>`/, /no supplied description or other details reach/i,
+  ]]],
+  [ARCHITECTURE_FILE, ['forced dispatch and blocked retry', sectionOf(ARCHITECTURE_FILE, '### Forced-launch seam lines'), [
+    /refusal adds no latch-time read/i, /`called: true`, `counted: false`, `latched: true`/,
+    /retains only `name: ErrInternal`, `errorClass: STATE` and the validated cause/,
+    /both forced entries[^.]*`called: false` and no error or AD call/,
+  ]]],
+  [ARCHITECTURE_FILE, ['manual hold and call budget', sectionOf(ARCHITECTURE_FILE, RESUME_LATCH_SECTION), [
+    /no AD calls, including no latch-time `status` read/i, /preserves the row, Conversation and queued work/i,
+    /Operator alone checks and removes helpers/i, /cannot bypass a manual resume hold/i,
+  ]]],
+]
+for (const [cause, latchCase, build] of RESUME_REFUSALS) {
+  const adapter = cause === RESUME_CAUSE_LAUNCH_ADAPTER_UNAVAILABLE
+  const title = adapter ? 'The launch adapter is unavailable on resume' : 'Goal lookup helper cleanup is unverified on resume'
+  const remedy = adapter ? [
+    /correct the Agent Manager installation so (?:its|the) launch adapter is available/i,
+    /check the reported outcome and current row before/i, /a late refusal can require launch restoration/i,
+  ] : [/check for and remove any surviving goal lookup helpers before/i, /attempt launched no Agent/i]
+  // Keep each remedy in its own index entry or table row. Adjacent entries
+  // share a Markdown paragraph, and only the cleanup case proves no launch.
+  const singleRow = (file: string, heading: string, lead: string) => (text: string) => {
+    const rows = requiredSection(text, heading, file).split('\n').filter(line => line.startsWith(lead))
+    if (rows.length !== 1) throw new Error(`expected one ${cause} row in ${file}`)
+    return flat(rows[0]!)
+  }
+  resumeRows.push(
+    [DEBUG_SKILL_FILE, [`symptom ${cause}`, sectionOf(DEBUG_SKILL_FILE, `### Symptom: ${title}`), [
+      code(cause), `(#${headingSlug(RESUME_REFUSAL_HEADING.slice(3))})`,
+    ]]],
+    [DEBUG_SKILL_FILE, [cause, viaSymptom(title, RESUME_REFUSAL_HEADING), [
+      () => `**${code('cause=' + cause)}** (${code('case=' + latchCase)}) > ${build()}`,
+    ]]],
+    [TROUBLESHOOTING_DOC, [cause, singleRow(TROUBLESHOOTING_DOC, TROUBLESHOOTING_HEADING, `**${title}**`), [
+      /holds the Bot and keeps its Conversation and queued work/i, /the Operator must/i,
+      /before clearing the hold by hand to retry/i, ...remedy,
+      docLink(TROUBLESHOOTING_DOC, DEBUG_SKILL_FILE, headingSlug(`Symptom: ${title}`)),
+    ]]],
+    [ARCHITECTURE_FILE, [cause, singleRow(ARCHITECTURE_FILE, RESUME_LATCH_SECTION, `| ${code(cause)} |`), [
+      code(latchCase), code(build.name), ...remedy,
+    ]]],
+  )
+}
+
+describe('resume preparation shipped guidance', () => {
+  test.each(resumeRows.map(([file, [element, passage, items]]) => ({ file, element, passage, items })))(
+    '$file $element preserves each obligation and detects omissions', ({ file, element, passage, items }) => {
+      const original = operatorText(file)
+      expect(docRowProblems(passage, items, original)).toEqual([])
+      for (const item of items) {
+        const required = resolveItem(item)
+        const edited = withItemCut(original, passage, required)
+        expect(docRowProblems(passage, items, edited)).toContain(`lacks ${String(required)}`)
+      }
+      if (element === RESUME_CAUSE_LAUNCH_ADAPTER_UNAVAILABLE && file !== DEBUG_SKILL_FILE)
+        expect(passage(original)).not.toMatch(/launched no Agent|no Agent (?:was )?launched/i)
+    },
+  )
+})
 
 /** A notice title from `TROUBLESHOOTING_NOTICES` by its source. */
 function troubleshootingNoticeTitle(source: string): () => string {

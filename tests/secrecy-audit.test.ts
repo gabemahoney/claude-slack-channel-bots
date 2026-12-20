@@ -578,6 +578,9 @@ const HELPER_SURFACES: Record<string, Record<string, string>> = {
     sentinelInMessage: 'plants the leak sentinel in an error message (in a fake token and a ticket URL)',
     sentinelTicketUrl: 'plants the leak sentinel in a ticket URL',
   },
+  'tests/test-helpers/agent-director-stub.ts': {
+    resumeRefusal: 'plants fake tokens and the leak sentinel in a native resume error',
+  },
   'tests/test-helpers/debug-redaction-overlap.ts': {
     maskingOverlap: 'builds sentinel-bearing fake tokens, ticket URLs and environment-secret fixtures',
   },
@@ -1019,6 +1022,17 @@ describe('every suite that touches config, credentials or reload calls assertNoL
       ...([...SOURCE_FILES, ...SCHED_SOURCE_FILES, ...CODEX_BOT_SOURCE_FILES].some((file) => re.test(file)) ? [] : [`${re.source}: stale surface: matches no registered project module`]),
     ])
     expect(checked(failures, 'source-surface failures')).toEqual([])
+  })
+
+  test('the resumeRefusal fixture requires a leak check even when imported under an alias', () => {
+    const suite = 'tests/example.test.ts'
+    const source = './test-helpers/agent-director-stub.ts'
+    const aliased = `import { resumeRefusal as refusal } from '${source}'`
+    expect(touchReasonsOf(suite, aliased)).toEqual([
+      expect.stringContaining('imports resumeRefusal from tests/test-helpers/agent-director-stub.ts: plants fake tokens'),
+    ])
+    expect(touchReasonsOf(suite, `import type { resumeRefusal } from '${source}'`)).toEqual([])
+    expect(touchReasonsOf(suite, `import { type resumeRefusal, errInternal } from '${source}'`)).toEqual([])
   })
 
   test('scheduler credential/report surfaces cannot omit leak checks', () => {

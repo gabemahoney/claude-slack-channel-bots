@@ -112,7 +112,7 @@ import { buildAdInputHoldNotice, buildAdInputOutcomeLine, buildAdInputHoldCleare
  * ENVIRONMENT (`ErrTmuxNotAvailable`), CONFIG
  * (`ErrConfigMalformed`, the wrapper has raised the
  * `ad-config-malformed` outage) or UNCLASSIFIED (an
- *      `ErrInternal` other than an unusable recorded name, a store-open
+ *      `ErrInternal` outside the manual resume and unusable-name cases, a store-open
  *      name, `ErrSystemInstallDisappeared`, any name CSCB gives no handling,
  *      a plain spawn's STATE or GONE name, and a resume's or a plain spawn's
  *      `ErrInvalidFlags` after its re-check) outcome at any
@@ -161,9 +161,11 @@ import { buildAdInputHoldNotice, buildAdInputOutcomeLine, buildAdInputHoldCleare
  *      read when it read nothing), and the ladder answers `latched`, as at
  *      the CONFLICT row: no notice from here, no `spawn-failed` entry,
  *      nothing counted, and no further launch or reuse, so no
- *      tmux-touching call follows it. Every other `ErrInternal` stays
- *      UNCLASSIFIED (step 3). The persona teardown's kill
+ *      tmux-touching call follows it. The persona teardown's kill
  *      (`killPersonaInstanceForTeardown`) latches nothing.
+ *      A native resume preparation refusal takes precedence over any
+ *      description check. It installs a manual hold without a latch-time
+ *      read or retry. Other internal errors stay UNCLASSIFIED (step 3).
  * 5a. An `ErrInvalidFlags` at a reuse spawn of the same id (
  * ; `reuseSpawnFailedAt`) gets one immediate version re-check;
  *      unless it stops the server, the persona is held on `ErrInvalidFlags`
@@ -209,10 +211,12 @@ import { buildAdInputHoldNotice, buildAdInputOutcomeLine, buildAdInputHoldCleare
  * tries applies that clear alone and latches nothing (`readTeardownKillRow`,
  *), and so does the start sweep kill's (`sweepKillRead`,
  *).
- * An UNUSABLE NAME answer to either read latches the persona with the state
- * unreadable. A read that latched answers `latched`, and the caller calls
- * nothing more for the persona: no `send-keys`, kill, delete or launch, and
- * no hand-off to the `pending` deferral or the pending-only retry. A row
+ * An UNUSABLE NAME answer that reaches `latchOnUnusableNameRead` requests
+ * a latch with state unreadable. Routed errors bypass that handler (see
+ * `OwnRowReadSite.unusableNameRoutedIn` and `readOldLifeKillRow`).
+ * After a latch decision the caller stops. It makes no further `send-keys`,
+ * kill, delete or launch call for the persona and does not hand off to
+ * the `pending` deferral or the pending-only retry. A row
  * either read reads `ended` or `missing`, or an `ErrSpawnNotFound` answer,
  * ends the persona's kill-failure episode silently.
  * Old-life holds: the server's one hold set
@@ -553,6 +557,7 @@ import {
   ErrDialogMaybeOpen,
   ErrSpawnNotResumable,
   ErrUnknownErrorName,
+  ERR_INTERNAL_NAME,
   ERR_SPAWN_NOT_FOUND_NAME,
 } from './agent-director-errors.ts'
 import {
@@ -571,6 +576,9 @@ import {
   type AdKillCall,
   type AdVerb,
   classifyAdError,
+  RESUME_CAUSE_LAUNCH_ADAPTER_UNAVAILABLE,
+  resumePreparationCauseOf,
+  type ResumePreparationCause,
   sessionInUseDetailsOf,
   classifyWithInvalidFlagsRecheck,
   conflictDescriptionOf,
@@ -685,9 +693,12 @@ import {
 } from './pane-read.ts'
 import {
   CONFLICT_LATCH_SET_LATCHED,
+  CONFLICT_LATCH_SET_MANUAL_HOLD_KEPT,
   CONFLICT_LATCH_SET_RELATCHED,
   CONFLICT_LATCH_SET_SAME_CASE,
   LATCH_CASE_CONFLICTING_LABELS,
+  LATCH_CASE_GOAL_HELPER_CLEANUP_UNVERIFIED,
+  LATCH_CASE_LAUNCH_ADAPTER_UNAVAILABLE,
   LATCH_CASE_LAUNCH_START_NOT_RECORDED,
   LATCH_RECOVERY_REASON_CLEARED_BY_HAND,
   LATCH_RECOVERY_REASON_RELAUNCH_NOT_REFUSED,
@@ -753,6 +764,7 @@ import {
   REFUSED_OPERATION_RESUME,
   REFUSED_OPERATION_REUSE_SPAWN,
   describeLatchRowState,
+  isManualResumeHold,
   isUnusableNameError,
   latchRowStateRead,
   launchStartNotRecordedSetInput,
@@ -810,6 +822,7 @@ import {
   isInsideLatchRecheck,
   isInsideTimerRetry,
   latchRecheckScopeOf,
+  retryStoppedByLatch,
   runInAttempt,
   runInLatchRecheck,
   runOutsideAttempts,
@@ -1577,7 +1590,7 @@ type LatchedSiteResult = { key: string; action: 'latched' | 'deferred' }
  * no action, nothing counted, never 'dead'; the wrapper has already raised
  * the `ad-config-malformed` outage), UNCLASSIFIED from any verb (
  * UNCLASSIFIED row and "No step follows"; an
- * `ErrInternal` other than an unusable recorded name, a store-open name,
+ * `ErrInternal` outside the manual resume and unusable-name cases, a store-open name,
  * `ErrSystemInstallDisappeared`, whose wrapper has raised `ad-unreachable`,
  * or any name CSCB gives no handling; the reporting point has reported it to
  * the persona's unclassified-error episode), and from a `status`, `get` or
@@ -2015,8 +2028,8 @@ function logUnusableName(site: string, what: string, ref: string, err: unknown, 
  * live-row sequence (`latchOnKillOutcomeAt`). `err` was thrown
  * by that call for persona `key`. It is the row's only when
  * `isUnusableNameError` (the classifier) answers true; for any
- * other value it answers `undefined` and the site goes on as before (every
- * other `ErrInternal` is UNCLASSIFIED).
+ * other value it answers `undefined`. Structured resume preparation
+ * refusals have already taken their manual hold.
  *
  * For an UNUSABLE NAME it latches the persona (`setUnusableNameLatch`) with
  * the row state `lastRead`, the state the path last read before the call,
@@ -2167,8 +2180,8 @@ export function _resetConfiguredPersonaQuery(): void {
  *
  * [slack] configured-persona query for <ref> failed: <thrown value> — the latch entry latches as for a configured persona
  *
- * The note, launch-start, CONFLICT and UNUSABLE NAME latches all ask the one
- * installed query. Never throws.
+ * The note, launch-start, CONFLICT, UNUSABLE NAME and resume preparation
+ * latches all ask the one installed query. Never throws.
  */
 function latchEntryConfigured(key: string): boolean {
   const query = configuredPersonaQuery
@@ -2931,13 +2944,13 @@ function endStuckLaunchEpisodeOnRead(key: string, state: unknown): void {
   endStuckLaunchEpisode(episodes, key, stuckLaunchEndRowLiveReason(state as string), (line) => console.error(line))
 }
 
-/** `readPersonaOwnRow` read the row: `latched` is true when this read latched the persona. */
+/** `readPersonaOwnRow` read the row. `latched` marks a latch decision even if the existing hold stays in place. */
 export const OWN_ROW_READ_ROW = 'row'
 /** `readPersonaOwnRow`'s `get` answered `ErrSpawnNotFound`: the row is absent. */
 export const OWN_ROW_READ_ABSENT = 'absent'
-/** `readPersonaOwnRow`'s `get` failed with any other error but UNUSABLE NAME, carried unchanged. */
+/** `readPersonaOwnRow` returns the failed read's error unchanged, including a routed UNUSABLE NAME. */
 export const OWN_ROW_READ_REFUSED = 'refused'
-/** `readPersonaOwnRow`'s `get` answered UNUSABLE NAME: the persona latched, and there is no row to act on. */
+/** `readPersonaOwnRow` handled UNUSABLE NAME through the latch. There is no row to act on. */
 export const OWN_ROW_READ_LATCHED = 'latched'
 /** Local service eligibility ended; no row or AD failure is implied. */
 export const OWN_ROW_READ_SKIPPED = 'skipped'
@@ -2962,10 +2975,11 @@ export interface OwnRowReadSite {
   /** The persona's reference; `persona=<key>` when absent. */
   readonly ref?: string
   /**
-   * Set for a `get` made in a context that routes an UNUSABLE NAME answer
-   * instead of latching: the start sweep's
-   * post-run `get`s. Names the context in the routed line
-   * (`readPersonaOwnRow`). The row-read rule still applies to a row read.
+   * The start sweep's post-run `get`s and the old-life wait's `get` of an
+   * eligible configured persona's own row (`readOldLifeRow`) set this log
+   * context. `readPersonaOwnRow` routes UNUSABLE NAME to the server log
+   * and returns `refused` without requesting a latch. Successful reads
+   * still use the row-read rule.
    */
   readonly unusableNameRoutedIn?: string
   /**
@@ -3005,46 +3019,45 @@ function ownRowActGoes(key: string, at: OwnRowReadSite, reportStopped = true): b
 }
 
 /**
- * The one read of persona `key`'s own row (`cscb_<key>`) at the contract sites
- * one `get` through `withOutageDetection`, plus exactly one qualified fresh
- * read after AD's effective settle wait for a pending/no-start response, then the
- * row-read rule (`decideOwnRowRead`, `src/row-read-rules.ts`) through the
- * act step the start sweep's enriched own rows share (`actOnOwnRowRead`). Answers:
+ * `readPersonaOwnRow` reads `cscb_<key>` through `withOutageDetection`.
+ * A pending response without a valid launch start needs confirmation
+ * (`qualifyPersonaOwnRowRead`). Only the final row goes to `decideOwnRowRead`
+ * through `actOnOwnRowRead`, the step shared with the start sweep's enriched
+ * own rows. The read answers
  *
- *   - `row`, with `latched` true when this read latched the persona: the row
+ *   - `row`, with `latched` true when the read calls for a latch. The row
  *     is `key`'s own, `key` is configured (the installed
  *     `ConfiguredPersonaQuery`), and either
- * - the row reads `pending` with no launch start (
- *         absent, `null` or unparseable, `src/pending-row.ts`), whatever its
- *         `cwd`, `config_dir` or note: the persona latches with the case
+ *       - the qualified row reads `pending` with no launch start (absent,
+ *         `null` or unparseable, `src/pending-row.ts`), whatever its
+ *         `cwd`, `config_dir` or note. The read requests the case
  *         "launch start not recorded", the refused operation "none", the
  *         state `pending`, the session `slack_bot_<key>` and no description
- *         (`launchStartNotRecordedSetInput`), and the notice reaction posts
- * once per episode; or
- *       - the row's `liveness_note` is exactly `provenance_conflict`: the
- *         persona latches with the case "conflicting labels", the refused
+ *         (`launchStartNotRecordedSetInput`), or
+ *       - the row's `liveness_note` is exactly `provenance_conflict`.
+ *         For a `pending` row this requires a valid launch start. The
+ *         read requests the case "conflicting labels", the refused
  *         operation "P's bring-up", the row's state as this `get` read it,
- * the session `slack_bot_<key>` and no description,
- *         and the notice reaction posts the CONFLICT notice once per episode.
- *     The latch's set observers stop its timers and post, and nothing else
- *     is posted here. The caller then calls nothing more for the persona.
- * With no latch installed, or a `set` that throws,
+ *         the session `slack_bot_<key>` and no description.
+ *     The set observers stop the persona's timers and post once per new
+ *     latch episode. The caller then calls nothing more for the persona.
+ *     With no latch installed, or a `set` that throws,
  *     nothing is latched and `latched` is still true, as at the CONFLICT row
- *     (`conflictAt`). Every other note, an unknown note, no note, a `pending`
- *     row with a launch start, or either on a row that is not a configured
- * persona's own changes nothing (C14, C24);
- *   - `absent` for `ErrSpawnNotFound` (recognised by class);
- * - `latched` for an UNUSABLE NAME answer: the
- *     persona latches with the case "unusable recorded name", the refused
- *     operation "none" and the state unreadable, since this read, the
- *     path's last, read none (`latchOnUnusableName`; no further read), and
- *     the caller calls nothing more for it, as after a read that latched;
- *     with no latch installed nothing is latched and the answer is the same.
- * Where the answer is routed (`at.unusableNameRoutedIn`:
- *     the start sweep's post-run `get`s) nothing latches: the routed line
- *     is logged and the answer is `refused`, carrying the error;
- *   - `refused` for any other error, carried unchanged for the caller's
- * refusal handling (`refusalAt`) or its own row.
+ *     (`conflictAt`).
+ *   - `absent` for `ErrSpawnNotFound` (recognised by class).
+ *   - `latched` for UNUSABLE NAME only when the error reaches
+ *     `latchOnUnusableNameRead`. The read requests the case
+ *     "unusable recorded name", the refused operation "none" and the state
+ *     unreadable (`latchOnUnusableName`). The caller makes no further call,
+ *     even with no latch installed.
+ *   - `refused` for routed UNUSABLE NAME errors (see
+ *     `OwnRowReadSite.unusableNameRoutedIn`) and other failed reads.
+ *     The caller receives the error unchanged.
+ *
+ * For all three latch requests, an existing `launch-adapter-unavailable`
+ * or `goal-helper-cleanup-unverified` hold keeps its record and posts no
+ * new notice. The read still answers `row` with `latched` true for either
+ * row decision, or `latched` for an error handled by `latchOnUnusableNameRead`.
  *
  * A row read `ended` or `missing`, or `ErrSpawnNotFound`, also ends the
  * persona's kill-failure episode silently (`endKillFailureEpisodeOnRead`
@@ -3087,13 +3100,15 @@ function ownRowActGoes(key: string, at: OwnRowReadSite, reportStopped = true): b
  * [slack] <site>: <what> for <ref>: its row carries the liveness note "<note>", which latches no one — going on
  *
  * where `<outcome>` is `the persona latched`, `the persona relatched`, `the
- * persona was already latched with this case`, `no latch is installed, so
+ * persona was already latched with this case`,
+ * `the existing manual resume hold remains in place`, `no latch is installed, so
  * nothing is latched` or `latching the persona failed: <error>`, and `<why>`
  * is `no configured-persona query is installed`, `the configured-persona
  * query failed: <error>`, `persona=<key> is not a persona of the applied
  * configuration` or `the row is not the persona's own
- * (instance_id="<id>")`. A row with no note logs nothing. The
- * "latches no one" line is logged once per note for a persona and again only
+ * (instance_id="<id>")`. When neither latch decision applies, a row
+ * with no note produces none of these lines. The "latches no one" line
+ * is logged once per note for a persona and again only
  * when the note on its row changes (`nonLatchingNoteLogged`). Never throws.
  */
 /** Shared gate, installed by main before any launch. */
@@ -3211,9 +3226,15 @@ export function recoverDeliveryGone(key: string, row: GetResult): boolean {
 /** Capture an existing latch episode before an asynchronous own-row read. */
 export function ownRowObservationAt(key: string, at: OwnRowReadSite): OwnRowReadSite {
   const retry = ownRowRetryReadScope(key)
-  const ownership = beginOwnRowRead(key, retry === undefined ? [] : [retry.owner])
+  // Step 1, the finished-row get and resume provenance all enter here.
+  // A superseding hold cancels only the old record's waits. Retain the
+  // caller's existing retry and persona ownership through evidence reads.
+  const round = isInsideLatchRecheck(key) ? latchRecheckRoundScopeOf(key) : undefined
+  const owners = retry === undefined ? [] : [retry.owner]
+  if (round) owners.push(round.record)
+  const ownership = beginOwnRowRead(key, owners)
   const current = () => {
-    try { return ownership.current() && (retry === undefined || retry.goes()) }
+    try { return ownership.current() && (!round || round.current()) && (retry === undefined || retry.goes()) }
     catch { return false }
   }
   return { ...at, observation: captureOwnRowObservation(key), readOwnership: {
@@ -3338,9 +3359,9 @@ export async function readPersonaOwnRow(key: string, at: OwnRowReadSite): Promis
  * row of a key the same sweep records as retired, whose recording
  * clears its mark instead. A row that is not `key`'s own, or the
  * own row of a key the configured-persona query does not count, latches no
- * one. Makes no agent-director call. Answers the latch decision this read
- * acted on when it latched the persona (or would have, with no latch
- * installed or a `set` that threw), else undefined. Never throws.
+ * one. Makes no agent-director call. Returns the read's latch decision, if
+ * any, even if the latch keeps a preparation hold, is absent or throws
+ * during `set`. Never throws.
  */
 function actOnOwnRowRead(key: string, row: RowReadRow, at: OwnRowReadSite, clearRetiredEntry: boolean): RowReadLatchDecision | undefined {
   if (!ownRowActGoes(key, at)) return undefined
@@ -3388,12 +3409,12 @@ const nonLatchingNoteLogged = new Map<string, string>()
  * decision (only when `clear` is true) first clears the persona's
  * retired-key entry through the store (`clearRetiredEntryOnRead`
  *), before any latch handling, changing nothing the read answers;
- * then latches the persona on a latch decision (`latchFromRowRead`) with the
+ * then passes a latch decision to `latchFromRowRead` and logs the outcome with the
  * line naming why (`rowReadLatchReason`), and otherwise logs the read's note
  * line, if any (a non-latching note's line once per note,
- * `nonLatchingNoteLogged`). Answers the latch decision when the read latched
- * the persona (or would have, with no latch installed or a `set` that
- * threw), else undefined. Never throws.
+ * `nonLatchingNoteLogged`). Returns the decision even if the latch keeps
+ * a preparation hold or the set fails. Returns undefined when there is no
+ * latch decision. Never throws.
  */
 function applyOwnRowRules(key: string, row: RowReadRow, at: OwnRowReadSite, clear: boolean): RowReadLatchDecision | undefined {
   const configured = configuredReadingOf(key)
@@ -3437,7 +3458,7 @@ function applyOwnRowRules(key: string, row: RowReadRow, at: OwnRowReadSite, clea
   return undefined
 }
 
-/** Why a row read latched, for the shared `get` read's latch line. */
+/** Why a row read requested a latch, for the shared `get` read's latch line. */
 function rowReadLatchReason(latch: RowReadLatchDecision): string {
   return latch.latchCase === LATCH_CASE_LAUNCH_START_NOT_RECORDED
     ? 'its row reads pending with no launch start'
@@ -3466,19 +3487,22 @@ const LATCH_SET_OUTCOME_TEXT: Readonly<Record<ConflictLatchSetOutcome, string>> 
   [CONFLICT_LATCH_SET_LATCHED]: 'the persona latched',
   [CONFLICT_LATCH_SET_RELATCHED]: 'the persona relatched',
   [CONFLICT_LATCH_SET_SAME_CASE]: 'the persona was already latched with this case',
+  [CONFLICT_LATCH_SET_MANUAL_HOLD_KEPT]: 'the existing manual resume hold remains in place',
 })
 
 /**
- * Latch persona `key` from a latch decision over one of its own row reads
- * the installed latch's `set`. For "launch start not
- * recorded" its input is the latch's own
- * (`launchStartNotRecordedSetInput`, with the decision's row state); for a
- * `provenance_conflict` note it is `decision`'s case, refused operation and
- * row state. Either way the session is `slack_bot_<key>` and there is no
- * description, so a CONFLICT notice has no "agent-director said" line
- * A persona latched with another case relatches with this
- * one, and the notice reaction posts its one new post. Answers the latch
- * line's outcome text. Never throws.
+ * Pass the own-row decision for persona `key` to the installed latch's
+ * `set`. For "launch start not recorded", `launchStartNotRecordedSetInput`
+ * takes the decision's row state. For a `provenance_conflict` note, use
+ * the decision's case, refused operation and row state. Both inputs name
+ * `slack_bot_<key>` and omit the description, so a CONFLICT notice has no
+ * "agent-director said" line.
+ *
+ * An existing `launch-adapter-unavailable` or `goal-helper-cleanup-unverified`
+ * hold keeps its record and posts no new notice. The outcome text is
+ * `the existing manual resume hold remains in place`. Otherwise a change
+ * of case replaces the record and posts once. The same case posts nothing.
+ * Returns the latch line's outcome text. Never throws.
  */
 function latchFromRowRead(key: string, decision: RowReadLatchDecision): string {
   const latch = conflictLatch
@@ -3502,11 +3526,10 @@ function latchFromRowRead(key: string, decision: RowReadLatchDecision): string {
 }
 
 /**
- * An own-row read's (`get` or `status`) thrown `err` for persona `key`
- * when it is UNUSABLE NAME, latch the persona
- * (`latchOnUnusableName`) with the state unreadable, since the read that met
- * it read no state and no further read is made, log one line, and answer
- * true; false for any other value, with nothing done. Never throws.
+ * For UNUSABLE NAME on an own-row `get` or `status`, request a latch
+ * with state unreadable through `latchOnUnusableName`. Make no further
+ * read. Log the outcome and return true even if a preparation hold stays
+ * in place. For any other error, do nothing and return false. Never throws.
  *
  * [slack] <site>: <what> for <ref>: <failure> — UNUSABLE NAME: <outcome>; nothing more is called for it
  */
@@ -3605,7 +3628,7 @@ export const OWN_ROW_STATUS_STATE = 'state'
 export const OWN_ROW_STATUS_ABSENT = 'absent'
 /** `readPersonaOwnRowStatus`'s `status` failed with any other error that latched nothing, carried unchanged. */
 export const OWN_ROW_STATUS_REFUSED = 'refused'
-/** `readPersonaOwnRowStatus`'s answer latched the persona (`applyOwnRowStatusStep`). */
+/** `applyOwnRowStatusStep` requested a latch, which may have kept an existing preparation hold. */
 export const OWN_ROW_STATUS_LATCHED = 'latched'
 /** Local service eligibility ended; no state or AD failure is implied. */
 export const OWN_ROW_STATUS_SKIPPED = 'skipped'
@@ -4284,6 +4307,8 @@ export async function reconnectMcpWithCause(
   if (life && (!life.active(key) || life.owner(key) !== 'free')) { deferMcpReconnect(); return { outcome: 'transient' } }
   // Recovery owns old in-flight text before even a launch's reconnect,
   // including while MCP is disconnected.
+  // A later resume refusal may latch only in this same persona lifetime.
+  const reconnectOwner = beginOwnRowRead(key)
   if (life && !await life.recoverBeforeReconnect(key)) return defer()
   if (!ownsReconnect()) return stale()
   if (!current()) return { outcome: 'transient' }
@@ -4421,10 +4446,14 @@ export async function reconnectMcpWithCause(
       handOff(() => reuseCoveredWithoutTranscript(key, error, coveredState, ready, options.isStartup === true, resumedRowAgent))
     // The resume decision's replacement, made after the run has answered it.
     let replacement: Extract<CoveredResumeStep, { readonly kind: typeof COVERED_RESUME_REPLACEMENT }> | undefined
+    let takeRefusal: (() => ResumePreparationCause | undefined) | undefined
     let pauseRefusalObserved = false
     try {
       if (isNoTranscriptResumeError(reconnectRun?.resumeRefused)) return await reuse(reconnectRun.resumeRefused)
       const answer = await reconnectCovered({ key, row, client, continuation: reconnectRun, now: _now, current,
+        resumeCallerCurrent: () => reconnectOwner.current() && mayReportResumeRefusal(key) && personaEligibleNow(key) &&
+          life === deliveryLifecycle && (!life || (life.active(key) && life.coveredReconnectRun(key) === reconnectRun)),
+        onResumeRefused: take => { takeRefusal = take },
         onPauseRefused: cause => {
           if (!reconnectRun || !coveredReconnectRefusals || !ready()) return
           reconnectRun.retryDelayMs = coveredReconnectRefusals.noteRefused(key, reconnectRun, cause)
@@ -4460,7 +4489,7 @@ export async function reconnectMcpWithCause(
           // The current covered run keeps its lease across its pause's end.
           // Preserve the free-owner fallback and the tracked launch/outage boundary.
           if (life?.owner(key) === 'free') release = life.acquire(key, 'reconnect')
-          if (life && !release) throw new Error('Covered reconnect lost lifecycle ownership')
+          if (!current() || (life && !life.ownsLease(key, release))) return 'deferred'
           const persona = appliedPersonaForResume(key)
           // Decide on exactly the finished row read after the pause, before any Launch.
           const step = coveredResumeStepOf(persona, finished, configuredDeliveryConfig())
@@ -4473,6 +4502,14 @@ export async function reconnectMcpWithCause(
         log: reason => console.error(`[slack] reconnect persona=${key}: ${reason}`),
         notify: () => { notifyPersonaNotConnected(key, { reason: 'auto-restart-disabled', cause: 'covered reconnect unavailable', covered: true }) },
       })
+      if (answer === 'resume-refused') {
+        const cause = takeRefusal?.()
+        if (!cause) return stale()
+        const refusalHold = holdRefusedResume(key, cause, latchRowStateRead(coveredState), reconnectOwner)
+        if (refusalHold.action !== 'latched') return stale()
+        retire()
+        return { outcome: 'transient', retryDisabled: true, latched: true }
+      }
       if (!current()) return { outcome: 'transient' }
       if (answer === 'profile-skipped') {
         return skipProfile()
@@ -5354,8 +5391,8 @@ let _findMissingMemoTtlMs = FIND_MISSING_MEMO_TTL_MS
 interface PostRunReads {
   /**
    * The configured personas whose own row a post-run `get` of this run read
-   * as latching (`OwnRowRead.latched`) or that answered
-   * UNUSABLE NAME (`OWN_ROW_READ_LATCHED`).
+   * as latching (`OwnRowRead.latched`) or that returned
+   * `OWN_ROW_READ_LATCHED` for an unrouted UNUSABLE NAME error.
    */
   readonly latchedKeys: ReadonlySet<string>
   /**
@@ -5441,10 +5478,10 @@ export function _resetFindMissingMemo(): void {
  *
  * - An ordinary run (the default) reuses a result memoized inside the window
  *   and joins a run in flight; a bypassing run always makes a new call.
- * - After a run the server makes (not a memo reuse), each configured
- *   persona's own row listed in `unverified_ids` is read with one `get`
- *   (except `opts.nextStepGetKey`'s and an already-latched persona's), and
- *   only a `provenance_conflict` note there latches.
+ * - Post-run reads follow `readListedPersonaRows`. It selects eligible,
+ *   unprotected rows from `unverified_ids` for one logical read per key,
+ *   skipping next-step and latched keys. A memo hit skips these reads.
+ *   The shared rule in `readPersonaOwnRow` decides whether to request a latch.
  *
  * Failures are never memoized. A failure the arming predicate answers a cause
  * for (`refusalAt` with verb `find-missing`, which is not a
@@ -5452,11 +5489,10 @@ export function _resetFindMissingMemo(): void {
  * answer) is a refusal: one refusal line, and
  * `FIND_MISSING_REFUSED`, after which the caller calls nothing more in its
  * attempt. Any other failure, UNUSABLE NAME included, logs once and lets the
- * caller proceed. A post-run `get` of persona `key`'s own row that fails with
- * an error other than `ErrSpawnNotFound` is handled as a `get` at an
- * site (`refusalAt` with verb `get`): a refusal
- * answers `FIND_MISSING_REFUSED` too; an UNUSABLE NAME answer there latches
- * the persona, whose caller then gets `FIND_MISSING_LATCHED`.
+ * caller proceed. A failed post-run `get` of the caller's own row also
+ * answers `FIND_MISSING_REFUSED` when `postRunGetRefusal` reports a refusal.
+ * An UNUSABLE NAME error that reaches
+ * the latch handler gives the caller `FIND_MISSING_LATCHED`.
  *
  * @param key persona key: the outage key and log context — the sweep itself is whole-store.
  * @param logPrefix distinguishes the call sites in the log line.
@@ -5561,10 +5597,12 @@ export type FindMissingSweepAnswer =
 export const FIND_MISSING_REFUSED: unique symbol = Symbol('find-missing refused')
 
 /**
- * A persona's findMissing sweep after which the persona is latched: a post-run `get` of its own row read the latching note or answered UNUSABLE NAME, or the
- * installed latch answers it latched
- * (`personaLatchedNow`). The caller makes no further agent-director call for
- * the persona: no status read, resume, kill, delete, launch or reconnect.
+ * A post-run `get` requested a latch for the persona or the installed latch
+ * reports it latched (`personaLatchedNow`). An ordinary caller makes no further
+ * agent-director call for this persona in this attempt. After a probe finds
+ * the conflict cleared, `latchRecheckClearedProbeRetry` may retry once while
+ * the same latch record is still current, provided the sweep was not refused.
+ * Manual resume holds never enter automatic re-check rounds.
  */
 export const FIND_MISSING_LATCHED: unique symbol = Symbol('find-missing latched')
 
@@ -5590,13 +5628,10 @@ export const FIND_MISSING_LATCHED: unique symbol = Symbol('find-missing latched'
  *   [slack] <logPrefix>: findMissing sweep for <ref> — count=<n> ids=[…] unverified=<n> unverified_ids=[…]
  *   [slack] <logPrefix>: bypassing findMissing sweep for <ref> — count=<n> ids=[…] unverified=<n> unverified_ids=[…]
  *
- * Post-run `get`s (`readListedPersonaRows`): when a run
- * resolves, and before any caller awaiting it (its starter and its joiners
- * alike) goes on, each configured persona's own row listed in
- * `unverified_ids` is read with one `get` through the shared own-row read
- * (`readPersonaOwnRow`), except the row of the starter's
- * `opts.nextStepGetKey` and the row of a persona already latched then
- * (`personaLatchedNow`), which is skipped with no `get` and no latch call.
+ * When `postRunGetsGo` permits reads after a successful run, the starter
+ * and all joiners wait for `readListedPersonaRows`. It makes one logical
+ * read per eligible configured key in `unverified_ids`, excluding protected
+ * IDs, the starter's `opts.nextStepGetKey` and already-latched keys.
  * A memo hit makes no `get`. When the `get` of a
  * persona caller's own row failed with an error other than
  * `ErrSpawnNotFound`, that caller, the starter or a joiner, handles it as a
@@ -5606,8 +5641,9 @@ export const FIND_MISSING_LATCHED: unique symbol = Symbol('find-missing latched'
  *
  * [slack] <logPrefix>: post-sweep get refused for <ref>: <failure> — no spawn-failure notice; nothing more is called
  *
- * An UNUSABLE NAME answer there is no failed read: it latched the persona
- * so its caller gets `FIND_MISSING_LATCHED`. A
+ * An UNUSABLE NAME error that reaches the latch handler gives the caller
+ * `FIND_MISSING_LATCHED`. A run started by the start sweep routes the error
+ * and records a failed read instead (`readListedPersonaRows`). A
  * failed `get` of another persona's row only shows in the run's line, and
  * no failed `get` changes the run's result or its memo.
  *
@@ -5929,26 +5965,23 @@ function ownRowKeyOfRowId(id: unknown): string | undefined {
 }
 
 /**
- * The post-run `get`s of a findMissing run the server made (
- * notes on CSCB's rows): each configured persona's own row listed in
- * `result.unverified_ids` (`configuredPersonaKeyOfRowId`, each persona once,
- * in list order), except `nextStepGetKey`'s, is read with one `get` through
- * the shared own-row read (`readPersonaOwnRow`, through
- * `withOutageDetection` for that persona, whatever persona the run was made
- * for), all at once, and the run waits for every one of them to settle.
- * A listed persona that is already latched when the keys are built
- * (`personaLatchedNow`; a latched query that throws counts as latched) is
- * skipped: no `get`, no latch call, nothing in the answer; its own caller
- * still stops on the latch (`latchedOr`).
- * rule applies at each read: only a `provenance_conflict` note on
- * the persona's own row latches it, and the read logs its note lines
- * (`<logPrefix>: post-sweep get for persona=<key>: …`); a `get` answering
- * UNUSABLE NAME latches it too, and that persona is among
- * the latched ones, so its caller stops (`FIND_MISSING_LATCHED`), except in
- * the start sweep's run (`unusableNameRoutedIn` set), where that answer is
- * routed (its routed line), latches nothing and is carried as a
- * failed read below. A `get`
- * answering absent changes nothing. A `get` failing with any other error is carried
+ * Select configured personas' own rows from `result.unverified_ids` in
+ * list order (`configuredPersonaKeyOfRowId`). Exclude protected IDs,
+ * ineligible keys and the starter's `nextStepGetKey`. Skip keys that
+ * `personaLatchedNow` reports as latched, including when the query throws.
+ * A skipped key gets no read or latch call. When `latchedOr` returns
+ * `FIND_MISSING_LATCHED`, ordinary callers stop. For the exception after a
+ * probe finds the conflict cleared, see `latchRecheckClearedProbeRetry`.
+ *
+ * Start one logical `readPersonaOwnRow` per remaining key, all at once,
+ * and wait for all to settle. Each uses that persona's `withOutageDetection`.
+ * Qualifying a pending row can require additional `get` calls.
+ * The shared reader applies the own-row rules and logs its decisions
+ * (`<logPrefix>: post-sweep get for persona=<key>: …`). Either decision
+ * or an UNUSABLE NAME error handled by the latch stops the persona's caller
+ * (`FIND_MISSING_LATCHED`). The start sweep's run sets `unusableNameRoutedIn`,
+ * so the reader logs that error and returns a failed read without a latch.
+ * An absent row requests no latch. Any other failed read is carried
  * in the answer (`refusedReads`) for that persona's own caller to handle
  * (`postRunGetRefusal`); for every other caller it is only listed in the
  * line below. Neither ever fails the run, is memoized as a failure or stops
@@ -6087,11 +6120,9 @@ async function readListedPersonaRows(
  * The bypassing findMissing run for persona `key`: a new
  * `findMissing({})` call through `withOutageDetection` for `key`, whatever is
  * memoized or in flight; its result is memoized for later ordinary callers,
- * and ordinary callers arriving while it is in flight join it. After it, each
- * configured persona's own row listed in `unverified_ids` is read with one
- * `get` (`readListedPersonaRows`), except `nextStepGetKey`'s, the row the
- * caller's own next step reads with a `get`, and the row of a persona already
- * latched then, which is skipped with no `get`. Exactly these runs bypass, and
+ * and ordinary callers arriving while it is in flight join it. For post-run
+ * reads of `unverified_ids`, see the eligibility, protection, next-step
+ * and latch rules in `readListedPersonaRows`. Exactly these runs bypass, and
  * this is their one entry:
  *
  * - the live-row sequence's runs and an old-life wait's runs
@@ -6108,13 +6139,12 @@ async function readListedPersonaRows(
  * Answers as `reconcileMissingSweep` does: the result, `FIND_MISSING_REFUSED`
  * for a refusal of the run or of the post-run `get` of `key`'s own row (
  * the caller stops its attempt),
- * `FIND_MISSING_LATCHED` when `key` is latched once the run is done (
- * the caller calls nothing more for it), or undefined for any other
- * failure, which is logged and never memoized and leaves the earlier memoized
- * result in place. A persona already latched before the run gets
- * `FIND_MISSING_LATCHED` too, whatever the run found (a refusal still answers
- * `FIND_MISSING_REFUSED`); a successful run's result is still memoized. Never
- * throws.
+ * `FIND_MISSING_LATCHED` when `key` is latched once the run is done, or
+ * undefined for any other failure, which is logged and never memoized and
+ * leaves the earlier memoized result in place. A refusal takes precedence
+ * over a latch. An ordinary caller stops on `FIND_MISSING_LATCHED`. See
+ * `latchRecheckClearedProbeRetry` for the single retry allowed while still
+ * latched after a probe finds the conflict cleared. Never throws.
  *
  * @param key the persona the run is made for: its outage key and log context.
  * @param logPrefix distinguishes the call site in the log lines.
@@ -6202,11 +6232,8 @@ export function readFindMissingRow(
  * `~/startup/find-missing-loop.sh`: emit an operator-visible log line, then run
  * the memoized, ordinary `reconcileMissingSweep`. The
  * sweep may reconcile the frozen `working` row to `missing`; when the restart
- * run's second liveness probe then reads `dead`, it relaunches at
- * once, making its checked kill first only after a verdict that is dead
- * evidence and a re-probe of `ErrSystemInstallDisappeared`, which reads no
- * row; a re-probe that read the row voids the verdict, so the relaunch has
- * no kill and carries none. It may also leave the row live (in
+ * run's second liveness probe then reads `dead`, restart work checks the
+ * relaunch gates without a kill. The sweep may also leave the row live (in
  * `unverified_ids`, or, when `pending`, not judged), and the row may stay
  * live for further ticks: nothing promises that the re-probe or a later tick
  * reads it dead. A re-probe reading `pending` or `unknown`
@@ -6214,11 +6241,11 @@ export function readFindMissingRow(
  * reads `live` ends the run with no kill, launch or counted failure, and each
  * later escalate-dead tick sweeps again here, with no step beyond the sweep,
  * while the restart path counts those re-probes and posts the slow-recovery
- * notice once after 3 such ticks. After a run the sweep makes,
- * each configured persona's own row left in `unverified_ids` is read with one
- * `get`, and only a `provenance_conflict` note there latches; the restart run
- * asks the latch right after the 'escalate-dead' verdict, before its re-probe,
- * so a persona latched that way gets no further agent-director call, and again right before its kill (src/restart.ts). The external
+ * notice once after 3 such ticks. Post-sweep `get`s of rows in
+ * `unverified_ids` use the shared own-row rules (`readListedPersonaRows`).
+ * The restart run checks the latch after the 'escalate-dead' verdict before
+ * its re-probe and again before its relaunch decision (src/restart.ts). If
+ * the latch blocks the run, restart makes no further AD call. The external
  * loop remains belt-and-braces; removing it is a separate operator decision.
  *
  * The log line is emitted UNCONDITIONALLY here — before/outside the memoized
@@ -7789,8 +7816,10 @@ async function callWithSelectedTiming<T>(persona: Persona, delivery: DeliverySet
   try { return await call() }
   catch (error) {
     const { errorClass } = classifyAdError(error)
-    // A native create failure is definite, unlike a lost or unknown reply.
-    if (isSpawnPreflightRefusal(error) || (errorClass !== AD_ERROR_CLASS_UNAVAILABLE && errorClass !== AD_ERROR_CLASS_UNCLASSIFIED)) timing?.rollback()
+    // A late adapter refusal may require launch restoration. Only roll
+    // timing back for a definite refusal, as for a native create failure.
+    if (resumePreparationCauseOf(error) !== RESUME_CAUSE_LAUNCH_ADAPTER_UNAVAILABLE &&
+        (isSpawnPreflightRefusal(error) || (errorClass !== AD_ERROR_CLASS_UNAVAILABLE && errorClass !== AD_ERROR_CLASS_UNCLASSIFIED))) timing?.rollback()
     throw error
   }
 }
@@ -9704,10 +9733,12 @@ function plainSpawnCollisionAtLadder(run: LadderRun, what: string): Promise<Spaw
  * Recover a collided spawn whose live session cannot be reached: resume-first
  * (preserves session history) when resume_enabled. The `resume` and its
  * outcomes follow the contract table through the one `resume` outcome
- * handler that both `resume` sites use (`resumeAtSite`; the other site is
- * the live-row sequence's launch entry, `launchForLiveRowSequence`), each
+ * handler shared with the live-row sequence, latch re-check and forced
+ * integration seam (`resumeAtSite`), each
  * outcome decided by class (`src/ad-error-class.ts`), row by row:
  *   - success: `resumed`, then the after-launch step (`afterLaunchSucceeded`);
+ *   - a structured preparation refusal: `holdRefusedResume` keeps the
+ *     Conversation and queued work for the Operator, with no follow-up call;
  *   - ErrNoSessionId / ErrJsonlMissing / ErrJsonlNeverWritten → the
  * no-transcript step (`noTranscriptReuse`):
  *     after ErrJsonlMissing the lost-transcript diagnosis, then one reuse
@@ -9738,8 +9769,7 @@ function plainSpawnCollisionAtLadder(run: LadderRun, what: string): Promise<Spaw
  * ; a collision arms the collision cause and answers
  *     `retrying`, never the spawn-failure notice (`resumeCollisionAt`,
  *).
- * These two are the handler's only sites: a refused `resume` is not retried
- * anywhere else.
+ * Covered reconnect has its own callback and uses the same manual hold.
  *
  * no `resume` is made once the persona's last
  * `UNREPORTED_RESUME_FALLBACK_AFTER` resumes in a row ended before their row
@@ -9935,10 +9965,8 @@ function plainSpawnCollisionAtLadder(run: LadderRun, what: string): Promise<Spaw
  * any spawn after it latches the persona the same way, with the refused
  * operation "none" (`unusableNameAt`).
  *
- * with `reconcileMissingFirst`, a persona latched
- * once the findMissing sweep is done (a post-run `get` of its own row read
- * the latching note, or the latch answers it latched) answers `latched` with
- * one line and no `resume`, sequence or spawn.
+ * With `reconcileMissingFirst`, a sweep that returns `FIND_MISSING_LATCHED`
+ * ends this attempt as `latched` with one line and no `resume`, sequence or spawn.
  *
  * @param held  The newest Full Row read of the row on the way here (the
  *   collision `get`'s, or a later `get`'s a dead-session route hands in),
@@ -10020,9 +10048,7 @@ async function resumeOrFreshSpawn(
     })
     if (sweep === FIND_MISSING_REFUSED) return { key, action: 'failed' }
     if (sweep === FIND_MISSING_LATCHED) {
-      // the persona latched during the sweep (a
-      // post-run `get` of its row read the latching note, or the latch
-      // answers it latched): no resume, sequence or spawn follows.
+      // No resume, sequence or spawn follows a latch decision.
       console.error(
         `[slack] spawnForPersona: ${ref} is latched after the findMissing sweep before resume — not resuming; nothing more is called for it`,
       )
@@ -10117,7 +10143,7 @@ async function resumeOrFreshSpawn(
   // Nothing is deleted. A reuse that does not succeed leaves the run as it
   // is, so the next attempt makes the reuse again, not a resume.
   const endedInARow = resumesEndedUnreported.get(key) ?? 0
-  if (resumeOutcomeHolds.has(key)) return { key, action: 'latched' }
+  if (manualResumeHeld(key)) return { key, action: 'latched' }
   if (endedInARow >= UNREPORTED_RESUME_FALLBACK_AFTER && (resumesEndedAmbiguous.get(key) ?? 0) === 0) {
     console.error(unreportedResumeFallbackLine(ref, endedInARow))
     return reuseFinishedRow(run, UNREPORTED_RESUME_REUSE_WHAT, () =>
@@ -10314,6 +10340,8 @@ function deferForUnresolvedConfigDir(persona: Persona, ref: string): SpawnPerson
 /** What a `resume` site gives the one `resume` outcome handler (`resumeAtSite`). */
 interface ResumeSite<R> {
   readonly persona: Persona
+  /** The live-row sequence can be stopped while its final call is in flight. */
+  readonly stop?: LiveRowSequenceStopSignal
   /** The exact deciding row; the no-read diagnostic seam supplies undefined. */
   readonly runningAgent: RunningAgent
   /** No deciding row: confirmed absent, or the diagnostic seam's intentional no-read route. */
@@ -10326,7 +10354,8 @@ interface ResumeSite<R> {
    * CONFLICT or UNUSABLE NAME latch records. `NOTHING_READ`
    * only at the forced `resume` (`_forceResumeForPersona`), which reads
    * nothing of the row first: a CONFLICT or UNUSABLE NAME there takes the one
-   * latch-time `status` read, as the plain first spawn's does.
+   * latch-time `status` read, as the plain first spawn's does. A manual
+   * preparation hold records unreadable instead, without a call.
    */
   readonly lastRead: LastRowRead
   /** Captured configuration for a fresh spawn if resume finds no row. */
@@ -10372,12 +10401,61 @@ export function sessionInUseLine(head: string, ref: string, retry: 'armed' | 'no
   return `${head} resume refused for ${ref}: another live row records this session; session-in-use, nothing launched or counted; ${ending}`
 }
 
+/** A fixed cause is the only native detail in this line, including in the driver without a latch. */
+export function resumePreparationRefusedLine(key: string, cause: ResumePreparationCause, outcome: string): string {
+  return `[slack] resume refused for ${keyRef(key)}: ${ERR_INTERNAL_NAME} cause=${cause} — ${outcome}. No automatic retry.`
+}
+
+/** A competing automatic latch stops further work, but the same caller may
+ * still report the manual refusal of a resume it already dispatched. */
+function mayReportResumeRefusal(key: string, stop?: LiveRowSequenceStopSignal): boolean {
+  if (stop?.reason !== undefined && (stop.reason !== LIVE_ROW_STOP_LATCHED || stop.cancelledAfterLatch)) return false
+  const current = ownRowRetryReadGoes(key)
+  if (!current && !retryStoppedByLatch(key)) return false
+  return (current && stop?.reason === undefined) || !manualResumeHeld(key)
+}
+
+/** Install the same uncounted hold for the ladder and covered reconnect.
+ * The owner is a lifecycle token, never a request to read the row. */
+function holdRefusedResume(
+  key: string, cause: ResumePreparationCause, lastRead: LastRowRead, owner: OwnRowReadOwnership,
+  stop?: LiveRowSequenceStopSignal,
+): LatchedSiteResult {
+  if (!owner.current() || !mayReportResumeRefusal(key, stop) || !personaEligibleNow(key) || deliveryLifecycle?.active(key) === false) {
+    return { key, action: 'deferred' }
+  }
+  const latchCase = cause === RESUME_CAUSE_LAUNCH_ADAPTER_UNAVAILABLE
+    ? LATCH_CASE_LAUNCH_ADAPTER_UNAVAILABLE : LATCH_CASE_GOAL_HELPER_CLEANUP_UNVERIFIED
+  let outcome = LATCH_OUTCOME_NO_LATCH
+  if (conflictLatch) {
+    if (!latchEntryConfigured(key)) outcome = notConfiguredLatchOutcome(latchCase, REFUSED_OPERATION_NONE)
+    else {
+      try {
+        const result = conflictLatch.set(key, {
+          latchCase, refusedOperation: REFUSED_OPERATION_NONE,
+          rowState: lastRead ?? LATCH_ROW_STATE_UNREADABLE, sessionName: personaTmuxSessionName(key),
+        })
+        outcome = LATCH_SET_OUTCOME_TEXT[result]
+      } catch {
+        outcome = 'could not install the manual resume hold'
+      }
+    }
+  }
+  console.error(resumePreparationRefusedLine(key, cause, outcome))
+  return { key, action: 'latched' }
+}
+
 async function resumeAtSite<R>(site: ResumeSite<R>): Promise<SpawnPersonaResult | R> {
   const { persona, isStartup, ref, lastRead, head } = site
   const { key } = persona
   const connectionObservation: ResumeConnectionObservation = {}
+  const resumeOwner = beginOwnRowRead(key)
+  let dispatchedWindow: LaunchCallWindowRecord | undefined
   try {
     const launched: ResumeResult = await launchPrepared(persona, ref, 'resume', (client) => {
+      // Clearing another latch by hand resets connection history while this
+      // resume can still be in flight. Its launch window survives that reset.
+      dispatchedWindow = launchCallWindowOf(key)
       // An admitted connection may arrive before AD's resume reply. It only
       // requests a later read, associated with this actual call, never state.
       resumeConnectionObservations.set(key, connectionObservation)
@@ -10401,6 +10479,13 @@ async function resumeAtSite<R>(site: ResumeSite<R>): Promise<SpawnPersonaResult 
     if (resumeConnectionObservations.get(key) === connectionObservation) resumeConnectionObservations.delete(key)
     const promptFailure = promptFailureResult(key, err)
     if (promptFailure) return promptFailure
+    // This STATE refusal must replace a re-checked latch without first
+    // clearing it or reporting a successful recovery.
+    const preparationCause = resumePreparationCauseOf(err)
+    if (preparationCause !== undefined) {
+      if (dispatchedWindow === undefined || launchCallWindowOf(key) !== dispatchedWindow) return { key, action: 'deferred' }
+      return holdRefusedResume(key, preparationCause, lastRead, resumeOwner, site.stop)
+    }
     // a latch re-check's retry whose answer is definite clears
     // the latch before the answer's own row (the no-transcript reuse, the
     // spawn after ErrSpawnNotFound, a counted failure) is handled.
@@ -10550,6 +10635,19 @@ const unreportedResumes = new Map<string, UnreportedResume>()
 const resumesEndedUnreported = new Map<string, number>()
 const resumesEndedAmbiguous = new Map<string, number>()
 const resumeOutcomeHolds = new Set<string>()
+
+/** A re-check permit can bypass an ordinary conflict, never a manual resume hold. */
+function manualResumeHeld(key: string): boolean {
+  if (resumeOutcomeHolds.has(key)) return true
+  const latch = conflictLatch
+  if (!latch) return false
+  try {
+    const record = latch.record(key)
+    return record !== undefined && isManualResumeHold(record.latchCase)
+  } catch {
+    return true
+  }
+}
 
 /** Explicit operator reset, never a synthetic launch success. */
 function forgetResumeHistory(key: string): void {
@@ -12016,8 +12114,8 @@ function resumeCollisionAt(key: string, ref: string, err: unknown): SpawnPersona
 
 /**
  * A `resume`'s failure by class, once the one `resume` outcome handler's
- * own rows have passed it (`resumeAtSite`, at `resumeOrFreshSpawn` and at
- * the live-row sequence's launch entry), with no further launch: `ErrInvalidFlags` gets one immediate version re-check
+ * own rows have passed it (including the manual preparation holds in
+ * `resumeAtSite`), with no further launch: `ErrInvalidFlags` gets one immediate version re-check
  * (`invalidFlagsUnclassifiedAt`: a stop it decides answers `failed` marked
  * `stopping`; otherwise UNCLASSIFIED through the site entry,
  *); the
@@ -12887,7 +12985,9 @@ interface LaunchCallOptions {
  * and every other error leave it as it was. A
  * forced-launch seam's observer set for the persona is told how the call
  * settled (`tellForcedLaunchObserver`; none is set outside those seams). The
- * call's answer or error is passed on unchanged. Every launch call goes
+ * call's answer or error is passed on unchanged while its caller remains
+ * eligible. A latch-stopped retry may still pass this resume's preparation
+ * refusal to the manual hold, without reporting a launch. Every launch call goes
  * through here: every plain spawn (`plainSpawnOutcomeAt`) and a reuse spawn
  * directly, and every `resume` through `launchPrepared` or covered recovery.
  */
@@ -12899,7 +12999,7 @@ async function launchCallWithWindow<T>(
   options: LaunchCallOptions = {},
 ): Promise<T> {
   const { key } = persona
-  if (resumeOutcomeHolds.has(key)) throw new ResumeOutcomeHeld()
+  if (manualResumeHeld(key)) throw new ResumeOutcomeHeld()
   if (!isSupportedPersona(persona) || !ownRowRetryReadGoes(key) || !personaEligibleNow(key)) throw new PersonaEligibilityChanged()
   let keptThisLaunchRow: ThisLaunchRowRecord | undefined, keptOwnLaunch: OwnLaunchRecord | undefined
   let keptResumeObservation: ResumeConnectionObservation | undefined
@@ -12913,7 +13013,7 @@ async function launchCallWithWindow<T>(
   let folder: ConfigDirCheckResult | undefined
   let stopObserving: (() => void) | undefined
   const admitted = () => {
-    if (resumeOutcomeHolds.has(key)) throw new ResumeOutcomeHeld()
+    if (manualResumeHeld(key)) throw new ResumeOutcomeHeld()
     if (!ownRowRetryReadGoes(key) || !personaEligibleNow(key)) throw new PersonaEligibilityChanged()
     try {
       if (options.intent !== 'covered-recovery') {
@@ -12986,7 +13086,7 @@ async function launchCallWithWindow<T>(
   let nativeCallInvoked = false
   try {
     result = await withSpawnDetection(key, persona.working_directory, verb, client => {
-      if (resumeOutcomeHolds.has(key)) throw new ResumeOutcomeHeld()
+      if (manualResumeHeld(key)) throw new ResumeOutcomeHeld()
       return call(client, promptWarnings, folder, () => { nativeCallInvoked = true })
     }, { onAdmitted: admitted })
   } catch (err) {
@@ -13000,6 +13100,9 @@ async function launchCallWithWindow<T>(
       }
       settlePromptFilesAtSite(key, restorePrompts)
     } else settlePromptFilesAtSite(key, nativeCallInvoked && speculativeCallMayHaveLaunched(err) ? restorePrompts?.keep : restorePrompts?.cancel)
+    // Keep this refusal for its handler without reviving the stopped retry.
+    if (verb === 'resume' && retryStoppedByLatch(key) && launchCallWindows.get(key) === started &&
+        personaEligibleNow(key) && resumePreparationCauseOf(err) !== undefined) throw err
     if (err instanceof PersonaEligibilityChanged || !ownRowRetryReadGoes(key) || !personaEligibleNow(key)) throw new PersonaEligibilityChanged()
     tellForcedLaunchObserver(key, { threw: true, error: err })
     if (isLaunchTimeoutError(err, verb)) endLaunchCallWindow(persona, started, LAUNCH_CALL_END_LAUNCH_TIMEOUT, promptWarnings)
@@ -13997,6 +14100,7 @@ export async function reuseSpawnForPersona(
 ): Promise<ReuseSpawnResult> {
   const { key } = persona
   if (!isSupportedPersona(persona) || !personaEligibleNow(key)) return { key, action: 'deferred' }
+  if (manualResumeHeld(key)) return { key, action: 'latched' }
   const ref = personaRef(persona)
   const configDir = checkLaunchConfigDir(persona)
   if (!configDir.ok) {
@@ -15053,6 +15157,7 @@ async function sequenceLaunchCall(
   // `countedClass` here; any other failure is not counted.
   return resumeAtSite<LiveRowSequenceLaunchEntryResult>({
     persona,
+    stop: request.stop,
     runningAgent: request.runningAgent,
     isStartup: false,
     ref,
@@ -17243,9 +17348,9 @@ export const START_SWEEP_KILL_STATUS_SITE: OwnRowReadSite = Object.freeze({ site
 /**
  * One `status` read of a swept row between its kill's tries,
  * on the sweep's own client: its state, or no row for `ErrSpawnNotFound` (by
- * name), or a failed read that latches nothing (the start sweep latches only
- * from its `list`; an UNUSABLE NAME answer is a failed read). A CONFIG answer
- * raises `ad-config-malformed` for `configuredKey` only, through its raise
+ * class), or a failed read that latches nothing, including an UNUSABLE NAME
+ * answer. A CONFIG answer raises `ad-config-malformed` for `configuredKey`
+ * only, through its raise
  * entry, arming no retry timer, and is otherwise only logged (
  * design A3); the retry then ends the tries when the row was last
  * read `pending`. Of the row-read rule only the entry clear applies: when the row's id is a key's own (`cscb_<key>`), a read live
@@ -17390,12 +17495,12 @@ export function startSweepPostKillFailedLine(killedCount: number): string {
  * run in this process can be reused; the launches right after it reuse this
  * one within its window. The call goes to the start sweep's client directly,
  * as its list and kills do: it acts for no persona, so no persona's outage
- * flag is raised or cleared by the call. As after any run the server makes,
- * each configured persona's own row listed in `unverified_ids` is then read
- * with one `get` through that persona's `withOutageDetection`
- * (`readListedPersonaRows`; an already-latched persona is skipped), and only
- * a `provenance_conflict` note there, or the persona's own row reading
- * `pending` with no launch start, latches. The run is the
+ * flag is raised or cleared by the call. `readListedPersonaRows` selects
+ * rows from `unverified_ids` for one logical read per eligible, unprotected
+ * key, skipping latched keys. The start sweep supplies `protectedIds` and
+ * no next-step key. The shared reader can request a latch for a confirmed
+ * missing launch start on a pending row or a `provenance_conflict` note.
+ * The run is the
  * start sweep's (`startSweepRun`), so an UNUSABLE NAME answer to one of
  * those `get`s is routed and latches nothing:
  * its routed line, and `refused (<failure>)` in the reads' line. Those
@@ -18865,6 +18970,9 @@ const LATCH_RECHECK_RESUME_HEAD = `[slack] ${LATCH_RECHECK_SITE}:`
  *     for a retry's or run's answer that clears it (`clearLatchBeforeOutcome`).
  */
 interface LatchRecheckRoundScope extends LatchRecheckScope {
+  /** The immutable record is also the cancellation owner of this round's reads. */
+  readonly record: ConflictLatchRecord
+  readonly current: () => boolean
   lastRead: LatchRowState
   readonly clear: () => void
 }
@@ -18888,8 +18996,9 @@ function clearLatchBeforeOutcome(key: string): void {
  * (not UNAVAILABLE, ENVIRONMENT or UNCLASSIFIED, `ErrInvalidFlags` included,
  *). For a spawn, plain or reuse, that is a LAUNCH FAILURE or a
  * DIRECTORY answer (every other name is UNCLASSIFIED to it); for a `resume`
- * also its STATE rows (no transcript, `ErrSpawnNotResumable`,
- * `ErrSpawnNotFound`) and GONE. Decided by class
+ * also its remaining STATE rows (manual preparation holds return before
+ * this check, without a clear), such as no transcript, `ErrSpawnNotResumable`,
+ * `ErrSpawnNotFound` and GONE. Decided by class
  * (`src/ad-error-class.ts`). Pure; never throws.
  */
 function isDefiniteLaunchAnswer(err: unknown, verb: 'spawn' | 'resume'): boolean {
@@ -19203,7 +19312,8 @@ function paneReadErrorOf(failure: PaneReadFailure | undefined): unknown {
  * One latch re-check round for persona `key`, run by the
  * re-check timer inside the persona's lifecycle serializer turn, inside the
  * re-check's no-information scope (`runInLatchRecheck`) for every call it
- * makes. One line per round (`latchRecheckRoundLine`): the case, step 1's
+ * makes. Manual resume holds return before the first read. For other cases
+ * the round logs one line (`latchRecheckRoundLine`) with the case, step 1's
  * outcome (so a spawn latch's retry after step 1 found no row, and a "not
  * this launch's session" latch's finished-row retry, each say so; HO rev
  * 15), the call made or none, and the answer's class. In order:
@@ -19250,7 +19360,7 @@ export async function runLatchRecheckRound(key: string, deps: LatchRecheckRoundD
   if (!personaEligibleNow(key)) return
   const record = latchRecordOf(deps.latch, key)
   if (record === undefined) return
-  if (record.latchCase === LATCH_CASE_RESUME_OUTCOME_UNOBSERVED) return
+  if (isManualResumeHold(record.latchCase)) return
   const found = appliedPersonaOf(deps.appliedConfig, key)
   const ref = found === undefined ? keyRef(key) : personaRef(found.persona)
   let decidedRecord = record
@@ -19264,7 +19374,7 @@ export async function runLatchRecheckRound(key: string, deps: LatchRecheckRoundD
     }
   }
   const handOff = (cleared: Parameters<LatchRecheckClearHandOff>[1]): void => {
-    if (handedOff || !personaEligibleNow(key)) return
+    if (handedOff || !personaEligibleNow(key) || !scope.current()) return
     handedOff = true
     try {
       deps.clearHandOff(key, cleared)
@@ -19276,6 +19386,8 @@ export async function runLatchRecheckRound(key: string, deps: LatchRecheckRoundD
     by === RECHECK_CLEARED_BY_FINISHED_ROW_RETRY ? LATCH_RECOVERY_REASON_RELAUNCH_NOT_REFUSED : LATCH_RECOVERY_REASON_RETRY_NOT_REFUSED
   const scope: LatchRecheckRoundScope = {
     key,
+    record,
+    current: () => latchRecordOf(deps.latch, key) === record,
     isLatched: (k) => deps.latch.isLatched(k),
     lastRead: record.rowState,
     clear: () => handOff({ by: clearedBy, record: decidedRecord, reason: reasonOf(clearedBy) }),
@@ -19297,6 +19409,7 @@ export async function runLatchRecheckRound(key: string, deps: LatchRecheckRoundD
       line(record.latchCase, RECHECK_CALL_NONE, `relatched-by-read (case=${after.latchCase})`)
       return
     }
+    if (!scope.current()) return
     decidedRecord = after
     if (reading.kind === RECHECK_READING_FAILED) {
       lineStep = RECHECK_STEP_NO_INFORMATION
@@ -19338,6 +19451,12 @@ export async function runLatchRecheckRound(key: string, deps: LatchRecheckRoundD
         const pending = decision.call === RECHECK_CALL_PENDING_READ_PANE
         const read = await latchRecheckReadPane(key, pending)
         if (!personaEligibleNow(key)) return
+        // An older probe cannot authorize a sweep or a clear after a
+        // concurrent resume has put this persona on hold.
+        if (!scope.current()) {
+          line(after.latchCase, decision.call, answerAfter('latched'))
+          return
+        }
         const verdict = pending
           ? decideLatchRecheckPendingReadPane(after.latchCase, read.answer)
           : decideLatchRecheckProbe(after.latchCase, read.answer)
@@ -19377,7 +19496,7 @@ export async function runLatchRecheckRound(key: string, deps: LatchRecheckRoundD
         if (got.kind === OWN_ROW_READ_SKIPPED || !personaEligibleNow(key)) return
         const read = recheckReadingOfGet(got)
         const now = latchRecordOf(deps.latch, key)
-        if (now === undefined || now.latchCase !== after.latchCase) {
+        if (now !== after) {
           line(after.latchCase, RECHECK_CALL_FINISHED_ROW, answerAfter('latched'))
           return
         }
@@ -19469,7 +19588,7 @@ async function latchRecheckClearedProbeRetry(
   if (sweep === FIND_MISSING_REFUSED) return { call: 'find-missing', said: 'find-missing refused; no retry' }
   const now = latchRecordOf(deps.latch, key)
   if (now === undefined) return { call: 'find-missing', said: 'not-latched' }
-  if (now.latchCase !== record.latchCase) return { call: 'find-missing', said: `relatched (case=${now.latchCase})` }
+  if (now !== record) return { call: 'find-missing', said: `relatched (case=${now.latchCase})` }
   let sameCaseSet = false
   let removeObserver: (() => void) | undefined
   try {
@@ -20641,7 +20760,8 @@ export interface ForcedLaunchError {
   /** CSCB's class for it (`classifyAdError`). */
   readonly errorClass: AdErrorClass
   /**
-   * Its description, rendered on one line, redacted and capped
+   * A resume preparation refusal carries only its fixed cause here.
+   * Otherwise its description, rendered on one line, redacted and capped
    * (`renderLogMessageText`): agent-director's `errDescription` (for an
    * `ErrUnknownErrorName`, the envelope's `err_description` when it has one),
    * or another error's message; empty when it has none.
@@ -20672,6 +20792,8 @@ export interface ForcedLaunchOutcome {
 
 /** The forced call's error (`ForcedLaunchError`) from the value it threw. Never throws. */
 function forcedLaunchErrorOf(value: unknown): ForcedLaunchError {
+  const preparationCause = resumePreparationCauseOf(value)
+  if (preparationCause !== undefined) return { name: ERR_INTERNAL_NAME, errorClass: AD_ERROR_CLASS_STATE, description: preparationCause }
   const { errorClass } = classifyAdError(value)
   let name = 'unknown'
   let description = ''
@@ -20729,8 +20851,8 @@ function forcedLaunchCollided(key: string, ref: string, what: string): SpawnPers
  * of `failed` when the attempt armed the retry timer), registered as the
  * persona's launch in flight, and its result is counted as a launch outside
  * the restart work's (`countLaunchOutsideRestartWork`). The persona's
- * forced-launch observer records how the first launch call settled, which is
- * the forced call: its error, when it threw, is classified into the answer.
+ * forced-launch observer records how the first launch call settled. On
+ * failure it keeps only the safe projection of the forced call's error.
  * Never throws.
  *
  *   [slack] forced-launch: <what> of <ref> — no row state decides it (a test seam for tests/integration/fixtures/fmk-driver.ts)
@@ -20743,6 +20865,7 @@ async function runForcedLaunch(
   const { key } = persona
   const ref = personaRef(persona)
   const latchedAfter = (result: SpawnPersonaResult): boolean => result.action === 'latched' || personaLatchedNow(key)
+  if (manualResumeHeld(key)) return { called: false, result: { key, action: 'latched' }, counted: false, latched: true }
   const inFlight = inFlightLaunches.get(key)
   if (inFlight) {
     console.error(`${FORCED_LAUNCH_LOG_PREFIX} launch already in flight for ${ref} — no ${what}; joining it`)
@@ -20761,9 +20884,11 @@ async function runForcedLaunch(
     return { called: false, result: skipped, counted: false, latched: latchedAfter(skipped) }
   }
   endPromptRowDeferral(key)
-  const seen: { settled?: ForcedLaunchSettled } = {}
+  const seen: { called: boolean; error?: ForcedLaunchError } = { called: false }
   const observer = (settled: ForcedLaunchSettled): void => {
-    if (seen.settled === undefined) seen.settled = settled
+    if (seen.called) return
+    seen.called = true
+    if (settled.threw) seen.error = forcedLaunchErrorOf(settled.error)
   }
   forcedLaunchObservers.set(key, observer)
   console.error(`${FORCED_LAUNCH_LOG_PREFIX} ${what} of ${ref} — no row state decides it (a test seam for tests/integration/fixtures/fmk-driver.ts)`)
@@ -20779,9 +20904,7 @@ async function runForcedLaunch(
     if (forcedLaunchObservers.get(key) === observer) forcedLaunchObservers.delete(key)
     releaseLaunch(key, launch)
   }
-  const { settled } = seen
-  const base = { called: settled !== undefined, result, counted, latched: latchedAfter(result) }
-  return settled?.threw === true ? { ...base, error: forcedLaunchErrorOf(settled.error) } : base
+  return { ...seen, result, counted, latched: latchedAfter(result) }
 }
 
 /**
@@ -20798,7 +20921,9 @@ async function runForcedLaunch(
  * (the launch-call window, spawn detection with its outage
  * reports by class) and handles every answer by class as at any `resume`
  * site, with nothing read before it (`NOTHING_READ`: a CONFLICT or UNUSABLE
- * NAME latches after the one latch-time `status` read). Its site's own rows:
+ * NAME latches after the one latch-time `status` read). A preparation
+ * refusal answers `latched` with the fixed cause, recording unreadable
+ * without a latch-time read when a latch is installed. Its site's own rows:
  *   - `ErrSpawnNotResumable`: as the latch re-check's `resume` site, no
  *     re-read, nothing killed or launched; the lost-race cause armed
  *     (`reportLostRaceAtSite`), one line, `retrying`: not counted, not

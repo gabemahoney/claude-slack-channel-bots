@@ -4,6 +4,7 @@ import { errSessionInUse } from './test-helpers/agent-director-stub.ts'
 import { observeRunningAgentRow, runningAgentProfileOf } from '../src/running-agent.ts'
 import { readPersonaOwnRow, readPersonaOwnRowStatus, _resetConfigDirFs, _setConfigDirFs, isLaunchInFlight, KILL_CONTEXT_TEARDOWN, killPersonaInstance, launchSession, noteOldLifeRowRead, OLD_LIFE_ROW_READ_STATE, reconcileOrphans, retryPersonaKill, SEQUENCE_WAITING_CAUSE_OLD_LIFE_HOLD, SPAWN_ACTION_FRESH_RETIRED, SPAWN_ACTION_RETRYING, spawnForPersona, startupSessionManager, stopLiveRowSequence, sweepDeadTmuxChannel, uncoveredPendingRowLine, type SpawnPersonaResult } from '../src/session-manager.ts'
 import { setOwnRowSettleServices } from '../src/own-row-settle.ts'
+import { refusedPersona } from './test-helpers/persona-config.ts'
 import { isSupportedPersona, MCP_SERVER_NAME, type Persona } from '../src/config.ts'
 import { useImmediateTypingLifecycle } from './test-helpers/legacy-typing.ts'
 useImmediateTypingLifecycle()
@@ -27,7 +28,9 @@ import { KILL_OUTCOME_NOT_KILLED } from '../src/checked-kill.ts'
 import {
   CONFLICT_LATCH_SET_LATCHED,
   LATCH_CASE_LEFTOVER,
+  LATCH_RECHECK_INTERVAL_MS,
   LATCH_ROW_STATE_NO_ROW,
+  latchRowStateRead,
   launchStartNotRecordedNoticeText,
   REFUSED_OPERATION_PLAIN_SPAWN,
   type LatchRowState,
@@ -284,12 +287,16 @@ import { startManualPoller } from './test-helpers/permission-relay-harness.ts'
 import {
   adConfigMalformedRaiseLines,
   callCounts,
+  RESUME_REFUSALS,
+  expectPrivateResume,
+  expectResumeHeld,
   collided,
   conditionEndedLine,
   conditionLinePrefix,
   conditionLines,
   conditionRecoveryLine,
   expectLostMessageReports,
+  preacceptRecoveryFifo,
   expectPendingOnlyWatch,
   holdThroughReuse,
   expectUntouched,
@@ -331,6 +338,7 @@ import {
   type RecoverySequenceRun,
   type RecoveryStubScript
 } from './test-helpers/recovery-harness.ts'
+import { resumeRefusal } from './test-helpers/agent-director-stub.ts'
 import { stripComments } from './test-helpers/source-audit.ts'
 
 const KEY = 'alpha'
@@ -9029,6 +9037,126 @@ test('a stopped retry owns no delayed missing-start confirmation or latch', asyn
   }
 })
 
+
+describe('resume preparation at an existing retry', () => {
+  // Reach a real, dispatched resume. The caller of this helper runs outside
+  // the stopped retry's scope, so it can install an independent successor.
+  async function interruptRetry(h: RecoveryHarness, key: string, cause: Parameters<typeof resumeRefusal>[0], release: Promise<void>) {
+    const refusal = resumeRefusal(cause)
+    const entered = Promise.withResolvers<void>()
+    recordFailure(key)
+    h.script({
+      ...collided(h, personaOf(h, key), { state: 'ended', session_id: `retry-${key}` }),
+      statusResult: cannedStatusResult({ state: 'ended' }),
+      resumeFn: async () => {
+        h.latchSet.setLaunchStartNotRecorded(key, latchRowStateRead(AGENT_DIRECTOR_PENDING_STATE))
+        entered.resolve()
+        await release
+        throw refusal.error
+      },
+    })
+    expect(h.controller.arm(key, { kind: UNAVAILABLE_RETRY_CAUSE_READ_ERROR })).toBe(true)
+    await retryNow(h, key, { settle: false })
+    await Promise.race([entered.promise, h.controller.whenRunSettled(key)])
+    expect(h.controller.isArmed(key)).toBe(false)
+    expect(h.latchRecheck.isArmed(key)).toBe(true)
+    expect(h.stops.at(-1)).toEqual({ key, reason: UNAVAILABLE_RETRY_STOP_LATCHED })
+    expect(personaCallCounts(h, key)).toEqual({ statusCalls: 1, spawnCalls: 1, getCalls: 1, resumeCalls: 1 })
+    return refusal
+  }
+
+  test.each(['teardown', 'close', 'stop-all', 'loss of eligibility', 'replacement', 'latch-stopped replacement'] as const)(
+    'a full retry stopped by a latch cannot report its late refusal after %s', async change => {
+      const h = (harness = makeRecoveryHarness({ ...RETRY_TIMER_ONLY, latchRecheck: true, resumeEnabled: true }))
+      const [key, peer] = h.keys as [string, string]
+      const [cause, , notice] = RESUME_REFUSALS[0]
+      const release = Promise.withResolvers<void>()
+      try {
+        const refusal = await interruptRetry(h, key, cause, release.promise)
+        const sibling = change === 'teardown' ? await interruptRetry(h, peer, cause, release.promise) : undefined
+        const ordinary = (sibling ? [key, peer] : [key]).map(key => ({ key, text: launchStartNotRecordedNoticeText(key) }))
+        expect(h.episodeNotices).toEqual(ordinary)
+        const original = h.latch.record(key)
+        const calls = callCounts(h)
+        if (change === 'teardown') h.teardown(key)
+        // Close the retry controller before shutdown also closes all row reads.
+        if (change === 'close') h.controller.close(UNAVAILABLE_RETRY_STOP_SHUTDOWN)
+        if (change === 'stop-all') h.controller.stopAll(UNAVAILABLE_RETRY_STOP_TORN_DOWN)
+        if (change === 'loss of eligibility') {
+          const refused = refusedPersona(personaOf(h, key))
+          h.config.personas = h.config.personas.map(p => p.key === key ? refused : p)
+        }
+        if (change === 'replacement' || change === 'latch-stopped replacement') {
+          expect(h.controller.arm(key, { kind: UNAVAILABLE_RETRY_CAUSE_KILL_FAILED })).toBe(true)
+          expect(h.controller.view(key)).toMatchObject({
+            phase: 'waiting', dueAt: h.clock.now() + retryWaitMs(0), causes: [UNAVAILABLE_RETRY_CAUSE_KILL_FAILED],
+          })
+          if (change === 'latch-stopped replacement') h.controller.stop(key, UNAVAILABLE_RETRY_STOP_LATCHED)
+        }
+        const successor = h.controller.view(key)
+        if (change !== 'replacement') expect(successor).toBeUndefined()
+        const timers = h.clock.pending()
+        release.resolve()
+        await h.settle()
+        expect(h.latch.record(key)).toBe(change === 'teardown' ? undefined : original)
+        expect(h.controller.view(key)).toEqual(successor)
+        expect(h.clock.pending()).toEqual(sibling ? [] : timers)
+        if (sibling) expectResumeHeld(h, peer, cause, sibling, 1, ordinary.length)
+        else expectUntouched(h, peer)
+        // Only the ordinary re-check and a still-waiting successor can own work.
+        h.teardown(key)
+        expect(h.clock.pendingCount()).toBe(0)
+        await h.advance(3 * Math.max(LATCH_RECHECK_INTERVAL_MS, UNAVAILABLE_RETRY_CEILING_S * 1000))
+        expect(callCounts(h)).toEqual(calls)
+        expect(h.attempts.map(a => a.key)).toEqual(sibling ? [key, peer] : [key])
+        expect(h.episodeNotices).toEqual(sibling ? [...ordinary, { key: peer, text: notice() }] : ordinary)
+        expect([getFailureCount(key), h.notices, h.triggers, h.startupErrors(), h.outageNotices]).toEqual([1, [], [], [], []])
+        expectPrivateResume(h, refusal)
+      } finally {
+        release.resolve()
+        await h.settle()
+      }
+    },
+  )
+
+  test.each(RESUME_REFUSALS)('%s replaces a competing launch-start latch during a full retry', async cause => {
+    const h = (harness = makeRecoveryHarness({ ...RETRY_TIMER_ONLY, latchRecheck: true, resumeEnabled: true }))
+    const [key, peer] = h.keys as [string, string]
+    const retained = await preacceptRecoveryFifo(h, key)
+    const release = Promise.withResolvers<void>()
+    const refusal = await interruptRetry(h, key, cause, release.promise).finally(release.resolve)
+    await h.settle()
+    expect(h.episodeNotices[0]).toEqual({ key, text: launchStartNotRecordedNoticeText(key) })
+    expectResumeHeld(h, key, cause, refusal, 1, 1)
+    await h.advance(3 * Math.max(LATCH_RECHECK_INTERVAL_MS, UNAVAILABLE_RETRY_CEILING_S * 1000))
+    expect(callCounts(h)).toEqual({ statusCalls: 1, spawnCalls: 1, getCalls: 1, resumeCalls: 1 })
+    expect(h.attempts).toEqual([expect.objectContaining({ key, mode: UNAVAILABLE_RETRY_MODE_FULL, retry: 1 })])
+    expect(h.clock.pendingCount()).toBe(0)
+    expect(h.queued(key)).toEqual(retained)
+    expectResumeHeld(h, key, cause, refusal, 1, 1)
+    expectUntouched(h, peer)
+  })
+
+  test.each(RESUME_REFUSALS)('%s ends the running retry without rearming or reporting success', async cause => {
+    const h = launchHarness({ ...RETRY_TIMER_ONLY, latchRecheck: true, resumeEnabled: true })
+    const [key, peer] = h.keys as [string, string]
+    const refusal = resumeRefusal(cause)
+    recordFailure(key)
+    h.script({
+      ...collided(h, personaOf(h, key), { state: 'ended', session_id: 'retry-conversation' }),
+      statusResult: cannedStatusResult({ state: 'ended' }), resumeError: refusal.error,
+    })
+    expect(h.controller.arm(key, { kind: UNAVAILABLE_RETRY_CAUSE_READ_ERROR })).toBe(true)
+    await retryNow(h, key)
+    expect(h.attempts).toHaveLength(1)
+    expectResumeHeld(h, key, cause, refusal, 1)
+    await h.advance(3 * UNAVAILABLE_RETRY_CEILING_S * 1000)
+    expect(callCounts(h)).toEqual({ statusCalls: 1, spawnCalls: 1, getCalls: 1, resumeCalls: 1 })
+    expect(h.clock.pendingCount()).toBe(0)
+    expect(h.attempts).toHaveLength(1)
+    expectUntouched(h, peer)
+  })
+})
 
 describe('b.rdy session-in-use retry cause', () => {
   test('pin: dedicated cause is session-in-use', () => {

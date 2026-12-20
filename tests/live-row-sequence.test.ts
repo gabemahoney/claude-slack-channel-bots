@@ -27,7 +27,10 @@ import {
 } from '../src/ad-settings.ts'
 import { AD_VERSION_RECHECK_STOP_EXIT_CODE } from '../src/ad-version-gate.ts'
 import { buildPersonaAgentArgs } from '../src/agent-director-template.ts'
-import { getFailureCount } from '../src/backoff.ts'
+import { getFailureCount, recordFailure } from '../src/backoff.ts'
+import { RESUME_REFUSALS, expectPrivateResume, expectResumeHeld } from './test-helpers/recovery-harness.ts'
+import { resumeRefusal } from './test-helpers/agent-director-stub.ts'
+import { LATCH_CASE_LAUNCH_START_NOT_RECORDED, LATCH_RECHECK_INTERVAL_MS, LATCH_RECOVERY_REASON_CLEARED_BY_HAND, holdRecoveryText, launchStartNotRecordedNoticeText } from '../src/conflict-latch.ts'
 import { killOutcomeOf, type KillFailureClass } from '../src/checked-kill.ts'
 import { LATCH_ROW_STATE_NO_ROW, latchRowStateRead, REFUSED_OPERATION_RESUME } from '../src/conflict-latch.ts'
 import { INVALID_FLAGS_HOLD_ALERT_TEXT } from '../src/invalid-flags-hold.ts'
@@ -166,7 +169,7 @@ import { OLD_LIFE_HOLD_CAUSE_START_SWEEP_KILL } from '../src/retired-keys.ts'
 import { CLAUDE_PROFILE, CODEX_PROFILE, agentProfileFor, type SupportedAgent } from '../src/agent-profiles.ts'
 import { createLaunchPromptPreparer } from '../src/bot-system-prompt.ts'
 import { BOT_MCP_URL_LABEL_KEY, botMcpUrl, botMcpUrlLabelValue } from '../src/bot-mcp-url.ts'
-import { _resetFindMissingMemo, _resetNow, _setNow, setSystemPromptPreparer, isLaunchInFlight, launchSession, noteOldLifeRowRead, OLD_LIFE_ROW_READ_STATE, readPersonaRowState, ROW_REREAD_FINISHED, ROW_REREAD_LATCHED, ROW_REREAD_LIVE, ROW_REREAD_PENDING, ROW_REREAD_REFUSED, SEQUENCE_NOT_RESUMABLE_LATCHED_OUTCOME, SEQUENCE_NOT_RESUMABLE_LOST_RACE_OUTCOME, SEQUENCE_NOT_RESUMABLE_PENDING_OUTCOME, SPAWN_ACTION_FRESH_RETIRED, SPAWN_ACTION_RETRYING, spawnNotResumableLine, startLiveRowSequence, sweepDeadTmuxChannel, type PersonaRowReread, type SpawnPersonaResult } from '../src/session-manager.ts'
+import { _resetFindMissingMemo, _resetNow, _setNow, forgetLaunchCalls, setSystemPromptPreparer, isLaunchInFlight, launchCallWindowOf, launchSession, noteOldLifeRowRead, OLD_LIFE_ROW_READ_STATE, readPersonaRowState, REUSE_SPAWN_COLLIDED, reuseSpawnForPersona, ROW_REREAD_FINISHED, ROW_REREAD_LATCHED, ROW_REREAD_LIVE, ROW_REREAD_PENDING, ROW_REREAD_REFUSED, SEQUENCE_NOT_RESUMABLE_LATCHED_OUTCOME, SEQUENCE_NOT_RESUMABLE_LOST_RACE_OUTCOME, SEQUENCE_NOT_RESUMABLE_PENDING_OUTCOME, SPAWN_ACTION_FRESH_RETIRED, SPAWN_ACTION_RETRYING, spawnNotResumableLine, startLiveRowSequence, sweepDeadTmuxChannel, type PersonaRowReread, type SpawnPersonaResult } from '../src/session-manager.ts'
 import {
   isInsideAttempt,
   runInAttempt,
@@ -224,6 +227,7 @@ import { PRE_PERSONA_ID, PRE_PERSONA_LABELS, PRE_PERSONA_SESSION } from './test-
 import {
   callsBeforeSequenceKill,
   dispatcherBugWordingIn,
+  preacceptRecoveryFifo,
   expectPendingOnlyWatch,
   expectUntouched,
   holdSequenceReuse,
@@ -1312,8 +1316,8 @@ const GET_SITES = [
 
 describe('a failed get: UNAVAILABLE ends the sequence with the timer armed; UNUSABLE NAME latches P instead (hatch A2)', () => {
   // a failed get's line reports the failure as the kill line does.
-  // An ErrInternal (an unknown name to the client) shows its class, its name
-  // and agent-director's own description, redacted.
+  // This unrelated get ErrInternal shows its class, its name and
+  // agent-director's own description, redacted.
   test.each(GET_SITES.slice(0, 2))('%s answering an ErrInternal: its one get line carries class=UNCLASSIFIED, name=ErrInternal and the description redacted; the read is refused', async (_label, before, step) => {
     const { h, p } = build()
     const err = Object.assign(errInternal(`the store could not be read (${sentinelInMessage('get')})`), { detail: LEAK_SENTINEL })
@@ -3027,6 +3031,169 @@ describe('started at the ladder\'s ErrSpawnNotResumable with dead evidence: the 
     const outcome = await h.runSequence(key, { lastReadState: LIVE, keepsConversation: true })
     return { outcome, order }
   }
+
+  test.each(RESUME_REFUSALS)('step 6 resume preparation %s ends the sequence without another kill or launch', async cause => {
+    const { h, p } = build({ latchRecheck: true })
+    const refusal = resumeRefusal(cause)
+    recordFailure(p)
+    const { outcome, order } = await runToStep6Resume(h, p, refusal.error)
+    expect(outcome).toMatchObject({
+      kind: LIVE_ROW_OUTCOME_LAUNCHED, launchKind: LIVE_ROW_LAUNCH_RESUME, kills: 1,
+      result: { key: p, action: 'latched' },
+    })
+    expect(outcome.armed).toBeUndefined()
+    expect(h.sequenceRunning(p)).toBe(false)
+    await h.advance(3 * LATCH_RECHECK_INTERVAL_MS)
+    expect(order).toEqual([...SEQUENCE_CALLS])
+    expect(h.triggers).toEqual([])
+    expectResumeHeld(h, p, cause, refusal, 1)
+  })
+
+  // Hold the dispatched answer while another observer latches this Bot.
+  async function interruptStep6(h: RecoveryHarness, p: string, error: Error, beforeReply: (order: readonly string[]) => void | Promise<unknown>) {
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+    recordFailure(p)
+    h.script({
+      getResult: personaRow(h, p, { state: ENDED, session_id: SESSION_ID }),
+      statusResult: cannedStatusResult({ state: ENDED }),
+      resumeFn: async () => {
+        h.latchSet.setLaunchStartNotRecorded(p, latchRowStateRead(PENDING))
+        entered.resolve()
+        await release.promise
+        throw error
+      },
+    })
+    const order = recordCallOrder(h)
+    const run = h.startSequence(p, { lastReadState: LIVE, keepsConversation: true })
+    let outcome: LiveRowSequenceOutcome
+    try {
+      await h.driveSequence(Promise.race([entered.promise, run.outcome]))
+      expect(order).toEqual([...SEQUENCE_CALLS])
+      expect(h.episodeNotices).toEqual([{ key: p, text: launchStartNotRecordedNoticeText(p) }])
+      expect(h.latchRecheck.isArmed(p)).toBe(true)
+      await beforeReply(order)
+    } finally {
+      release.resolve()
+      outcome = await run.outcome
+    }
+    return { order, outcome }
+  }
+
+  async function clearStep6Latch(h: RecoveryHarness, p: string, order: readonly string[]) {
+    const clear = h.latchRecheck.clearAndRecover(p, LATCH_RECOVERY_REASON_CLEARED_BY_HAND)
+    expect(await clear.cleared).toBe(true)
+    expect(await clear.done).toEqual({ kind: 'retried', outcome: 'in-flight' })
+    expect(order).toEqual([...SEQUENCE_CALLS, 'findMissing'])
+    expect(h.latch.isLatched(p)).toBe(false)
+    expect(getFailureCount(p)).toBe(0)
+    expect(h.episodeNotices.slice(1)).toEqual([{ key: p, text: holdRecoveryText(LATCH_RECOVERY_REASON_CLEARED_BY_HAND) }])
+  }
+
+  test.each(RESUME_REFUSALS.flatMap(([cause]) =>
+    (['still set', 'cleared by hand'] as const).map(state => [cause, state] as const),
+  ))('step 6 resume preparation %s replaces a competing launch-start latch (%s)', async (cause, state) => {
+    const { h, p } = build({ latchRecheck: true })
+    const refusal = resumeRefusal(cause)
+    const retained = await preacceptRecoveryFifo(h, p)
+    const cleared = state === 'cleared by hand'
+    const { order, outcome } = await interruptStep6(h, p, refusal.error, calls => {
+      if (cleared) return clearStep6Latch(h, p, calls)
+    })
+    expectResumeHeld(h, p, cause, refusal, cleared ? 0 : 1, cleared ? 2 : 1)
+    expect(outcome).toMatchObject({ result: { key: p, action: 'latched' } })
+    await h.advance(3 * LATCH_RECHECK_INTERVAL_MS)
+    expect(order).toEqual(cleared ? [...SEQUENCE_CALLS, 'findMissing'] : [...SEQUENCE_CALLS])
+    expect(h.sequenceRunning(p)).toBe(false)
+    expect(h.triggers).toEqual([])
+    expect(h.clock.pendingCount()).toBe(0)
+    expect(h.queued(p)).toEqual(retained)
+    expectResumeHeld(h, p, cause, refusal, cleared ? 0 : 1, cleared ? 2 : 1)
+  })
+
+  test.each(['forgotten', 'replaced by a reuse collision'] as const)(
+    'step 6 defers a late refusal after a hand clear when its launch window is %s', async state => {
+      const { h, p } = build({ latchRecheck: true, harnessNow: true })
+      const refusal = resumeRefusal(RESUME_REFUSALS[0][0])
+      const expectedCalls = [...SEQUENCE_CALLS, 'findMissing']
+      let kept: ReturnType<typeof launchCallWindowOf>
+      const { order, outcome } = await interruptStep6(h, p, refusal.error, async calls => {
+        const startMs = h.clock.now()
+        const dispatched = launchCallWindowOf(p)
+        expect(dispatched).toEqual({ verb: 'resume', startMs })
+        await clearStep6Latch(h, p, calls)
+        expect(launchCallWindowOf(p)).toBe(dispatched)
+
+        // Keep P eligible and the sequence stopped only by the original latch.
+        // A collision replaces the window even in the same clock tick.
+        if (state === 'forgotten') {
+          forgetLaunchCalls(p)
+          expect(launchCallWindowOf(p)).toBeUndefined()
+        } else {
+          h.script({ spawnError: errInstanceIdCollision() })
+          const collision = await reuseSpawnForPersona(personaOf(h, p), h.config, {
+            isStartup: false, lastRead: latchRowStateRead(ENDED),
+          })
+          expect(collision).toEqual({ key: p, action: REUSE_SPAWN_COLLIDED })
+          expectOneReuseOf(h, p)
+          expectedCalls.push('spawn')
+          kept = launchCallWindowOf(p)
+          expect(kept).not.toBe(dispatched)
+          expect(kept).toEqual({ verb: 'spawn', startMs })
+        }
+        expect(calls).toEqual(expectedCalls)
+        expect(h.clock.pendingCount()).toBe(0)
+      })
+
+      expect(outcome).toMatchObject({
+        kind: LIVE_ROW_OUTCOME_LAUNCHED, launchKind: LIVE_ROW_LAUNCH_RESUME, result: { key: p, action: 'deferred' },
+      })
+      expect(outcome.armed).toBeUndefined()
+      expect(h.clock.pendingCount()).toBe(0)
+      expect(await h.advance(3 * LATCH_RECHECK_INTERVAL_MS)).toBe(0)
+      expect(order).toEqual(expectedCalls)
+      expect(launchCallWindowOf(p)).toBe(kept)
+      expect(h.latch.record(p)).toBeUndefined()
+      expect(h.latchEvents.filter(event => event.step === 'set')).toHaveLength(1)
+      expect([h.sequenceRunning(p), h.controller.isArmed(p), h.latchRecheck.isArmed(p)]).toEqual([false, false, false])
+      expect(h.clock.pendingCount()).toBe(0)
+      expect(h.episodeNotices).toHaveLength(2)
+      expect([getFailureCount(p), h.notices, h.triggers, h.startupErrors(), h.outageNotices]).toEqual([0, [], [], [], []])
+      expectPrivateResume(h, refusal, outcome)
+    },
+  )
+
+  test.each(TEARDOWN_AND_SHUTDOWN)('step 6 ignores a late refusal after a competing latch and %s', async (_name, stop, reason) => {
+    const { h, p } = build({ latchRecheck: true })
+    const refusal = resumeRefusal(RESUME_REFUSALS[0][0])
+    const { order, outcome } = await interruptStep6(h, p, refusal.error, () => stop(h, p))
+    expect(h.latch.record(p)?.latchCase).toBe(reason === LIVE_ROW_STOP_TEARDOWN ? undefined : LATCH_CASE_LAUNCH_START_NOT_RECORDED)
+    expect(h.clock.pendingCount()).toBe(0)
+    await h.advance(3 * LATCH_RECHECK_INTERVAL_MS)
+    expect(order).toEqual([...SEQUENCE_CALLS])
+    expect([h.sequenceRunning(p), h.controller.isArmed(p), h.latchRecheck.isArmed(p)]).toEqual([false, false, false])
+    expect(h.episodeNotices).toEqual([{ key: p, text: launchStartNotRecordedNoticeText(p) }])
+    expect([getFailureCount(p), h.notices, h.triggers, h.startupErrors(), h.outageNotices]).toEqual([1, [], [], [], []])
+    expectPrivateResume(h, refusal, outcome)
+  })
+
+  test.each(RESUME_REFUSALS.flatMap(([cause]) =>
+    TEARDOWN_AND_SHUTDOWN.map(([name, stop, reason]) => [cause, name, stop, reason] as const),
+  ))('step 6 resume preparation %s after %s cannot latch a stopped sequence', async (cause, _name, stop, reason) => {
+    const { h, p } = build({ latchRecheck: true })
+    const refusal = resumeRefusal(cause)
+    h.script({
+      getResult: personaRow(h, p, { state: ENDED, session_id: SESSION_ID }),
+      resumeFn: () => { stop(h, p); throw refusal.error },
+    })
+    const order = recordCallOrder(h)
+    const outcome = await h.runSequence(p, { lastReadState: LIVE, keepsConversation: true })
+    expect(outcome).toMatchObject({ kind: LIVE_ROW_OUTCOME_STOPPED, reason })
+    await h.advance(3 * LATCH_RECHECK_INTERVAL_MS)
+    expect(order).toEqual([...SEQUENCE_CALLS])
+    expect([h.latch.isLatched(p), h.controller.isArmed(p), h.sequenceRunning(p)]).toEqual([false, false, false])
+    expect([h.episodeNotices, h.notices, h.triggers]).toEqual([[], [], []])
+    expectPrivateResume(h, refusal, outcome)
+  })
 
   test('b.rdy step 6 session-in-use ends without launch and arms exactly one dedicated retry', async () => {
     const { h, p } = build()

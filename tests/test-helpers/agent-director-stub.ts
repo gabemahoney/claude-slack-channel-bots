@@ -1,5 +1,7 @@
 import type { BusyDeliveryLookup, BusyDeliveryResult, CantSendDetails, NotPausableCause } from '../../src/ad-busy-send-types.ts'
 import { cannedReadPaneResult } from './ad-results.ts'
+import { APP_TOKEN_PREFIX, fakeToken, LEAK_SENTINEL, sentinelInMessage } from './credentials.ts'
+import type { ResumePreparationCause } from '../../src/ad-error-class.ts'
 
 import { mkdirSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
@@ -1193,6 +1195,29 @@ export function errSchemaMismatch(
  */
 export function errInternal(description: string = 'the store could not be read'): ErrInternal {
   return new ErrInternal('get', 'ErrInternal', description)
+}
+
+// Pin the wire values independently of the decoder. Keep get's default above unrelated.
+export const RESUME_PREPARATION_CAUSES = [
+  'launch_adapter_unavailable', 'goal_helper_cleanup_unverified',
+] as const satisfies readonly ResumePreparationCause[]
+
+export const PRIVATE_RESUME_DESCRIPTION = 'private resume description'
+export const PRIVATE_RESUME_DETAIL = 'private preparation detail'
+
+export function resumeRefusal(cause: ResumePreparationCause) {
+  const description = `${PRIVATE_RESUME_DESCRIPTION} ${sentinelInMessage('resume')}`
+  const error = new ErrInternal('resume', 'ErrInternal', description, {
+    cause, extra: `${PRIVATE_RESUME_DETAIL} ${LEAK_SENTINEL} ${fakeToken(APP_TOKEN_PREFIX, 'detail')}`,
+  })
+  // The native constructor has already copied the description into message.
+  // Preserve each property's value and attributes on the native instance.
+  const reads = { errDescription: 0, message: 0 }
+  for (const field of ['errDescription', 'message'] as const) {
+    const value = error[field]
+    Object.defineProperty(error, field, { get() { reads[field]++; return value } })
+  }
+  return { error, descriptionReads: () => ({ ...reads }) }
 }
 
 /**

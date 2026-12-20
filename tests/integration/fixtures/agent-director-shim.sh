@@ -407,6 +407,8 @@ if [[ -f "${faults}" ]]; then
         fi
         case "${candidate}" in
             swallow|unknown-typed|unknown-untyped|launch-reply-timeout|typed-draft-barrier|typed-pause-barrier) ;;
+            resume-refuse-adapter|resume-refuse-cleanup)
+                [[ "${verb}" == resume && "${match}" =~ ^instance=cscb_[a-z0-9_]{1,59}$ ]] || exit 70 ;;
             delay=*) [[ "${candidate#delay=}" =~ ^[0-9]{1,6}$ ]] || exit 70 ;;
             cant-send=held_count|cant-send=held_bytes) ;;
             *) exit 70 ;;
@@ -436,6 +438,19 @@ if [[ -f "${faults}" ]]; then
             *) printf 'agent-director-shim: invalid fault matcher\n' >&2; exit 70 ;;
         esac
         (( matches )) || continue
+        if [[ "${candidate}" == resume-refuse-* ]]; then
+            # Never synthesize a refusal for an ambiguous invocation.
+            ids=0 previous='' selected=''
+            for arg in "${argv[@]:verb_index+1}"; do
+                [[ "${previous}" != --instance-id ]] || selected="${arg}"
+                case "${arg}" in
+                    --instance-id) ids=$((ids + 1)) ;;
+                    --instance-id=*) ids=$((ids + 1)); selected="${arg#*=}" ;;
+                esac
+                previous="${arg}"
+            done
+            [[ "${ids}" == 1 && "${selected}" == "${match#instance=}" ]] || exit 70
+        fi
         if [[ -n "${target}" ]]; then
             [[ "${instance}" == "${target%%:*}" && -f "${header_file}" ]] || continue
             header="$(/usr/bin/cat "${header_file}")" || exit 70
@@ -469,6 +484,13 @@ case "${action}" in
         fi
         /usr/bin/rm -f "${reply}.out" "${reply}.err" || exit 70
         exit "${rc}" ;;
+    resume-refuse-adapter|resume-refuse-cleanup)
+        # Test 23: refuse before exec. Only the fixed cause should survive
+        # decoding. Both private sentinels are URL-shaped for failure masking.
+        cause=launch_adapter_unavailable
+        [[ "${action}" != resume-refuse-cleanup ]] || cause=goal_helper_cleanup_unverified
+        printf '{"err_name":"ErrInternal","err_description":"https://t23-refusal-description.invalid/","err_details":{"cause":"%s","private":"https://t23-refusal-detail.invalid/"}}\n' "${cause}" >&2
+        exit 1 ;;
     typed-draft-barrier)
         # Test 76: finish the REAL transport, then hold its successful reply.
         # The harness drives registered worker hooks before releasing this

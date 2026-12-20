@@ -974,8 +974,9 @@ export async function withOutageDetection<T>(
  *   included, is reported once to the installed unclassified sink with the
  * value and its classification, unless
  *   `options.reportUnclassified` is false (the liveness adapter's
- *   `ErrSystemInstallDisappeared`). An `ErrInternal` carrying the unusable
- *   recorded name is UNUSABLE NAME, and is not reported. Outside an attempt
+ *   `ErrSystemInstallDisappeared`). Neither an `ErrInternal` resume preparation
+ *   refusal (STATE) nor an unusable recorded name (UNUSABLE NAME) reaches
+ *   that sink or arms a retry. Outside an attempt
  *   for `key` nothing is reported.
  *
  * With no sink installed, nothing is armed, started or reported. Flags and notices are

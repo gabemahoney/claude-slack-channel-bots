@@ -410,6 +410,10 @@ export const PERSONA_EPISODE_KIND_LAUNCH_START_NOT_RECORDED = 'launch-start-not-
 /** Repeated connected resumes ended without an authoritative live observation. */
 export const PERSONA_EPISODE_KIND_RESUME_OUTCOME_UNOBSERVED = 'resume-outcome-unobserved'
 
+/** Each resume preparation refusal has its own notice until operator clear. */
+export const PERSONA_EPISODE_KIND_LAUNCH_ADAPTER_UNAVAILABLE = 'launch-adapter-unavailable'
+export const PERSONA_EPISODE_KIND_GOAL_HELPER_CLEANUP_UNVERIFIED = 'goal-helper-cleanup-unverified'
+
 /**
  * Kill failure: from its ordinary version's alert until
  * the row reads `ended` or `missing`, or is gone (`ErrSpawnNotFound`), or the
@@ -531,6 +535,8 @@ export const PERSONA_EPISODE_KINDS = [
   PERSONA_EPISODE_KIND_UNUSABLE_RECORDED_NAME,
   PERSONA_EPISODE_KIND_LAUNCH_START_NOT_RECORDED,
   PERSONA_EPISODE_KIND_RESUME_OUTCOME_UNOBSERVED,
+  PERSONA_EPISODE_KIND_LAUNCH_ADAPTER_UNAVAILABLE,
+  PERSONA_EPISODE_KIND_GOAL_HELPER_CLEANUP_UNVERIFIED,
   PERSONA_EPISODE_KIND_KILL_FAILURE,
   PERSONA_EPISODE_KIND_COVERED_RECONNECT_REFUSED,
   PERSONA_EPISODE_KIND_TMUX_UNRESPONSIVE,

@@ -1,6 +1,8 @@
 import * as sessionRefusalClassifier from '../src/ad-error-class.ts'
 import * as installedAgentDirector from 'agent-director'
 import { errSessionInUse } from './test-helpers/agent-director-stub.ts'
+import { resumePreparationCauseOf } from '../src/ad-error-class.ts'
+import { RESUME_PREPARATION_CAUSES, resumeRefusal } from './test-helpers/agent-director-stub.ts'
 import { ErrRowChanged, ErrTemplateUnreadable } from '../src/agent-director-errors.ts'
 import { ErrDeliveryMissing, ErrDeliveryUnsupported, AgentDirectorError, ERR_SCHEMA_MIGRATION_REQUIRED_NAME, ERR_SCHEMA_MISMATCH_NAME, ERR_SPAWN_NOT_FOUND_NAME, ERR_STORE_OPEN_NAME, ERR_TMUX_KILL_FAILED_NAME, ERR_TMUX_SESSION_CONFLICT_NAME, ERR_TMUX_UNRESPONSIVE_NAME, ErrCallTimeout, ErrCwdNotADirectory, ErrCwdNotFound, ErrInstanceIdCollision, ErrInvalidFlags, ErrJsonlMissing, ErrJsonlNeverWritten, ErrNoSessionId, ErrSpawnNotFound, ErrSpawnNotInteractive, ErrSpawnNotPausable, ErrSpawnNotResumable, ErrTmuxCaptureFailed, ErrTmuxKillFailed, ErrTmuxNotAvailable, ErrTmuxSendKeys, ErrTmuxSessionConflict, ErrTmuxSessionCreate, ErrTmuxUnresponsive, ErrUnknownErrorName, PHASE1_ONLY_ERR_NAMES, STORE_OPEN_ERR_NAMES, ErrCantSend } from '../src/agent-director-errors.ts'
 import { ErrInternal, ErrConfigMalformed, ErrSchemaMismatch } from 'agent-director'
@@ -162,7 +164,7 @@ afterEach(() => {
 // Names and fixtures
 // ---------------------------------------------------------------------------
 
-/** `ErrInternal` and `ErrConfigMalformed`, as the builders name them (no class in any client). */
+/** Native error names, also used by the legacy envelope controls. */
 const ERR_INTERNAL = errInternal().errName
 const ERR_CONFIG_MALFORMED = errConfigMalformed().errName
 
@@ -327,7 +329,62 @@ function unknownWithEnvelope(unknownName: string, envelope: unknown): ErrUnknown
   return new ErrUnknownErrorName(unknownName, envelope)
 }
 
-describe('classifyAdError: ErrInternal by its envelope description', () => {
+describe('native resume preparation refusals', () => {
+  test.each([...RESUME_PREPARATION_CAUSES])('%s uses only structured cause through all diagnostics', cause => {
+    const { error, descriptionReads } = resumeRefusal(cause)
+    expect(error).toBeInstanceOf(ErrInternal)
+    Object.defineProperty(error.errDetails!, 'ignored', { enumerable: true, get() { throw new Error('irrelevant detail') } })
+    expect(resumePreparationCauseOf(error)).toBe(cause)
+    expect(classifyAdError(error)).toEqual({ errorClass: AD_ERROR_CLASS_STATE })
+    const diagnostics = [describeAgentDirectorFailure(error), describeReportedAdFailure(error), describeAdFailureForLog(error)]
+    assertNoLeak(diagnostics)
+    expect(diagnostics).toEqual(Array(3).fill(`${ERR_INTERNAL} cause=${cause}`))
+    expect(unclassifiedClassificationOf(error)).toEqual({
+      errorClass: AD_ERROR_CLASS_UNCLASSIFIED, reportedName: ERR_INTERNAL, message: cause,
+    })
+    expect(descriptionReads()).toEqual({ errDescription: 0, message: 0 })
+    const conflictingText = new ErrInternal('resume', ERR_INTERNAL, UNUSABLE_RECORDED_NAME_PHRASE, { cause })
+    expect(classifyAdError(conflictingText)).toEqual({ errorClass: AD_ERROR_CLASS_STATE })
+  })
+
+  test.each([...RESUME_PREPARATION_CAUSES])('%s requires native identity and the resume verb', cause => {
+    const details = { cause }
+    const lookalike = { name: ERR_INTERNAL, errName: ERR_INTERNAL, verb: 'resume', errDetails: details }
+    const unknown = unknownWithEnvelope(ERR_INTERNAL, { err_name: ERR_INTERNAL, err_description: cause, err_details: details })
+    for (const error of [lookalike, Object.assign(new Error(cause), lookalike)]) {
+      expect(resumePreparationCauseOf(error)).toBeUndefined()
+      expect(classifyAdError(error)).toEqual({ errorClass: AD_ERROR_CLASS_UNAVAILABLE })
+    }
+    for (const error of [
+      unknown, new AgentDirectorError('resume', ERR_INTERNAL, cause, details),
+      ...['get', 'status', 'pause', 'kill', 'spawn'].map(verb => new ErrInternal(verb, ERR_INTERNAL, cause, details)),
+    ]) {
+      expect(resumePreparationCauseOf(error)).toBeUndefined()
+      expect(classifyAdError(error)).toEqual({ errorClass: AD_ERROR_CLASS_UNCLASSIFIED, reportedName: ERR_INTERNAL, message: cause })
+    }
+  })
+
+  test.each([...RESUME_PREPARATION_CAUSES])('%s in prose or malformed details preserves the old classifications', cause => {
+    const revoked = Proxy.revocable({}, {})
+    revoked.revoke()
+    const unreadable = () => { throw new Error('unavailable field') }
+    for (const details of [
+      undefined, null, 1, cause, {}, Object.assign([], { cause }), revoked.proxy,
+      { cause: null }, { cause: [cause] }, { cause: 17 }, { cause: {} }, { cause: 'future_cause' },
+      { cause: cause.toUpperCase() }, { cause: ` ${cause}` }, { cause: `${cause}-extra` },
+      Object.defineProperty({}, 'cause', { get: unreadable }), unreadable,
+    ]) {
+      for (const description of [cause, UNUSABLE_RECORDED_NAME_PHRASE]) {
+        const error = new ErrInternal('resume', ERR_INTERNAL, description)
+        Object.defineProperty(error, 'errDetails', details === unreadable ? { get: unreadable } : { value: details })
+        expect(resumePreparationCauseOf(error)).toBeUndefined()
+        expect(classifyAdError(error)).toEqual(classifyAdError(errInternal(description)))
+      }
+    }
+  })
+})
+
+describe('classifyAdError: other ErrInternal errors by description', () => {
   test('the phrase in the envelope description is UNUSABLE NAME', () => {
     expect(classifyAdError(errInternal(`the row: ${UNUSABLE_RECORDED_NAME_PHRASE} is empty`)).errorClass).toBe(
       AD_ERROR_CLASS_UNUSABLE_NAME,

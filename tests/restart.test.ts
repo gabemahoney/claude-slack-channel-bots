@@ -123,6 +123,7 @@ import {
   _resetRestartState,
   _setCleanExitRelaunchDelay,
   _setRestartNow,
+  _setRestartTimerClock,
   cancelAllRestartTimers,
   cancelRestartTimer,
   CLEAN_EXIT_RELAUNCH_DELAY,
@@ -216,6 +217,7 @@ import {
   UNAVAILABLE_RETRY_CAUSE_READ_ERROR,
   UNAVAILABLE_RETRY_CAUSE_UNAVAILABLE,
   UNAVAILABLE_RETRY_CAUSE_UNCLASSIFIED,
+  UNAVAILABLE_RETRY_CEILING_S,
   UNAVAILABLE_RETRY_MODE_FULL,
   UNAVAILABLE_RETRY_MODE_PENDING_ONLY,
   type LatchRecheckPermit,
@@ -231,6 +233,7 @@ import {
   errConfigMalformed,
   errGeneric,
   errInstanceIdCollision,
+  resumeRefusal,
   errInternal,
   errInvalidFlags,
   errSpawnNotFound,
@@ -275,6 +278,8 @@ import { beginApplyHold } from './test-helpers/old-life.ts'
 import { makeConnectionHarness, type ConnectionHarness } from './test-helpers/persona-connection-harness.ts'
 import { makeNotifierHarness, type NotifierHarness } from './test-helpers/persona-notifier.ts'
 import {
+  RESUME_REFUSALS,
+  expectResumeHeld,
   callCounts,
   callCountsSince,
   expectPendingOnlyWatch,
@@ -6885,7 +6890,7 @@ describe('an UNAVAILABLE or UNCLASSIFIED send-keys or relaunch in the restart ru
     // retried, an UNCLASSIFIED relaunch is still never counted, so P
     // never reaches the cap on it; a later retry that launches clears nothing
     // it did not count.
-    test('a relaunch that keeps answering ErrInternal across several retries never counts a failure or reaches the cap; once it succeeds P is launched with nothing counted', async () => {
+    test('a spawn that keeps answering an unrelated ErrInternal across retries never counts a failure or reaches the cap; success clears P’s count', async () => {
       const { h, p, cwd } = build()
       rowReadsUntilSpawn(h, 'ended')
       h.script({ spawnError: errInternal() })
@@ -10438,6 +10443,57 @@ function makeRecoveryHarness(options: Parameters<typeof makeBaseRecoveryHarness>
   return h
 }
 
+
+describe('resume preparation during scheduled recovery', () => {
+  test.each(RESUME_REFUSALS.flatMap(([cause]) =>
+    (['health', 'lost message', 'restart'] as const).map(route => [cause, route] as const),
+  ))('%s during %s recovery keeps the existing failures and does not schedule another launch', async (cause, route) => {
+    const h = makeRecoveryHarness({ resumeEnabled: true, sessionRestartDelay: 1, latchRecheck: true })
+    const key = h.keys[0]!, cwd = personaOf(h, key).working_directory
+    const refusal = resumeRefusal(cause)
+    const row = personaRow(h, key, { state: 'ended', session_id: 'kept-on-restart' })
+    _setRestartNow(h.clock.now)
+    _setRestartTimerClock(h.clock)
+    h.script({
+      getResult: row, statusResult: cannedStatusResult({ state: row.state }),
+      spawnError: errInstanceIdCollision(), resumeError: refusal.error,
+    })
+    initHealthCheck({
+      getPersonas: () => ({ [key]: cwd }), isShuttingDown: () => false,
+      isSessionAlive: _buildIsSessionAliveAdapter(() => h.config), isSessionConnected: () => false,
+      isRestartPendingOrActive, isLaunchInFlight, isLatched: k => h.latch.isLatched(k),
+      isAtCap: k => isAtCap(k, RESTART_FAILURE_CAP), statRoute: async () => true, scheduleRestart,
+    })
+    try {
+      recordFailure(key)
+      if (route === 'health') await _runHealthCheckTickForTest()
+      else if (route === 'lost message') {
+        expect(await h.loseMessage(key)).toMatchObject({ acknowledged: true, stored: 1, restartRequested: true })
+      } else scheduleRestart(key, cwd)
+      expect(isRestartPendingOrActive(key)).toBe(true)
+      await h.advance(nextBackoffDelay(key, h.config.session_restart_delay) * 1000)
+      await h.serializer.whenIdle(key)
+      await h.settle()
+      const before = callCounts(h)
+      expect(before).toEqual({ statusCalls: route === 'restart' ? 1 : 2, spawnCalls: 1, getCalls: 1, resumeCalls: 1 })
+      expect(h.stub.calls.resumeCalls[0]?.instance_id).toBe(row.instance_id)
+      expectResumeHeld(h, key, cause, refusal, 1)
+      await h.advance(2 * UNAVAILABLE_RETRY_CEILING_S * 1000)
+      expect(callCounts(h)).toEqual(before)
+      // The independent health tick still observes a latched row for outage recovery.
+      await _runHealthCheckTickForTest()
+      const afterTick = callCounts(h)
+      expect(callCountsSince(afterTick, before)).toEqual({ statusCalls: 1 })
+      expect(await runRestartRetry(key, cwd, isLaunchInFlight)).toBe(RESTART_OUTCOME_LATCHED)
+      expect(await h.loseMessage(key)).toMatchObject({ acknowledged: true, stored: 1, restartRequested: false, calls: {} })
+      expect(h.queued(key)).toHaveLength(route === 'lost message' ? 2 : 1)
+      await h.advance(2 * UNAVAILABLE_RETRY_CEILING_S * 1000)
+      expect(callCounts(h)).toEqual(afterTick)
+      expect(isRestartPendingOrActive(key)).toBe(false)
+      expectResumeHeld(h, key, cause, refusal, 1)
+    } finally { _resetHealthCheckState(); h.cleanup() }
+  })
+})
 
 describe('restart profile-skipped propagation keeps recovery accounting', () => {
   const entries = ['scheduled', 'retry', 'retry-in-turn', 'work-in-turn'] as const

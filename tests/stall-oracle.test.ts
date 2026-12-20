@@ -8,9 +8,13 @@ import { buildCoveredDeliveryBlockedNotice, COVERED_DELIVERY_POLL_MS } from '../
 import { formatPersonaNotice } from '../src/persona-notifier.ts'
 import { buildAdDeliveryUnconfirmedNotice } from '../src/ad-input-notices.ts'
 import { makeStallOracleHarness, type StallOracleHarness } from './test-helpers/stall-oracle.ts'
-import { cannedBusyResult, cannedDeliveryLookup, cannedPermissionRequest, errCantSend, errDialogMaybeOpen, errPaneChanged, errRelayFallenBack, errSendKeysWhileRelayed, errSubmissionUnconfirmed, makeStubCallLog, makeStubClient } from './test-helpers/agent-director-stub.ts'
+import { callCounts, expectPrivateResume, expectResumeHeld, makeRecoveryHarness, personaRow, RESUME_REFUSALS, type RecoveryHarness } from './test-helpers/recovery-harness.ts'
+import { DEFAULT_ACK_REACTION, DEFAULT_QUEUED_ACK_REACTION } from '../src/config.ts'
+import { _resetAckTracker } from '../src/ack-tracker.ts'
+import { makeQueuedAckHarness } from './test-helpers/queued-ack.ts'
+import { errInstanceIdCollision, resumeRefusal, stubCallCount, cannedBusyResult, cannedDeliveryLookup, cannedPermissionRequest, errCantSend, errDialogMaybeOpen, errPaneChanged, errRelayFallenBack, errSendKeysWhileRelayed, errSubmissionUnconfirmed, makeStubCallLog, makeStubClient } from './test-helpers/agent-director-stub.ts'
 import { deliveredRecord, fixedRecord, sentRecord, slackInput } from './test-helpers/delivery-queue.ts'
-import { assertNoLeak, LEAK_SENTINEL, sentinelInMessage } from './test-helpers/credentials.ts'
+import { assertNoLeak, LEAK_SENTINEL, sentinelInMessage, writtenFile } from './test-helpers/credentials.ts'
 import type { DeliveryClient, DeliveryReason } from '../src/delivery-engine.ts'
 import type { QueueItem, SubmittedRecord } from '../src/delivery-queue.ts'
 import { unresolvedInputBlocks } from '../src/ad-input-custody.ts'
@@ -28,6 +32,7 @@ import { unresolvedInputBlocks } from '../src/ad-input-custody.ts'
 const STALL_ORACLE_CASE_TIMEOUT_MS = 20_000
 
 const runs: StallOracleHarness[] = []
+const recoveries: RecoveryHarness[] = []
 /** Harnesses whose case has ended. Bun doesn't cancel a timed-out body, so
  * advance() parks a body whose harness afterEach already cleaned up, instead of
  * letting it keep firing timers into the next case. Parking on a promise that
@@ -36,7 +41,9 @@ const runs: StallOracleHarness[] = []
  * A live case never reaches it: harnesses end only in afterEach. */
 const ended = new WeakSet<StallOracleHarness>()
 afterEach(async () => {
-  for (const r of runs.splice(0).reverse()) { ended.add(r); await r.cleanup() }
+  try {
+    for (const r of runs.splice(0).reverse()) { ended.add(r); await r.cleanup() }
+  } finally { for (const h of recoveries.splice(0)) h.cleanup() }
 })
 const parked = () => new Promise<never>(() => {})
 
@@ -55,11 +62,16 @@ type Path = {
   reason: DeliveryReason; detail?: 'prepare' | 'receipt-only' | 'gate'; error?: 'Error'
   immediate?: 'legacy' | 'blocked' | 'messages-waiting' | 'custody'
   durableReplay?: boolean; successor?: boolean
+  refusal?: (typeof RESUME_REFUSALS)[number][0]
 }
 // Assertions stay collectable before DeliveryReason gains the two new tokens.
 const RELAY_PATHS: Path[] = ['relay-held', 'relay-fallen-back'].map(mode => ({ name: `b.x8y Typed ${mode}`, mode, covered: false, reason: mode as DeliveryReason }))
 const STALL_PATHS: Path[] = [
   ...RELAY_PATHS,
+  ...RESUME_REFUSALS.flatMap(([refusal]) => [false, true].map(covered => ({
+    name: `resume preparation ${refusal} (${covered ? 'Busy Send' : 'Typed'})`, mode: 'resume-refused',
+    covered, refusal, reason: 'held' as const, immediate: 'messages-waiting' as const,
+  }))),
   { name: '1a/C10 legacy-same-session', mode: 'legacy', covered: true, reason: 'held', immediate: 'legacy', durableReplay: true },
   { name: '1b retained-ad-input', mode: 'retained', covered: true, reason: 'held', detail: 'receipt-only', immediate: 'legacy', durableReplay: true },
   ...['relay-off', 'unmarked', 'mcp', 'input-held'].map(mode => ({ name: `1c/C9 ${mode}`, mode, covered: true, reason: 'covered-held' as const })),
@@ -97,6 +109,84 @@ const STALL_PATHS: Path[] = [
   ...['held_count', 'held_bytes'].map(mode => ({ name: `C2/C13 ${mode} backoff`, mode, covered: true, reason: 'covered-held' as const })),
 ]
 
+test.each(RESUME_REFUSALS)('resume preparation %s preserves durable FIFO and queued reactions as a sibling delivers', async (cause, _latchCase, notice) => {
+  _resetAckTracker()
+  const q = await makeQueuedAckHarness()
+  const { e, n } = q
+  const h = makeRecoveryHarness({
+    personas: [{ name: 'alpha', agent_delivery: 'typed' }, { name: 'beta' }], resumeEnabled: true, latchRecheck: true,
+    episodeNoticeSink: (key, text) => { void n.h.notifier.notify(key, text) },
+  })
+  try {
+    const refusal = resumeRefusal(cause)
+    const times = [q.event.ts, '1700000000.000002'] as const
+    const body = 'private queued resume body'
+    Object.defineProperty(e.p(), 'latched', { get: () => h.latch.isLatched('alpha') })
+    for (const ts of times) await q.receive('alpha', { ts, text: body })
+    expect(q.envelopeAcks).toBe(2)
+    const accepted = () => e.records().filter(r => r.kind === 'accepted')
+    const saved = accepted()
+    expect(saved).toEqual(times.map(ts => expect.objectContaining({
+      channel: q.event.channel, ts, key: { chat_id: q.event.channel, ts }, via: 'receive_all_shared',
+    })))
+    const calls = [...e.calls], afterIntake = n.logs.length
+    e.p().row = personaRow(h, 'alpha', { state: 'ended', session_id: 'kept-through-restart', jsonl_path: e.p().path })
+    h.script({ spawnError: errInstanceIdCollision(), getResult: e.p().row, resumeError: refusal.error })
+    expect(await h.launch('alpha')).toEqual({ key: 'alpha', action: 'latched' })
+    await n.flush()
+    expect(n.h.posts('alpha').map(p => [p.channel, p.text])).toEqual([
+      ['C0ALPHA01', formatPersonaNotice(n.config.personas[0]!, notice())],
+    ])
+    await e.tick('alpha')
+    const beta = { channel: 'C0BETA001', ts: '1700000000.000003' }
+    await q.receive('beta', beta)
+    const { seq } = q.item('beta', beta.ts).accepted
+    await q.deliver('beta')
+    await e.advance(DELIVERY_STUCK_AFTER_MS + DELIVERY_ROW_POLL_MS)
+    expect(q.envelopeAcks).toBe(3)
+    expect(q.visible('beta', beta.ts, beta.channel)).toEqual([DEFAULT_ACK_REACTION])
+    const journal = e.records('beta')
+    expect(journal.filter(r => r.kind === 'accepted')).toEqual([
+      expect.objectContaining({ seq, ...beta, key: { chat_id: beta.channel, ts: beta.ts }, via: 'receive_all_shared' }),
+    ])
+    expect(journal.filter(r => r.kind === 'delivered')).toEqual([
+      expect.objectContaining({ seq, part: 1, receipt: expect.objectContaining({ path: e.p('beta').path }) }),
+    ])
+    expect(e.events.filter(event => event.type === 'item-delivered')).toEqual([
+      expect.objectContaining({ key: 'beta', seq }),
+    ])
+    expect(e.calls.filter(c => c.key !== 'beta')).toEqual(calls)
+    expect(e.keyCalls('alpha')).toEqual([])
+    const sends = e.textCalls('beta')
+    expect(sends).toHaveLength(1)
+    const tag = sends[0]!.params.text?.match(/^<channel [^>]*>/)?.[0]
+    expect(tag).toContain(` chat_id="${beta.channel}"`)
+    expect(tag).toContain(' via="receive_all_shared"')
+    expect(e.restarts).toEqual([])
+    expect(accepted()).toEqual(saved)
+    expect(e.queue.items('alpha').map(i => [i.accepted.ts, i.delivered])).toEqual(times.map(ts => [ts, false]))
+    expect(e.records().filter(r => ['delivered', 'sent', 'submitted'].includes(r.kind))).toEqual([])
+    expect(q.trail).toEqual([
+      ...times.map(ts => ({ key: 'alpha', method: 'add' as const, name: DEFAULT_QUEUED_ACK_REACTION, channel: q.event.channel, ts })),
+      { key: 'beta', ...beta, method: 'add', name: DEFAULT_QUEUED_ACK_REACTION },
+      { key: 'beta', ...beta, method: 'remove', name: DEFAULT_QUEUED_ACK_REACTION },
+      { key: 'beta', ...beta, method: 'add', name: DEFAULT_ACK_REACTION },
+    ])
+    expect(q.order.filter(step => step !== 'envelope-ack')).toEqual([
+      ...times.flatMap(() => ['store:alpha:accepted', `add:alpha:${DEFAULT_QUEUED_ACK_REACTION}`]),
+      'store:beta:accepted', `add:beta:${DEFAULT_QUEUED_ACK_REACTION}`,
+      `remove:beta:${DEFAULT_QUEUED_ACK_REACTION}`, `add:beta:${DEFAULT_ACK_REACTION}`,
+    ])
+    expectResumeHeld(h, 'alpha', cause, refusal, 0)
+    const outputs = [n.h.allPosts(), n.h.logs, e.errors, e.events, q.trail, q.order]
+    expectPrivateResume(h, refusal, [n.logs, outputs, writtenFile(e.root)])
+    // The intake fixture logs its raw input. No recovery output can quote it.
+    expect(JSON.stringify([h.captured(), n.logs.slice(afterIntake), outputs])).not.toContain(body)
+  } finally {
+    try { await q.cleanup() } finally { _resetAckTracker(); h.cleanup() }
+  }
+})
+
 async function stalled(path: Path, timing: 'next_step' | 'after_turn' = 'next_step') {
   let r!: StallOracleHarness
   let wait = path.wait ?? 'turn_running'
@@ -123,7 +213,12 @@ async function stalled(path: Path, timing: 'next_step' | 'after_turn' = 'next_st
   }
   const client: DeliveryClient = makeStubClient(script)
   if (path.mode === 'no-lookup') client.getDelivery = undefined
-  r = await makeStallOracleHarness({ busySendTiming: () => timing,
+  const recovery = path.refusal && makeRecoveryHarness({
+    personas: [{ name: 'alpha', ...(path.covered ? { agent_delivery: 'busy_send' as const, busy_send_timing: timing } : { agent_delivery: 'typed' as const }) }],
+    resumeEnabled: true, latchRecheck: true,
+  })
+  if (recovery) recoveries.push(recovery)
+  r = await makeStallOracleHarness({ clock: recovery?.clock, busySendTiming: () => timing,
     clientFor: async key => path.covered ? client : r.e.client(key),
     onRow: path.mode === 'on-row' ? () => true : undefined,
     inspectUpgrade: path.mode === 'marker' ? async () => {} : undefined,
@@ -176,6 +271,29 @@ async function stalled(path: Path, timing: 'next_step' | 'after_turn' = 'next_st
   if (path.mode === 'no-uuid') e.queue.callerUuid = () => undefined as never
   if (path.mode === 'uuid-throws') e.queue.callerUuid = () => { throw Object.assign(new Error(`${sentinelInMessage('uuid')} ${e.root}/private-error-path`), { name: LEAK_SENTINEL }) }
   if (path.successor) await e.accept('private successor body')
+  // The fixed refusal belongs to the recovery episode. The delivery reporter
+  // coordinates Messages waiting and the stall backstop independently.
+  let checkRefusal: (() => void) | undefined
+  if (recovery && path.refusal) {
+    const cause = path.refusal, refusal = resumeRefusal(cause)
+    const row = personaRow(recovery, 'alpha', {
+      state: 'ended', session_id: 'original-session', busy_send: p.row.busy_send, jsonl_path: p.path,
+    })
+    p.row = row
+    Object.defineProperty(p, 'latched', { get: () => recovery.latch.isLatched('alpha') })
+    recovery.script({ spawnError: errInstanceIdCollision(), getResult: row, resumeError: refusal.error })
+    expect(await recovery.launch('alpha')).toEqual({ key: 'alpha', action: 'latched' })
+    checkRefusal = () => {
+      expectResumeHeld(recovery, 'alpha', cause, refusal, 0)
+      expect(callCounts(recovery)).toEqual({ spawnCalls: 1, getCalls: 1, resumeCalls: 1 })
+      expect(stubCallCount(calls)).toBe(0)
+      expect([e.calls, e.restarts, r.n.delivered]).toEqual([[], [], []])
+      expect(e.queue.items('alpha').map(i => i.accepted.seq)).toEqual([seq])
+      expect(p.row.session_id).toBe('original-session')
+      expectPrivateResume(recovery, refusal, [r.n.h.allPosts(), r.n.logs, e.events, e.errors, writtenFile(e.root)])
+    }
+    checkRefusal()
+  }
   r.n.states.get('alpha')!.up = p.up
   await e.tick(); await r.n.flush()
   if (path.mode === 'receipt-only') {
@@ -188,7 +306,7 @@ async function stalled(path: Path, timing: 'next_step' | 'after_turn' = 'next_st
     expect(calls.sendKeysCalls).toEqual([])
     expect(calls.getDeliveryCalls).toEqual([])
   }
-  return { r, path, seq, body, calls, sendAt,
+  return { r, path, seq, body, calls, sendAt, checkRefusal,
     item: () => e.queue.item('alpha', seq)!,
     changeReason() {
       wait = wait === 'turn_running' ? 'compaction' : 'turn_running'
@@ -327,6 +445,7 @@ test.each(STALL_PATHS.flatMap(path => (path.covered ? ['next_step', 'after_turn'
   expect(r.posts().map(p => p.text)).toEqual([expected])
   assertPrivate(s)
 
+  s.checkRefusal?.()
   // Fresh reporter, episodes, notifier, engine and reopened durable queue.
   // Restore the AD wait so the restarted exact-text assertion is independent.
   s.changeReason()
@@ -368,6 +487,7 @@ test.each(STALL_PATHS.flatMap(path => (path.covered ? ['next_step', 'after_turn'
   await advance(r, DELIVERY_STUCK_AFTER_MS)
   expect(r.posts()).toHaveLength(2)
   assertPrivate(s)
+  s.checkRefusal?.()
 }, STALL_ORACLE_CASE_TIMEOUT_MS)
 
 test.each(RELAY_PATHS)('$name: an old successor gets its own Head interval and named notice', async path => {

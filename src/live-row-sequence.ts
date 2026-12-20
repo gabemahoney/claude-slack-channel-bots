@@ -880,23 +880,30 @@ type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K>
 export interface LiveRowSequenceStopSignal {
   /** Why it was stopped; undefined while not stopped. */
   readonly reason: LiveRowSequenceStopReason | undefined
+  /** A later cancellation also revokes a dispatched resume's refusal, even
+   * though the first stop reason and the sequence's outcome stay unchanged. */
+  readonly cancelledAfterLatch?: boolean
   /** Call `listener` once when the signal is set (at once when it is set already). Answers an unsubscribe. */
   onStop(listener: () => void): () => void
 }
 
 /** A stop signal with its setter (the starter's or the registry's). */
 export interface LiveRowSequenceStopHandle extends LiveRowSequenceStopSignal {
-  /** Set the signal with `reason`; a second call changes nothing. Answers whether this call set it. */
+  /** Keep the first reason and notify once. Answers whether this call set it. */
   stop(reason: LiveRowSequenceStopReason): boolean
 }
 
 /** A new stop signal, not set. Its listeners run once, each isolated. */
 export function createLiveRowSequenceStop(): LiveRowSequenceStopHandle {
   let reason: LiveRowSequenceStopReason | undefined
+  let cancelledAfterLatch = false
   const listeners = new Set<() => void>()
   return {
     get reason() {
       return reason
+    },
+    get cancelledAfterLatch() {
+      return cancelledAfterLatch
     },
     onStop(listener) {
       if (reason !== undefined) {
@@ -909,6 +916,7 @@ export function createLiveRowSequenceStop(): LiveRowSequenceStopHandle {
       }
     },
     stop(next) {
+      if (reason === LIVE_ROW_STOP_LATCHED && next !== LIVE_ROW_STOP_LATCHED) cancelledAfterLatch = true
       if (reason !== undefined) return false
       reason = next
       const toCall = [...listeners]

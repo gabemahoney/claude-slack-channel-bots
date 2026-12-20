@@ -123,7 +123,13 @@ latch_failure_evidence() {
             const verbs = words("help spawn status get get-many send-keys read-pane kill decide get-permission record-pane-answer resume sweep find-missing expire make-template list list-subagents pause version hook");
             const output = process.env.LATCH_EVIDENCE_OUTPUT;
             mkdirSync(output, { recursive: true });
-            const write = (name, text) => { try { writeFileSync(join(output, name), text); } catch { console.error("latch-evidence: write unavailable"); } };
+            const write = (name, text) => {
+                if (/t23-refusal-(description|detail)/.test(text)) {
+                    console.error("latch-evidence: withheld private refusal evidence");
+                    return;
+                }
+                try { writeFileSync(join(output, name), text); } catch { console.error("latch-evidence: write unavailable"); }
+            };
             const fields = readFileSync(0, "utf8").split("\0"), records = {}, servers = [];
             let i = 0;
             for (; i + 3 < fields.length; i += 4) {
@@ -327,6 +333,7 @@ EOF
     api_url="$(jq -r '.api_url' "${dir}/ready.json")"
     [[ "${api_url}" =~ ^http://127\.0\.0\.1:[0-9]+/api/$ ]] || fail "${step}: the stub's api_url '${api_url}' is not loopback"
     export CSCB_SLACK_API_URL="${api_url}"
+    SCENARIO_SLACK_STUB_URL="${api_url%/api/}"
 }
 
 # prepare_persona <key>: its working directory and credentials file, and its
@@ -803,29 +810,35 @@ UN_KEY="$(persona_key badname)"
 R1_KEY="$(persona_key relabelone)"
 R2_KEY="$(persona_key relabeltwo)"
 NS_KEY="$(persona_key nostart)"
+ADAPTER_KEY="$(persona_key noadapter)"
+HELPER_KEY="$(persona_key goalhelper)"
+REFUSAL_KEYS=("${ADAPTER_KEY}" "${HELPER_KEY}")
 
 declare -A PERSONA_NAME=([${NL_KEY}]=nolabel [${DI_KEY}]=foreign [${AS_KEY}]=otherstore [${LO_KEY}]=leftover
     [${SL_KEY}]=scanleft [${DS_KEY}]=dupnone [${OI_KEY}]=ownid [${PN_KEY}]=panegone [${UN_KEY}]=badname
-    [${R1_KEY}]=relabelone [${R2_KEY}]=relabeltwo [${NS_KEY}]=nostart)
+    [${R1_KEY}]=relabelone [${R2_KEY}]=relabeltwo [${NS_KEY}]=nostart
+    [${ADAPTER_KEY}]=noadapter [${HELPER_KEY}]=goalhelper)
 # The post reader's channel table: each persona's one channel, which is also
 # where its permission prompts and notices go.
 declare -A PERSONA_CHANNEL=([${NL_KEY}]=C0T23NL01 [${DI_KEY}]=C0T23DI01 [${AS_KEY}]=C0T23AS01 [${LO_KEY}]=C0T23LO01
     [${SL_KEY}]=C0T23SL01 [${DS_KEY}]=C0T23DS01 [${OI_KEY}]=C0T23OI01 [${PN_KEY}]=C0T23PN01 [${UN_KEY}]=C0T23UN01
-    [${R1_KEY}]=C0T23RA01 [${R2_KEY}]=C0T23RB01 [${NS_KEY}]=C0T23NS01)
+    [${R1_KEY}]=C0T23RA01 [${R2_KEY}]=C0T23RB01 [${NS_KEY}]=C0T23NS01
+    [${ADAPTER_KEY}]=C0T23LA01 [${HELPER_KEY}]=C0T23GH01)
 # The Slack token label of each persona's fake token pair.
 declare -A PERSONA_TOKEN=([${NL_KEY}]=t23nolabel [${DI_KEY}]=t23foreign [${AS_KEY}]=t23otherstore [${LO_KEY}]=t23leftover
     [${SL_KEY}]=t23scanleft [${DS_KEY}]=t23dupnone [${OI_KEY}]=t23ownid [${PN_KEY}]=t23panegone [${UN_KEY}]=t23badname
-    [${R1_KEY}]=t23relabelone [${R2_KEY}]=t23relabeltwo [${NS_KEY}]=t23nostart)
+    [${R1_KEY}]=t23relabelone [${R2_KEY}]=t23relabeltwo [${NS_KEY}]=t23nostart
+    [${ADAPTER_KEY}]=t23adapter [${HELPER_KEY}]=t23helper)
 # Filled in by the lives. PERSONA_NAMED is the session name the package gives
 # the persona's launches (personaTmuxSessionName).
 declare -A PERSONA_ID=() PERSONA_WORK=() PERSONA_CREDS=() PERSONA_SID=() PERSONA_NAMED=()
 
-# Every Part 2 persona, in config order; those that need a row (the first
-# life's); those whose clear is the batched round's.
+# The round table excludes the two manual resume holds. They share the
+# first life and setup, but must have no rounds at all.
 P2_KEYS=("${NL_KEY}" "${DI_KEY}" "${AS_KEY}" "${LO_KEY}" "${SL_KEY}" "${DS_KEY}" "${OI_KEY}" "${PN_KEY}" "${UN_KEY}"
     "${R1_KEY}" "${R2_KEY}" "${NS_KEY}")
 P2_LIFE1_KEYS=("${NL_KEY}" "${DI_KEY}" "${AS_KEY}" "${LO_KEY}" "${OI_KEY}" "${PN_KEY}" "${UN_KEY}"
-    "${R1_KEY}" "${R2_KEY}" "${NS_KEY}")
+    "${R1_KEY}" "${R2_KEY}" "${NS_KEY}" "${REFUSAL_KEYS[@]}")
 # Those the latch life latches. From 0.18.0 a read checks the rows it
 # selects, and a pending row with no launch start is past its grace, so the
 # latch life's first read marks the "launch start not recorded" persona's row
@@ -840,7 +853,7 @@ fi
 P2_RELABEL_KEYS=("${R1_KEY}" "${R2_KEY}")
 P2_BATCH_KEYS=("${NL_KEY}" "${DI_KEY}" "${AS_KEY}" "${LO_KEY}" "${SL_KEY}" "${DS_KEY}")
 # The personas whose rows the human's exit line leaves finished.
-P2_FINISHED_KEYS=("${NL_KEY}" "${DI_KEY}" "${AS_KEY}" "${LO_KEY}" "${UN_KEY}")
+P2_FINISHED_KEYS=("${NL_KEY}" "${DI_KEY}" "${AS_KEY}" "${LO_KEY}" "${UN_KEY}" "${REFUSAL_KEYS[@]}")
 
 # The borrowed session's own row: the instance id its label names and the
 # name it is created with and renamed back to (outside the `cscb_` namespace).
@@ -1460,7 +1473,7 @@ p1_end() {
 
 p2_life1() {
     local step="part 2: first life" key ref n
-    for key in "${P2_KEYS[@]}"; do
+    for key in "${P2_KEYS[@]}" "${REFUSAL_KEYS[@]}"; do
         prepare_persona "${key}"
     done
     # Part 1's personas stay configured and owned by this same server. Fresh
@@ -1669,6 +1682,285 @@ p2_setup() {
     p2_setup_relabel "${R1_KEY}"
     p2_setup_relabel "${R2_KEY}"
     p2_setup_no_launch
+}
+
+# SR-11.7. Synthetic preparation refusals through the installed client,
+# first with only the driver, then at server bring-up. Only the server owns
+# a persistent latch. A real late adapter refusal may need launch restoration.
+declare -A REFUSAL_ACTION=([${ADAPTER_KEY}]=resume-refuse-adapter [${HELPER_KEY}]=resume-refuse-cleanup)
+declare -A REFUSAL_CAUSE=() REFUSAL_NOTICE=() REFUSAL_ROW=() REFUSAL_QUEUE=()
+REFUSAL_ROOT="${SCENARIO_ROOT}/resume-refusals"
+
+# Compare the finished row's identity across both calls, without a harness
+# get that could itself mark a row. Never retain the row's arguments or env.
+refusal_row() {
+    local key="$1"
+    ad_store_peek "${PERSONA_ID[${key}]}" | jq -ce \
+        --arg id "${PERSONA_ID[${key}]}" --arg sid "${PERSONA_SID[${key}]}" --arg state "${LATCH_ROW_OF[${key}]}" '
+        select(.instance_id == $id and .session_id == $sid and ($sid | length) > 0 and
+            .state == $state and .started_at != null and (.row_version | type) == "number") |
+        [.instance_id, .session_id, .started_at, .launch_started_at, .life_number, .row_version, .state, .tmux_session_name]'
+}
+
+# The stopped-server baseline and driver have acceptances only. Server
+# recovery prepares both interjections even under a manual hold. Derive the
+# exact parts from the original inputs, never from the recovered records.
+refusal_queue() {
+    local key="$1" phase="$2" snapshot="${REFUSAL_ROOT}/$1.queue" journal="${SLACK_STATE_DIR}/queue/$1.jsonl"
+    local fixed='[]' i seq ts text parts
+    if [[ "${phase}" == server ]]; then
+        for i in 0 1; do
+            IFS=$'\t' read -r seq ts text < <(jq -er --argjson i "${i}" \
+                '.[$i] | [.seq, .ts, .text] | @tsv' <<< "${REFUSAL_QUEUE[${key}]}") || return 1
+            parts="$(shared_injected_expected_parts "${text}" "${ts}" interject)" || return 1
+            fixed="$(jq -c --argjson seq "${seq}" --argjson parts "${parts}" \
+                '. + [{v: 1, kind: "fixed", seq: $seq, parts: $parts}]' <<< "${fixed}")" || return 1
+        done
+    fi
+    # Use the current journal alone. Check physical fixed rows too, since
+    # the snapshot reader merges byte-identical records and drops the attempt
+    # watermark. Even after compaction no attempt may have been allocated.
+    shared_queue_snapshot "${snapshot}" "${key}" || exit 1
+    jq -ceSs --arg key "${key}" --argjson fixed "${fixed}" --slurpfile journal "${journal}" '
+        select(($journal | map(select(.kind == "fixed")) | sort_by(.seq)) == $fixed) |
+        select(all($journal[]; (.kind == "accepted" or .kind == "fixed") and (.attempt_high_watermark // 0) == 0)) |
+        map(select(.compact != "allocation" and .kind != "fixed")) |
+        select(length == 2 and all(.[]; .kind == "accepted" and .source == "interject" and .sender == "interject" and
+            (.item_id | type == "string" and length > 0)) and
+            .[0].seq < .[1].seq and .[0].item_id != .[1].item_id and
+            map(.text) == [($key + " first"), ($key + " second")])' "${snapshot}"
+}
+
+check_refusal_kept() {
+    local key="$1" row queue
+    row="$(refusal_row "${key}")" && [[ "${row}" == "${REFUSAL_ROW[${key}]}" ]] \
+        || fail "$2: ${key} lost its finished row or Conversation"
+    queue="$(refusal_queue "${key}" "$2")" && [[ "${queue}" == "${REFUSAL_QUEUE[${key}]}" ]] \
+        || fail "$2: ${key} changed or acted on queued work"
+}
+
+# The sole resume must be the LAST call of the instance, even if an
+# automatic read races the latch log. Bind its counted fault to that exact
+# invocation, not merely to a verb or a parent with a matching PID.
+check_refusal_calls() {
+    local key="$1" role="$2" parent="$3" from="$4" to="$5" count="$6"
+    local id="${PERSONA_ID[$1]}" rows pos at ppid verb target args pid seen=0 stage=resume summary summary_us
+    if [[ "${role}" == server ]]; then
+        summary="$(fmk_value startSweepSummaryLine.head)"
+        expect_count "${summary}" 1 "${key}: start sweep summary"
+        summary_us="$(log_line_us "$(_scenario_scan lastline "${SLACK_STATE_DIR}/server.log" "${summary}")")" || exit 1
+        stage=list
+    fi
+    # get-many takes positional IDs. A projection filtered on --instance-id
+    # alone would silently drop a batch read of the held row.
+    rows="$(_scenario_cscb_ad_rows check_refusal_calls '' '' "${from}" "${to}" with-pid)" || exit 1
+    while IFS=$'\t' read -r pos at ppid verb target args pid; do
+        [[ -n "${pos}" ]] || continue
+        if [[ "${role}" == server ]]; then
+            [[ "${verb}" != get-many || " ${args} " != *" ${id} "* ]] || fail "${key}: unexpected batch read at ${pos}"
+            if [[ "${stage}" == list && "${verb}" == list && "${ppid}" == "${parent}" && " ${args} " == *" --label service=cscb "* ]]; then
+                stage=sweep
+                continue
+            fi
+            [[ "${target}" == "${id}" ]] || continue
+        elif [[ "${verb}" == version ]]; then
+            continue
+        fi
+        (( seen == 0 )) || fail "${key}: ${role} window has another ${verb} at ${pos} after refused resume"
+        [[ "${ppid}" == "${parent}" && "${target}" == "${id}" ]] || fail "${key}: unexpected CSCB caller at ${pos}"
+        # The server checks transcript persistence between orphan reconciliation
+        # and bring-up. Two reads on the same side of the summary cannot stand
+        # in for these independent checks. The collision gets one fresh read.
+        case "${stage}" in
+            list) fail "${key}: instance call before the server sweep list at ${pos}" ;;
+            sweep|transcript|provenance)
+                [[ "${verb}" == get && " ${args} " == *" --instance-id ${id} "* ]] \
+                    || fail "${key}: expected ${stage} get at ${pos}, saw ${verb}"
+                case "${stage}" in
+                    sweep)
+                        (( $(us_of "${at}") < summary_us )) || fail "${key}: sweep read after the summary"
+                        stage=transcript ;;
+                    transcript)
+                        (( $(us_of "${at}") >= summary_us )) || fail "${key}: extra sweep read"
+                        stage=spawn ;;
+                    provenance) stage=resume ;;
+                esac
+                continue ;;
+            spawn)
+                round_call_is "${CALL_PLAIN_SPAWN}" "${verb}" "${args}" && [[ " ${args} " != *" --reuse-finished="* ]] \
+                    || fail "${key}: expected plain collision spawn at ${pos}"
+                stage=provenance
+                continue ;;
+        esac
+        [[ "${verb}" == resume ]] || fail "${key}: unexpected ${role} call ${verb} at ${pos}"
+        _scenario_complete_log "${SCENARIO_AD_SHIM_LOG}" | awk -F'\t' \
+            -v lower="${pos}" -v upper="${to}" -v pid="${pid}" -v parent="${parent}" \
+            -v rule="resume instance=${id} ${REFUSAL_ACTION[${key}]} ${count}" '
+            NR > lower && NR <= upper && $1 == "fault" && $3 == pid && $4 == parent && $6 == rule { n++ }
+            END { exit n != 1 }' || fail "${key}: ${role} resume has no unique matching counted refusal"
+        seen=1
+    done <<< "${rows}"
+    (( seen == 1 )) || fail "${key}: no ${role} resume"
+}
+
+force_refused_resume() {
+    local key="$1" out="${REFUSAL_ROOT}/$1.driver" from to pid expected line
+    from="$(ad_shim_mark)"
+    _scenario_cscb_bounded "${START_WAIT_S}" "${out}" run env DRIVER_AGENT_DELIVERY=typed \
+        "DRIVER_PERSONA=${PERSONA_NAME[${key}]}" "DRIVER_PERSONA_CHANNEL=${PERSONA_CHANNEL[${key}]}" \
+        "DRIVER_WORKING_DIRECTORY=${PERSONA_WORK[${key}]}" bun --no-install "${SCENARIO_FIXTURES}/fmk-driver.ts" resume
+    (( _SCENARIO_BOUNDED_RC == 0 )) || fail "${key}: forced resume driver failed"
+    to="$(ad_shim_mark)"
+    pid="$(awk -F'\t' -v driver="${SCENARIO_FIXTURES}/fmk-driver.ts resume" '
+        $1 == "proc" && $2 == "run" && index($6, driver) { p=$3 } END { print p }' "${SCENARIO_CSCB_RECORD}")"
+    [[ "${pid}" =~ ^[1-9][0-9]*$ ]] || fail "${key}: forced driver not recorded"
+    check_refusal_calls "${key}" driver "${pid}" "${from}" "${to}" 2
+    expected="DRIVER: FORCED resume called=true action=latched counted=false latched=true error=${REFUSAL_ERROR} class=${REFUSAL_CLASS}"
+    expected+=" description=\"${REFUSAL_CAUSE[${key}]}\" result={\"key\":\"${key}\",\"action\":\"latched\"}"
+    line="$(grep -E '^DRIVER(_FAIL)?:' "${out}")" && [[ "${line}" == "${expected}" ]] \
+        || fail "${key}: wrong forced resume projection or accounting"
+    line="$(fmk_value resumePreparationRefusedLine "${key}" "${REFUSAL_CAUSE[${key}]}" 'no latch is installed, so nothing is latched')"
+    [[ "$(grep -Fxc -- "${line}" "${out}")" == 1 ]] || fail "${key}: missing or repeated fixed driver diagnostic"
+    check_refusal_kept "${key}" driver
+}
+
+prepare_resume_refusals() {
+    require_ci_image prepare_resume_refusals
+    require_scenario_home prepare_resume_refusals
+    require_scenario_state prepare_resume_refusals
+    local key file="${SCENARIO_AD_SHIM_LOG%.log}.faults"
+    [[ -z "$(server_pid)" ]] || fail 'resume refusal setup requires a stopped server'
+    [[ ! -e "${file}" && ! -L "${file}" && ! -L "${file}.lock" ]] || fail 'refusal fault file is not fresh'
+    mkdir -m 700 "${REFUSAL_ROOT}"
+    REFUSAL_ERROR="$(fmk_value adErrorName ErrInternal)"
+    REFUSAL_CLASS="$(fmk_value adErrorClass AD_ERROR_CLASS_STATE)"
+    REFUSAL_CAUSE[${ADAPTER_KEY}]="$(fmk_value RESUME_CAUSE_LAUNCH_ADAPTER_UNAVAILABLE)"
+    REFUSAL_CAUSE[${HELPER_KEY}]="$(fmk_value RESUME_CAUSE_GOAL_HELPER_CLEANUP_UNVERIFIED)"
+    CASE_OF[${ADAPTER_KEY}]="$(fmk_value LATCH_CASE_LAUNCH_ADAPTER_UNAVAILABLE)"
+    CASE_OF[${HELPER_KEY}]="$(fmk_value LATCH_CASE_GOAL_HELPER_CLEANUP_UNVERIFIED)"
+    REFUSAL_NOTICE[${ADAPTER_KEY}]="$(fmk_value launchAdapterUnavailableNoticeText)"
+    REFUSAL_NOTICE[${HELPER_KEY}]="$(fmk_value goalHelperCleanupUnverifiedNoticeText)"
+    [[ "${REFUSAL_NOTICE[${ADAPTER_KEY}]}" != "${REFUSAL_NOTICE[${HELPER_KEY}]}" ]] || fail 'resume remedies coincide'
+
+    # With the server stopped, use the packed durable API so both
+    # attempts encounter existing FIFO work, including its original item IDs.
+    bun --no-install --eval '
+        const [pkg, stateDir, ...keys] = process.argv.slice(1)
+        const { createDeliveryQueue } = await import(pkg + "/src/delivery-queue.ts")
+        const queue = createDeliveryQueue({ stateDir })
+        await queue.start()
+        try {
+            for (const key of keys) for (const suffix of [" first", " second"]) {
+                const result = await queue.accept(key, { source: "interject", sender: "interject", text: key + suffix })
+                if (result.status !== "accepted") throw new Error("queue seed failed")
+            }
+        } finally { await queue.stop() }
+    ' "${SCENARIO_REPO}/node_modules/claude-slack-channel-bots" "${SLACK_STATE_DIR}" "${REFUSAL_KEYS[@]}" \
+        || fail 'could not queue work before resume refusals'
+    {
+        flock -x 8 || fail 'could not lock resume fault rules'
+        for key in "${REFUSAL_KEYS[@]}"; do
+            printf 'resume instance=%s %s 2\n' "${PERSONA_ID[${key}]}" "${REFUSAL_ACTION[${key}]}"
+        done > "${file}"
+    } 8> "${file}.lock"
+    for key in "${REFUSAL_KEYS[@]}"; do
+        OP_OF[${key}]="${OP_NONE}"
+        REFUSAL_ROW[${key}]="$(refusal_row "${key}")" || fail "${key}: no finished Conversation"
+        [[ -n "${REFUSAL_ROW[${key}]}" ]] || fail "${key}: finished row missing"
+        REFUSAL_QUEUE[${key}]="$(refusal_queue "${key}" baseline)" || fail "${key}: no ordered queue before resume"
+        force_refused_resume "${key}"
+    done
+}
+
+# The legacy latch rounds provide the observation time. Deliver on a sibling
+# only after both independent deadlines have passed for both held personas.
+refusal_peer_accepted() {
+    queue_accepted "${NL_KEY}" | jq -es --arg ch "${PERSONA_CHANNEL[${NL_KEY}]}" --arg ts "$1" --arg text "$2" '
+        length == 1 and (.[0] | .source == "slack" and .channel == $ch and .ts == $ts and .text == $text)' > /dev/null
+}
+
+refusal_peer_receipted() {
+    shared_queue_receipts "${NL_KEY}" "${REFUSAL_ROOT}/peer.queue" \
+        > "${REFUSAL_ROOT}/receipts.json" 2> "${REFUSAL_ROOT}/receipts.err" || return 1
+    jq -e '.accepted == 1 and .complete == true and .progress == 1 and .incomplete == 0' \
+        "${REFUSAL_ROOT}/receipts.json" > /dev/null
+}
+
+check_refusal_peer() {
+    local key now elapsed retry_s ts text envelope
+    retry_s="$(fmk_value unavailableRetryDueS 1)"
+    now="$(us_of "${EPOCHREALTIME/,/.}")"
+    for key in "${REFUSAL_KEYS[@]}"; do
+        elapsed=$(( now - LATCH_SET_US[${key}] ))
+        (( elapsed > INTERVAL_US && elapsed > retry_s * 1000000 )) || fail "${key}: short manual hold observation"
+        [[ "$(latch_state_of "${key}")" == latched ]] || fail "${key}: not held before peer delivery"
+    done
+    ts="$(scenario_ts)"
+    text="$(scenario_text resume-refusal-peer)"
+    envelope="$(slack_push_message "${PERSONA_TOKEN[${NL_KEY}]}" "${PERSONA_CHANNEL[${NL_KEY}]}" "${text}" "${ts}")"
+    slack_wait_one_ack "${envelope}"
+    wait_until "${CONNECT_WAIT_S}" 'resume refusal peer did not accept its event' refusal_peer_accepted "${ts}" "${text}"
+    shared_queue_snapshot "${REFUSAL_ROOT}/peer.queue" "${NL_KEY}"
+    wait_until "${REPORT_WAIT_S}" 'resume refusal peer lacks its exact receipt' refusal_peer_receipted
+    shared_queue_snapshot "${REFUSAL_ROOT}/peer.queue" "${NL_KEY}" "${REFUSAL_ROOT}/peer.queue"
+    jq -es --arg session "${PERSONA_SID[${NL_KEY}]}" --arg id "${PERSONA_ID[${NL_KEY}]}" '
+        any(.[]; (.kind == "sent" or .kind == "submitted") and .session_id == $session
+            and (.kind != "submitted" or .instance_id == $id))' "${REFUSAL_ROOT}/peer.queue" > /dev/null \
+        || fail 'resume refusal peer receipt is for another Conversation'
+    [[ "$(slack_ack_count "${envelope}")" == 1 ]] || fail 'resume refusal peer ACK count changed'
+}
+
+check_resume_refusals() {
+    local key other to line notice file
+    to="$(ad_shim_mark)"
+    # Remove the spent controls only once the server is stopped. While live,
+    # another invocation could already be waiting on the stable rule lock.
+    file="${SCENARIO_AD_SHIM_LOG%.log}.faults"
+    {
+        flock -x 8 || fail 'cannot inspect refusal counts'
+        for key in "${REFUSAL_KEYS[@]}"; do
+            grep -Fxq -- "resume instance=${PERSONA_ID[${key}]} ${REFUSAL_ACTION[${key}]} 0" "${file}" \
+                || fail "${key}: refusal count did not reach zero"
+        done
+        rm -- "${file}"
+    } 8> "${file}.lock"
+    for key in "${REFUSAL_KEYS[@]}"; do
+        check_refusal_calls "${key}" server "${LATCH_PID}" "${LATCH_LIFE_MARK}" "${to}" 1
+        check_refusal_kept "${key}" server
+        line="$(fmk_value conflictLatchSetLine "${key}" "${CASE_OF[${key}]}" "${PERSONA_NAMED[${key}]}" \
+            "${OP_NONE}" "${LATCH_ROW_OF[${key}]}")"
+        expect_count "${line}" 1 "${key}: manual resume hold"
+        expect_count "$(fmk_value conflictLatchSetLineHead "${key}" latched)" 1 "${key}: latch count"
+        expect_count "$(fmk_value conflictLatchSetLineHead "${key}" relatched)" 0 "${key}: relatch count"
+        line="$(fmk_value resumePreparationRefusedLine "${key}" "${REFUSAL_CAUSE[${key}]}" 'the persona latched')"
+        expect_count "${line}" 1 "${key}: fixed server diagnostic"
+        expect_count "$(fmk_value unavailableRetryArmedHead "${key}")" 0 "${key}: retry timer"
+        [[ "$(latch_state_of "${key}")" == latched ]] || fail "${key}: manual hold cleared"
+        notice="$(fmk_value personaNoticePrefix "${PERSONA_NAME[${key}]}")${REFUSAL_NOTICE[${key}]}"
+        posts_holding "${key}" "${POSTS_BEFORE[${key}]}" "${REFUSAL_NOTICE[${key}]}"
+        [[ "${#HOLDING[@]}" == 1 && "${HOLDING[0]}" == "${notice}" ]] || fail "${key}: expected its one exact refusal notice"
+        for other in "${REFUSAL_KEYS[@]}"; do
+            [[ "${key}" != "${other}" ]] || continue
+            posts_holding "${key}" "${POSTS_BEFORE[${key}]}" "${REFUSAL_NOTICE[${other}]}"
+            (( ${#HOLDING[@]} == 0 )) || fail "${key}: received the other refusal notice"
+        done
+        posts_holding "${key}" "${POSTS_BEFORE[${key}]}" "${HOLD_HEAD}"
+        (( ${#HOLDING[@]} == 0 )) || fail "${key}: unexpected recovery notice"
+        echo "${TEST_NAME}: ${key} held, original Conversation and two FIFO items kept, one notice, no further calls"
+    done
+    no_counted_failures 'resume refusals' "${REFUSAL_KEYS[@]}"
+    slack_stub_records api | jq -es 'length > 0 and all(.[]; .args_token_like == false)' > /dev/null \
+        || fail 'resume refusal scenario: token-like Slack arguments or missing leak metadata'
+    # Never echo matched text. The private driver files stay in scenario
+    # scratch and the standard masked failure hooks handle server rotations.
+    for file in "${SLACK_STATE_DIR}"/server.log* "${REFUSAL_ROOT}"/*.driver "${SCENARIO_SLACK_RECORD}" "${SCENARIO_AD_SHIM_LOG}"; do
+        if grep -qE 't23-refusal-(description|detail)' "${file}"; then
+            fail 'native resume refusal leaked private fields'
+        else
+            [[ $? == 1 ]] || fail 'cannot inspect refusal evidence'
+        fi
+        [[ "$(count_token_like "${file}")" == 0 ]] || fail 'token-like data in refusal evidence'
+    done
 }
 
 # ---------------------------------------------------------------------------
@@ -1978,14 +2270,15 @@ p2_check_latch() {
 
 p2_latch_life() {
     local step="part 2: latch life" key n
-    for key in "${P2_KEYS[@]}"; do
+    for key in "${P2_KEYS[@]}" "${REFUSAL_KEYS[@]}"; do
         POSTS_BEFORE[${key}]="$(post_count "${key}")" || exit 1
     done
     # Fresh last-applied state admits the personas with no row, keeping the
     # same server identity for every surviving row. Part 1 stays configured.
     reset_state_dir latch-life
-    write_personas_config "${P1_KEYS[@]}" "${P2_KEYS[@]}"
-    n=$(( ${#P1_KEYS[@]} + ${#P2_KEYS[@]} ))
+    write_personas_config "${P1_KEYS[@]}" "${P2_KEYS[@]}" "${REFUSAL_KEYS[@]}"
+    n=$(( ${#P1_KEYS[@]} + ${#P2_KEYS[@]} + ${#REFUSAL_KEYS[@]} ))
+    prepare_resume_refusals
     LATCH_LIFE_MARK="$(ad_shim_mark)"
     LATCH_LIFE_TMUX_MARK="$(tmux_shim_mark)"
     LATCH_LIFE_MS="$(date +%s%3N)"
@@ -1996,6 +2289,9 @@ p2_latch_life() {
     # Every mark first (a round comes one interval after its latch), then the
     # checks.
     for key in "${P2_LATCH_KEYS[@]}"; do
+        wait_latch_set "${key}"
+    done
+    for key in "${REFUSAL_KEYS[@]}"; do
         wait_latch_set "${key}"
     done
     for key in "${P2_LATCH_KEYS[@]}"; do
@@ -2983,7 +3279,7 @@ p2_relabel_checks() {
 # ---------------------------------------------------------------------------
 
 slack_labels=()
-for key in "${P1_KEYS[@]}" "${P2_KEYS[@]}"; do
+for key in "${P1_KEYS[@]}" "${P2_KEYS[@]}" "${REFUSAL_KEYS[@]}"; do
     slack_labels+=("${PERSONA_TOKEN[${key}]}")
 done
 start_slack_stub "${SCENARIO_ROOT}/slack-stub" "${slack_labels[@]}"
@@ -3009,6 +3305,7 @@ p2_relabel_rounds
 p2_checks
 p2_relabel_checks
 stop_find_missing_loop
+check_refusal_peer
 
 # The unusable recorded name's rounds to the end: right after its next round
 # (so no round is in flight), its snapshot, then the round checker over its
@@ -3023,6 +3320,7 @@ check_latched_rounds "${UN_KEY}" end
 # A plain stop, then the closing assertions. The persona still latched keeps
 # its row; every row is present.
 stop_server
+check_resume_refusals
 sed "s/^/${TEST_NAME}: end: stop said: /" "${STOP_OUT}"
 for key in "${P2_KEYS[@]}"; do
     read_row "end" "${PERSONA_ID[${key}]}"

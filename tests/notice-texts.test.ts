@@ -138,7 +138,7 @@ import {
   teardownErrorReportOf,
   teardownFailureLine,
 } from '../src/cli-teardown.ts'
-import { resumeOutcomeUnobservedNoticeText } from '../src/conflict-latch.ts'
+import { launchAdapterUnavailableNoticeText, goalHelperCleanupUnverifiedNoticeText, resumeOutcomeUnobservedNoticeText } from '../src/conflict-latch.ts'
 import { DELIVERY_STUCK_AFTER_MS, THREAD_MEMORY_NOTICE_MAX_CHARS } from '../src/delivery-constants.ts'
 import {
   buildDeliveryStuckNotice,
@@ -278,7 +278,7 @@ import {
   humanOnlySentencesIn,
   sessionEndingCommandsIn,
 } from './test-helpers/conflict-cases.ts'
-import { assertNoLeak, APP_TOKEN_PREFIX, BOT_TOKEN_PREFIX, fakeToken, LEAK_SENTINEL, sentinelInMessage } from './test-helpers/credentials.ts'
+import { assertNoLeak, APP_TOKEN_PREFIX, BOT_TOKEN_PREFIX, fakeToken, LEAK_SENTINEL, sentinelInMessage, withoutName } from './test-helpers/credentials.ts'
 import { makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
 import { THREAD_CHANNELS, THREAD_ROOTS, threadPath } from './test-helpers/thread-memory.ts'
 import { channelPopulation, sharedChannelPath, MEMBERSHIP_FIXTURE_TIME } from './test-helpers/shared-channels.ts'
@@ -1269,8 +1269,18 @@ const ABANDON_CONFIGURED_NAMES = [
   { label: 'URL-shaped configured name', name: 'https://configured.invalid/ops?team=blue&name=<Ops>' },
 ]
 const RECONNECT_REFUSAL_NOTICE_CAUSES = ['pause_uncertain', 'exit_uncertain', 'pause_in_progress', 'not_waiting', 'turn_pending', 'unknown'] as const
+const RESUME_HOLD_NOTICES = [launchAdapterUnavailableNoticeText, goalHelperCleanupUnverifiedNoticeText] as const
+const RESUME_HOLD_NAMES = [PERSONA.name, 'Alpha "quoted"\n<name>&', fakeToken(BOT_TOKEN_PREFIX, 'resume-name')]
 const NOTICE_CATALOGUE: readonly NoticeEntry[] = Object.freeze([
   entry('common', 'RELAY_FALLEN_BACK_TEXT', 'permission relay fell back', () => RELAY_FALLEN_BACK_TEXT),
+  ...RESUME_HOLD_NOTICES.flatMap(build => [
+    entry('common', build.name, 'resume preparation refusal', build),
+    ...RESUME_HOLD_NAMES.map((name, index) => {
+      const key = personaKey(name)
+      return entry('common', build.name, `resume preparation persona ${index}`,
+        () => formatPersonaNotice({ name, key }, build()), [renderPersonaRef(name, key)])
+    }),
+  ]),
   ...[PERSONA.name, 'Alpha "quoted"\n<name>&', ...ABANDON_CONFIGURED_NAMES.map(({ name }) => name)].flatMap((name, i) => [
     entry('common', buildHandoverHoldNotice.name, `handover hold persona ${i}`, () => buildHandoverHoldNotice(name, HANDOVER_HOLD_ALERT_AFTER_MS + 1, 3), [`${escapeSlackControlCharacters(renderPersonaRef(name))} has been held`, `clean_restart ${personaKey(name)}`]),
     entry('common', buildHandoverHoldClearedNotice.name, `handover clear persona ${i}`, () => buildHandoverHoldClearedNotice(name), [`— ${escapeSlackControlCharacters(name)} is no longer held`]),
@@ -1370,6 +1380,7 @@ const NAMED_SLACK_NOTICES: readonly string[] = Object.freeze([
   'RELAY_FALLEN_BACK_TEXT',
   buildHandoverHoldNotice.name, buildHandoverHoldClearedNotice.name,
   resumeOutcomeUnobservedNoticeText.name,
+  ...RESUME_HOLD_NOTICES.map(build => build.name),
   'buildCoveredReconnectRefusedNotice',
   buildWedgeWarningText.name,
   'ONSET_TEMPLATES',
@@ -1559,6 +1570,20 @@ describe('the notice catalogue is complete (to, and every named Slack notice)', 
     expect(NOTICE_CATALOGUE.filter((e) => e.builder === 'unusableNameNoticeText').map((e) => e.variant)).toEqual(
       expect.arrayContaining([...UNUSABLE_NAME_FAULTS]),
     )
+  })
+
+  test.each(RESUME_HOLD_NOTICES.map(build => [build.name, build] as const))('resume preparation %s has one fixed body in every persona form', (name, build) => {
+    expect(NAMED_SLACK_NOTICES).toContain(name)
+    const rows = NOTICE_CATALOGUE.filter(e => e.builder === name)
+    expect(rows.map(e => e.render())).toEqual([
+      build(), ...RESUME_HOLD_NAMES.map(name => formatPersonaNotice({ name, key: personaKey(name) }, build())),
+    ])
+    expect(rows.some(e => e.variant.includes(CAP_VARIANT))).toBe(false)
+    for (const [index, name] of RESUME_HOLD_NAMES.entries()) {
+      const captured = rows[index + 1]!.render(), key = personaKey(name)
+      assertNoLeak(withoutName(captured, name, key))
+    }
+    assertNoLeak(rows.map(e => withoutConfiguredSpans(e.render(), e.configuredSpans)))
   })
 
   test('every named Slack notice has a catalogue entry', () => {

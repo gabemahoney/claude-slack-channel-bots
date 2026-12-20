@@ -13,7 +13,8 @@
  *                   UnknownError (CSCB's own wrapper); any value that is not
  *                   an AgentDirectorError
  *   CONFLICT        ErrTmuxSessionConflict
- *   UNUSABLE_NAME   an ErrInternal whose description carries "the recorded
+ *   UNUSABLE_NAME   an ErrInternal outside the resume preparation cases
+ *                   whose description carries "the recorded
  *                   tmux session name" (`UNUSABLE_RECORDED_NAME_PHRASE`)
  *   CONFIG          ErrConfigMalformed
  *   ENVIRONMENT     ErrTmuxNotAvailable
@@ -22,7 +23,8 @@
  *   STATE           ErrSpawnNotFound, ErrInstanceIdCollision,
  *                   ErrSpawnNotResumable, ErrSpawnNotInteractive,
  *                   ErrSpawnNotPausable, ErrNoSessionId, ErrJsonlMissing,
- *                   ErrJsonlNeverWritten, validated ErrCantSend refusals,
+ *                   ErrJsonlNeverWritten, validated ErrCantSend, ErrSessionInUse
+ *                   and native ErrInternal resume preparation refusals,
  *                   ErrInvalidFlags (its meaning is set
  *                   per call site)
  *   DIRECTORY       ErrCwdNotFound, ErrCwdNotADirectory
@@ -46,6 +48,8 @@
  * UNAVAILABLE. Base errors merely named like those classes are UNCLASSIFIED.
  * CSCB's own `UnknownError` wrapper is recognised by its `errName`.
  *
+ * {@link resumePreparationCauseOf} recognises the two manual resume holds
+ * before any description check. Only the fixed cause reaches diagnostics.
  * An UNCLASSIFIED, UNUSABLE_NAME or CONFIG classification carries the
  * reported name (`unknownName` for an `ErrUnknownErrorName`, else `errName`)
  * only when `isSafeIdentifier` accepts it, and the message (the envelope's
@@ -107,8 +111,7 @@
  * a class a kill has no row for). Pure; never throws.
  *
  * {@link describeAgentDirectorFailure} renders a failed call for a log line by
- * the same name rule: the `errName` when it is a safe identifier, then the
- * redacted description.
+ * the same name rule, except for the fixed delivery and resume diagnostics.
  *
  * Verbs (glossary). Every agent-director call made
  * through the outage wrappers (`src/outage-state.ts`) declares its verb
@@ -322,7 +325,7 @@ export const AD_ERROR_CLASS_CONFIG = 'CONFIG'
 export const AD_ERROR_CLASS_ENVIRONMENT = 'ENVIRONMENT'
 /** LAUNCH FAILURE: tmux could not create the session. */
 export const AD_ERROR_CLASS_LAUNCH_FAILURE = 'LAUNCH_FAILURE'
-/** STATE: the row's state refused the verb; its meaning is set per call site. */
+/** STATE: a verb-specific outcome, including a structured resume refusal. */
 export const AD_ERROR_CLASS_STATE = 'STATE'
 /** DIRECTORY: the persona's working directory is missing or not a directory. */
 export const AD_ERROR_CLASS_DIRECTORY = 'DIRECTORY'
@@ -459,6 +462,25 @@ export function isSpawnPreflightRefusal(value: unknown): boolean {
 // Classifier
 // ---------------------------------------------------------------------------
 
+/** The only launch preparation facts CSCB consumes from a native resume error. */
+export const RESUME_CAUSE_LAUNCH_ADAPTER_UNAVAILABLE = 'launch_adapter_unavailable'
+export const RESUME_CAUSE_GOAL_HELPER_CLEANUP_UNVERIFIED = 'goal_helper_cleanup_unverified'
+export type ResumePreparationCause =
+  | typeof RESUME_CAUSE_LAUNCH_ADAPTER_UNAVAILABLE
+  | typeof RESUME_CAUSE_GOAL_HELPER_CLEANUP_UNVERIFIED
+
+/** Other verbs retain their own ErrInternal policy. Never consult names or descriptions. */
+export function resumePreparationCauseOf(value: unknown): ResumePreparationCause | undefined {
+  if (!isAdErrorInstance(value, ErrInternal) || readProp(value, 'verb') !== 'resume') return undefined
+  try {
+    const details = readProp(value, 'errDetails')
+    if (details === null || typeof details !== 'object' || Array.isArray(details)) return undefined
+    const cause = readProp(details, 'cause')
+    if (cause === RESUME_CAUSE_LAUNCH_ADAPTER_UNAVAILABLE || cause === RESUME_CAUSE_GOAL_HELPER_CLEANUP_UNVERIFIED) return cause
+  } catch { /* A revoked proxy can throw even on the array check. */ }
+  return undefined
+}
+
 /** Validated facts from the pinned client's undeclared resume-refusal envelope. */
 export interface SessionInUseDetails {
   readonly session_id: string
@@ -527,6 +549,7 @@ export function classifyAdError(value: unknown): AdErrorClassification {
     if (isAdErrorInstance(value, ErrSubmissionUnconfirmed)) return { errorClass: AD_ERROR_CLASS_STATE }
     if (cantSendDetailsOf(value)) return { errorClass: AD_ERROR_CLASS_STATE }
     if (sessionInUseDetailsOf(value)) return { errorClass: AD_ERROR_CLASS_STATE }
+    if (resumePreparationCauseOf(value) !== undefined) return { errorClass: AD_ERROR_CLASS_STATE }
     if (isAdErrorInstance(value, ErrUnknownErrorName)) {
       return classifyUnknownName(readProp(value, 'unknownName'), readProp(readProp(value, 'envelope'), 'err_description'))
     }
@@ -775,7 +798,8 @@ export function describeAdErrorClassification(classification: AdErrorClassificat
 }
 
 /**
- * Token-safe description of a failed agent-director call, for a log line: a
+ * Token-safe description of a failed agent-director call. Delivery launch
+ * failures and resume preparation refusals have fixed diagnostics. Otherwise a
  * typed agent-director error's `errName` when it is a short identifier, then
  * its `errDescription` as `message="…"` (`describeLogMessage`: through
  * `redactSlackLogText`, on one line, capped at `MAX_LOGGED_MESSAGE_LENGTH`
@@ -786,6 +810,8 @@ export function describeAdErrorClassification(classification: AdErrorClassificat
 export function describeAgentDirectorFailure(err: unknown): string {
   const deliveryFailure = deliveryLaunchFailureNameOf(err)
   if (deliveryFailure !== undefined) return deliveryFailure
+  const cause = resumePreparationCauseOf(err)
+  if (cause !== undefined) return `${ERR_INTERNAL_NAME} cause=${cause}`
   try {
     if (isAgentDirectorError(err) && isSafeIdentifier(err.errName)) {
       const message = describeLogMessage(err.errDescription)
@@ -853,12 +879,15 @@ export function describeAdFailureForLog(err: unknown): string {
  * the reported name (`errName`, or `unknownName` of an `ErrUnknownErrorName`)
  * when it is a safe identifier and the rendered message (`errDescription`,
  * or the envelope's `err_description` of an `ErrUnknownErrorName`) when it
- * is not empty. For a value that is not an agent-director error, class
+ * is not empty. A resume preparation refusal retains only its fixed name and
+ * cause. For a value that is not an agent-director error, class
  * UNCLASSIFIED alone. Pure; never throws.
  */
 export function unclassifiedClassificationOf(value: unknown): AdErrorClassification {
   try {
     if (!isAgentDirectorError(value)) return { errorClass: AD_ERROR_CLASS_UNCLASSIFIED }
+    const cause = resumePreparationCauseOf(value)
+    if (cause !== undefined) return { errorClass: AD_ERROR_CLASS_UNCLASSIFIED, reportedName: ERR_INTERNAL_NAME, message: cause }
     if (isAdErrorInstance(value, ErrUnknownErrorName)) {
       return reported(
         AD_ERROR_CLASS_UNCLASSIFIED,

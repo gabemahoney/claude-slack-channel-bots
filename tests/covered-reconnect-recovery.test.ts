@@ -19,12 +19,17 @@ import { applyDeliveryOwnRowRead, clearNotConnectedEpisodes, readPersonaOwnRow, 
 import { createDeliveryAdScope } from '../src/delivery-ad-scope.ts'
 import { createDeliveryLifecycle, NOT_NOW_RETRY_MS } from '../src/delivery-lifecycle.ts'
 import { RESTART_FAILURE_CAP, recordLaunchResultOutsideRestartWork, scheduleRestart } from '../src/restart.ts'
-import { getFailureCount, nextBackoffDelay } from '../src/backoff.ts'
+import { getFailureCount, nextBackoffDelay, recordFailure } from '../src/backoff.ts'
+import { type CoveredReconnectRun, type CoveredReconnectRequest } from '../src/delivery-lifecycle.ts'
+import { runWithOwnRowRecoveryScope, UNAVAILABLE_RETRY_CAUSE_READ_ERROR, UNAVAILABLE_RETRY_CEILING_S, UNAVAILABLE_RETRY_MODE_FULL, UNAVAILABLE_RETRY_STOP_LATCHED } from '../src/unavailable-retry.ts'
+import { createCoveredReconnect } from '../src/covered-delivery.ts'
+import { RESUME_REFUSALS, callCounts, expectPrivateResume, expectResumeHeld } from './test-helpers/recovery-harness.ts'
+import { resumeRefusal, makeStubClient, cannedGetResult } from './test-helpers/agent-director-stub.ts'
 import { currentAttemptLastError, runInAttempt, runOutsideAttempts } from '../src/unavailable-retry.ts'
 import { DELIVERY_ROW_POLL_MS } from '../src/delivery-engine.ts'
 import { COVERED_RECONNECT_RECONCILE_MS, NOT_NOW_RETRY_MS as REFUSAL_RETRY_MS, ENTER_DELAY_MS as REFUSAL_ENTER_DELAY_MS } from '../src/delivery-constants.ts'
 import { buildCoveredRecoveryUnconfirmedNotice, COVERED_DELIVERY_RETRY_MS } from '../src/covered-delivery.ts'
-import { latchRowStateRead } from '../src/conflict-latch.ts'
+import { latchRowStateRead, LATCH_RECHECK_INTERVAL_MS, launchStartNotRecordedNoticeText } from '../src/conflict-latch.ts'
 import { registerSession, unregisterSession } from '../src/registry.ts'
 import { makeEngineHarness, type EngineHarness } from './test-helpers/delivery-engine.ts'
 import { expectPendingOnlyWatch, makeRecoveryHarness, personaOf, personaRow, recordCallOrder, retryNow, retryWaitMs } from './test-helpers/recovery-harness.ts'
@@ -3017,6 +3022,183 @@ describe('Agent Delivery at the covered reconnect resume boundary', () => {
   })
 })
 
+
+describe('covered reconnect resume preparation', () => {
+  function heldCoveredResume(cause: Parameters<typeof resumeRefusal>[0]) {
+    const h = makeRecoveryHarness({ harnessNow: true, latchRecheck: true, resumeEnabled: true })
+    const key = h.keys[0]!, refusal = resumeRefusal(cause)
+    const original = personaRow(h, key, { state: 'waiting', busy_send: 'covered' })
+    let row = original
+    const life = createDeliveryLifecycle({ clock: h.clock })
+    life.requestCoveredReconnect(key, 'first', row.session_id)
+    const adapter = _buildReconnectSessionAdapter(k => personaOf(h, k))
+    life.setReconnect(async k => { await adapter(k) })
+    _setDeliveryLifecycle(life)
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+    h.script({
+      binaryVersion: COVERED_AD_VERSION, getFn: () => row, statusFn: () => cannedStatusResult({ state: row.state }),
+      pauseFn: () => { row = { ...row, state: 'ended' }; return {} },
+      resumeFn: async () => { entered.resolve(); await release.promise; throw refusal.error },
+    })
+    recordFailure(key)
+    return {
+      h, key, refusal, original, life, entered, release, get row() { return row },
+      async cleanup() {
+        release.resolve()
+        await h.controller.whenRunSettled(key)
+        await life.stop()
+        _setDeliveryLifecycle(undefined)
+        h.cleanup()
+      },
+    }
+  }
+
+  test('a full retry reports the covered post-pause refusal after a competing latch', async () => {
+    const [cause] = RESUME_REFUSALS[0]
+    const fixture = heldCoveredResume(cause)
+    const { h, key, life, entered, release, original, refusal } = fixture
+    try {
+      observeRunningAgentRow(key, original)
+      // Fire before the independent deferred reconnect can take this request.
+      h.controller.runNow(key, { kind: UNAVAILABLE_RETRY_CAUSE_READ_ERROR }, 'covered reconnect')
+      const settled = h.controller.whenRunSettled(key)
+      await Promise.race([entered.promise, settled])
+      expect(h.controller.view(key)).toMatchObject({ phase: 'running', mode: UNAVAILABLE_RETRY_MODE_FULL })
+      const run = life.coveredReconnectRun(key)!
+      expect(run.resumeAttempt).toBeDefined()
+      expect(h.stub.calls.pauseCalls).toEqual([{ instance_id: original.instance_id, only_if_waiting: true }])
+      expect(fixture.row).toEqual({ ...original, state: 'ended' })
+      const before = callCounts(h)
+      // Restart liveness, adapter upgrade/status checks, then the covered path.
+      expect(before).toEqual({ statusCalls: 2, getCalls: 4, pauseCalls: 1, resumeCalls: 1 })
+      h.latchSet.setLaunchStartNotRecorded(key, latchRowStateRead('pending'))
+      expect(h.stops).toEqual([{ key, reason: UNAVAILABLE_RETRY_STOP_LATCHED }])
+      expect(h.latchRecheck.isArmed(key)).toBe(true)
+      expect(h.episodeNotices).toEqual([{ key, text: launchStartNotRecordedNoticeText(key) }])
+      release.resolve()
+      await settled
+      expectResumeHeld(h, key, cause, refusal, 1, 1)
+      expect(run.resumeAttempt).toBeUndefined()
+      expect(run.resumePending).toBe(false)
+      expect(life.coveredReconnectRun(key)).toBeUndefined()
+      expect(life.coveredReconnect(key)).toBeUndefined()
+      expect(life.deferred(key)).toBeUndefined()
+      expect(h.clock.pendingCount()).toBe(0)
+      await h.advance(3 * Math.max(COVERED_RECONNECT_RECONCILE_MS, LATCH_RECHECK_INTERVAL_MS, UNAVAILABLE_RETRY_CEILING_S * 1000))
+      expect(callCounts(h)).toEqual(before)
+      expect(h.attempts).toHaveLength(1)
+      expect(h.clock.pendingCount()).toBe(0)
+      expectResumeHeld(h, key, cause, refusal, 1, 1)
+    } finally {
+      await fixture.cleanup()
+    }
+  })
+
+  test.each(RESUME_REFUSALS.flatMap(([cause]) =>
+    (['same', 'newer request', 'retired run', 'cancelled', 'replaced attempt', 'forgotten', 'stopped'] as const)
+      .map(change => [cause, change] as const),
+  ))('%s at dispatch with %s respects run and caller ownership', async (cause, change) => {
+    const fixture = heldCoveredResume(cause)
+    const { h, key, refusal, original, life, entered, release } = fixture
+    let current = true
+    try {
+      const work = runWithOwnRowRecoveryScope(key, { owner: {}, goes: () => current },
+        () => reconnectMcpWithCause(key, latchRowStateRead('waiting')))
+      await Promise.race([entered.promise, work])
+      const before = callCounts(h)
+      expect(before).toEqual({ getCalls: 3, pauseCalls: 1, resumeCalls: 1 })
+      expect(h.stub.calls.pauseCalls).toEqual([{ instance_id: original.instance_id, only_if_waiting: true }])
+      const run = life.coveredReconnectRun(key)!
+      expect(run.resumeAttempt).toBeDefined()
+      let newer: CoveredReconnectRequest | undefined, replacement: CoveredReconnectRun | undefined
+      if (change === 'newer request') {
+        life.requestCoveredReconnect(key, 'second', fixture.row.session_id)
+        newer = life.coveredReconnect(key)
+        expect(newer?.identity).toBe('second')
+      }
+      if (change === 'retired run') {
+        life.finishCoveredReconnectRun(key, run)
+        replacement = life.beginCoveredReconnect(key, fixture.row.session_id)
+        expect(replacement).not.toBe(run)
+      }
+      if (change === 'cancelled') current = false
+      if (change === 'replaced attempt') run.resumeAttempt = { ...run.resumeAttempt! }
+      if (change === 'forgotten') { life.forget(key); life.activate(key) }
+      if (change === 'stopped') await life.stop()
+      const attempt = run.resumeAttempt
+      release.resolve()
+      const answer = await work
+      if (change === 'same' || change === 'newer request') {
+        expect(answer).toEqual({ outcome: 'transient', retryDisabled: true, latched: true })
+        expect(run.resumeAttempt).toBeUndefined()
+        expect(run.resumePending).toBe(false)
+        expect(life.coveredReconnectRun(key)).toBeUndefined()
+        expect(life.deferred(key)).toBeUndefined()
+        await h.advance(3 * COVERED_RECONNECT_RECONCILE_MS)
+        expect(life.coveredReconnect(key)).toBe(newer)
+        expectResumeHeld(h, key, cause, refusal, 1)
+      } else {
+        expect(run.resumeAttempt).toBe(attempt)
+        if (replacement) expect(life.coveredReconnectRun(key)).toBe(replacement)
+        // A newer owner may still have legitimate work. Once it also stops,
+        // no late completion can recreate the old attempt or its deadline.
+        await life.stop()
+        await h.advance(3 * COVERED_RECONNECT_RECONCILE_MS)
+        expect(h.clock.pendingCount()).toBe(0)
+        expect(h.latch.isLatched(key)).toBe(false)
+        expect(h.episodeNotices).toEqual([])
+        expect(getFailureCount(key)).toBe(1)
+      }
+      expect(fixture.row).toEqual({ ...original, state: 'ended' })
+      expect(callCounts(h)).toEqual(before)
+      expectPrivateResume(h, refusal, answer)
+    } finally {
+      await fixture.cleanup()
+    }
+  })
+
+  // The inner reconnect returns before the outer caller claims the refusal.
+  test.each(RESUME_REFUSALS.flatMap(([cause]) =>
+    (['before dispatch', 'new request', 'cancelled', 'replaced', 'forgotten'] as const)
+      .map(change => [cause, change] as const),
+  ))('%s checks ownership again at the claim boundary (%s)', async (cause, change) => {
+    const run = createCoveredReconnect(), refusal = resumeRefusal(cause)
+    let row = cannedGetResult({ instance_id: 'cscb_alpha', state: 'waiting', busy_send: 'covered' })
+    const continuation: CoveredReconnectRun = { session: row.session_id, resumePending: false }
+    let caller = true, request = true, take: (() => string | undefined) | undefined
+    const calls: string[] = []
+    const answer = await run({
+      key: 'alpha', row, continuation, client: makeStubClient({ binaryVersion: COVERED_AD_VERSION }),
+      ready: () => caller && request, current: () => caller && request, resumeCallerCurrent: () => caller,
+      readRow: async () => {
+        calls.push('get')
+        if (change === 'before dispatch' && row.state === 'ended') request = false
+        return row
+      },
+      pause: async () => { calls.push('pause'); row = { ...row, state: 'ended' } },
+      resume: async () => { calls.push('resume'); throw refusal.error },
+      onResumeRefused: claim => { take = claim }, log: assertNoLeak, notify: assertNoLeak,
+    })
+    expect(refusal.descriptionReads()).toEqual({ errDescription: 0, message: 0 })
+    if (change === 'before dispatch') {
+      expect(answer).toBe('deferred')
+      expect(calls).toEqual(['get', 'pause', 'get'])
+      expect(take).toBeUndefined()
+      return
+    }
+    expect(answer).toBe('resume-refused')
+    expect(calls).toEqual(['get', 'pause', 'get', 'resume'])
+    if (change === 'new request') request = false
+    if (change === 'cancelled') caller = false
+    if (change === 'replaced') continuation.resumeAttempt = { ...continuation.resumeAttempt! }
+    if (change === 'forgotten') run.forget('alpha')
+    const attempt = continuation.resumeAttempt
+    expect(take!()).toBe(change === 'new request' ? cause : undefined)
+    expect(continuation.resumeAttempt).toBe(change === 'new request' ? undefined : attempt)
+    expect(continuation.resumePending).toBe(change !== 'new request')
+    expect(take!()).toBeUndefined()
+  })
+})
 
 describe('b.rdy covered reconnect session-in-use refusal', () => {
   test.each(['timer', 'engine', 'cancel'] as const)('%s keeps a definite pending resume and conversation custody with one owner', async owner => {

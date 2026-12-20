@@ -294,7 +294,7 @@ import { _buildReconnectSessionAdapter, _setDeliveryLifecycle as setDeliveryLife
 import { useImmediateTypingLifecycle } from './test-helpers/legacy-typing.ts'
 useImmediateTypingLifecycle()
 
-import type { Client, GetResult, SpawnParams, StatusResult } from 'agent-director'
+import { ErrInternal, type Client, type GetResult, type SpawnParams, type StatusResult } from 'agent-director'
 import { UNUSABLE_RECORDED_NAME_PHRASE } from '../src/ad-description-phrases.ts'
 import type { PreTrust } from '../src/ad-phase1-types.ts'
 import { adGraceMsInEffect, adLaunchBoundMsInEffect, installLaunchBoundFloorMs } from '../src/ad-settings.ts'
@@ -581,6 +581,9 @@ import { makePersonaClients, makeTrailCapture, posts, startManualPoller } from '
 import { makeConnectionHarness } from './test-helpers/persona-connection-harness.ts'
 import { makeNotifierHarness, type NotifierHarness } from './test-helpers/persona-notifier.ts'
 import {
+  RESUME_REFUSALS,
+  expectResumeHeld,
+  expectPrivateResume,
   adConfigMalformedRaiseLines,
   callCounts,
   callCountsSince,
@@ -635,6 +638,9 @@ import {
   type RecoveryStubScript,
   type TimedLaunch
 } from './test-helpers/recovery-harness.ts'
+import { resumeRefusal } from './test-helpers/agent-director-stub.ts'
+import { resumePreparationRefusedLine } from '../src/session-manager.ts'
+import { AD_ERROR_CLASS_STATE } from '../src/ad-error-class.ts'
 import { observeLaunchCalls } from './test-helpers/launch-calls.ts'
 import { readRetiredKeysRecord, retiredKeysRecordOf, RFC3339_UTC, type RetiredKeySeed } from './test-helpers/retired-keys.ts'
 import {
@@ -7320,7 +7326,7 @@ interface WaitStatusError {
 
 /**
  * The wait's `status` errors, one per form: UNAVAILABLE builders,
- * UNCLASSIFIED (an `ErrInternal`, a store that cannot be opened, an
+ * UNCLASSIFIED (an unrelated `ErrInternal`, a store that cannot be opened, an
  * unhandled name, and `ErrSystemInstallDisappeared`, which raises
  * `ad-unreachable`), ENVIRONMENT in both forms (`tmux-unavailable`) and
  * CONFIG (`ad-config-malformed`).
@@ -13079,8 +13085,8 @@ const ENVIRONMENT_CASES: ReadonlyArray<readonly [string, (verb: string) => Error
 // sweeps
 //
 // "No step follows". Every site of the
-// cases above, fed an UNCLASSIFIED answer (an `ErrInternal` whose description
-// does not carry the unusable recorded name, a name CSCB gives no handling,
+// cases above, fed an UNCLASSIFIED answer (an `ErrInternal` outside the
+// preparation and unusable-name holds, a name CSCB gives no handling,
 // and at every action site `ErrSystemInstallDisappeared`), is a refusal
 // through `expectRefusedAt`: the stub's call counts are exact (no kill,
 // delete, resume or launch after it, never a dead-session resume), no
@@ -15327,8 +15333,8 @@ describe('a failed post-run get of the caller\'s own row stops the caller\'s att
 
 // ---------------------------------------------------------------------------
 // UNUSABLE NAME row: an
-// UNUSABLE NAME answer (an `ErrInternal` naming "the recorded tmux session
-// name") from a verb on P's own row latches P with "unusable recorded name",
+// UNUSABLE NAME answer (an `ErrInternal` outside resume preparation naming
+// "the recorded tmux session name") latches P with "unusable recorded name",
 // the refused operation "none" and the row state its path last read (a
 // `status` or `get` that itself answered records unreadable; a path that read
 // nothing makes the one latch-time `status` read). At every site the session
@@ -15351,7 +15357,7 @@ describe('a failed post-run get of the caller\'s own row stops the caller\'s att
 // and at the ladder's sites one fault per site, in turn, so every fault the
 // stub builds is met at some site of each kind (a fault changes only the
 // description, checked per fault in `tests/conflict-latch.test.ts`).
-// Controls: a phrase-less `ErrInternal` keeps
+// Controls: an unrelated `ErrInternal` without the phrase keeps
 // UNCLASSIFIED handling, the persona teardown's kill and delete still rethrow
 // and latch nothing, and B launches beside a latched P. Every case runs on
 // `makeRecoveryHarness` (its latch and configured-persona query installed as
@@ -16312,12 +16318,16 @@ describe('an UNUSABLE NAME answer at \'s shared own-row get read latches the per
   })
 })
 
-describe('the controls — a phrase-less ErrInternal keeps \'s UNCLASSIFIED handling, and the persona teardown latches nothing', () => {
+describe('an unrelated ErrInternal keeps UNCLASSIFIED handling, and the persona teardown latches nothing', () => {
   afterEach(recoveryAfterEach)
 
-  test('a phrase-less ErrInternal at the resume of an ended row: refused as UNCLASSIFIED (one refusal line, P armed with the UNCLASSIFIED cause, reported to P\'s unclassified-error episode), never latched; B launches', async () => {
+  test.each([
+    ['unrelated ErrInternal', () => errInternal()],
+    ...RESUME_REFUSALS.map(([cause]) => [cause + ' in prose with a near-match detail', () =>
+      new ErrInternal('resume', 'ErrInternal', cause, { cause: cause + '-unknown' })] as const),
+  ] as const)('%s at resume remains UNCLASSIFIED, retryable and unlatched while B launches', async (_name, make) => {
     const site = SPAWN_AND_RESUME_SITES.find((s) => s.name === 'the resume of an ended row')!
-    const { h, p } = await expectRefusedAt(site, errInternal(), UNAVAILABLE_RETRY_CAUSE_UNCLASSIFIED)
+    const { h, p } = await expectRefusedAt(site, make(), UNAVAILABLE_RETRY_CAUSE_UNCLASSIFIED)
 
     expect(h.latch.isLatched(p)).toBe(false)
     expect(h.latchEvents).toEqual([])
@@ -25123,6 +25133,107 @@ function forcedComparedEffectsOf(h: RecoveryHarness, key: string): Record<string
 
   }
 }
+
+describe('resume preparation on the launch ladder and forced entries', () => {
+  afterEach(recoveryAfterEach)
+
+  test.each(RESUME_REFUSALS.flatMap(([cause]) =>
+    LATCH_RESUME_SITES.map(site => [cause, site.name, site] as const),
+  ))('%s at %s stops at the refusal with the last observed row', async (cause, _name, site) => {
+    const { h, p } = buildRecoveryCase({ resumeEnabled: true, latchRecheck: true })
+    const refusal = resumeRefusal(cause)
+    recordFailure(p)
+    site.setup?.(h)
+    h.script(site.script(h, harnessPersona(h, p), refusal.error, { rowState: site.lastRead! }))
+    const order = recordCallOrder(h)
+    expect(await h.launch(p)).toEqual({ key: p, action: 'latched' })
+    const before = callCounts(h)
+    await h.advance(2 * LATCH_RECHECK_INTERVAL_MS)
+    expect(order.at(-1)).toBe('resume')
+    expect(ladderCallsMade(h)).toEqual(site.calls)
+    expect(h.stub.calls.getCalls).toHaveLength(site.reads.get)
+    expect(h.stub.calls.statusCalls).toHaveLength(site.reads.status)
+    expect(h.reuseSpawns()).toEqual([])
+    expect(callCounts(h)).toEqual(before)
+    expect(h.latch.record(p)?.rowState).toEqual(site.lastRead)
+    const line = resumePreparationRefusedLine(p, cause, 'the persona latched')
+    expect(h.errors.filter(text => text === line)).toEqual([line])
+    expectResumeHeld(h, p, cause, refusal, 1)
+  })
+
+  test.each(RESUME_REFUSALS)('%s after the start sweep holds only the Codex Bot', async cause => {
+    const { h, p, b } = agentCase('codex', { resumeEnabled: true, latchRecheck: true })
+    const row = harnessRow(h, harnessPersona(h, p), asSpawned(h, p, { agent: 'codex' }))
+    const refusal = resumeRefusal(cause)
+    h.script({
+      listResult: { spawns: [cannedListRow(row, 'light')] }, getResult: row,
+      spawnQueue: [cannedErr(errInstanceIdCollision())], resumeError: refusal.error,
+    })
+    recordFailure(p)
+    const order = recordCallOrder(h)
+    await h.startSweep()
+    expect(order).toEqual(['list', 'get'])
+    const result = await startupSessionManager(h.config, { concurrency: 1 })
+    expect(result.perPersona).toEqual([{ key: p, action: 'latched' }, { key: b, action: 'spawned' }])
+    expect([result.succeeded, result.failed, result.freshSpawned]).toEqual([1, 0, 1])
+    expect(order).toEqual(['list', 'get', 'spawn', 'get', 'resume', 'spawn'])
+    expect(h.stub.calls.resumeCalls.map(call => call.instance_id)).toEqual([row.instance_id])
+    expect(h.reuseSpawns()).toEqual([])
+    expect(h.latch.record(p)?.rowState).toEqual(latchRowStateRead('ended'))
+    expectResumeHeld(h, p, cause, refusal, 1)
+  })
+
+  test.each(RESUME_REFUSALS)('%s projects only the validated cause and fences every launch until clear', async cause => {
+    const { h, p } = agentCase('codex', { resumeEnabled: true, latchRecheck: true })
+    const persona = harnessPersona(h, p)
+    const refusal = resumeRefusal(cause)
+    recordFailure(p)
+    h.script({ resumeError: refusal.error })
+    const first = await _forceResumeForPersona(persona, h.config)
+    const result = { key: p, action: 'latched' } as const
+    expectPrivateResume(h, refusal, first)
+    expect(first).toStrictEqual({
+      called: true, counted: false, latched: true, result,
+      error: { name: 'ErrInternal', errorClass: AD_ERROR_CLASS_STATE, description: cause },
+    })
+    expect(h.latch.record(p)?.rowState).toEqual(LATCH_ROW_STATE_UNREADABLE)
+    expect(callCounts(h)).toEqual({ resumeCalls: 1 })
+    h.script({ resumeError: undefined })
+    for (const force of [_forceResumeForPersona, _forceReuseSpawnForPersona]) {
+      expect(await force(persona, h.config)).toEqual({ called: false, counted: false, latched: true, result })
+    }
+    expect(await reuseSpawnForPersona(persona, h.config, { isStartup: false, lastRead: undefined })).toEqual(result)
+    expect(await h.launch(p)).toEqual(result)
+    expect(await launchForLiveRowSequence(persona, h.config, {
+      kind: LIVE_ROW_LAUNCH_RESUME, lastRead: ENDED_READ, runningAgent: persona.agent,
+    })).toEqual(result)
+    await h.advance(2 * LATCH_RECHECK_INTERVAL_MS)
+    expect(callCounts(h)).toEqual({ resumeCalls: 1 })
+    expectResumeHeld(h, p, cause, refusal, 1)
+  })
+
+  test.each(RESUME_REFUSALS.flatMap(([cause]) =>
+    (['removed', 'forgotten', 'ineligible'] as const).map(change => [cause, change] as const),
+  ))('%s arriving after the Bot is %s cannot create a new hold', async (cause, change) => {
+    const { h, p } = buildRecoveryCase({ resumeEnabled: true, latchRecheck: true })
+    const refusal = resumeRefusal(cause)
+    h.script({ ...collided(h, harnessPersona(h, p), ENDED_WITH_SESSION), resumeFn: () => {
+      if (change === 'removed') h.remove(p)
+      if (change === 'forgotten') {
+        cancelWorkingRowWait(p)
+        h.teardown(p)
+      }
+      if (change === 'ineligible') setPersonaEligibilityQuery(key => key !== p)
+      throw refusal.error
+    } })
+    // A removed key is still serviceable, but no longer configured for latch entry.
+    expect(await h.launch(p)).toEqual({ key: p, action: change === 'removed' ? 'latched' : 'deferred' })
+    await h.advance(2 * LATCH_RECHECK_INTERVAL_MS)
+    expect(callCounts(h)).toEqual({ spawnCalls: 1, getCalls: 1, resumeCalls: 1 })
+    expect([h.latch.isLatched(p), h.episodeNotices, h.notices, h.startupErrors(), h.clock.pendingCount()]).toEqual([false, [], [], [], 0])
+    expectPrivateResume(h, refusal)
+  })
+})
 
 describe('the forced-launch seams make their one call through the production launch path, and answer as it does', () => {
   afterEach(() => {
