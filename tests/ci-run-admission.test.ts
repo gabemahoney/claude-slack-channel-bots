@@ -4248,8 +4248,10 @@ printf '%s\\n' '${release}'\n`)
     const supplementary = field === 'OPENAI_API_KEY (supplementary)'
     const prefix = field === 'id_token' ? `h.${Buffer.from('{}').toString('base64url')}.` : supplementary ? '\u{1f511}' : ''
     const metadata = field === 'tokens.token_type'
-    const value = metadata ? 'Bearer' : length === 0 ? ''
-      : prefix + fakeToken('', `${field}-g2-Q${length}z`).slice([...prefix].length - length)
+    // JWT/emoji prefixes already exclude mkdtemp's alphanumeric suffix alphabet.
+    // Give unprefixed values (metadata too) the same collision-free property.
+    const value = length === 0 ? ''
+      : prefix + fakeToken('', `${field}-g2-Q${length}${prefix ? 'z' : '~'}`).slice([...prefix].length - length)
 
     // Rotate the earlier access and later client secret independently. Neither
     // can be recovered from the old grant if collection stops at a bad field.
