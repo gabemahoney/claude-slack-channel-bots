@@ -1206,8 +1206,37 @@ PY`].join('\n'), 14000)
   expect(child.error).toBeUndefined(); expect(child.status).toBe(0)
   expect(child.stdout).toBe(`relayed ${signal}\n`); expect(child.stderr).toBe('')
 }, START_STATUS_TEST_MS)
+// These proc-guarded cases own a session per broker/client. GNU timeout
+// creates another process group, so killing only the client group is not enough.
+const brokerSessionPython = `
+import ctypes
+from contextlib import contextmanager
+assert ctypes.CDLL(None).prctl(36,1,0,0,0)==0, 'cannot become child subreaper'
+signal.signal(signal.SIGCHLD,signal.SIG_DFL)
+def stop_session(child):
+    end=time.monotonic()+2
+    if child.poll() is None: child.kill()
+    child.wait(timeout=max(0,end-time.monotonic()))
+    children=Path('/proc')/str(os.getpid())/'task'/str(os.getpid())/'children'
+    while True:
+        # A dead leader's descendants are below adopted direct children.
+        # Keep zombies until waitpid: a later fork may already be adopted.
+        owned=[int(pid) for pid in children.read_text().split() if os.getsid(int(pid))==child.pid]
+        if not owned: break
+        for pid in owned:
+            os.kill(pid,signal.SIGKILL)
+            os.waitpid(pid,os.WNOHANG)
+        assert time.monotonic()<end, 'test-owned session did not stop'
+        time.sleep(.01)
+    child.communicate(timeout=2)
+@contextmanager
+def owned_session(args):
+    child=subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,start_new_session=True)
+    try: yield child
+    finally: stop_session(child)
+`
 test.skipIf(!procMatchesPid).each(['TERM', 'INT', 'HUP'] as const)('round17 regression: broker relays %s before and after PID discovery, preserving output/status' + nativeSkipReason, signal => {
-  const setup = brokerSetup()
+  const setup = brokerSetup().slice(0, 5)
   const consumed = 'pid) remote="${value}" ;;'
   expect(plantedLauncher()).toContain(consumed)
   writeFileSync(join(root, 'server-start.sh'), plantedLauncher().replace('echo "pid ${pid}" >&5',
@@ -1218,33 +1247,27 @@ test.skipIf(!procMatchesPid).each(['TERM', 'INT', 'HUP'] as const)('round17 regr
 import json, os, signal, subprocess, sys, time
 from pathlib import Path
 root=Path(sys.argv[1]); name=sys.argv[2]; signum=getattr(signal,'SIG'+name)
-for stage in ['before','after']:
-    for leaf in ['ready','received','ack','delay-pid','client-consumed-pid']:
-        (root/leaf).unlink(missing_ok=True)
-    if stage=='before': (root/'delay-pid').touch()
-    client=subprocess.Popen(['bash',str(root/'server-start.sh'),'start'],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
-    remote=None
-    try:
-        end=time.monotonic()+3
-        while not (root/'ready').exists() and time.monotonic()<end: time.sleep(.01)
-        remote=int((root/'ready').read_text())
-        if stage=='after':
+${brokerSessionPython}
+with owned_session(['bash',str(root/'server-start.sh'),'--serve',str(root/'spool')]):
+    for stage in ['before','after']:
+        for leaf in ['ready','received','ack','delay-pid','client-consumed-pid']:
+            (root/leaf).unlink(missing_ok=True)
+        if stage=='before': (root/'delay-pid').touch()
+        with owned_session(['bash',str(root/'server-start.sh'),'start']) as client:
             end=time.monotonic()+3
-            while not (root/'client-consumed-pid').exists() and time.monotonic()<end: time.sleep(.01)
-        consumed=(root/'client-consumed-pid').exists()
-        assert consumed == (stage=='after'), 'client PID-consumption stage was not established'
-        began=time.monotonic(); os.kill(client.pid,signum)
-        end=time.monotonic()+1
-        while not (root/'received').exists() and time.monotonic()<end: time.sleep(.01)
-        (root/'ack').touch()
-        out,err=client.communicate(timeout=8)
-        print(json.dumps(dict(stage=stage,consumed=consumed,code=client.returncode,out=out,err=err,received=(root/'received').read_text() if (root/'received').exists() else None,bounded=time.monotonic()-began<8)))
-    finally:
-        (root/'ack').touch()
-        if client.poll() is None: client.kill(); client.communicate()
-        if remote:
-            try: os.kill(remote,signal.SIGKILL)
-            except ProcessLookupError: pass
+            while not (root/'ready').exists() and time.monotonic()<end: time.sleep(.01)
+            remote=int((root/'ready').read_text())
+            if stage=='after':
+                end=time.monotonic()+3
+                while not (root/'client-consumed-pid').exists() and time.monotonic()<end: time.sleep(.01)
+            consumed=(root/'client-consumed-pid').exists()
+            assert consumed == (stage=='after'), 'client PID-consumption stage was not established'
+            began=time.monotonic(); os.kill(client.pid,signum)
+            end=time.monotonic()+1
+            while not (root/'received').exists() and time.monotonic()<end: time.sleep(.01)
+            (root/'ack').touch()
+            out,err=client.communicate(timeout=8)
+            print(json.dumps(dict(stage=stage,consumed=consumed,code=client.returncode,out=out,err=err,received=(root/'received').read_text() if (root/'received').exists() else None,bounded=time.monotonic()-began<8)))
 PY`].join('\n'), 25000)
   expect(child.error).toBeUndefined(); expect(child.status).toBe(0); expect(child.stderr).toBe('')
   const code = { TERM: 143, INT: 130, HUP: 129 }[signal]!
@@ -1252,34 +1275,201 @@ PY`].join('\n'), 25000)
     stage, consumed: stage === 'after', code, out: `long lived\nsignal=SIG${signal}\n`, err: `signal stderr=SIG${signal}\n`, received: `SIG${signal}`, bounded: true,
   })))
 }, 30000)
+// Readiness (3 s), pipe collection (7 s), teardown (2 s), plus wrapper margin.
+const SETUP_SIGNAL_WATCHDOG_MS = 14000
+test.each(['request FIFO setup', 'output readers started', 'queued handoff', 'setup utility failure'] as const)
+('broker TERM during %s relays 143 and bounds reader and request cleanup', stage => {
+  const setup = brokerSetup().slice(0, 5) // An unsubmitted request has no broker.
+  // Shell-only gates preserve the fixture's setup and signal-handler order.
+  writeFileSync(join(root, 'setup-env.sh'), `
+hold_setup() {
+    jobs -p > "$HOME/$1-jobs"
+    printf '%s\\n' "$request" > "$HOME/$1-ready"
+    while ! IFS= read -r release < "$HOME/$1-gate"; do :; done
+}
+after_signal() {
+    printf '%s %s\\n' "$signal_rc" "$deadline" > "$HOME/handled-$1-ready"
+}
+trap() {
+    if [[ $1 == 'relay_signal '* ]]; then builtin trap "$1; after_signal $2" "$2"
+    else builtin trap "$@"; fi
+}
+timeout() {
+    # Register this future group leader before exec lets timeout fork or
+    # change groups. Unreleased wrappers stay in the client's original group.
+    printf '%s\\n' "$BASHPID" > "$HOME/writer-ready"
+    IFS= read -r release < "$HOME/writer-gate" || exit 70
+    exec timeout "$@"
+}
+if [[ $SETUP_WINDOW == 'setup utility failure' ]]; then
+    mkfifo() { command mkfifo "$@" && bash "$HOME/fail-setup.sh"; }
+fi
+setup_handoff_seen=0
+setup_window_gate() {
+    [[ $BASHPID == $$ ]] || return 0
+    case "$1" in
+        'mkfifo -m 0600 '*)
+            if [[ $SETUP_WINDOW == 'request FIFO setup' || $SETUP_WINDOW == 'queued handoff' ]]; then hold_setup setup; fi ;;
+        'signal_ready=1')
+            if [[ $SETUP_WINDOW == 'request FIFO setup' || $SETUP_WINDOW == 'queued handoff' ]]; then hold_setup fifo; fi ;;
+        'err=$!') hold_setup readers ;;
+    esac
+    if [[ $SETUP_WINDOW == 'queued handoff' && \${signal_ready:-0} == 1 && $setup_handoff_seen == 0 ]]; then
+        setup_handoff_seen=1
+        hold_setup handoff
+    fi
+}
+set -T
+trap 'setup_window_gate "$BASH_COMMAND"' DEBUG
+`)
+  writeFileSync(join(root, 'fail-setup.sh'), `
+trap 'exit 1' TERM
+printf 'ready\\n' > "$HOME/utility-ready"
+IFS= read -r release < "$HOME/utility-gate" || :
+exit 1
+`)
+  const child = shell([...setup, `python3 - "$HOME" '${stage}' <<'PY'
+import ctypes, json, os, signal, subprocess, sys, time
+from pathlib import Path
+root=Path(sys.argv[1]); stage=sys.argv[2]
+# Reap orphaned descendants in this isolated Python child, including timeout's
+# FIFO-opening child on a broken-fixture path. This needs no /proc mapping.
+assert ctypes.CDLL(None).prctl(36,1,0,0,0)==0, 'cannot become child subreaper'
+phases=['setup','fifo','handoff','readers','writer','utility']
+gates={}
+for phase in phases:
+    os.mkfifo(root/(phase+'-gate'))
+    gates[phase]=os.open(root/(phase+'-gate'),os.O_RDWR|os.O_NONBLOCK)
+child_env=dict(os.environ, BASH_ENV=str(root/'setup-env.sh'), SETUP_WINDOW=stage)
+client=subprocess.Popen(['bash',str(root/'server-start.sh'),'start'],env=child_env,
+    stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,start_new_session=True)
+writer=None; receiver=None; queued=[]; readers=[]; first_retained=True
+ready_end=time.monotonic()+3
+def ready(phase):
+    path=root/(phase+'-ready')
+    while not path.exists() or not path.read_text().endswith(chr(10)):
+        assert time.monotonic()<ready_end, 'setup gate was not reached: '+phase
+        time.sleep(.005)
+    return path.read_text().strip()
+def release(phase): os.write(gates[phase],b'release\\n')
+def alive(pid):
+    try: os.kill(pid,0); return True
+    except ProcessLookupError: return False
+try:
+    if stage=='setup utility failure':
+        ready('utility')
+        requests=list((root/'spool/jobs').iterdir())
+        assert len(requests)==1, 'utility did not create one request'
+        request=requests[0]
+        began=time.monotonic(); os.killpg(client.pid,signal.SIGTERM)
+    else:
+        early=stage!='output readers started'
+        request=Path(ready('setup' if early else 'readers'))
+        assert request.parent==root/'spool/jobs' and request.is_dir(), 'gate did not identify the live request'
+        jobs=(root/(('setup' if early else 'readers')+'-jobs')).read_text().split()
+        assert len(jobs)==(0 if early else 2), 'initial reader stage was not established'
+        if early:
+            began=time.monotonic(); client.send_signal(signal.SIGTERM)
+            first=ready('handled-TERM')
+            release('setup')
+            assert Path(ready('fifo'))==request
+        else:
+            first=None
+        # Acknowledge a real receiver before allowing the queued flush (or
+        # delivering the reader-window TERM); the FIFO is held until observed.
+        receiver=os.open(request/'signals',os.O_RDONLY|os.O_NONBLOCK)
+        if early:
+            release('fifo')
+            if stage=='queued handoff':
+                ready('handoff'); client.send_signal(signal.SIGHUP)
+                first_retained=ready('handled-HUP')==first
+                release('handoff')
+            assert Path(ready('readers'))==request
+        else:
+            began=time.monotonic(); client.send_signal(signal.SIGTERM)
+            ready('handled-TERM')
+        readers=[int(pid) for pid in (root/'readers-jobs').read_text().split()]
+        assert len(readers)==2, 'output reader stage was not established'
+        try: queued=os.read(receiver,4096).decode().splitlines()
+        except BlockingIOError: pass
+        release('readers')
+        writer=int(ready('writer'))
+        assert os.getsid(writer)==client.pid, 'writer escaped its test-owned session'
+        # Record writer before its shim can exec timeout and create another
+        # group. Every exit path can now kill that group and the client group.
+        release('writer')
+    try:
+        out,err=client.communicate(timeout=7)
+        pipes_closed=True
+    except subprocess.TimeoutExpired:
+        pipes_closed=False; out=err=''
+    result=dict(code=client.poll(),pipes_closed=pipes_closed,bounded=time.monotonic()-began<7,
+        readers_gone=not any(alive(pid) for pid in readers),request_removed=not request.exists(),
+        signals=queued,first_retained=first_retained,out=out,err=err)
+finally:
+    # Freeze the parent before ending every group it was allowed to create.
+    # A writer not yet registered is still gated in the client's group.
+    try: os.kill(client.pid,signal.SIGSTOP)
+    except ProcessLookupError: pass
+    if writer is not None:
+        try: os.kill(writer,signal.SIGSTOP)
+        except ProcessLookupError: pass
+        try: os.killpg(writer,signal.SIGKILL)
+        except ProcessLookupError: pass
+    try: os.killpg(client.pid,signal.SIGKILL)
+    except ProcessLookupError: pass
+    end=time.monotonic()+2
+    client.communicate(timeout=2)
+    while True:
+        try: pid,_=os.waitpid(-1,os.WNOHANG)
+        except ChildProcessError: break
+        assert time.monotonic()<end, 'test-owned descendants did not stop'
+        if pid==0: time.sleep(.005)
+    if receiver is not None: os.close(receiver)
+    for fd in gates.values(): os.close(fd)
+result['descendants_gone']=True
+print(json.dumps(result))
+PY`].join('\n'), SETUP_SIGNAL_WATCHDOG_MS)
+  expect(child.error).toBeUndefined()
+  expect({ status: child.status, stderr: child.stderr }).toEqual({ status: 0, stderr: '' })
+  const signals = stage === 'setup utility failure' ? [] : stage === 'queued handoff' ? ['TERM', 'HUP'] : ['TERM']
+  expect(JSON.parse(child.stdout)).toEqual({ code: 143, pipes_closed: true, bounded: true,
+    readers_gone: true, request_removed: true, signals, first_retained: true, descendants_gone: true, out: '', err: '' })
+}, START_STATUS_TEST_MS)
 test.skipIf(!procMatchesPid)('broker interruption with no remote PID or responsive CLI has bounded cleanup' + nativeSkipReason, () => {
-  const setup = brokerSetup()
+  const setup = brokerSetup().slice(0, 5)
   writeFileSync(join(root, 'cli.ts'), `import {writeFileSync} from 'node:fs'; process.on('SIGTERM',()=>{}); writeFileSync(${JSON.stringify(join(root, 'ready'))},String(process.pid)); setInterval(()=>{},1000)\n`)
   const child = shell([...setup, `python3 - "$HOME" <<'PY'
 import json, os, signal, subprocess, sys, time
 from pathlib import Path
 root=Path(sys.argv[1])
-for kind in ['unresponsive','unsubmitted']:
-    (root/'ready').unlink(missing_ok=True)
-    if kind=='unsubmitted':
-        os.kill(int((root/'broker.pid').read_text()),signal.SIGTERM)
-        time.sleep(.1)
-    client=subprocess.Popen(['bash',str(root/'server-start.sh'),'start'],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
-    remote=None
-    try:
-        if kind=='unresponsive':
-            end=time.monotonic()+3
-            while not (root/'ready').exists() and time.monotonic()<end: time.sleep(.01)
-            remote=int((root/'ready').read_text())
-        else: time.sleep(.1)
-        began=time.monotonic(); client.send_signal(signal.SIGTERM); out,err=client.communicate(timeout=9)
-        print(json.dumps(dict(kind=kind,code=client.returncode,bounded=time.monotonic()-began<9,out=out)))
-    finally:
-        if client.poll() is None: client.kill(); client.communicate()
-        if remote:
-            try: os.kill(remote,signal.SIGKILL)
-            except ProcessLookupError: pass
-PY`].map(line => line).join('\n').replace('python3 - "$HOME"', 'echo "$broker" > "$HOME/broker.pid"\npython3 - "$HOME"'), 25000)
+${brokerSessionPython}
+with owned_session(['bash',str(root/'server-start.sh'),'--serve',str(root/'spool')]) as broker:
+    for kind in ['unresponsive','unsubmitted']:
+        (root/'ready').unlink(missing_ok=True)
+        if kind=='unsubmitted':
+            broker.terminate()
+            try: broker.wait(timeout=3)
+            except subprocess.TimeoutExpired: raise AssertionError('broker never exited before submission')
+        with owned_session(['bash',str(root/'server-start.sh'),'start']) as client:
+            if kind=='unresponsive':
+                end=time.monotonic()+3
+                while not (root/'ready').exists() and time.monotonic()<end: time.sleep(.01)
+                remote=int((root/'ready').read_text())
+            else:
+                end=time.monotonic()+3
+                children=Path('/proc')/str(client.pid)/'task'/str(client.pid)/'children'
+                while True:
+                    assert client.poll() is None, 'client exited before submission'
+                    try:
+                        if any((Path('/proc')/pid/'comm').read_text().strip()=='timeout'
+                               for pid in children.read_text().split()): break
+                    except (FileNotFoundError, ProcessLookupError): pass
+                    assert time.monotonic()<end, 'client never reached submission'
+                    time.sleep(.01)
+            began=time.monotonic(); client.send_signal(signal.SIGTERM); out,err=client.communicate(timeout=9)
+            print(json.dumps(dict(kind=kind,code=client.returncode,bounded=time.monotonic()-began<9,out=out)))
+PY`].join('\n'), 25000)
   expect(child.error).toBeUndefined(); expect(child.status).toBe(0)
   const rows = child.stdout.trim().split('\n').map(line => JSON.parse(line))
   expect(rows).toEqual([{ kind: 'unresponsive', code: 137, bounded: true, out: '' }, { kind: 'unsubmitted', code: 143, bounded: true, out: '' }])

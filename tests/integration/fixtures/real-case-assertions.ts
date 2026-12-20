@@ -850,6 +850,52 @@ export function hasNewOpenSocket(records: StubSocketRecord[], label: string, bef
     && !before.includes(r.ticket) && !closed.has(r.ticket))
 }
 
+type ReplyPostRecord = { event?: unknown; method?: unknown; channel?: unknown; thread_ts?: unknown; text?: unknown }
+interface ExpectedReplyPost {
+  channel: string
+  thread_ts?: string | null
+  threadRule?: 'exact' | 'any'
+  text?: string
+  json?: Record<string, unknown>
+}
+function equalPostJSON(actual: unknown, expected: unknown): boolean {
+  if (actual === expected) return true
+  if (actual === null || expected === null || typeof actual !== 'object' || typeof expected !== 'object') return false
+  if (Array.isArray(actual) || Array.isArray(expected)) {
+    return Array.isArray(actual) && Array.isArray(expected) && actual.length === expected.length
+      && expected.every((value, index) => equalPostJSON(actual[index], value))
+  }
+  const a = actual as Record<string, unknown>, e = expected as Record<string, unknown>
+  return Object.keys(a).length === Object.keys(e).length
+    && Object.keys(e).every(key => Object.hasOwn(a, key) && equalPostJSON(a[key], e[key]))
+}
+/** Scenario posts gate only: receipt-backed native read-back remains a separate
+ * proof. Default destinations stay exact; new read-back gates opt into any
+ * thread in their expected channel. Inputs are parsed data, never file paths. */
+export function assertReplyPosts(records: readonly ReplyPostRecord[], wanted: readonly ExpectedReplyPost[],
+  missingReason = 'reply destination/thread/text/count mismatch'): void {
+  for (const w of wanted) check(w.threadRule === undefined || w.threadRule === 'exact' || w.threadRule === 'any', 'invalid reply post thread rule')
+  const matches = (p: ReplyPostRecord, w: ExpectedReplyPost): boolean => {
+    if (p.channel !== w.channel || (w.threadRule !== 'any' && (p.thread_ts ?? '') !== (w.thread_ts ?? ''))) return false
+    const expected = w.json
+    if (!expected) return p.text === w.text
+    if (typeof p.text !== 'string') return false
+    try {
+      const value: unknown = JSON.parse(p.text)
+      return value !== null && typeof value === 'object' && !Array.isArray(value)
+        && Object.keys(expected).every(key => equalPostJSON((value as Record<string, unknown>)[key], expected[key]))
+    } catch { return false }
+  }
+  const remaining = records.filter(p => p.event === 'api' && p.method === 'chat.postMessage')
+  for (const w of wanted) {
+    const index = remaining.findIndex(p => matches(p, w))
+    check(index >= 0, missingReason)
+    remaining.splice(index, 1)
+  }
+  const texts = wanted.flatMap(w => w.text ? [w.text] : [])
+  check(!remaining.some(p => typeof p.text === 'string' && texts.includes(p.text) && !wanted.some(w => matches(p, w))), 'wrong-target reply')
+}
+
 async function main() {
 const [command, state, key, shim, root, arg = '', arg2 = '', arg3 = '', arg4 = '', arg5 = ''] = process.argv.slice(2)
 function journal() { return jsonLines(join(state!, 'queue', `${key}.jsonl`)) }
@@ -1345,17 +1391,8 @@ try {
       console.log('recorded: fresh-launch timing '+JSON.stringify({after_waiting_ms:text[0]!.at-waiting.at,enter_ms:pauses,text_attempts:text.length,duplicate_text_attempts:text.length-1}))
     }
   } else if(command==='posts') {
-    const posts=jsonLines(arg).filter(r=>r.event==='api'&&r.method==='chat.postMessage')
     const wanted=JSON.parse(readFileSync(arg2,'utf8'))
-    const matches=(p:any,w:any)=>{
-      if(p.channel!==w.channel||(p.thread_ts??'')!==(w.thread_ts??''))return false
-      if(!w.json)return p.text===w.text
-      try{const value=JSON.parse(p.text);return Object.keys(w.json).every(k=>value[k]===w.json[k])}catch{return false}
-    }
-    const remaining=[...posts]
-    for(const w of wanted){const index=remaining.findIndex(p=>matches(p,w));check(index>=0,'reply destination/thread/text/count mismatch');remaining.splice(index,1)}
-    const texts=wanted.flatMap((w:any)=>w.text?[w.text]:[])
-    check(!remaining.some(p=>texts.includes(p.text)&&!wanted.some((w:any)=>matches(p,w))),'wrong-target reply')
+    assertReplyPosts(jsonLines(arg),wanted,arg3||undefined)
   } else if(command==='receipts') {
     // transcript-receipts audit's check and recorded line, as a delivery
     // wait's -- assertion: it exits 75 while receipts are pending.

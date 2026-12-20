@@ -5649,7 +5649,7 @@ ${command}`], {
 
   // test-67 Phase 19's reply: two parts that exceed the default reply chunk
   // limit together, too long for one request line.
-  const longReply = { chat_id: 'C0CHUNK0001', text: `${'abcdefgh'.repeat(375)}\n${'ijklmnop'.repeat(375)}` }
+  const longReply = { chat_id: 'C0CHUNK0001', reply_in: 'channel', text: `${'abcdefgh'.repeat(375)}\n${'ijklmnop'.repeat(375)}` }
   test('an oversized inline tool request is still refused before anything is written, and the refusal never quotes its arguments', async () => {
     const args = { ...longReply, text: `${longReply.text} ${fakeToken(BOT_TOKEN_PREFIX, 'inline-refusal')}` }
     const result = await exchange('stub_session_call "$ALPHA_DIR" reply "$CALL_ARGS"', dispatcher({}), { CALL_ARGS: JSON.stringify(args) })
@@ -7439,11 +7439,13 @@ esac
     }
   }), COVERED_STUB_TEST_TIMEOUT_MS)
   test.each([
-    ['covered', 'SIGTERM', 15], ['legacy', 'SIGTERM', 15],
-    ['covered', 'SIGHUP', 1], ['legacy', 'SIGHUP', 1],
-  ] as const)('R15 single-PID %s %s exits after the read alarm expires in EXIT', isolated((root, route, signal, number) => {
+    ['covered', 'SIGTERM', 0, 15], ['legacy', 'SIGTERM', 0, 15],
+    ['covered', 'SIGHUP', 0, 1], ['legacy', 'SIGHUP', 0, 1],
+    ['covered', 'SIGTERM', 0.25, 15],
+    ['covered-no-request', 'SIGTERM', 0, 15],
+  ] as const)('R15 single-PID %s %s exits after the read alarm expires in EXIT (extra hold=%d s)', isolated((root, route, signal, extraHold, number) => {
     const result = spawnSync('/usr/bin/python3', [join(import.meta.dir, 'fixtures/stub-signal-exit.py'), root,
-      join(import.meta.dir, 'integration/fixtures/stub-claude.sh'), route, signal], {
+      join(import.meta.dir, 'integration/fixtures/stub-claude.sh'), route, signal, ...(extraHold ? [String(extraHold)] : [])], {
       encoding: 'utf8', // The driver owns observation and SIGKILL cleanup; no spawn timeout.
       env: hostSafeChildEnv(root, { tools: ['bash', 'jq', 'cat', 'rm', 'mkdir', 'sed', 'sha256sum', 'date', 'stat', 'mv', 'stty'] }),
     })

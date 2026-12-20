@@ -323,7 +323,7 @@ t77_reply() {
     local leg="$1" who="$2" mark text args line is_error result re ts post seq
     mark="$(slack_post_mark)"
     text="$(scenario_text "${leg} reply ${who}")"
-    args="$(jq -cn --arg c "${CH[${who}]}" --arg t "${text}" --arg m "${TS[${who}]}" '{chat_id: $c, text: $t, message_id: $m}')"
+    args="$(jq -cn --arg c "${CH[${who}]}" --arg t "${text}" --arg m "${TS[${who}]}" '{chat_id: $c, reply_in: "channel", text: $t, message_id: $m}')"
     line="$(stub_session_call "${WORK[${who}]}" reply "${args}")"
     jq -e 'has("error") | not' <<< "${line}" > /dev/null || fail "${leg}: ${who}'s reply ended without a tool result"
     is_error="$(jq -r .isError <<< "${line}")"

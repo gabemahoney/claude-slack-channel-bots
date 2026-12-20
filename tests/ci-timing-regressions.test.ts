@@ -93,6 +93,151 @@ function block(text: string, start: string, end: string): string {
   if (from < 0 || to < from) throw new Error(`Missing shell block ${start}`)
   return text.slice(from, to)
 }
+
+describe('Messages waiting scenario preparation', () => {
+  const test35 = source('test-35-fmk-real-restarts.sh')
+  const isRoot = process.getuid?.() === 0
+  test('native notice count uses the available stub reader and only later successful notice posts', () => {
+    const result = shell(`
+GRACE_MARK=4; REAL_LABEL=alpha
+SCENARIO_SLACK_RECORD="$HOME/notice.jsonl"; : > "$SCENARIO_SLACK_RECORD"
+slack_stub_records() {
+    [[ "$*" == 'api label=alpha method=chat.postMessage answer=ok' ]]
+    printf '%s\\n' '{"seq":4,"text":"*Messages waiting* old"}' '{"seq":5,"text":"*Messages waiting* current"}' '{"seq":6,"text":"other notice"}'
+}
+${declaration(test35, 'grace_posts')}
+grace_posts`)
+    expect(result.status).toBe(0); expect(result.stderr).toBe('')
+    expect(JSON.parse(result.stdout)).toEqual([{ seq: 5, text: '*Messages waiting* current' }])
+    const failed = shell(`
+GRACE_MARK=4; REAL_LABEL=alpha
+SCENARIO_SLACK_RECORD="$HOME/notice.jsonl"; : > "$SCENARIO_SLACK_RECORD"
+slack_stub_records() { return 7; }
+${declaration(test35, 'grace_posts')}
+${declaration(test35, 'grace_count')}
+grace_count 0`)
+    expect(failed.status).toBe(7)
+  })
+
+  function graceEvidence(mode: 'missing' | 'empty' | 'no-match' | 'malformed' | 'unreadable') {
+    const file = 'notice.jsonl'
+    const noMatch = JSON.stringify({ event: 'api', label: 'alpha', method: 'chat.postMessage', answer: 'ok', seq: 5, text: 'other notice' }) + '\n'
+    const files: Record<string, string> = mode === 'missing' ? {} : { [file]: mode === 'malformed' ? 'not-json\n' : mode === 'no-match' ? noMatch : '' }
+    return shell(`
+GRACE_MARK=4; REAL_LABEL=alpha
+SCENARIO_SLACK_RECORD="$HOME/${file}"
+${mode === 'unreadable' ? `python3 -c 'import os,sys; os.chmod(sys.argv[1],0)' "$SCENARIO_SLACK_RECORD"` : ''}
+require_ci_image() { :; }
+${declaration(scenario, '_scenario_scratch_file')}
+${declaration(scenario, '_scenario_complete_jsonl')}
+${declaration(scenario, 'slack_stub_records')}
+${declaration(test35, 'grace_posts')}
+${declaration(test35, 'grace_count')}
+grace_count 0`, files)
+  }
+
+  test.each(['missing', 'empty', 'no-match', 'malformed'] as const)(
+    'native grace reader handles actual %s evidence without inventing a zero count', mode => {
+      const result = graceEvidence(mode)
+      const zero = mode === 'empty' || mode === 'no-match'
+      expect(result.status).toBe(zero ? 0 : 1)
+      expect(result.stdout).toBe('')
+      expect(result.stderr).toBe(zero ? '' : mode === 'malformed'
+        ? 'malformed complete evidence record\n' : 'grace notice evidence is missing or unreadable\n')
+    },
+  )
+
+  test.skipIf(isRoot)('native grace reader rejects unreadable evidence (skipped as root: permission bits do not bind root)', () => {
+    const result = graceEvidence('unreadable')
+    expect(result.status).toBe(1)
+    expect(result.stdout).toBe('')
+    expect(result.stderr).toBe('grace notice evidence is missing or unreadable\n')
+  })
+
+  test.each([
+    ['', '', 0], ['10', '11', 0], ['10', '', 1], ['10', '9', 1], ['10', '10', 1],
+  ] as const)('latest retry arm %s and stop %s: exit %s', (armed, stopped, status) => {
+    const result = shell(`
+GRACE_ARM_HEAD=arm; GRACE_STOP_HEAD=stop
+last_log_line() { if [[ "$1" == arm ]]; then printf '%s' '${armed}'; else printf '%s' '${stopped}'; fi; }
+${declaration(test35, 'grace_retry_settled')}
+grace_retry_settled`)
+    expect(result.status).toBe(status)
+    expect(result.stderr).toBe('')
+  })
+
+  test('native grace pauses fence startup recovery, old-life exit and the resumed connection', () => {
+    const pause = declaration(test35, 'grace_pause'), resume = declaration(test35, 'grace_resume')
+    const steps = ['grace_retry_settled', 'real_wait_idle', 'capture-life', 'real_ad_input pause', 'wait-life-exit', 'GRACE_CONNECTION_LINE_BASE=']
+    let prior = -1
+    for (const step of steps) {
+      const at = pause.indexOf(step)
+      expect(at).toBeGreaterThan(prior); prior = at
+    }
+    expect(resume).toContain('real_wait_launch "${REAL_KEY}" \'\' "${GRACE_CONNECTION_LINE_BASE}"')
+    expect(resume).toContain('real_wait_delivery "${REAL_KEY}" "${COUNT}"')
+    const zeroRestart = block(test35, "wait_until 30 'zero grace not recorded'", 'grace_pause\nreal_dm')
+    const stopped = zeroRestart.indexOf('\nstop_server\n')
+    const cursor = zeroRestart.indexOf('GRACE_SERVER_CONNECTION_LINE_BASE=')
+    const started = zeroRestart.indexOf('\nstart_server --live\n')
+    expect(cursor).toBeGreaterThan(stopped); expect(started).toBeGreaterThan(cursor)
+    expect(zeroRestart).toContain('real_wait_launch "${REAL_KEY}" \'\' "${GRACE_SERVER_CONNECTION_LINE_BASE}"')
+  })
+
+  test.each(['capture-life', 'wait-life-exit'] as const)('%s delegates to the shared exit barrier after the image guard', async command => {
+    const text = source('fixtures/real-observations.ts')
+    const ast = ts.createSourceFile('observation.ts', text, ts.ScriptTarget.Latest, true)
+    const main = ast.statements.find(s => ts.isIfStatement(s) && s.expression.getText(ast) === 'import.meta.main') as ts.IfStatement
+    const body = main.thenStatement.getText(ast).replace("import('./ended-life.ts')", 'loadLife()')
+    const js = ts.transpileModule(`async function run() ${body}`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
+    const run = new Function('process', 'existsSync', 'readFileSync', 'loadLife', 'console', `${js}; return run();`)
+    const f = fixtureLife()
+    async function observe(image: boolean, failed: boolean) {
+      const calls: string[] = [], output: string[] = [], errors: string[] = []
+      const exit = new Error('control exit')
+      const result = await run({ argv: ['bun', 'observer', command, 'evidence'], exit: () => { throw exit } },
+        (path: string) => { expect(path).toBe('/etc/cscb-ci-image'); calls.push('image'); return image },
+        (path: string) => { expect(path).toBe('evidence'); calls.push('read'); return JSON.stringify(command === 'capture-life' ? f.row : f.life) },
+        async () => ({ ExitBarrierError: f.Error,
+          captureLiveLife: (row: unknown) => { calls.push('capture'); expect(row).toEqual(f.row); if (failed) throw new f.Error(); return f.life },
+          waitForLifeExit: async (life: unknown) => { calls.push('wait'); expect(life).toEqual(f.life); if (failed) throw new f.Error() },
+        }), { log: (line: string) => output.push(line), error: (line: string) => errors.push(line) }).catch((error: unknown) => error)
+      return { calls, output, errors, result, exit }
+    }
+    const ok = await observe(true, false)
+    expect(ok.calls).toEqual(['image', 'read', command === 'capture-life' ? 'capture' : 'wait'])
+    expect(ok.output).toEqual(command === 'capture-life' ? [JSON.stringify(f.life)] : [])
+    expect(ok.errors).toEqual([]); expect(ok.result).toBeUndefined()
+    const denied = await observe(false, false)
+    expect(denied.calls).toEqual(['image']); expect(denied.result).toBe(denied.exit)
+    const failed = await observe(true, true)
+    expect(failed.output).toEqual([]); expect(failed.result).toBe(failed.exit)
+    expect(failed.errors[0]).toBe('FAIL: real life observation: old life session still present')
+    assertNoLeak({ ok: ok.output, denied: denied.errors, failed: failed.errors })
+  })
+
+  test('case F ends alpha only after its startup timer stops; the destination proof keeps the default grace', () => {
+    const text = source('test-47-shared-channel-upgrade.sh')
+    const setup = block(text, '# A successful startup arms pending-row recovery', 'no_changed_report "${FA}"')
+    const result = shell(`
+EVENT_WAIT_S=30; FA=alpha; DEST_A=CDEST
+printed() { case "$1" in unavailableRetryStoppedHead) [[ "$2" == alpha ]]; printf stopped-head;; UNAVAILABLE_RETRY_BASE_S) printf 30;; *) exit 9;; esac; }
+wait_for_log() { [[ "$1" == stopped-head && "$2" == 60 ]]; printf 'settled\\n'; }
+messages_waiting() { [[ "$*" == 'alpha CDEST CDEST' ]]; printf 'notice\\n'; }
+${setup}`)
+    expect(result.status).toBe(0); expect(result.stderr).toBe('')
+    expect(result.stdout).toBe('settled\nnotice\n')
+    expect(declaration(text, 'messages_waiting')).toContain('printed DEFAULT_MESSAGES_WAITING_GRACE_PERIOD')
+  })
+})
+
+function fixtureLife() {
+  return { row: { tmux_session_name: 'own', tmux_socket: '/scratch/socket' },
+    life: { tmux_session_name: 'own', tmux_socket: '/scratch/socket', tmux_session_id: '$7', pid: 123 },
+    Error: class extends Error { constructor() { super('old life session still present') } },
+  }
+}
+
 function shell(program: string, files: Record<string, string> = {}, inspect?: (root: string) => void) {
   mkdirSync('/tmp/c9', { recursive: true })
   const root = mkdtempSync('/tmp/c9/cscb-timing-control-')

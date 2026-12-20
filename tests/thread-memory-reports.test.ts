@@ -15,11 +15,13 @@ import { formatPersonaNotice } from '../src/persona-notifier.ts'
 import { personaKey, renderPersonaRef } from '../src/persona-identity.ts'
 import { escapeSlackControlCharacters } from '../src/slack-text-escape.ts'
 import {
+  PERSONA_DESTINATION_FAILED, formatPersonaDiagnostic,
   THREAD_MEMORY_NOT_SAVED, THREAD_MEMORY_UNREADABLE, THREAD_MEMORY_CHANGED_WHILE_STOPPED,
   THREAD_MEMORY_JOINS_LOST,
   buildPostAcceptPreparationFailedLine,
 } from '../src/persona-diagnostics.ts'
 import { describeSlackCallFailure } from '../src/persona-connection-errors.ts'
+import { destinationFailedCause, destinationClearedCause } from '../src/persona-destination-hold.ts'
 import {
   createThreadMemoryReporting, buildThreadMemoryNotSavedNotice, buildThreadMemoryNotSavedLine,
   buildThreadMemoryUnreadableNotice, buildThreadMemoryUnreadableLine,
@@ -41,7 +43,7 @@ import { createFakeClock } from './test-helpers/fake-clock.ts'
 import { assertNoLeak, LEAK_SENTINEL, sentinelInMessage, fakeToken, BOT_TOKEN_PREFIX, withoutName } from './test-helpers/credentials.ts'
 import { makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
 import { makeNotifierHarness } from './test-helpers/persona-notifier.ts'
-import { slackPlatformError } from './test-helpers/slack-stub.ts'
+import { openedDm, slackPlatformError } from './test-helpers/slack-stub.ts'
 import {
   THREAD_CHANNELS as C, THREAD_ROOTS as R, THREAD_STAMP, THREAD_TIME,
   threadJoin, threadHeader, joinRecord, seedThreads, threadFsControls, threadPath, threadSealPath,
@@ -49,6 +51,7 @@ import {
 
 const MESSAGE_BODY = 'reporter-private-message-body'
 const UPLOAD_NAME = 'reporter-private-upload.txt'
+const ADMIN_CHANNEL = 'C0ADMIN01'
 const healthy = (): ThreadMemoryOutage => ({ unknown: false, unsaved: 0, missing: false })
 const quotedPath = (path: string) => JSON.stringify(path).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')
 const failure = () => Object.assign(new Error(`fixture failure ${sentinelInMessage('thread-report')}`), {
@@ -351,7 +354,8 @@ describe('Thread Memory reporter event mappings and episodes', () => {
     const loss: ThreadMemoryLoss = { threads: a.threads, messages: [] }
     expect(f.requests).toEqual([
       { key: f.a.key, ...buildThreadMemoryJoinsLostNotice(f.a, loss) },
-      { key: f.a.key, text: buildThreadMemoryChangedWhileStoppedNotice(f.ref(), [C.primary], changed.wording), options: undefined },
+      { key: f.a.key, text: buildThreadMemoryChangedWhileStoppedNotice(f.ref(), [C.primary], changed.wording),
+        options: changed.wording === 'unclean' ? { boxAdmin: true } : undefined },
       { key: f.b.key, ...buildThreadMemoryJoinsLostNotice(f.b, loss) },
     ])
     expect(f.logs).toEqual([
@@ -454,6 +458,104 @@ describe('Thread Memory reporter event mappings and episodes', () => {
     f.reporter.startupFindings([finding])
     expect(f.requests).toHaveLength(2)
     expect(f.logs).toEqual([f.logs[0]!, f.logs[0]!])
+  })
+
+  test.each((['unclean', 'changed'] as const).flatMap(wording =>
+    [undefined, ADMIN_CHANNEL, C.primary].map(admin => ({ wording, admin })),
+  ))('$wording notice with box-admin=$admin routes once and logs once across replay', async ({ wording, admin }) => {
+    const f = fixture()
+    f.config.box_admin_channel = admin
+    const finding: ThreadMemoryChangedFinding = {
+      key: f.a.key, case: wording === 'unclean' ? 'unclean-stop' : 'journal-changed', wording,
+    }
+    f.reporter.startupFindings([finding, finding])
+    f.reporter.sealEvent({ type: 'changed-while-stopped', ...finding })
+    // The two wordings share one episode, even if another finding follows.
+    f.reporter.sealEvent({ type: 'changed-while-stopped', key: f.a.key,
+      case: wording === 'unclean' ? 'journal-changed' : 'unclean-stop', wording: wording === 'unclean' ? 'changed' : 'unclean' })
+    await f.clock.flush()
+    const text = buildThreadMemoryChangedWhileStoppedNotice(f.ref(), [C.primary], wording)
+    const destinations = wording === 'changed' ? [C.primary] : admin === ADMIN_CHANNEL ? [admin] : []
+    expect(f.notifier.posts(f.a.key)).toEqual(destinations.map(channel => ({
+      channel, text: formatPersonaNotice(f.a, text), metadata: SERVER_POST_METADATA,
+    })))
+    expect(f.notifier.posts(f.b.key)).toEqual([])
+    expect(f.requests).toEqual([{ key: f.a.key, text, options: wording === 'unclean' ? { boxAdmin: true } : undefined }])
+    expect(f.logs).toEqual([buildThreadMemoryChangedWhileStoppedLine(f.a.key, [C.primary], finding.case, wording)])
+    expect(f.episodes.hasPosted(f.a.key, THREAD_MEMORY_CHANGED_WHILE_STOPPED)).toBe(true)
+    expect(f.notifier.startupEntries()).toEqual([])
+  })
+
+  test('unclean reports from two personas share admin using their own clients, while changed still opens the ordinary DM', async () => {
+    const f = fixture()
+    f.config.box_admin_channel = ADMIN_CHANNEL
+    const contact = 'U0BETA01'
+    f.b.permission_prompts = 'dm'
+    f.b.dm = { enabled: true, contact }
+    const findings: ThreadMemoryChangedFinding[] = [f.a, f.b].map(({ key }) => ({ key, case: 'unclean-stop', wording: 'unclean' }))
+    f.reporter.startupFindings(findings)
+    await f.clock.flush()
+    for (const persona of [f.a, f.b]) {
+      expect(f.notifier.posts(persona.key)).toEqual([{
+        channel: ADMIN_CHANNEL, metadata: SERVER_POST_METADATA,
+        text: formatPersonaNotice(persona, buildThreadMemoryChangedWhileStoppedNotice(f.ref(persona.key), [C.primary], 'unclean')),
+      }])
+      expect(f.notifier.stub(persona.key).calls.conversationsOpen).toEqual([])
+    }
+    expect(f.logs).toEqual(findings.map(finding => buildThreadMemoryChangedWhileStoppedLine(finding.key, [C.primary], finding.case, finding.wording)))
+    f.episodes.forget(f.b.key)
+    f.notifier.stub(f.b.key).script.open.push(openedDm('D0BETA01'))
+    f.reporter.sealEvent({ type: 'changed-while-stopped', key: f.b.key, case: 'journal-missing', wording: 'changed' })
+    await f.clock.flush()
+    expect(f.notifier.stub(f.b.key).calls.conversationsOpen).toEqual([{ users: contact }])
+    expect(f.notifier.posts(f.b.key)[1]).toEqual({
+      channel: 'D0BETA01', metadata: SERVER_POST_METADATA,
+      text: formatPersonaNotice(f.b, buildThreadMemoryChangedWhileStoppedNotice(f.ref(f.b.key), [C.primary], 'changed')),
+    })
+    expect(f.logs[2]).toBe(buildThreadMemoryChangedWhileStoppedLine(f.b.key, [C.primary], 'journal-missing', 'changed'))
+    expect(f.notifier.posts(f.a.key)).toHaveLength(1)
+  })
+
+  test('unclean report logs before validation, keeps admin routing through flush and retries without blocking ordinary notices', async () => {
+    const f = fixture('alpha', false)
+    f.config.box_admin_channel = ADMIN_CHANNEL
+    const at = { setting: 'box_admin_channel', destination: ADMIN_CHANNEL } as const
+    const was = { step: 'chat.postMessage', code: 'not_in_channel' } as const
+    const diagnostic = (cause: string) => formatPersonaDiagnostic({
+      class: PERSONA_DESTINATION_FAILED, name: f.a.name, key: f.a.key, index: f.a.index, cause,
+    })
+    const onset = diagnostic(destinationFailedCause(at, was))
+    const cleared = diagnostic(destinationClearedCause(at, was))
+    const finding: ThreadMemoryChangedFinding = { key: f.a.key, case: 'unclean-stop', wording: 'unclean' }
+    f.reporter.startupFindings([finding])
+    const line = buildThreadMemoryChangedWhileStoppedLine(f.a.key, [C.primary], finding.case, finding.wording)
+    expect(f.logs).toEqual([line])
+    expect(f.notifier.posts(f.a.key)).toEqual([])
+    f.notifier.stub(f.a.key).script.post.push({ kind: 'platform', error: 'not_in_channel' })
+    f.notifier.validate(f.a.key)
+    await f.notifier.notifier.flush(f.a.key)
+    expect(f.notifier.posts(f.a.key).map(post => post.channel)).toEqual([ADMIN_CHANNEL])
+    expect(f.notifier.hold.view(f.a.key).heldNotices).toBe(1)
+    expect(f.notifier.logs).toEqual([onset])
+    f.reporter.sealEvent({ type: 'changed-while-stopped', ...finding })
+    f.reporter.threadMemoryEvent(f.unreadable())
+    await f.clock.flush()
+    const ordinary = formatPersonaNotice(f.a, buildThreadMemoryUnreadableNotice(f.ref(), [C.primary], f.path))
+    expect(f.notifier.posts(f.a.key)[1]).toEqual({
+      channel: C.primary, metadata: SERVER_POST_METADATA,
+      text: ordinary,
+    })
+    expect(f.notifier.logs).toEqual([onset])
+    await f.clock.runNext()
+    await f.clock.flush()
+    const text = formatPersonaNotice(f.a, buildThreadMemoryChangedWhileStoppedNotice(f.ref(), [C.primary], 'unclean'))
+    expect(f.notifier.posts(f.a.key).map(post => [post.channel, post.text])).toEqual([
+      [ADMIN_CHANNEL, text], [C.primary, ordinary], [ADMIN_CHANNEL, text],
+    ])
+    expect(f.notifier.hold.view(f.a.key).heldNotices).toBe(0)
+    expect(f.notifier.logs).toEqual([onset, cleared])
+    expect(f.logs.filter(value => value === line)).toEqual([line])
+    expect(f.notifier.posts(f.b.key)).toEqual([])
   })
 
   test('every log-only failure uses its diagnostic builder and never posts', () => {
@@ -673,6 +775,7 @@ describe('Thread Memory reporter event mappings and episodes', () => {
 describe('CR5/CR6 configured fields through the reporter and notifier', () => {
   test.each([true, false])('preserves configured identity and paths while redacting errors; validated=%s', async validated => {
     const name = fakeToken(BOT_TOKEN_PREFIX, 'configured-persona'), f = fixture(name, validated)
+    f.config.box_admin_channel = ADMIN_CHANNEL
     const pathToken = fakeToken(BOT_TOKEN_PREFIX, 'configured-store')
     const storeDir = join(f.dir, pathToken, '<&> "quoted" \\\n\u2028\u2029')
     const path = threadPath(storeDir, f.a.key), sealPath = threadSealPath(storeDir), quarantinePath = `${path}.quarantine`
@@ -740,7 +843,8 @@ describe('CR5/CR6 configured fields through the reporter and notifier', () => {
     }
     await f.clock.flush()
     const posts = f.notifier.posts(f.a.key)
-    expect(posts).toEqual(bodies.map(text => ({ channel: C.primary, text: formatPersonaNotice(f.a, text), metadata: SERVER_POST_METADATA })))
+    expect(posts).toEqual(bodies.map((text, index) => ({ channel: index === 3 ? ADMIN_CHANNEL : C.primary,
+      text: formatPersonaNotice(f.a, text), metadata: SERVER_POST_METADATA })))
     const ref = escapeSlackControlCharacters(renderPersonaRef(name, f.a.key))
     for (const { text } of posts) {
       expect(text.startsWith(`Persona ${ref}: `)).toBe(true)

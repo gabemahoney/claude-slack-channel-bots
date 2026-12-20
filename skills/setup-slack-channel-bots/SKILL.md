@@ -456,14 +456,14 @@ was invited to" (`skills/debug-slack-channel-bots/SKILL.md`).
 
 Ask whether the persona takes DMs (`dm.enabled`, off by default). If it does,
 or if its prompts will go by DM (5.7), ask for `dm.contact`: the Slack user ID
-of the person who receives its prompts and notices, pattern `^[UW][A-Z0-9]+$`.
+of the person who receives its prompts and ordinary notices, pattern `^[UW][A-Z0-9]+$`.
 In Slack, open that person's profile, then **⋮** → **Copy member ID**.
 
 A persona whose destination is a channel needs no DMs. A `dm` destination needs both DMs on and a contact. See `docs/configuration.md`’s "Direct messages" subsection.
 
 #### 5.7 Permission prompts
 
-Ask for `permission_prompts`, required in both modes: a listed channel ID, including a channel set to `off`, or `dm` with `dm.enabled: true` and a `dm.contact`. Invite the app to a channel destination so Slack accepts posts; everyone there sees its prompts and notices.
+Ask for `permission_prompts`, required in both modes: a listed channel ID, including a channel set to `off`, or `dm` with `dm.enabled: true` and a `dm.contact`. Invite the app to a channel destination so Slack accepts posts; everyone there sees its prompts and ordinary notices.
 
 For an existing persona, a validated unchanged channel destination survives same-incarnation verified removal, even with zero channels and DMs disabled; do not re-add its entry just to preserve the destination. This grants no exception for a new destination or replacement identity.
 

@@ -95,7 +95,7 @@ real_prepare "${REAL_AGENT_CLAUDE_VERSION:-2.1.296}" \
 # Real reply calls resolve candidates before the next measured DM. This
 # replaces real_persona's default no-tool acknowledgement instruction; the
 # thread personas reuse it.
-real_persona order 'For every relayed Slack message, call the Slack reply tool with text exactly OK and copy chat_id and message_id from the message; include thread_ts only when present. Call no other tool.'
+real_persona order 'For every relayed Slack message, call the Slack reply tool with text exactly OK and copy chat_id and message_id from the message; choose reply_in="thread" with its thread_ts for a thread, or reply_in="channel" without thread_ts for the main conversation (DMs too). Call no other tool.'
 real_write_config '{"session_restart_delay":0}'
 real_start_stub
 start_server --live

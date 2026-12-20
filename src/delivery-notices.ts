@@ -14,6 +14,8 @@ import { escapeSlackControlCharacters } from './slack-text-escape.ts'
 import { redactSlackLogText } from './slack-log-redaction.ts'
 import { personaKey, renderPersonaRef } from './persona-identity.ts'
 import { runOutsideAttempts } from './unavailable-retry.ts'
+import { armNeverEarlyWait } from './ad-settings.ts'
+import { DEFAULT_MESSAGES_WAITING_GRACE_PERIOD } from './config.ts'
 import { MESSAGE_NOT_SAVED, MESSAGE_RECEIVED, MESSAGE_DELIVERED, MESSAGE_RETYPED, MESSAGE_NOT_TAKEN_IN, MESSAGE_PARTIAL_RECEIPT, DELIVERY_STUCK, QUEUE_RECORD_UNREADABLE, QUEUE_UNWRITABLE, QUEUE_KEPT, deliveryIdentity, buildDeliveryDiagnostic, queueErrorCode, type DeliveryDiagnosticClass } from './persona-diagnostics.ts'
 
 export { DELIVERY_DIAGNOSTIC_CLASSES, MESSAGE_NOT_SAVED, MESSAGE_RECEIVED, MESSAGE_DELIVERED, MESSAGE_RETYPED, MESSAGE_NOT_TAKEN_IN, MESSAGE_PARTIAL_RECEIPT, DELIVERY_STUCK, MESSAGES_WAITING, QUEUE_RECORD_UNREADABLE, QUEUE_UNWRITABLE, QUEUE_KEPT, SYSTEM_PROMPT_UNWRITABLE, deliveryIdentity, buildDeliveryDiagnostic, queueErrorCode } from './persona-diagnostics.ts'
@@ -103,6 +105,7 @@ export function buildMessageNotTakenInNotice(persona: string, sender: string, pa
 }
 export const MESSAGES_WAITING_STATES = ['down', 'down at its restart limit', 'down with automatic restarts off', 'latched', 'held on invalid flags', 'held after a failed kill', 'waiting on an old life', 'waiting for its upgrade replacement'] as const
 export type MessagesWaitingState = typeof MESSAGES_WAITING_STATES[number]
+const IMMEDIATE_MESSAGES_WAITING_STATES: readonly MessagesWaitingState[] = ['latched', 'held on invalid flags', 'held after a failed kill']
 export interface DeliveryReportState {
   up: boolean; latched?: boolean; invalidFlags?: boolean; killFailed?: boolean; oldLife?: boolean; upgrade?: boolean
   atRestartLimit?: boolean; restartsOff?: boolean; outage?: boolean; prompt?: boolean; launch?: boolean
@@ -147,6 +150,9 @@ export interface DeliveryReportingDeps {
   queued?(key: string, item: QueueItem, finalReceipt?: boolean): void | Promise<void>
   delivered?(key: string, item: QueueItem): void | Promise<void>
   stuckAfterMs?: number
+  messagesWaitingGracePeriod?: number
+  /** Current local engine facts, with the same sequence semantics as waiting events; no I/O. */
+  reportingStatus?(key: string): DeliveryStatus | undefined
   now?: () => number
 }
 export function createDeliveryReporting(deps: DeliveryReportingDeps) {
@@ -159,6 +165,52 @@ export function createDeliveryReporting(deps: DeliveryReportingDeps) {
   }
   let stopped = false
   const forgotten = new Set<string>()
+  interface WaitingNotice { seq: number; episode: number; startedAt: number; cancel?: () => void }
+  const waitingNotices = new Map<string, WaitingNotice>()
+  const waitingGraceMs = (deps.messagesWaitingGracePeriod ?? DEFAULT_MESSAGES_WAITING_GRACE_PERIOD) * 1000
+  function cancelWaiting(key: string): void {
+    const pending = waitingNotices.get(key)
+    waitingNotices.delete(key); pending?.cancel?.()
+  }
+  function fireWaiting(key: string, owned: WaitingNotice): void {
+    owned.cancel = undefined
+    if (stopped || forgotten.has(key) || !deps.persona(key) || deps.episodes.isClosed() || waitingNotices.get(key) !== owned || deps.episodes.view(key, 'messages-waiting')?.episode !== owned.episode) return
+    const fresh = deps.reportingStatus?.(key)
+    if (fresh?.seq === owned.seq) observeWaiting(key, fresh)
+    else if (fresh) move(key, fresh.seq)
+  }
+  function observeWaiting(key: string, status: DeliveryStatus): void {
+    if (!waitingGraceMs) return // Zero retains the existing synchronous waiting-event path.
+    move(key, status.seq)
+    const pending = waitingNotices.get(key), item = deps.queue.item(key, status.seq)
+    if (!item || !isOpenItem(item)) { if (pending?.seq === status.seq) cancelWaiting(key); return }
+    const state = deps.state(key), waiting = messagesWaitingState(status, state)
+    // Service eligibility and unknown/starting AD facts do not prove recovery.
+    // Only a positively reported running bot without a qualifying hold resets
+    // the pre-notice clock. Keep the posted episode's existing lifetime.
+    if (!waiting) {
+      if (state.up && ['waiting', 'working', 'ask_user', 'check_permission'].includes(status.row ?? '')) cancelWaiting(key)
+      return
+    }
+    if (deps.episodes.begin(key, 'messages-waiting') === 'closed' || deps.episodes.hasPosted(key, 'messages-waiting')) return
+    const episode = deps.episodes.view(key, 'messages-waiting')!
+    let current = waitingNotices.get(key)
+    if (!current) {
+      current = { seq: status.seq, episode: episode.episode, startedAt: deps.episodes.clock.now() }
+      waitingNotices.set(key, current)
+      const owned = current
+      deps.episodes.whenClosed(key, 'messages-waiting', () => { if (waitingNotices.get(key) === owned) cancelWaiting(key) })
+    }
+    const post = IMMEDIATE_MESSAGES_WAITING_STATES.includes(waiting) || deps.episodes.clock.now() - current.startedAt >= waitingGraceMs
+    if (post) {
+      cancelWaiting(key)
+      const ageMs = Math.max(0, deps.episodes.clock.now() - itemOpenedAt(item))
+      if (deps.episodes.post(key, 'messages-waiting', buildMessagesWaitingNotice(ref(key), deps.queue.openCount(key), ageMs, waiting))) noticePosted(key, status.seq, 'messages-waiting')
+    } else if (!current.cancel) {
+      const owned = current
+      current.cancel = runOutsideAttempts(() => armNeverEarlyWait(deps.episodes.clock, owned.startedAt, waitingGraceMs, () => protect(() => fireWaiting(key, owned))))
+    }
+  }
   interface Stall {
     read: ReturnType<typeof createQueueItemReader>; initialized: boolean
     items: Map<number, QueueItem>; positions: number[]; delivered: Map<number, Set<number>>
@@ -185,7 +237,7 @@ export function createDeliveryReporting(deps: DeliveryReportingDeps) {
   function move(key: string, seq?: number) {
     if (heads.get(key) === seq) return
     heads.delete(key); if (seq !== undefined) heads.set(key, seq)
-    deps.episodes.end(key, 'messages-waiting')
+    cancelWaiting(key); deps.episodes.end(key, 'messages-waiting')
   }
   function endHandoverHold(key: string): void {
     if (deps.episodes.hasPosted(key, 'handover-hold')) {
@@ -299,6 +351,11 @@ export function createDeliveryReporting(deps: DeliveryReportingDeps) {
   function check(key: string): void {
     const s = enroll(key)
     if (!s) return
+    const pending = waitingNotices.get(key)
+    if (pending) {
+      const item = deps.queue.item(key, pending.seq)
+      if (!item || !isOpenItem(item)) move(key)
+    }
     // Queue emptiness, not absence of a Stall Head, clears the persona hold.
     if (deps.queue.openCount(key) === 0) endHandoverHold(key)
     const item = refreshStall(key, s)
@@ -489,7 +546,7 @@ export function createDeliveryReporting(deps: DeliveryReportingDeps) {
     if (stopped || forgotten.has(key)) return
     if (event.type === 'covered-status') { observeHandoverHold(key, event.status); return }
     if (event.type === 'error') { observeStall(key, event.seq, { kind: 'error', errorClass: event.errorClass }); return }
-    if (event.type === 'poll') { observeStall(key, event.seq, { kind: 'wait', engine: event.reason, ...(event.detail ? { detail: event.detail } : {}), ...(event.status?.adWait ? { adWait: event.status.adWait } : {}) }, event.status); return }
+    if (event.type === 'poll') { observeStall(key, event.seq, { kind: 'wait', engine: event.reason, ...(event.detail ? { detail: event.detail } : {}), ...(event.status?.adWait ? { adWait: event.status.adWait } : {}) }, event.status); if (event.status) observeWaiting(key, event.status); return }
     if (event.type === 'waiting') observeStall(key, event.seq, { kind: 'wait', engine: event.reason, ...(event.status?.adWait ? { adWait: event.status.adWait } : {}) }, event.status)
     else check(key)
     if (event.type === 'input-target-changed') {
@@ -563,6 +620,7 @@ export function createDeliveryReporting(deps: DeliveryReportingDeps) {
       protect(() => deps.notify(key, buildMessageNotTakenInNotice(ref(key), item.accepted.user ?? item.accepted.bot_id ?? item.accepted.sender ?? 'unknown', !!event.partialReceipt))); return
     }
     if (event.type !== 'waiting' || !event.status || !isOpenItem(item)) return
+    if (waitingGraceMs) { observeWaiting(key, event.status); return }
     const status = event.status, state = deps.state(key)
     move(key, event.seq)
     if (!state.up) return
@@ -573,6 +631,7 @@ export function createDeliveryReporting(deps: DeliveryReportingDeps) {
     }
   }
   function forget(key: string): void {
+    cancelWaiting(key)
     forgotten.add(key); forgetStall(key)
     deps.episodes.end(key, 'handover-hold')
     move(key)

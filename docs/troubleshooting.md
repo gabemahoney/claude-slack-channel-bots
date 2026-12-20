@@ -70,7 +70,7 @@ The `debug-slack-channel-bots` skill has an entry for every persona log class, e
 
 **Permission relay not working** Turn on the persona's app's interactivity, check the bot is in `check_permission` (on agent-director 0.16 and 0.17.0 an unanswered prompt shows as `needs_intelligence` once its timeout passes) with `agent-director list --state check_permission,needs_intelligence --label service=cscb`, and if `permission-poller:` lines warn of skipped ticks, raise `agent_director_poll_interval_ms` (it takes effect at the next server start). [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-permission-relay-not-working).
 
-**A permission prompt or notice doesn't arrive** Slack refused a post to the persona's one `permission_prompts` destination, in either mode; a `persona-destination-failed` line names its error, and the prompts and notices are held and retried. For `missing_scope` add `im:write` and re-install the app; for `not_in_channel` invite the app to its destination channel. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-permission-prompt-or-notice-doesnt-arrive).
+**A permission prompt or notice doesn't arrive** A `persona-destination-failed` line names the error at the ordinary `permission_prompts` or box-admin `box_admin_channel` destination; each audience retries independently. For `missing_scope` on DM opening, add `im:write` and re-install the app; for `not_in_channel`, invite the app to the failed audience's channel. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-permission-prompt-or-notice-doesnt-arrive).
 
 **A permission click shows *click not applied*** agent-director refused the click with `ErrNoOpenPermissionRequest` and took no verdict; don't answer that request at the pane on its account, and wait for the prompt's verdict or pane fallback notice. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-permission-click-shows-click-not-applied).
 
@@ -100,6 +100,8 @@ Covered reconnect handles a missing or never-written current transcript by bring
 
 **Delivery notices or delivery diagnostic lines** For *Message not saved* or [`queue-unwritable`](../skills/debug-slack-channel-bots/SKILL.md#queue-unwritable), fix storage; for [Delivery stuck](#delivery-stuck), check the named stall reason; for [Held legacy input](#held-legacy-input), follow its receipt or unknown-outcome status; for *Message not taken in*, follow its remedy; for *Messages waiting*, resolve the persona's state; for *Queue record unreadable*, preserve its file and ask the senders to resend. Accepted messages stay queued unless an operator abandons the head; *Message not delivered* reports that action. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-delivery-notices-or-delivery-diagnostic-lines).
 
+Short down or restart-transient waits can be silent for the 2-minute default `messages_waiting_grace_period`; operator holds remain immediate. See [Messages waiting](../skills/debug-slack-channel-bots/SKILL.md#messages-waiting).
+
 **One stuck message blocks every later message** A human checks the terminal and resolves any draft first; the operator can stop CSCB's delivery of the first eligible item, including an unresolved Post Hold, while retaining its text/history. Memory Holds cannot be abandoned. For any item already handed to agent-director or whose admission is unknown, the notice says CSCB stopped delivering it and it may still arrive. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-one-stuck-message-blocks-every-later-message).
 
 **Delivery order changed** The named message may arrive after a later message; CSCB keeps it for delivery. Check the affected requests in `server.log` and avoid sending a duplicate. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-delivery-order-changed).
@@ -112,11 +114,11 @@ Covered reconnect handles a missing or never-written current transcript by bring
 
 **A persona posts a *Joins lost* notice** A new @mention in a thread puts the bot back in it; send each listed message again if it was meant for the bot. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-joins-lost-notice).
 
-**A persona posts a *Thread Memory changed while stopped* notice** Check the expected threads and @mention the bot to rejoin missing ones; never delete Thread Memory files to clear the notice. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-thread-memory-changed-while-stopped-notice).
+**A persona posts a *Thread Memory changed while stopped* notice** The unclean-stop wording goes only to `box_admin_channel` and `server.log` (log-only when unset or the persona's own destination); the changed wording goes to the persona destination and log. Check the expected threads and @mention the bot to rejoin missing ones; never delete Thread Memory files to clear the notice. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-thread-memory-changed-while-stopped-notice).
 
 **A persona posts a *Thread Memory recovered* notice** No action is needed. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-thread-memory-recovered-notice).
 
-**A Thread Memory line in server.log with no notice** For storage failures, repair the named disk, mount or permissions and keep the file; healthy completion lines need no action. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-thread-memory-line-in-serverlog-with-no-notice).
+**A Thread Memory line in server.log with no notice** An unclean-stop report is log-only when `box_admin_channel` is unset or equals the persona destination. For storage failures, repair the named disk, mount or permissions and keep the file; healthy completion lines need no action. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-thread-memory-line-in-serverlog-with-no-notice).
 
 **A persona posts a *Channel state unresolved* notice** Repair the named storage or state problem, then resend any message Slack stopped retrying. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-channel-state-unresolved-notice).
 
