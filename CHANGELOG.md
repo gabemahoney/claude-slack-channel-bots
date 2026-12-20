@@ -46,6 +46,10 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ### Fixed
 
+- Development only: the apt helper collects phase completion status once and refuses a raw wait status of 127 or an unaccountable completion with `CSCB-APT result=invalid reason=phase-wait-failed`, exit 2. Individual supervising waits withhold their diagnostics, and terminal cleanup discards outstanding shell job notifications while preserving phase output and real group verification.
+
+  The native `wait_for: No record of process` warning's cause remains unconfirmed; the pinning job and Bash 5.1 plain/loaded 300×2 regression proof remain outstanding. See [the helper contract](docker/README.md#bounded-ubuntu-apt-builds) (b.zj9).
+
 - Development only: Ubuntu apt builds can finish when every mirror is slow but a progressing download is projected to finish within its hard allowance. An `update` or download-only `install` phase can extend its soft share once, using apt acquisition status; the 540 s total, later mirrors' reserves, explicit caps and stall checks still apply.
 
   Share rotation keeps completed and partial indexes, and successful NodeSource setup keeps its indexes; every attempt still requires a strict refresh. The informational `CSCB-APT attempt=<n> phase=<update|install> result=share-extended source=apt-status eta=<s.cc> remaining=<s.cc>` line records an extension. See [the helper and bounds](docker/README.md#bounded-ubuntu-apt-builds) (b.ief).

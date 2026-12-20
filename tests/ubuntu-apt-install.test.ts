@@ -24,6 +24,10 @@ interface Activity {
   clockSeconds?: number
   code?: number
   live?: LiveSample[]
+  gate?: string
+  stdout?: string
+  stderr?: string
+  ready?: string
 }
 type Step = number | Activity
 interface Plan {
@@ -177,6 +181,12 @@ if (kind === 'timeout') process.exit(0)
 const step = plan[kind === 'curl' ? 'curl' : phase]?.[index] ?? 0
 let simulatedTimeout = false
 if (typeof step === 'object') {
+  if (step.stdout) process.stdout.write(step.stdout)
+  if (step.stderr) process.stderr.write(step.stderr)
+  if (step.gate) {
+    writeFileSync(join(dir, step.gate + '-ready'), JSON.stringify(owned))
+    while (!existsSync(join(dir, step.gate + '-release'))) await Bun.sleep(1)
+  }
   if (step.controlled) {
     rmSync(join(dir, 'window-stopped'), { force: true })
     rmSync(join(dir, 'window-release'), { force: true })
@@ -193,6 +203,7 @@ if (typeof step === 'object') {
     })
     while (!existsSync(join(dir, 'grandchild-ready'))) await Bun.sleep(10)
   }
+  if (step.ready) writeFileSync(join(dir, step.ready), JSON.stringify(owned))
   if (step.live) await liveActivity(dir, root, phase, process.pid, step.live, statusFd)
   const base = join(root, step.archive ? 'var/cache/apt/archives/partial' : 'var/lib/apt/lists/partial')
   mkdirSync(base, { recursive: true })
@@ -563,6 +574,345 @@ read() {
     expect(Number(eta)).toBeGreaterThan(0)
     expect(Number(eta)).toBeLessThanOrEqual(Number(remaining))
   }
+
+  type WaitOrder = 'phase-first' | 'tick-first' | 'before-registration' | 'sampling' | 'stop'
+  interface WaitScenario {
+    order: WaitOrder
+    code?: number
+    missing?: 'event' | 'pid' | 'stop'
+    diagnostic?: boolean
+    signal?: 'TERM' | 'INT'
+    boundary?: 'event-publication' | 'pid-publication' | 'blocked-event' | 'cancel-tick' | 'tick-publication'
+    residual?: boolean
+    eventFault?: 'unexpected' | 'empty'
+    poisonClockAfterStop?: boolean
+    fastCap?: boolean
+    realExit?: 'kill-refusal' | 'kill-signal' | 'term-signal' | 'tick-signal'
+  }
+
+  interface WaitRecord { kind: string; pid: number; rc: number }
+
+  function waitRecords(): WaitRecord[] {
+    const path = join(scratch, 'wait-ledger')
+    return existsSync(path) ? readFileSync(path, 'utf8').trim().split('\n').filter(Boolean).map(line => {
+      const [kind, pid, rc] = line.split('\t')
+      return { kind: kind!, pid: Number(pid), rc: Number(rc) }
+    }) : []
+  }
+
+  // The observer delegates to Bash's real builtin in the helper's shell.
+  // Its locals deliberately cannot shadow the variable named by wait -p:
+  // Bash assigns it dynamically in the caller, including unsetting it when
+  // no event is selected. Only the status/diagnostic fault rows alter a result.
+  function observeWaits(scenario: WaitScenario) {
+    if (!scenario.realExit) pinClockTicks()
+    writeFileSync(join(scratch, 'wait-clock'), '100.00\n')
+    const hook = join(scratch, 'wait-observer.sh')
+    writeFileSync(hook, controlledClockRead + readFileSync(resolve(import.meta.dir, 'fixtures/apt-failover/wait-observer.sh'), 'utf8'))
+    const sleep = Bun.which('sleep')!
+    if (!scenario.realExit) {
+      rmSync(join(bin, 'sleep'))
+      writeFileSync(join(bin, 'sleep'), `#!${join(bin, 'bash')}\n` + String.raw`
+if [[ $1 == 1 && ! -e "$APT_TEST_DIR/wait-tick-started" ]]; then
+  tw_register
+  builtin printf started > "$APT_TEST_DIR/wait-tick-started"
+  tw_gate wait-tick-release
+  exit 0
+fi
+` + `exec "${sleep}" "$@"\n`, { mode: 0o700 })
+    }
+    return { BASH_ENV: hook, TW_ORDER: scenario.order, TW_MISSING: scenario.missing ?? '',
+      TW_DIAGNOSTIC: scenario.diagnostic ? 'yes' : '', TW_BOUNDARY: scenario.boundary ?? '', TW_SIGNAL: scenario.signal ?? '',
+      TW_EVENT_FAULT: scenario.eventFault ?? '', TW_POISON_AFTER_STOP: scenario.poisonClockAfterStop ? 'yes' : '',
+      TW_FAST_CAP: scenario.fastCap ? 'yes' : '', TW_REAL_EXIT: scenario.realExit ?? '', TW_REAL_SLEEP: sleep }
+  }
+
+  async function observedPhase(scenario: WaitScenario) {
+    const env = observeWaits(scenario)
+    let finished = false
+    const work = timed({ update: [{ durationMs: 0, gate: 'wait-phase', code: scenario.code ?? 0,
+      stdout: 'phase stdout sentinel\n', stderr: 'phase stderr sentinel\n', stubbornGrandchild: scenario.residual }] }, {
+      env: { ...env, CSCB_APT_TOTAL_SECONDS: scenario.fastCap ? '540' : '60', CSCB_APT_STALL_SECONDS: '30',
+        ...(scenario.order === 'stop' ? { CSCB_APT_UPDATE_SECONDS: scenario.fastCap ? '10' : '1' } : {}) },
+      backstopMs: GROUP_CHILD_BACKSTOP_MS,
+    }).finally(() => { finished = true })
+    const drive = (async () => {
+      const until = performance.now() + 4000
+      const ready = scenario.boundary === 'cancel-tick' ? 'wait-cancel-ready' : 'wait-event-ready'
+      let eventReleased = false
+      while (!finished && performance.now() < until) {
+        if (existsSync(join(scratch, 'wait-event-ready')) && existsSync(join(scratch, 'wait-phase-ready'))) {
+          const [pid, hostPid] = readFileSync(join(scratch, 'wait-event-ready'), 'utf8').trim().split('\t').map(Number)
+          let blocked = false
+          try { blocked = readFileSync(`/proc/${hostPid}/wchan`, 'utf8').trim() === 'do_wait' } catch {}
+          // Both children are file-gated. do_wait after the observer's marker
+          // therefore identifies the real builtin wait, not a timed guess.
+          if (!eventReleased && blocked) {
+            if (scenario.boundary === 'blocked-event') {
+              writeFileSync(join(scratch, 'wait-signal-boundary'), ready)
+              process.kill(pid!, `SIG${scenario.signal}` as NodeJS.Signals)
+              return
+            }
+            const release = ['tick-first', 'sampling', 'before-registration', 'stop'].includes(scenario.order)
+              ? 'wait-tick-release' : 'wait-phase-release'
+            writeFileSync(join(scratch, release), 'release')
+            eventReleased = true
+          }
+        }
+        if (scenario.boundary === 'cancel-tick' && existsSync(join(scratch, ready))) {
+          const [pid, hostPid] = readFileSync(join(scratch, ready), 'utf8').trim().split('\t').map(Number)
+          let blocked = false
+          try { blocked = readFileSync(`/proc/${hostPid}/wchan`, 'utf8').trim() === 'do_wait' } catch {}
+          if (blocked) {
+            writeFileSync(join(scratch, 'wait-signal-boundary'), ready)
+            process.kill(pid!, `SIG${scenario.signal}` as NodeJS.Signals)
+            return
+          }
+        }
+        if (eventReleased && scenario.boundary !== 'cancel-tick') return
+        await Bun.sleep(1)
+      }
+      if (!finished) throw new Error(`wait fixture did not reach ${ready}`)
+    })()
+    try {
+      return (await Promise.all([work, drive]))[0]
+    } finally {
+      // timed() owns the independent child timeout and process cleanup. Never
+      // leave a controller running against a later case's scratch directory.
+      await Promise.allSettled([work, drive])
+    }
+  }
+
+  function expectSingleCollection() {
+    const target = Number(readFileSync(join(scratch, 'wait-target'), 'utf8'))
+    const ledger = waitRecords()
+    const selected = ledger.filter(row => row.kind === 'consumed' && row.pid === target)
+    expect(selected, JSON.stringify(ledger)).toHaveLength(1)
+    return selected[0]!.rc
+  }
+
+  function expectNoRewait() {
+    const consumed = new Set<number>()
+    const duplicates: number[] = []
+    for (const row of waitRecords()) {
+      if (row.kind === 'pid-enter' && consumed.has(row.pid)) duplicates.push(row.pid)
+      if (row.kind === 'consumed') consumed.add(row.pid)
+    }
+    expect(duplicates, JSON.stringify(waitRecords())).toEqual([])
+  }
+
+  function expectWaitInvalid(result: Awaited<ReturnType<typeof timed>>) {
+    expect(result.liveAtExit, result.output).toEqual([])
+    expect(result.output).not.toMatch(/CSCB-APT (?:switch |attempt=2 |.*result=(?:success|exhausted)|.*result=failed exit=127)/)
+    expect(result.stderr).toBe('phase stderr sentinel\nCSCB-APT result=invalid reason=phase-wait-failed\n')
+    expect(result.code, result.output).toBe(2)
+    expect(aptCalls().map(call => call.phase)).toEqual(['update'])
+  }
+
+  test.each([0, 100])('b.zj9 phase-first completion %i is authoritative and consumed once', async code => {
+    const result = await observedPhase({ order: 'phase-first', code, residual: true })
+    expect(result.liveAtExit, result.output).toEqual([])
+    expect(result.code, result.output).toBe(0)
+    expect(result.output).toContain('phase stdout sentinel\n')
+    expect(result.stderr).toBe('phase stderr sentinel\n')
+    const updates = aptCalls().filter(call => call.phase === 'update')
+    expect(updates.map(call => mirrorOrder(call)[0])).toEqual(code ? mirrors.slice(0, 2) : mirrors.slice(0, 1))
+    expect(result.output.includes('phase=update result=failed exit=100')).toBe(code === 100)
+    expect(expectSingleCollection()).toBe(code)
+    expectNoRewait()
+  }, GROUP_CASE_BACKSTOP_MS)
+
+  test.each(['tick-first', 'before-registration', 'sampling'] as const)(
+    'b.zj9 %s completion preserves phase status 0 with one collection', async order => {
+      const result = await observedPhase({ order })
+      expect(result.code, result.output).toBe(0)
+      expect(result.liveAtExit, result.output).toEqual([])
+      expect(result.stderr).toBe('phase stderr sentinel\n')
+      expect(aptCalls().filter(call => call.phase === 'update').map(call => mirrorOrder(call)[0])).toEqual(mirrors.slice(0, 1))
+      if (order === 'before-registration') expect(existsSync(join(scratch, 'wait-before-registration'))).toBe(true)
+      if (order === 'sampling') expect(existsSync(join(scratch, 'wait-sampled'))).toBe(true)
+      expect(existsSync(join(scratch, 'wait-tick-selected'))).toBe(true)
+      expect(expectSingleCollection()).toBe(0)
+      expectNoRewait()
+    }, GROUP_CASE_BACKSTOP_MS)
+
+  test.each(['before-registration', 'sampling'] as const)(
+    'b.zj9 %s completion preserves phase status 100 and ordinary mirror rotation', async order => {
+      const result = await observedPhase({ order, code: 100 })
+      expect(result.code, result.output).toBe(0)
+      expect(result.liveAtExit, result.output).toEqual([])
+      expect(result.output).toContain('phase=update result=failed exit=100\n')
+      expect(aptCalls().filter(call => call.phase === 'update').map(call => mirrorOrder(call)[0])).toEqual(mirrors.slice(0, 2))
+      expect(expectSingleCollection()).toBe(100)
+      expectNoRewait()
+    }, GROUP_CASE_BACKSTOP_MS)
+
+  test.each(['update', 'install', 'configure', 'local', 'setup'] as const)(
+    'b.zj9 real %s command exit 127 refuses before any later phase or mirror', async phase => {
+      const plan: Plan = phase === 'setup' ? { setupExit: [127] } : { [phase]: [127] }
+      const result = await timed(plan, { args: phase === 'setup' ? ['nodesource-20'] : undefined })
+      expect(result.liveAtExit, result.output).toEqual([])
+      const commandPhases = calls().filter(call => call.kind !== 'timeout').map(call => call.phase)
+      const expected = phase === 'setup' ? ['configure', 'setup'] : phase === 'update' ? ['update']
+        : phase === 'configure' ? ['update', 'configure'] : phase === 'install' ? ['update', 'configure', 'install']
+          : ['update', 'configure', 'install', 'local']
+      expect(commandPhases, result.output).toEqual(expected)
+      expect(result.output).not.toMatch(/result=(?:success|exhausted)|result=failed exit=127|CSCB-APT switch /)
+      expect(result.stderr).toBe('CSCB-APT result=invalid reason=phase-wait-failed\n')
+      expect(result.code, result.output).toBe(2)
+    })
+
+  test.each([
+    ['event', 'phase-first'], ['pid', 'before-registration'], ['stop', 'stop'],
+  ] as const)('b.zj9 injected missing phase status on %s collection refuses and stops writers', async (missing, order) => {
+    const result = await observedPhase({ order, missing })
+    expect(waitRecords().some(row => row.kind === `injected-${missing}`), JSON.stringify(waitRecords())).toBe(true)
+    expectWaitInvalid(result)
+  }, GROUP_CASE_BACKSTOP_MS)
+
+  test.each(['before-registration', 'sampling'] as const)(
+    'b.zj9 injected supervising wait diagnostic on %s is withheld while phase streams and terminal line survive', async order => {
+      const result = await observedPhase({ order, diagnostic: true, code: 100 })
+      expect(result.code, result.output).toBe(0)
+      expect(result.liveAtExit, result.output).toEqual([])
+      expect(result.stdout).toContain('phase stdout sentinel\n')
+      expect(result.stdout).toContain('phase=update result=failed exit=100\n')
+      expect(result.stdout).toContain(`CSCB-APT attempt=2 mirror=${mirrors[1]} result=success\n`)
+      expect(existsSync(join(scratch, order === 'sampling' ? 'wait-sampled' : 'wait-tick-selected'))).toBe(true)
+      expect(result.stderr).toBe('phase stderr sentinel\n')
+    }, GROUP_CASE_BACKSTOP_MS)
+
+  test('b.zj9 injected wait diagnostic suppression preserves the invalid refusal after a requested stop', async () => {
+    const result = await observedPhase({ order: 'stop', missing: 'stop', diagnostic: true })
+    expect(result.stdout).toContain('phase stdout sentinel\n')
+    expect(existsSync(join(scratch, 'wait-stop-requested'))).toBe(true)
+    expectWaitInvalid(result)
+  }, GROUP_CASE_BACKSTOP_MS)
+
+  test.each(['unexpected', 'empty'] as const)(
+    'b.zj9 injected %s event identity refuses while the phase is still alive', async eventFault => {
+      const result = await observedPhase({ order: 'tick-first', eventFault })
+      const ledger = waitRecords()
+      expect(ledger.filter(row => row.kind === `injected-${eventFault}-event`), JSON.stringify(ledger)).toHaveLength(1)
+      expect(ledger.filter(row => row.kind === 'phase-alive-at-injection')).toHaveLength(1)
+      expect(result.stdout).toContain('phase stdout sentinel\n')
+      expectWaitInvalid(result)
+      expectNoRewait()
+    }, GROUP_CASE_BACKSTOP_MS)
+
+  test('b.zj9 injected post-stop status refusal does not reopen an already verified group clock', async () => {
+    const result = await observedPhase({ order: 'stop', missing: 'stop', poisonClockAfterStop: true })
+    expect(existsSync(join(scratch, 'wait-clock-poisoned'))).toBe(true)
+    expect(waitRecords().filter(row => row.kind === 'clock-after-verified-stop'), JSON.stringify(waitRecords())).toEqual([])
+    expectWaitInvalid(result)
+  }, GROUP_CASE_BACKSTOP_MS)
+
+  test('b.zj9 a real KILL status at a hard cap is reported as timeout 124 and rotates normally', async () => {
+    // Advance virtual time past a ten-second cap plus its grace while both
+    // children are gated. The real timeout's ten-second timer remains intact;
+    // our four-second readiness backstop keeps its independent expiry later.
+    const result = await observedPhase({ order: 'stop', fastCap: true })
+    expect(result.liveAtExit, result.output).toEqual([])
+    expect(result.code, result.output).toBe(0)
+    expect(result.stderr).toBe('phase stderr sentinel\n')
+    expect(expectSingleCollection()).toBe(137)
+    expect(result.stdout).toContain('CSCB-APT attempt=1 phase=update result=failed exit=124\n')
+    expect(result.stdout).not.toContain('result=failed exit=137')
+    expect(aptCalls().filter(call => call.phase === 'update').map(call => mirrorOrder(call)[0])).toEqual(mirrors.slice(0, 2))
+    expectNoRewait()
+  }, GROUP_CASE_BACKSTOP_MS)
+
+  test.each((['TERM', 'INT'] as const).flatMap(signal =>
+    (['event-publication', 'pid-publication', 'blocked-event', 'cancel-tick', 'tick-publication'] as const).map(boundary => [signal, boundary] as const)))(
+    'b.zj9 %s at %s preserves signal exit and stops the real group without rewaiting a consumed status', async (signal, boundary) => {
+      const result = await observedPhase({ order: boundary === 'pid-publication' ? 'before-registration' : 'phase-first', signal, boundary, residual: true })
+      expect(result.liveAtExit, result.output).toEqual([])
+      expect(result.code, result.output).toBe(signal === 'TERM' ? 143 : 130)
+      expect(result.stderr).toBe('phase stderr sentinel\n')
+      expect(result.output).not.toMatch(/result=(?:invalid|failed|success|exhausted)|CSCB-APT switch /)
+      expect(aptCalls().map(call => call.phase)).toEqual(['update'])
+      if (boundary === 'blocked-event' || boundary === 'cancel-tick') expect(existsSync(join(scratch, 'wait-signal-boundary'))).toBe(true)
+      if (boundary === 'blocked-event') {
+        const target = Number(readFileSync(join(scratch, 'wait-target'), 'utf8'))
+        expect(waitRecords().filter(row => row.kind === 'pid-enter' && row.pid === target), JSON.stringify(waitRecords())).toEqual([])
+      }
+      if (boundary === 'tick-publication') {
+        expect(waitRecords().some(row => row.kind === 'exit-tick-signal'), JSON.stringify(waitRecords())).toBe(true)
+      }
+      expectNoRewait()
+    }, GROUP_CASE_BACKSTOP_MS)
+
+  test.each(['kill-refusal', 'kill-signal', 'term-signal', 'tick-signal'] as const)(
+    'b.zj9 B1 real %s EXIT leaves no Bash job notice on stderr', async realExit => {
+      const stubborn = realExit.startsWith('kill-')
+      let finished = false
+      const work = timed({ update: [{ durationMs: 20000, stubbornGrandchild: stubborn, ready: 'exit-command-ready',
+        stdout: 'phase stdout sentinel\n', stderr: 'phase stderr sentinel\n' }] }, {
+        env: { ...observeWaits({ order: 'phase-first', realExit }), CSCB_APT_TOTAL_SECONDS: '60', CSCB_APT_STALL_SECONDS: '30' },
+        backstopMs: GROUP_CHILD_BACKSTOP_MS,
+      }).finally(() => { finished = true })
+      const signal = (async () => {
+        if (realExit !== 'tick-signal') return
+        const until = performance.now() + 4000
+        while (!finished && performance.now() < until) {
+          try {
+            const tick: { pid: number; hostPid: number; helperPid: number; phasePid: number } =
+              JSON.parse(readFileSync(join(scratch, 'exit-tick-ready'), 'utf8'))
+            const command: OwnedProcess = JSON.parse(readFileSync(join(scratch, 'exit-command-ready'), 'utf8'))
+            const parent = ownedProcesses().find(entry => entry.pid === tick.helperPid)
+            const tickOwner = ownedProcesses().find(entry => entry.pid === tick.pid)
+            // The tick has exec'd the real sleep, both children remain live,
+            // and the real builtin wait is blocked. No wait wrapper/redirect
+            // may surround EXIT in these diagnostic-scope cases.
+            if (parent && tickOwner && command.pgid === tick.phasePid
+              && processState(parent.hostPid)?.start === parent.start
+              && processState(tick.hostPid)?.start === tickOwner.start
+              && processState(command.hostPid)?.start === command.start
+              && readFileSync(`/proc/${tick.hostPid}/comm`, 'utf8').trim() === 'sleep'
+              && readFileSync(`/proc/${parent.hostPid}/wchan`, 'utf8').trim() === 'do_wait') {
+              writeFileSync(join(scratch, 'exit-requested'), String(tick.phasePid))
+              process.kill(parent.pid, 'SIGTERM')
+              return
+            }
+          } catch { /* Wait for complete readiness records or process state. */ }
+          await Bun.sleep(1)
+        }
+        if (!finished) throw new Error('real EXIT fixture did not reach a blocked native wait')
+      })()
+      let result: Awaited<ReturnType<typeof timed>>
+      try {
+        result = (await Promise.all([work, signal]))[0]
+      } finally {
+        await Promise.allSettled([work, signal])
+      }
+      expect(existsSync(join(scratch, 'exit-requested')), result.output).toBe(true)
+      expect(result.liveAtExit, result.output).toEqual([])
+      expect(result.code, result.output).toBe(realExit === 'kill-refusal' ? 2 : 143)
+      expect(result.stdout).toContain('phase stdout sentinel\n')
+      expect(aptCalls().map(call => call.phase)).toEqual(['update'])
+      expect(result.stdout).not.toMatch(/result=(?:failed|success|exhausted)|CSCB-APT switch /)
+      const signals = readFileSync(join(scratch, 'exit-group-signals'), 'utf8').trim().split('\n').map(line => {
+        const [signal, at, pgid] = line.split('\t')
+        return { signal, at: Number(at), pgid: Number(pgid) }
+      })
+      expect(signals[0]!.signal).toBe('-TERM')
+      if (stubborn) {
+        const killed = signals.find(entry => entry.signal === '-KILL')!
+        expect(killed, JSON.stringify(signals)).toBeDefined()
+        const graceStart = Number(readFileSync(join(scratch, 'exit-grace-clock'), 'utf8'))
+        expect(killed.at - graceStart).toBeGreaterThanOrEqual(500)
+        expect(existsSync(join(scratch, 'grandchild-ready'))).toBe(true)
+        expect(readFileSync(join(scratch, 'grandchild-terms.jsonl'), 'utf8').trim().split('\n').length).toBeGreaterThan(0)
+        expect(completedActivities()).toEqual([])
+      } else {
+        // stop_phase still tries KILL on an already-gone group. Its leader
+        // must have exited on TERM before that attempt, not died from KILL.
+        expect(readFileSync(join(scratch, 'exit-phase-before-kill'), 'utf8')).toBe('gone\n')
+      }
+      if (realExit === 'tick-signal') expect(existsSync(join(scratch, 'exit-tick-cancelled'))).toBe(true)
+      expect(result.stderr).toBe('phase stderr sentinel\n'
+        + (realExit === 'kill-refusal' ? 'CSCB-APT result=invalid reason=progress-read-failed\n' : ''))
+    }, GROUP_CASE_BACKSTOP_MS)
 
   test.each([
     ['R1 two slowload mirrors', 2, [138, 220, 80], [78, 77, 50]],
@@ -1091,7 +1441,10 @@ find() {
     expect(limits[0]).toBe(458)
     expect(limits[3]).toBe(353)
     expect(result.output).toContain(`CSCB-APT switch attempt=3 mirror=${mirrors[2]} next=${mirrors[0]} reason=failed\n`)
-    if (retry === 0) expect(result.output).toContain(`CSCB-APT attempt=4 mirror=${mirrors[0]} result=success`)
+    if (retry === 0) {
+      expect(result.output).toContain(`CSCB-APT attempt=4 mirror=${mirrors[0]} result=success`)
+      expect(result.stderr).toBe('')
+    }
     else expect(result.stderr).toBe('CSCB-APT result=exhausted attempts=4\n')
     expect(result.liveAtExit).toEqual([])
   }, TIMED_PRODUCTION_CASE_BACKSTOP_MS)

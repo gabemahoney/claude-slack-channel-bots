@@ -120,6 +120,35 @@ continued stall enforcement and conditional index retention. These inert
 cases establish helper behavior; native apt reuse and slow-mirror throughput
 still need scheduler evidence.
 
+The same test file checks phase-completion and stderr contracts with inert
+apt/curl/dpkg boundaries and real process groups, waits and signals:
+
+| Coverage | Assertions |
+|---|---|
+| Share-ended mirror retry, exits 0 and 100 | Exact stderr is empty on success or only the exhausted terminal line on exhaustion. |
+| Phase-first, tick-first, completion before event registration and completion during sampling | One phase-status collection, no wait repeated for an already-consumed status, and preserved success/failure rotation. |
+| Real command exits 127 and injected missing statuses | `phase-wait-failed`, exit 2, no later phase or mirror; event, saved-PID and post-stop collection paths. Unexpected/empty event identities also refuse, and post-verification refusal takes no new cleanup clock sample. |
+| Injected supervising-wait diagnostics | Wait diagnostics are withheld while phase stdout/stderr, failed/success records and invalid refusals remain visible. |
+| TERM/INT during blocked event waits, event/PID/tick publication and pending-tick cancellation | Original 143/130 exit, stopped real groups, no replacement terminal result or repeated status wait; blocked-event EXIT collects no phase outcome. |
+| Real KILL at a controlled hard cap | Raw 137 is collected once and reported as timeout 124 with normal mirror rotation. |
+
+[`wait-observer.sh`](fixtures/apt-failover/wait-observer.sh) supplies per-case
+gates and a ledger around the real wait builtin. Only named fault cases alter
+its returned status/identity or inject a diagnostic.
+
+The four real-clock EXIT
+cases (`kill-refusal`, `kill-signal`, `term-signal`, `tick-signal`) remove that
+wait wrapper so its redirection cannot conceal cleanup notices. They check
+exact stderr, selected refusal/signal exits and stopped writers; the KILL
+cases retain at least five seconds of real grace, with ordinary TERM and
+pending native-tick cancellation controls.
+
+Local runs, including those with a PID-namespace/host-`/proc` mismatch, do not
+replace scheduler cleanup evidence or the required uninstrumented Ubuntu
+22.04 Bash 5.1 regression proof: at least 300 runs per condition, plain and
+loaded, with zero failures. The native `wait_for: No record of process`
+warning's emitter remains subject to the separate pinning job.
+
 Historical evidence: the Main Agent ran job `j20261214194247-f9f1bd` successfully with helper
 SHA-256 `f73c2def1a7d4ce690425420e7864d7d0ecf0e0062567dac65f6a8b80e4ccff0`:
 control 7 s, rotation 67 s (update exit 124 on attempts 1 and 2, success on

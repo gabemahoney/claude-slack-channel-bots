@@ -140,6 +140,7 @@ done > "$apt_dir/sources.list"
 
 POST_KILL_VERIFY_CS=500
 phase_pid= tick_pid= phase_deadline=0 status_dir= status_fd=
+phase_collected=0 group_verified=0 wait_owner=
 close_status() {
     if [[ -n $status_fd ]]; then
         exec {status_fd}<&-
@@ -156,9 +157,51 @@ cleanup_status_files() {
 cancel_tick() {
     if [[ -n $tick_pid ]]; then
         kill "$tick_pid" 2>/dev/null || :
-        wait "$tick_pid" 2>/dev/null || :
-        tick_pid=
+        # EXIT may interrupt a wait after Bash consumed its status but before
+        # the caller published that fact. Signal it, without waiting again.
+        if [[ -z $wait_owner ]]; then
+            wait_owner=tick
+            wait "$tick_pid" 2>/dev/null || :
+            tick_pid= wait_owner=
+        fi
     fi
+}
+
+# The sole owner of the raw phase status. An event can select the tick while
+# Bash retains an already-ended phase only in its saved PID-status table.
+collect_phase() {
+    (( ! phase_collected )) || return 0
+    local completed= rc=0
+    wait_owner=phase
+    if [[ $1 == event ]]; then
+        wait_owner=event
+        wait -n -p completed "$phase_pid" "$tick_pid" 2>/dev/null || rc=$?
+        # An unusable identity cannot prove the tick is still pending. Keep
+        # ownership through refusal so EXIT disposes of it without rewaiting.
+        if [[ ${completed-} != "$phase_pid" ]]; then
+            if [[ ${completed-} == "$tick_pid" ]]; then
+                # Publish tick consumption before a phase-gone fallback or
+                # cancellation can try to collect the same tick again.
+                tick_pid=
+            elif [[ -n ${completed-} ]]; then
+                invalid phase-wait-failed
+            fi
+            if kill -0 "$phase_pid" 2>/dev/null; then
+                [[ -n ${completed-} ]] || invalid phase-wait-failed
+                wait_owner=
+                return 1
+            fi
+            rc=0 wait_owner=phase
+            wait "$phase_pid" 2>/dev/null || rc=$?
+        fi
+    else
+        wait "$phase_pid" 2>/dev/null || rc=$?
+    fi
+    # Keep ownership through publication, including a trapped signal in the
+    # wait's return path. A collected leader does not verify its descendants.
+    phase_rc=$rc phase_collected=1 wait_owner=
+    ((phase_rc != 127)) || invalid phase-wait-failed
+    return 0
 }
 
 # A killed orphan can remain as a zombie until init reaps it. Check only this
@@ -190,7 +233,7 @@ stop_phase() {
         until=$((reserve_deadline + 500))
     fi
     cancel_tick
-    if [[ -n $phase_pid ]]; then
+    if [[ -n $phase_pid ]] && (( ! group_verified )); then
         # timeout already sends TERM at its deadline. A second TERM can make
         # GNU timeout escalate immediately instead of allowing its 5s grace.
         clock || return 1
@@ -216,7 +259,12 @@ stop_phase() {
             fi
             sleep 0.01
         done
-        wait "$phase_pid" 2>/dev/null || :
+        group_verified=1
+    fi
+    if [[ -n $phase_pid ]]; then
+        # EXIT already has its selected signal/error status. Only normal
+        # supervision collects a phase outcome, once live writers are gone.
+        if [[ ! -v cleanup_status ]]; then collect_phase finished; fi
         phase_pid=
     fi
     close_status
@@ -224,10 +272,22 @@ stop_phase() {
 cleanup() {
     local cleanup_status=$?
     trap - EXIT ERR
+    # EXIT discards uncollected outcomes. Remove the phase's shell job before
+    # signalling or any foreground cleanup can announce its killed status.
+    # Keep its PID/PGID for the same kernel-based group verification below.
+    if [[ -n $phase_pid ]] && (( ! phase_collected )); then
+        builtin disown "$phase_pid" 2>/dev/null || :
+    fi
+    # An interrupted wait may already have consumed the tick. Its owner is
+    # abandoned on EXIT; dispose of notification without another wait. With
+    # no active owner, cancel_tick still collects its pending tick normally.
+    if [[ -n $tick_pid && -n $wait_owner ]]; then
+        builtin disown "$tick_pid" 2>/dev/null || :
+    fi
     cancel_tick
     # Normal terminal paths already verified and cleared the phase. A broken
     # clock after that must not replace success/exhaustion with a refusal.
-    if [[ -n $phase_pid ]]; then
+    if [[ -n $phase_pid ]] && (( ! group_verified )); then
         if clock && stop_phase "$((now + 500))"; then
             :
         else
@@ -270,23 +330,16 @@ sample_bytes() {
     for path in "${!current[@]}"; do completed_files[$path]=${current[$path]}; done
 }
 
-# Wait for either the actual command or one sample tick. Explicit wait also
-# handles commands which finish before wait -n registers their completed job.
+# Wait for either the actual command or one sample tick. The collector also
+# handles a phase that finishes before wait -n registers its completed job.
 wait_tick() {
-    local completed= rc=0
     sleep 1 &
     tick_pid=$!
-    wait -n -p completed "$phase_pid" "$tick_pid" 2>/dev/null || rc=$?
-    if [[ ${completed-} == "$phase_pid" ]] || ! kill -0 "$phase_pid" 2>/dev/null; then
-        if [[ ${completed-} != "$phase_pid" ]]; then
-            rc=0
-            wait "$phase_pid" || rc=$?
-        fi
-        phase_rc=$rc
+    if collect_phase event; then
         cancel_tick
         return 1
     fi
-    tick_pid=
+    return 0
 }
 
 reset_estimate() {
@@ -383,7 +436,7 @@ watch_phase() {
         if ((now >= phase_deadline)); then
             phase_ended_at=$now
             stop_phase "$((phase_deadline + 500))"
-            phase_rc=124
+            phase_timed_out=1
             break
         fi
         if ((watched)); then
@@ -392,14 +445,14 @@ watch_phase() {
             budget
             # A completed phase wins over a sampled low-growth observation.
             if ! kill -0 "$phase_pid" 2>/dev/null; then
-                wait "$phase_pid" || phase_rc=$?
+                collect_phase finished
                 break
             fi
             # Traversal/clock retries also consume the immutable hard limit.
             if ((now >= phase_deadline)); then
                 phase_ended_at=$now
                 stop_phase "$((phase_deadline + 500))"
-                phase_rc=124
+                phase_timed_out=1
                 break
             fi
             tail=$((tail + 1))
@@ -428,7 +481,7 @@ watch_phase() {
         fi
         if ((share_deadline > 0 && now >= share_deadline)); then
             if ! extend_share "$phase" "$growth" "$activity_at"; then
-                phase_ended_at=$now phase_share_ended=1 phase_rc=124
+                phase_ended_at=$now phase_share_ended=1 phase_timed_out=1
                 stop_phase "$((now + 500))"
                 break
             fi
@@ -473,7 +526,7 @@ run_phase() {
         check_reserve "$phase" || { close_status; return 1; }
     fi
     local phase_start=$now limit=$((deadline - now)) duration limit_reason=budget share=0 phase_ended_at=0
-    local share_deadline=0 phase_share_ended=0 status_fragment= status_discard=0
+    local share_deadline=0 phase_share_ended=0 phase_timed_out=0 status_fragment= status_discard=0
     local -a status_times=() status_fractions=()
     local status_head status_tail status_count status_item status_first_at status_first_fraction status_at
     reset_estimate
@@ -495,13 +548,13 @@ run_phase() {
     printf -v duration '%s.%02ds' "$((limit / 100))" "$((limit % 100))"
     printf 'CSCB-APT attempt=%s mirror=%s phase=%s%s\n' "$attempt" "$mirror" "$phase" "$order_field"
     order_field=
+    phase_rc=0 phase_collected=0 group_verified=0
     if [[ -n $status_fd ]]; then
         LC_ALL=C setsid timeout -k 5s "$duration" "$@" 3>> "$status_dir/acquire" &
     else
         setsid timeout -k 5s "$duration" "$@" &
     fi
     phase_pid=$!
-    phase_rc=0
     watch_phase "$phase" "$watched" "$phase_start" "$bytes" || return 1
     budget
     if ((phase_ended_at == 0)); then phase_ended_at=$now; fi
@@ -512,12 +565,15 @@ run_phase() {
         stop_phase "$until"
     fi
     budget
-    if ((phase_share_ended)) || { (((phase_rc == 124 || phase_rc == 137) && phase_ended_at >= phase_deadline)) && [[ $limit_reason == share ]]; }; then
+    ((phase_collected)) || invalid phase-wait-failed
+    local result_rc=$phase_rc
+    if ((phase_timed_out)); then result_rc=124; fi
+    if ((phase_share_ended)) || { (((result_rc == 124 || result_rc == 137) && phase_ended_at >= phase_deadline)) && [[ $limit_reason == share ]]; }; then
         end_share "$phase" "$share" "$((phase_ended_at - phase_start))"
         return 1
     fi
-    if ((phase_rc != 0)); then
-        printf 'CSCB-APT attempt=%s phase=%s result=failed exit=%s\n' "$attempt" "$phase" "$phase_rc"
+    if ((result_rc != 0)); then
+        printf 'CSCB-APT attempt=%s phase=%s result=failed exit=%s\n' "$attempt" "$phase" "$result_rc"
         return 1
     fi
 }

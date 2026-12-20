@@ -327,6 +327,9 @@ CSCB-APT clock-read-failed step=STEP status=RC attempts=N
 CSCB-APT result=invalid reason=CAUSE
 ```
 
+Each supervising wait withholds its own diagnostics individually. Phase
+stdout/stderr and the `CSCB-APT` lines remain visible on their usual streams.
+
 Success exits 0; exhaustion or budget expiry exits 1. A stall emits no
 duplicate failed record; budget expiry emits no `attempts=` terminal record.
 `elapsed` is integer seconds at expiry observation, before group cleanup.
@@ -340,7 +343,9 @@ phase that cannot start logs `share=0.00 elapsed=0.00`; its mirror is eligible
 for a deferred retry, and the following switch uses `reason=share`.
 
 A finished result keeps its exit status through EXIT cleanup, which needs no
-clock once its phase has stopped.
+clock once its phase has stopped. Terminal cleanup discards outstanding shell
+job notifications while retaining the phase's process-group identity for real
+group-exit verification.
 
 An unfinished phase's cleanup retries its
 clock too; if that still fails, it sends group KILL without another wait or
@@ -351,9 +356,17 @@ while that supervisor is alive; this clockless fallback does not verify exit.
 
 Invalid arguments/configuration or local setup exits 2. Supervisor refusal
 causes are `clock-read-failed` (a failed or invalid clock stat read or
-`getconf CLK_TCK` result), `progress-read-failed` (byte sampling) and
-`phase-stop-failed` (group-exit verification); fix that environment failure
-before retrying. A live group surviving verification refuses the next mirror.
+`getconf CLK_TCK` result), `progress-read-failed` (byte sampling),
+`phase-stop-failed` (group-exit verification) and `phase-wait-failed` (a raw
+127 from a phase wait or an unaccountable completion).
+
+These refusals exit 2
+without starting another phase or mirror; resolve the cause before retrying.
+A live group surviving verification refuses the next mirror.
+
+A raw phase-wait
+127 is never reported as a failed mirror or masked as a timeout; it can mean
+either a command exited 127 or its status was unavailable.
 
 Clock refusal adds the `clock-read-failed step=...` stderr line before the
 unchanged invalid result. `status` is the child's step code (11 through 16
