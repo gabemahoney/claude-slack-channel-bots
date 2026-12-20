@@ -113,6 +113,9 @@ import {
   SET_CHANNEL_DELIVERY_TOOL,
   slackRefusalToolErrorText,
   replyPartialFailureText,
+  REPLY_CHOICE_REFUSAL,
+  REPLY_THREAD_REFUSAL,
+  REPLY_CHANNEL_REFUSAL,
   OWN_POST_UPLOAD_REFUSED,
   type PersonaTargetAction,
   type PersonaTargetCheck,
@@ -223,7 +226,7 @@ type ToolResult = { isError?: boolean; content: Array<{ type: string; text: stri
 
 /** Arguments for each tool aimed at `target`. */
 const TOOL_ARGS: Record<ToolName, (target: string) => Record<string, unknown>> = {
-  reply: (t) => ({ chat_id: t, text: 'hello' }),
+  reply: (t) => ({ chat_id: t, text: 'hello', reply_in: 'channel' }),
   react: (t) => ({ chat_id: t, message_id: MSG_TS, emoji: 'thumbsup' }),
   edit_message: (t) => ({ chat_id: t, message_id: MSG_TS, text: 'edited' }),
   fetch_messages: (t) => ({ channel: t }),
@@ -1467,7 +1470,7 @@ describe('tool posting scope (through the MCP server)', () => {
   test('reply posts carry no username or icon override', async () => {
     const session = await openPersonaSession(h.alpha)
 
-    await session.call('reply', { chat_id: A_ALL, text: 'hi', thread_ts: MSG_TS })
+    await session.call('reply', { reply_in: 'thread', chat_id: A_ALL, text: 'hi', thread_ts: MSG_TS })
 
     expect(stubOf(h.alpha).calls.postMessage).toEqual([
       { channel: A_ALL, text: 'hi', thread_ts: MSG_TS, unfurl_links: false, unfurl_media: false },
@@ -1568,7 +1571,7 @@ describe('DM targets (through the MCP server)', () => {
     trackAck(h.alpha.key, D, MSG_TS)
     const session = await openPersonaSession(h.alpha)
 
-    const result = await session.call('reply', { chat_id: D, text: 'hi', message_id: MSG_TS })
+    const result = await session.call('reply', { reply_in: 'channel', chat_id: D, text: 'hi', message_id: MSG_TS })
 
     expect(result.isError).toBeUndefined()
     expect(result.content[0]!.text).toStartWith(`Sent 1 message(s) to ${D} [ts: `)
@@ -1597,7 +1600,7 @@ describe('DM targets (through the MCP server)', () => {
       trackAck(h.alpha.key, OPENED, MSG_TS)
       const session = await openPersonaSession(h.alpha)
 
-      const result = await session.call('reply', { chat_id: user, text: 'hello there', ...extraArgs })
+      const result = await session.call('reply', { reply_in: 'channel', chat_id: user, text: 'hello there', ...extraArgs })
 
       expect(result.isError).toBeUndefined()
       expect(result.content[0]!.text).toStartWith(`Sent 1 message(s) to ${OPENED} (the DM with ${user}) [ts: `)
@@ -1614,23 +1617,22 @@ describe('DM targets (through the MCP server)', () => {
     },
   )
 
-  test('a multi-chunk reply with a file to a user ID opens the DM once and sends every chunk there, then the file under the first chunk', async () => {
+  test('a multi-chunk reply with a file to a user ID opens the DM once and sends every chunk there, then the file in the main conversation', async () => {
     applyPersona(h.alpha, true)
     stubOf(h.alpha).script.open.push(openedDm(OPENED))
     const file = join(h.inboxDir, 'out.txt')
     writeFileSync(file, 'data')
-    const posted = recordPostedTs(h.alpha)
     const deps = depsWithReplySettings({ reply_chunk_limit: 5 })
     const session = await openSession(registerSession(h.alpha.working_directory, h.alpha.key, makeTransport(), makeServer()), deps)
 
-    const result = await session.call('reply', { chat_id: U, text: 'one\ntwo\nthree', files: [file] })
+    const result = await session.call('reply', { reply_in: 'channel', chat_id: U, text: 'one\ntwo\nthree', files: [file] })
 
     expect(result.isError).toBeUndefined()
     const log = stubOf(h.alpha).callLog
     expect(log.map((c) => c.method)).toEqual(['conversations.open', 'chat.postMessage', 'chat.postMessage', 'chat.postMessage', 'filesUploadV2'])
     expect(stubOf(h.alpha).calls.postMessage.map((c) => [c.channel, (c as { text?: string }).text])).toEqual([[OPENED, 'one\n'], [OPENED, 'two\n'], [OPENED, 'three']])
     expect(stubOf(h.alpha).calls.filesUploadV2).toEqual([
-      { channel_id: OPENED, file_uploads: [{ file, filename: 'out.txt' }], thread_ts: posted[0] },
+      { channel_id: OPENED, file_uploads: [{ file, filename: 'out.txt' }] },
     ] as any)
     // Every chunk and the upload are Tool Posts.
     expectNoMetadata(stubOf(h.alpha).calls.postMessage)
@@ -1678,7 +1680,7 @@ describe('DM targets (through the MCP server)', () => {
     stubOf(h.alpha).script.open.push(...open)
     const session = await openPersonaSession(h.alpha)
 
-    const result = await session.call('reply', { chat_id: U, text: 'hello' })
+    const result = await session.call('reply', { reply_in: 'channel', chat_id: U, text: 'hello' })
 
     expect(result.isError).toBe(true)
     expect(result.content[0]!.text).toBe(`Tool "reply" failed for persona ${ref()}: could not open a DM with "${U}"${tail}`)
@@ -1710,7 +1712,7 @@ describe('DM targets (through the MCP server)', () => {
     writeFileSync(file, '{}')
     const session = await openPersonaSession(h.alpha)
 
-    const result = await session.call('reply', { chat_id: U, text: 'hello', files: [file] })
+    const result = await session.call('reply', { reply_in: 'channel', chat_id: U, text: 'hello', files: [file] })
 
     expect(result.isError).toBe(true)
     expect(result.content[0]!.text).toBe(
@@ -2901,11 +2903,77 @@ describe('fetch_messages', () => {
 // reply: file guard wiring and uploads
 // ---------------------------------------------------------------------------
 
+describe('reply explicit place', () => {
+  test('pins the three actionable input refusals', () => {
+    expect(REPLY_CHOICE_REFUSAL).toBe('Choose reply_in="channel" or reply_in="thread" with thread_ts. Nothing was posted.')
+    expect(REPLY_THREAD_REFUSAL).toBe('For reply_in="thread", provide thread_ts to name the thread. Nothing was posted.')
+    expect(REPLY_CHANNEL_REFUSAL).toBe('For reply_in="channel", omit thread_ts; for a thread, use reply_in="thread" with thread_ts. Nothing was posted.')
+  })
+
+  const invalid: Array<[string, Record<string, unknown>, string]> = [
+    ['omitted choice', {}, REPLY_CHOICE_REFUSAL],
+    ['thread_ts alone', { thread_ts: MSG_TS }, REPLY_CHOICE_REFUSAL],
+    ['message_id alone', { message_id: MSG_TS }, REPLY_CHOICE_REFUSAL],
+    ...[null, false, 1, '', 'main', 'CHANNEL', {}, []].map(value =>
+      [`invalid choice ${JSON.stringify(value)}`, { reply_in: value }, REPLY_CHOICE_REFUSAL] as [string, Record<string, unknown>, string]),
+    ...[undefined, null, '', ' \n\t', 1, {}].map(value =>
+      [`unnamed thread ${JSON.stringify(value)}`, { reply_in: 'thread', ...(value === undefined ? {} : { thread_ts: value }) }, REPLY_THREAD_REFUSAL] as [string, Record<string, unknown>, string]),
+    ...[MSG_TS, '', null].map(value =>
+      [`channel with thread_ts ${JSON.stringify(value)}`, { reply_in: 'channel', thread_ts: value }, REPLY_CHANNEL_REFUSAL] as [string, Record<string, unknown>, string]),
+  ]
+  test.each(invalid)('%s refuses before any Slack/file work or acknowledgement cleanup', async (_label, args, refusal) => {
+    let fileChecks = 0
+    const own = makeRecordingOwnPostObserver()
+    trackAck(h.alpha.key, A_ALL, MSG_TS)
+    const session = await openSession(registerSession(h.alpha.working_directory, h.alpha.key, makeTransport(), makeServer()), {
+      ...h.deps, ownPosts: own.observer,
+      assertSendable: () => { fileChecks++; throw new Error('must not reach file guard') },
+    })
+    const result = await session.call('reply', { chat_id: A_ALL, text: 'answer', files: [h.credentialsFile], message_id: MSG_TS, ...args })
+    expect(result).toEqual({ isError: true, content: [{ type: 'text', text: refusal }] })
+    expect(totalSlackCalls()).toBe(0)
+    expect(fileChecks).toBe(0)
+    expect(own.calls).toEqual([])
+    // A refused call did not consume the acknowledgement.
+    expect((await session.call('reply', { chat_id: A_ALL, text: 'answer', reply_in: 'channel', message_id: MSG_TS })).isError).toBeUndefined()
+    expect(stubOf(h.alpha).calls.reactionsRemove).toHaveLength(1)
+    assertNoLeak({ result, lines: h.lines })
+  })
+
+  test.each(['strict', 'open'] as const)('%s: channel, DM and user targets refuse a missing choice before dry run or DM open', async mode => {
+    h.mode = mode
+    applyPersona(h.alpha, true)
+    const session = await openModeSession(h.alpha)
+    for (const dryRun of [false, true]) {
+      if (dryRun) process.env['SLACK_DRY_RUN'] = '1'
+      for (const chat_id of [A_ALL, 'D0DIRECT1', 'U0USER001', 'W0USER001']) {
+        for (const text of ['', 'answer']) {
+          const result = await session.call('reply', { chat_id, text, files: [h.credentialsFile], message_id: MSG_TS })
+          expect(result).toEqual({ isError: true, content: [{ type: 'text', text: REPLY_CHOICE_REFUSAL }] })
+        }
+      }
+    }
+    expect(totalSlackCalls()).toBe(0)
+  })
+
+  test.each(['D0DIRECT1', 'U0USER001', 'W0USER001'])('an explicit thread for %s posts every part in that DM thread', async chat_id => {
+    applyPersona(h.alpha, true)
+    stubOf(h.alpha).script.open.push(openedDm('D0OPENED1'))
+    const session = await openWithSettings(h.alpha, { reply_chunk_limit: 5 })
+    const result = await session.call('reply', { chat_id, reply_in: 'thread', thread_ts: MSG_TS, text: 'one\ntwo', files: writeReplyFiles('one.txt') })
+    expect(result.isError).toBeUndefined()
+    const target = chat_id.startsWith('D') ? chat_id : 'D0OPENED1'
+    expect(stubOf(h.alpha).calls.postMessage.map(p => [p.channel, p.thread_ts])).toEqual([[target, MSG_TS], [target, MSG_TS]])
+    expect(stubOf(h.alpha).calls.filesUploadV2).toEqual([{ channel_id: target, thread_ts: MSG_TS, file_uploads: fileUploads('one.txt') }] as any)
+    expect(stubOf(h.alpha).calls.conversationsOpen).toHaveLength(chat_id.startsWith('D') ? 0 : 1)
+  })
+})
+
 describe('reply files', () => {
   test('a credentials file is refused before any Slack call', async () => {
     const session = await openPersonaSession(h.alpha)
 
-    const result = await session.call('reply', { chat_id: A_ALL, text: 'here', files: [h.credentialsFile] })
+    const result = await session.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: 'here', files: [h.credentialsFile] })
 
     expect(result.isError).toBe(true)
     expect(result.content[0]!.text).toBe(`Blocked: cannot send ${h.credentialsFile} — it is a persona credentials file.`)
@@ -2913,35 +2981,35 @@ describe('reply files', () => {
     assertNoLeak({ result, lines: h.lines })
   })
 
-  // Each row's upload target is built from the ts of every posted chunk, in order.
+  // Each row asserts the explicitly chosen file target and repeated mentions.
   test.each<[string, Record<string, unknown>, Partial<ReplySettings>, number, (posted: (string | undefined)[]) => Record<string, unknown>]>([
     [
-      'top-level text with a mention: threaded under the text, the mention repeated',
+      'explicit channel text with a mention: files top level, the mention repeated',
       { text: '<@U0OMNI001> here is the plan' },
       {},
       1,
-      (posted) => ({ thread_ts: posted[0], initial_comment: '<@U0OMNI001>' }),
+      () => ({ initial_comment: '<@U0OMNI001>' }),
     ],
     [
       "the caller's thread_ts, text with a mention and a broadcast: in that thread, only the user mention repeated",
-      { text: '<@U0OMNI001> <!here> two files', thread_ts: MSG_TS },
+      { reply_in: 'thread', text: '<@U0OMNI001> <!here> two files', thread_ts: MSG_TS },
       {},
       1,
       () => ({ thread_ts: MSG_TS, initial_comment: '<@U0OMNI001>' }),
     ],
     [
-      'multi-chunk text with several and repeated mentions: under the FIRST chunk, every distinct mention once, in order',
+      'explicit channel multi-chunk text: files top level, every distinct mention once, in order',
       { text: 'hi <@U0BBB>\n<@U0AAA> and <@U0BBB>\nlast <@U0CCC|carol>' },
       { reply_chunk_limit: 30, reply_chunk_mode: 'newline' },
       3,
-      (posted) => ({ thread_ts: posted[0], initial_comment: '<@U0BBB> <@U0AAA> <@U0CCC|carol>' }),
+      () => ({ initial_comment: '<@U0BBB> <@U0AAA> <@U0CCC|carol>' }),
     ],
   ])('%s; every file goes in one upload under its own name', async (_label, args, settings, chunks, target) => {
     const files = writeReplyFiles('plan.md', 'shot.png')
     const posted = recordPostedTs(h.alpha)
     const session = await openWithSettings(h.alpha, settings)
 
-    const result = await session.call('reply', { chat_id: A_ALL, files, ...args })
+    const result = await session.call('reply', { reply_in: 'channel', chat_id: A_ALL, files, ...args })
 
     expect(result.isError).toBeUndefined()
     expect(posted).toHaveLength(chunks)
@@ -2955,12 +3023,12 @@ describe('reply files', () => {
 
   test.each<[string, Record<string, unknown>, Record<string, unknown>]>([
     ['the channel', {}, {}],
-    ["the caller's thread", { thread_ts: MSG_TS }, { thread_ts: MSG_TS }],
+    ["the caller's thread", { reply_in: 'thread', thread_ts: MSG_TS }, { thread_ts: MSG_TS }],
   ])('a files-only reply (text "") posts no message and uploads every file in one call to %s', async (_label, args, target) => {
     const files = writeReplyFiles('plan.md', 'shot.png')
     const session = await openPersonaSession(h.alpha)
 
-    const result = await session.call('reply', { chat_id: A_ALL, text: '', files, ...args })
+    const result = await session.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: '', files, ...args })
 
     expect(result.isError).toBeUndefined()
     expect(result.content[0]!.text).toBe(`Sent 0 message(s) + 2 file(s) to ${A_ALL}`)
@@ -2974,7 +3042,7 @@ describe('reply files', () => {
     const posted = recordPostedTs(h.alpha)
     const session = await openWithSettings(h.alpha, { reply_chunk_limit: 5, reply_chunk_mode: 'newline' })
 
-    const result = await session.call('reply', { chat_id: A_ALL, text: 'one\ntwo', files })
+    const result = await session.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: 'one\ntwo', files })
 
     expect(result.isError).toBeUndefined()
     expect(posted).toEqual([undefined, expect.any(String)])
@@ -2987,7 +3055,7 @@ describe('reply files', () => {
     trackAck(h.alpha.key, A_ALL, MSG_TS)
     const session = await openPersonaSession(h.alpha)
 
-    const result = await session.call('reply', { chat_id: A_ALL, text: '', files, message_id: MSG_TS })
+    const result = await session.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: '', files, message_id: MSG_TS })
 
     expect(result.isError).toBeUndefined()
     expect(stubOf(h.alpha).callLog.map((c) => c.method)).toEqual(['filesUploadV2', 'reactions.remove'])
@@ -3000,7 +3068,7 @@ describe('reply files', () => {
     stubOf(h.alpha).script.upload.push({ kind: 'platform', error: 'not_in_channel' })
     const session = await openPersonaSession(h.alpha)
 
-    const result = await session.call('reply', { chat_id: A_ALL, text: '', files, message_id: MSG_TS })
+    const result = await session.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: '', files, message_id: MSG_TS })
 
     expect(result.isError).toBe(true)
     expect(result.content[0]!.text).toBe(
@@ -3021,7 +3089,7 @@ describe('reply files', () => {
     const posted = recordPostedTs(h.alpha)
     const session = await openPersonaSession(h.alpha)
 
-    const result = await session.call('reply', { chat_id: A_ALL, text: 'here', files: [plain, link] })
+    const result = await session.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: 'here', files: [plain, link] })
 
     expect(result.isError).toBe(true)
     expect(posted).toEqual([expect.any(String)])
@@ -3049,7 +3117,7 @@ describe('reply files', () => {
       },
     })
 
-    const result = await session.call('reply', { chat_id: A_ALL, text: '', files: [plain, link], message_id: MSG_TS })
+    const result = await session.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: '', files: [plain, link], message_id: MSG_TS })
 
     expect(result.isError).toBe(true)
     expect(result.content[0]!.text).toBe(
@@ -3166,7 +3234,7 @@ describe('reply files: nested upload completions observed on the real client', (
     stub.uploadGroups.push(2)
     stub.script.completeUpload.push(completion('F0DONE0001', A_ALL, SHARE_TS), { kind: 'http', status: 500 })
     const session = await openWith(h.alpha, observedDeps(recording.observer))
-    const result = await session.call('reply', { chat_id: A_ALL, text: text ? 'here' : '', files: [inboxFile('one.txt'), inboxFile('two.txt')], message_id: MSG_TS })
+    const result = await session.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: text ? 'here' : '', files: [inboxFile('one.txt'), inboxFile('two.txt')], message_id: MSG_TS })
     expect(fileEndAnswers(recording)).toEqual([
       { kind: 'confirmed', channel: A_ALL, file: 'F0DONE0001' }, { kind: 'no-answer' },
     ])
@@ -3188,7 +3256,7 @@ describe('reply files: nested upload completions observed on the real client', (
       throw new Error('opaque aggregate rejection after confirmation')
     }) as typeof original
     const session = await openWith(h.alpha, observedDeps(recording.observer))
-    const result = await session.call('reply', { chat_id: A_ALL, text: 'here', files: [inboxFile('one.txt'), inboxFile('two.txt')] })
+    const result = await session.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: 'here', files: [inboxFile('one.txt'), inboxFile('two.txt')] })
     expect(fileEndAnswers(recording)).toEqual([
       { kind: 'confirmed', channel: A_ALL, file: 'F0DONE0001' },
       { kind: 'confirmed', channel: A_ALL, file: 'F0DONE0002' },
@@ -3208,7 +3276,7 @@ describe('reply files: nested upload completions observed on the real client', (
     stub.script.completeUpload.push(completion('F0DONE0001', A_ALL, SHARE_TS), { kind: 'platform', error: 'file_upload_failed' })
     const session = await openWith(h.alpha, observedDeps(ownPosts))
 
-    const result = await session.call('reply', { chat_id: A_ALL, text: 'here', files: [inboxFile('one.txt'), inboxFile('two.txt')], message_id: MSG_TS })
+    const result = await session.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: 'here', files: [inboxFile('one.txt'), inboxFile('two.txt')], message_id: MSG_TS })
 
     expect(result.isError).toBe(true)
     expect(result.content[0]!.text).toBe(replyPartialFailureText({ where: A_ALL, sent: 1, total: 1, lastTs: TEXT_TS, uploaded: 1, files: 2 }, 'file_upload_failed'))
@@ -3232,7 +3300,7 @@ describe('reply files: nested upload completions observed on the real client', (
     stub.script.completeUpload.push(late.outcome, { kind: 'platform', error: 'internal_error' })
     const session = await openWith(h.alpha, observedDeps(ownPosts))
 
-    const result = await session.call('reply', { chat_id: A_ALL, text: 'here', files: [inboxFile('one.txt')] })
+    const result = await session.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: 'here', files: [inboxFile('one.txt')] })
 
     expect(result.content[0]!.text).toBe(replyPartialFailureText({ where: A_ALL, sent: 1, total: 1, lastTs: TEXT_TS, uploaded: 0, files: 1 }, 'internal_error'))
     expect(fileEndAnswers(recording)).toEqual([{ kind: 'failed', code: 'internal_error' }])
@@ -3253,12 +3321,12 @@ describe('reply files: nested upload completions observed on the real client', (
       stub.script.post.push({ kind: 'ok', result: { ts: TEXT_TS } })
       const session = await openWith(h.alpha, observedDeps(ownPosts, observed))
 
-      const result = await session.call('reply', { chat_id: A_ALL, text: 'here', files: [inboxFile('one.txt')] })
+      const result = await session.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: 'here', files: [inboxFile('one.txt')] })
 
       expect(result.content[0]!.text).toBe(`Sent 1 message(s) + 1 file(s) to ${A_ALL} [ts: ${TEXT_TS}]`)
       expect(fileEndAnswers(recording)).toEqual([{ kind: 'confirmed', channel: A_ALL, file: 'F0STUB0001' }])
       expectOwnPostPairs(recording, 2)
-      expect(stub.calls.completeUploadExternal).toEqual([{ files: [{ id: 'F0STUB0001' }], channel_id: A_ALL, thread_ts: TEXT_TS }] as any)
+      expect(stub.calls.completeUploadExternal).toEqual([{ files: [{ id: 'F0STUB0001' }], channel_id: A_ALL }] as any)
     })
 
   test('concurrent uploads of one persona and of two personas each end with only their own completion, settled in reverse order', async () => {
@@ -3273,9 +3341,9 @@ describe('reply files: nested upload completions observed on the real client', (
     const fileFor: Record<string, string> = { [A_ALL]: 'F0ALLFILE1', [A_MENTIONS]: 'F0MENFILE1', [B_CHANNEL]: 'F0BETFILE1' }
 
     const replies = [
-      alphaSession.call('reply', { chat_id: A_ALL, text: 'one', files: [inboxFile('one.txt')] }),
-      alphaSession.call('reply', { chat_id: A_MENTIONS, text: 'two', files: [inboxFile('two.txt')] }),
-      betaSession.call('reply', { chat_id: B_CHANNEL, text: 'three', files: [inboxFile('three.txt')] }),
+      alphaSession.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: 'one', files: [inboxFile('one.txt')] }),
+      alphaSession.call('reply', { reply_in: 'channel', chat_id: A_MENTIONS, text: 'two', files: [inboxFile('two.txt')] }),
+      betaSession.call('reply', { reply_in: 'channel', chat_id: B_CHANNEL, text: 'three', files: [inboxFile('three.txt')] }),
     ]
     await settleMicrotasks(() => alpha.calls.completeUploadExternal.length === 2 && beta.calls.completeUploadExternal.length === 1)
     const channelOf = (stub: StubSlack, i: number) => (stub.calls.completeUploadExternal[i] as { channel_id: string }).channel_id
@@ -3302,7 +3370,7 @@ describe('reply files: nested upload completions observed on the real client', (
     stub.script.completeUpload.push(inside.outcome)
     const session = await openWith(h.alpha, observedDeps(ownPosts))
 
-    const reply = session.call('reply', { chat_id: A_ALL, text: 'here', files: [inboxFile('one.txt')] })
+    const reply = session.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: 'here', files: [inboxFile('one.txt')] })
     await settleMicrotasks(() => stub.calls.completeUploadExternal.length === 1)
     expect(await stub.web.files.completeUploadExternal({ files: [{ id: 'F0OUTSIDE1' }], channel_id: A_ALL })).toMatchObject({ ok: true, files: [{ id: 'F0OUTSIDE1' }] })
     inside.settle(completion('F0INSIDE01'))
@@ -3350,7 +3418,7 @@ describe('reply without an own-post observer', () => {
       ...depsWithReplySettings({ reply_chunk_mode: 'length', reply_chunk_limit: 8 }), log: (line) => void logged.push(line),
     })
 
-    const result = await session.call('reply', { chat_id: A_ALL, text: PARTS.join('') })
+    const result = await session.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: PARTS.join('') })
 
     const sent = failing - 1
     expect(result.isError).toBe(true)
@@ -3383,7 +3451,7 @@ describe('reply without an own-post observer', () => {
       },
     })
 
-    const result = await session.call('reply', { chat_id: A_ALL, text: 'here', files: [file], message_id: MSG_TS })
+    const result = await session.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: 'here', files: [file], message_id: MSG_TS })
 
     expect(result.isError).toBeUndefined()
     expect(result.content[0]!.text).toBe(`Sent 1 message(s) + 1 file(s) to ${A_ALL} [ts: ${partTs(1)}]`)
@@ -3446,7 +3514,7 @@ describe('reply own-post call boundaries', () => {
       if (sent) stub.script.post.push({ kind: 'ok', result: { ts: textTs } })
       stub.script.post.push(sent ? { kind: 'http', status: 503 } : { kind: 'network' })
       const files = [replyFile('one.bin'), replyFile('two.bin')]
-      const result = await session.call('reply', { chat_id: target, text: 'aaabbbccc', files, message_id: MSG_TS })
+      const result = await session.call('reply', { reply_in: 'channel', chat_id: target, text: 'aaabbbccc', files, message_id: MSG_TS })
       expect(stub.calls.postMessage.map(call => [call.channel, 'text' in call ? call.text : undefined])).toEqual(['aaa', 'bbb'].slice(0, sent + 1).map(text => [channel, text]))
       expect(stub.calls.filesUploadV2).toEqual([])
       expect(stub.calls.conversationsHistory).toEqual([])
@@ -3472,7 +3540,7 @@ describe('reply own-post call boundaries', () => {
     const session = await openReply({ ...h.deps, ownPosts: recording.observer,
       consumeAck: (...args) => { consumed.push(args); return args[3] ? consumeAck(args[0], args[1], args[2], args[3], args[4]) : consumeAck(args[0], args[1], args[2]) },
     })
-    const result = await session.call('reply', { chat_id: A_ALL, text: text ? 'here' : '', files: [replyFile()], message_id: MSG_TS })
+    const result = await session.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: text ? 'here' : '', files: [replyFile()], message_id: MSG_TS })
     expect(stub.calls.postMessage).toHaveLength(text ? 1 : 0)
     expect(stub.calls.filesUploadV2).toHaveLength(1)
     expect(consumed).toHaveLength(text ? 1 : 0)
@@ -3508,7 +3576,7 @@ describe('reply own-post call boundaries', () => {
       ...depsWithReplySettings({ reply_chunk_mode: 'length', reply_chunk_limit: 3 }), ownPosts: recording.observer,
       consumeAck: (...args) => { atAck.push(recording.calls.map(c => c.kind)); return args[3] ? consumeAck(args[0], args[1], args[2], args[3]) : consumeAck(args[0], args[1], args[2]) },
     })
-    const pending = session.call('reply', { chat_id: target, text: 'aaabbbccc', thread_ts: MSG_TS, message_id: MSG_TS, files })
+    const pending = session.call('reply', { reply_in: 'thread', chat_id: target, text: 'aaabbbccc', thread_ts: MSG_TS, message_id: MSG_TS, files })
     try {
       for (let i = 0; i < gates.length; i++) {
         await replyReached(() => recording.calls.filter(c => c.kind === 'start').length === i + 1)
@@ -3545,7 +3613,7 @@ describe('reply own-post call boundaries', () => {
       h.deps.assertSendable(path)
       if (refuse) throw new Error('file is no longer sendable')
     } })
-    const pending = session.call('reply', { chat_id: A_ALL, text: 'here', files: [file] })
+    const pending = session.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: 'here', files: [file] })
     try {
       await replyReached(() => recording.calls.length === 3)
       expect(checked).toEqual([0])
@@ -3570,7 +3638,7 @@ describe('reply own-post call boundaries', () => {
     const recording = makeRecordingOwnPostObserver(), stub = stubOf(h.alpha)
     stub.script.post.push(outcome)
     const session = await openReply({ ...h.deps, ownPosts: recording.observer })
-    const result = await session.call('reply', { chat_id: A_ALL, text: LEAK_SENTINEL })
+    const result = await session.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: LEAK_SENTINEL })
     expect(recording.calls.filter(c => c.kind === 'end').map(c => c.answer)).toEqual([answer])
     expectOwnPostPairs(recording, 1)
     expect(stub.calls.postMessage).toHaveLength(1)
@@ -3586,7 +3654,7 @@ describe('reply own-post call boundaries', () => {
     const recording = makeRecordingOwnPostObserver(), stub = stubOf(h.alpha)
     stub.script.upload.push(outcome)
     const session = await openReply({ ...h.deps, ownPosts: recording.observer })
-    const result = await session.call('reply', { chat_id: A_ALL, text: '', files: [replyFile()] })
+    const result = await session.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: '', files: [replyFile()] })
     expect(fileEndAnswers(recording)).toEqual([answer])
     expectOwnPostPairs(recording, 1)
     expect(stub.calls.filesUploadV2).toHaveLength(1)
@@ -3621,7 +3689,7 @@ describe('reply bookkeeping faults preserve posting and reaction cleanup', () =>
     const session = await openReply({ ...depsWithReplySettings({ reply_chunk_mode: 'length', reply_chunk_limit: 4 }), ownPosts: observer(fault),
       consumeAck: (...args) => { atAck.push([stub.calls.postMessage.length, stub.calls.filesUploadV2.length]); return args[3] ? consumeAck(args[0], args[1], args[2], args[3]) : consumeAck(args[0], args[1], args[2]) },
     })
-    const result = await session.call('reply', { chat_id: A_ALL, text: 'aaaabbbbcccc', files: [replyFile(), replyFile('two.txt')], message_id: MSG_TS })
+    const result = await session.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: 'aaaabbbbcccc', files: [replyFile(), replyFile('two.txt')], message_id: MSG_TS })
     expect(result).toEqual({ content: [{ type: 'text', text: `Sent 3 message(s) + 2 file(s) to ${A_ALL} [ts: 1700000000.000003]` }] })
     expect(stub.calls.postMessage.map(c => 'text' in c ? c.text : undefined)).toEqual(['aaaa', 'bbbb', 'cccc'])
     expect(stub.calls.filesUploadV2).toHaveLength(1)
@@ -3637,7 +3705,7 @@ describe('reply bookkeeping faults preserve posting and reaction cleanup', () =>
     stub.script.completeUpload.push({ kind: 'ok' }, { kind: 'platform', error: 'file_upload_failed' })
     await captureReplyAck(stub, h.alpha.key)
     const session = await openReply({ ...h.deps, ownPosts: observer(fault) })
-    const result = await session.call('reply', { chat_id: A_ALL, text: LEAK_SENTINEL, files: [replyFile(), replyFile('two.txt')], message_id: MSG_TS })
+    const result = await session.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: LEAK_SENTINEL, files: [replyFile(), replyFile('two.txt')], message_id: MSG_TS })
     expect(result.isError).toBe(true)
     expect(result.content[0]!.text).toBe(replyPartialFailureText({ where: A_ALL, sent: 1, total: 1, lastTs: '1700000000.000001', uploaded: 1, files: 2 }, 'file_upload_failed'))
     expect(stub.calls.postMessage).toHaveLength(1)
@@ -3654,7 +3722,7 @@ describe('reply bookkeeping faults preserve posting and reaction cleanup', () =>
     stub.script.post.push({ kind: 'ok' }, { kind: 'platform', error: 'channel_not_found' })
     await captureReplyAck(stub, h.alpha.key)
     const session = await openReply({ ...depsWithReplySettings({ reply_chunk_mode: 'length', reply_chunk_limit: LEAK_SENTINEL.length }), ownPosts: observer(fault) })
-    const result = await session.call('reply', { chat_id: A_ALL, text: LEAK_SENTINEL.repeat(3), files: [replyFile()], message_id: MSG_TS })
+    const result = await session.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: LEAK_SENTINEL.repeat(3), files: [replyFile()], message_id: MSG_TS })
     expect(result.isError).toBe(true)
     expect(result.content[0]!.text).toBe(replyPartialFailureText({ where: A_ALL, sent: 1, total: 3, lastTs: '1700000000.000001', uploaded: 0, files: 1 }, 'channel_not_found'))
     expect(stub.calls.postMessage.map(c => 'text' in c ? c.text : undefined)).toEqual([LEAK_SENTINEL, LEAK_SENTINEL])
@@ -3726,7 +3794,7 @@ describe('reply joins through real Thread Memory', () => {
       const { session, stub } = await openOwner(owner, 'alpha', { getReplySettings: () => ({ ...REPLY_SETTINGS, reply_chunk_mode: 'length', reply_chunk_limit: LEAK_SENTINEL.length }) })
       const roots = [ROOT, PARENT, OTHER]
       stub.script.post.push(...roots.map(ts => ({ kind: 'ok' as const, result: { ts } })))
-      const result = await session.call('reply', { chat_id: A_ALL, text: LEAK_SENTINEL.repeat(3) })
+      const result = await session.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: LEAK_SENTINEL.repeat(3) })
       expect(result.isError).toBeUndefined()
       expect(stub.calls.postMessage.map(c => 'text' in c ? c.text : undefined)).toEqual(Array(3).fill(LEAK_SENTINEL))
       for (const root of roots) expect(owner.view('alpha', A_ALL, root)).toBe('joined')
@@ -3749,7 +3817,7 @@ describe('reply joins through real Thread Memory', () => {
       const first = makeDeferredWebApiCall()
       stub.script.post.push(first.outcome)
       const isFile = kind === 'parent upload'
-      const pending = session.call('reply', { chat_id: A_ALL, text: LEAK_SENTINEL, thread_ts: PARENT, ...(isFile ? { files: [replyFile()] } : {}) })
+      const pending = session.call('reply', { reply_in: 'thread', chat_id: A_ALL, text: LEAK_SENTINEL, thread_ts: PARENT, ...(isFile ? { files: [replyFile()] } : {}) })
       await replyReached(() => stub.calls.postMessage.length === 1, owner.io.durable)
       expect(owner.read.pendingOwnPosts('alpha', A_ALL)).toMatchObject([{ root: ROOT }])
       // Let the text have no answer so the file, rather than the text, establishes the join.
@@ -3760,7 +3828,7 @@ describe('reply joins through real Thread Memory', () => {
       expect(owner.view('alpha', A_ALL, PARENT)).toBe('not-joined')
       await owner.flush()
       const before = owner.records(), eventCount = registrations(owner).length
-      expect((await session.call('reply', { chat_id: A_ALL, text: 'again', thread_ts: expected })).isError).toBeUndefined()
+      expect((await session.call('reply', { reply_in: 'thread', chat_id: A_ALL, text: 'again', thread_ts: expected })).isError).toBeUndefined()
       await owner.flush()
       expect(owner.records()).toEqual(before)
       expect(registrations(owner)).toHaveLength(eventCount)
@@ -3770,14 +3838,13 @@ describe('reply joins through real Thread Memory', () => {
     } finally { await finish(owner) }
   })
 
-  // A files-only reply is the one that uploads as a new channel message: with
-  // text, the files are threaded under the first chunk.
+  // An explicit channel choice uploads as a new channel message, with or without text.
   test('a new-message upload remains pending for its thread even when completion shares name a root', async () => {
     const owner = await makeOwnPostHarness(join(h.dir, 'owner'), options)
     try {
       const { session, stub } = await openOwner(owner)
       stub.script.completeUpload.push({ kind: 'ok', result: { files: [{ id: 'F0AWAIT001', shares: { public: { [A_ALL]: [{ ts: OTHER, thread_ts: PARENT }] } } }] } })
-      expect((await session.call('reply', { chat_id: A_ALL, text: '', files: [replyFile()] })).isError).toBeUndefined()
+      expect((await session.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: '', files: [replyFile()] })).isError).toBeUndefined()
       expect(stub.calls.postMessage).toHaveLength(0)
       expect(owner.view('alpha', A_ALL, OTHER)).toBe('not-joined')
       expect(owner.view('alpha', A_ALL, PARENT)).toBe('not-joined')
@@ -3797,7 +3864,7 @@ describe('reply joins through real Thread Memory', () => {
       const { session } = await openOwner(owner, 'alpha', source === 'Event' ? { ownPosts: shareAtCompletion(owner, stub) } : {})
       stub.script.completeUpload.push(completion(FILE, A_ALL, OTHER))
       history(stub) // no share yet
-      const result = await session.call('reply', { chat_id: A_ALL, text: '', files: [replyFile('one.txt', LEAK_SENTINEL)] })
+      const result = await session.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: '', files: [replyFile('one.txt', LEAK_SENTINEL)] })
       expect(result).toEqual({ content: [{ type: 'text', text: `Sent 0 message(s) + 1 file(s) to ${A_ALL}` }] })
       if (source === 'history') {
         // A complete read without the share learns nothing; the next read, once the share is listed, does.
@@ -3839,7 +3906,7 @@ describe('reply joins through real Thread Memory', () => {
       stub.script.post.push({ kind: 'ok', result: { ts: undefined } })
       stub.script.completeUpload.push(completion(FILE, A_ALL, OTHER))
       history(stub, SHARE) // even a listed share of the file is never read
-      const result = await session.call('reply', { chat_id: A_ALL, text: LEAK_SENTINEL, thread_ts: PARENT, files: [replyFile('one.txt', LEAK_SENTINEL)] })
+      const result = await session.call('reply', { reply_in: 'thread', chat_id: A_ALL, text: LEAK_SENTINEL, thread_ts: PARENT, files: [replyFile('one.txt', LEAK_SENTINEL)] })
       expect(result.isError).toBeUndefined()
       await owner.clock.advance(metadataRetryDelay(2))
       await owner.flush()
@@ -3854,26 +3921,27 @@ describe('reply joins through real Thread Memory', () => {
     } finally { await finish(owner) }
   })
 
-  test('a reply\'s files, threaded under its first chunk, register no intent and read no history: that root is already joined', async () => {
+  test('an explicit channel reply joins its text root and separately discovers its top-level file share', async () => {
     let owner = await makeOwnPostHarness(join(h.dir, 'owner'), lookupOptions)
     try {
       const { session, stub } = await openOwner(owner)
       stub.script.post.push({ kind: 'ok', result: { ts: ROOT } })
       stub.script.completeUpload.push(completion(FILE, A_ALL, OTHER))
-      history(stub, SHARE) // even a listed share of the file is never read
-      const result = await session.call('reply', { chat_id: A_ALL, text: LEAK_SENTINEL, files: [replyFile('one.txt', LEAK_SENTINEL)] })
+      history(stub, SHARE)
+      const result = await session.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: LEAK_SENTINEL, files: [replyFile('one.txt', LEAK_SENTINEL)] })
       expect(result).toEqual(sent(1, ROOT))
-      expect(stub.calls.filesUploadV2).toEqual([{ channel_id: A_ALL, file_uploads: fileUploads('one.txt'), thread_ts: ROOT }] as any)
+      expect(stub.calls.filesUploadV2).toEqual([{ channel_id: A_ALL, file_uploads: fileUploads('one.txt') }] as any)
       await owner.clock.advance(metadataRetryDelay(2))
       await owner.flush()
-      expect(historyCalls(stub)).toEqual([])
+      expect(historyCalls(stub)).toHaveLength(1)
       expect(owner.owner.awaitingUploads('alpha')).toEqual([])
-      expect(registrations(owner)).toHaveLength(1)
-      expect(confirmations(owner)).toEqual([[ROOT, true]])
+      expect(registrations(owner)).toHaveLength(2)
+      expect(confirmations(owner)).toEqual([[ROOT, true], [SHARE, true]])
       expect(owner.view('alpha', A_ALL, ROOT)).toBe('joined')
-      for (const ts of [OTHER, SHARE]) expect(owner.view('alpha', A_ALL, ts)).toBe('not-joined')
+      expect(owner.view('alpha', A_ALL, SHARE)).toBe('joined')
+      expect(owner.view('alpha', A_ALL, OTHER)).toBe('not-joined')
       owner = await owner.reopen()
-      expect(owner.records().filter(r => r.kind === 'join').map(r => r.root)).toEqual([ROOT])
+      expect(owner.records().filter(r => r.kind === 'join').map(r => r.root)).toEqual([ROOT, SHARE])
     } finally { await finish(owner) }
   })
 
@@ -3883,7 +3951,7 @@ describe('reply joins through real Thread Memory', () => {
       const { session, stub } = await openOwner(owner, 'alpha', { getReplySettings: () => ({ ...REPLY_SETTINGS, reply_chunk_mode: 'length', reply_chunk_limit: LEAK_SENTINEL.length }) })
       stub.script.post.push({ kind: 'ok', result: { ts: ROOT } }, { kind: 'platform', error: 'not_in_channel' })
       await captureReplyAck(stub, 'alpha')
-      const result = await session.call('reply', { chat_id: A_ALL, text: LEAK_SENTINEL.repeat(3), message_id: MSG_TS })
+      const result = await session.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: LEAK_SENTINEL.repeat(3), message_id: MSG_TS })
       expect(result.content[0]!.text).toBe(replyPartialFailureText({ where: A_ALL, sent: 1, total: 3, lastTs: ROOT, uploaded: 0, files: 0 }, 'not_in_channel'))
       expect(stub.calls.postMessage).toHaveLength(2)
       expect(stub.calls.reactionsRemove).toEqual([{ ...REMOVE_EYES, name: 'hourglass' }])
@@ -3951,7 +4019,7 @@ describe('reply joins through real Thread Memory', () => {
       expect(owner.members.h.identityFor('alpha')).toEqual(owner.members.h.identityFor('beta'))
       const alpha = await openOwner(owner), beta = await openOwner(owner, 'beta')
       a.script.post.push({ kind: 'ok', result: { ts: ROOT } }); b.script.post.push({ kind: 'ok', result: { ts: OTHER } })
-      for (const result of await Promise.all([alpha.session.call('reply', { chat_id: A_ALL, text: LEAK_SENTINEL }), beta.session.call('reply', { chat_id: A_ALL, text: 'beta' })])) expect(result.isError).toBeUndefined()
+      for (const result of await Promise.all([alpha.session.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: LEAK_SENTINEL }), beta.session.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: 'beta' })])) expect(result.isError).toBeUndefined()
       const check = () => {
         expect(owner.view('alpha', A_ALL, ROOT)).toBe('joined'); expect(owner.view('alpha', A_ALL, OTHER)).toBe('not-joined')
         expect(owner.view('beta', A_ALL, OTHER)).toBe('joined'); expect(owner.view('beta', A_ALL, ROOT)).toBe('not-joined')
@@ -3980,7 +4048,7 @@ describe('reply joins through real Thread Memory', () => {
       const held = makeDeferredWebApiCall()
       stub.script.post.push(held.outcome, { kind: 'ok', result: { ts: OTHER } })
       await captureReplyAck(stub, 'alpha')
-      const pending = session.call('reply', { chat_id: A_ALL, text: LEAK_SENTINEL.repeat(2), files: [replyFile(), replyFile('two.txt')], message_id: MSG_TS })
+      const pending = session.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: LEAK_SENTINEL.repeat(2), files: [replyFile(), replyFile('two.txt')], message_id: MSG_TS })
       await replyReached(() => stub.calls.postMessage.length === 1, owner.io.durable)
       if (failure === 'outcome') owner.io.fail('writeSync')
       held.settle({ kind: 'ok', result: { ts: ROOT } })
@@ -3991,14 +4059,14 @@ describe('reply joins through real Thread Memory', () => {
       expect(stub.calls.reactionsRemove).toEqual([{ ...REMOVE_EYES, name: 'hourglass' }])
       expect(owner.view('alpha', A_ALL, ROOT)).toBe('joined')
       expect(owner.view('alpha', A_ALL, OTHER)).toBe('joined')
-      // The files go under the first chunk's root, already joined, so only the chunks register.
-      expect(registrations(owner)).toHaveLength(2)
+      // The explicit channel choice registers both text chunks and both top-level files.
+      expect(registrations(owner)).toHaveLength(4)
       if (failure === 'unreadable') expect(readyFlags).toEqual([false, false, false, false])
       await owner.flush()
       expect(owner.threads.events.some(e => e.type === (failure === 'unreadable' ? 'read-failed' : 'append-failed'))).toBe(true)
       expect(h.lines).toEqual([])
       stub.script.post.push({ kind: 'ok', result: { ts: PARENT } }, { kind: 'platform', error: 'not_in_channel' })
-      const partial = await session.call('reply', { chat_id: A_ALL, text: LEAK_SENTINEL.repeat(3), files: [replyFile('later.txt')] })
+      const partial = await session.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: LEAK_SENTINEL.repeat(3), files: [replyFile('later.txt')] })
       expect(partial.isError).toBe(true)
       expect(partial.content[0]!.text).toBe(replyPartialFailureText({ where: A_ALL, sent: 1, total: 3, lastTs: PARENT, uploaded: 0, files: 1 }, 'not_in_channel'))
       expect(stub.calls.postMessage).toHaveLength(4)
@@ -4021,7 +4089,7 @@ describe('reply joins through real Thread Memory', () => {
       else { history(stub, SHARE); owner.io.fail('writeSync') }
       await captureReplyAck(stub, 'alpha')
       // Files only, so the upload is a new channel message whose thread is read.
-      const result = await session.call('reply', { chat_id: A_ALL, text: '', files: [replyFile('one.txt', LEAK_SENTINEL), replyFile('two.txt')], message_id: MSG_TS })
+      const result = await session.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: '', files: [replyFile('one.txt', LEAK_SENTINEL), replyFile('two.txt')], message_id: MSG_TS })
       expect(result.isError).toBe(true)
       expect(result.content[0]!.text).toBe(replyPartialFailureText({ where: A_ALL, sent: 0, total: 0, uploaded: 1, files: 2 }, 'file_upload_failed'))
       // Past a hung attempt's deadline and its retry.
@@ -4074,8 +4142,8 @@ describe('reply — ack reaction removal', () => {
     trackAck(h.alpha.key, A_ALL, MSG_TS)
     const session = await openWithSettings(h.alpha, overrides)
 
-    await session.call('reply', { chat_id: A_ALL, text: 'first', message_id: MSG_TS })
-    await session.call('reply', { chat_id: A_ALL, text: 'second', message_id: MSG_TS })
+    await session.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: 'first', message_id: MSG_TS })
+    await session.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: 'second', message_id: MSG_TS })
 
     expect(stubOf(h.alpha).calls.reactionsRemove).toEqual([{ channel: A_ALL, timestamp: MSG_TS, name }])
     expect(slackCallCount(stubOf(h.beta))).toBe(0)
@@ -4088,7 +4156,7 @@ describe('reply — ack reaction removal', () => {
     }
     const session = await openPersonaSession(h.alpha)
 
-    const result = await session.call('reply', { chat_id: A_ALL, text: 'hi', message_id: MSG_TS })
+    const result = await session.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: 'hi', message_id: MSG_TS })
 
     expect(result.isError).toBeUndefined()
     expect(result.content[0]!.text).toStartWith('Sent 1 message(s)')
@@ -4104,7 +4172,7 @@ describe('reply — ack reaction removal', () => {
     trackAck(h.alpha.key, A_ALL, trackedTs)
     const session = await openWithSettings(h.alpha, overrides)
 
-    const result = await session.call('reply', args)
+    const result = await session.call('reply', { reply_in: 'channel', ...args })
 
     expect(result.isError).toBeUndefined()
     expect(stubOf(h.alpha).calls.postMessage).toHaveLength(1)
@@ -4121,12 +4189,12 @@ describe('reply — ack reaction removal', () => {
     const alpha = await openSession(registerSession(h.alpha.working_directory, h.alpha.key, makeTransport(), makeServer()), { ...depsWithReplySettings({}), reactionsInForce: own })
     const beta = await openSession(registerSession(h.beta.working_directory, h.beta.key, makeTransport(), makeServer()), { ...depsWithReplySettings({}), reactionsInForce: own })
 
-    await alpha.call('reply', { chat_id: A_ALL, text: 'from alpha', message_id: MSG_TS })
+    await alpha.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: 'from alpha', message_id: MSG_TS })
 
     expect(stubOf(h.alpha).calls.reactionsRemove).toEqual([REMOVE_EYES])
     expect(stubOf(h.beta).calls.reactionsRemove).toEqual([])
 
-    await beta.call('reply', { chat_id: A_ALL, text: 'from beta', message_id: MSG_TS })
+    await beta.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: 'from beta', message_id: MSG_TS })
 
     expect(stubOf(h.alpha).calls.reactionsRemove).toEqual([REMOVE_EYES])
     expect(stubOf(h.beta).calls.reactionsRemove).toEqual([{ ...REMOVE_EYES, name: 'hourglass' }])
@@ -4139,13 +4207,13 @@ describe('reply — ack reaction removal', () => {
     const alpha = await openWithSettings(h.alpha)
     const beta = await openWithSettings(h.beta)
 
-    const result = await alpha.call('reply', { chat_id: A_ALL, text: 'from alpha', message_id: MSG_TS })
+    const result = await alpha.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: 'from alpha', message_id: MSG_TS })
 
     expect(result.isError).toBeUndefined()
     expect(stubOf(h.alpha).calls.reactionsRemove).toEqual([])
     expect(stubOf(h.beta).callLog).toEqual([])
 
-    await beta.call('reply', { chat_id: A_ALL, text: 'from beta', message_id: MSG_TS })
+    await beta.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: 'from beta', message_id: MSG_TS })
 
     expect(stubOf(h.alpha).calls.reactionsRemove).toEqual([])
     expect(stubOf(h.beta).calls.reactionsRemove).toEqual([REMOVE_EYES])
@@ -4166,7 +4234,7 @@ describe('reply — ack reaction removal', () => {
       },
     })
 
-    const result = await session.call('reply', { chat_id: A_ALL, text: 'one\ntwo\nthree', message_id: MSG_TS })
+    const result = await session.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: 'one\ntwo\nthree', message_id: MSG_TS })
 
     expect(result.content[0]!.text).toStartWith(`Sent 3 message(s) to ${A_ALL}`)
     expect(consumed).toEqual([{ key: h.alpha.key, channel: A_ALL, ts: MSG_TS, posts: 1 }])
@@ -4602,7 +4670,7 @@ describe('reply — chunking by the server-wide settings', () => {
     const { reply_chunk_limit: limit } = { ...REPLY_SETTINGS, ...overrides }
     const session = await openWithSettings(h.alpha, overrides)
 
-    const result = await session.call('reply', { chat_id: A_ALL, text })
+    const result = await session.call('reply', { reply_in: 'channel', chat_id: A_ALL, text })
 
     expect(result.isError).toBeUndefined()
     expect(result.content[0]!.text).toStartWith(`Sent ${expected.length} message(s) to ${A_ALL}`)
@@ -4621,6 +4689,19 @@ describe('reply — chunking by the server-wide settings', () => {
 // ---------------------------------------------------------------------------
 
 describe('tool list and instructions', () => {
+  test('reply advertises a required explicit choice and conditional thread timestamp without a default', async () => {
+    const { client } = await openPersonaSession(h.alpha)
+    const tool = (await client.listTools()).tools.find(t => t.name === 'reply')!
+    const properties = tool.inputSchema.properties as Record<string, any>
+    expect(tool.inputSchema.required).toEqual(['chat_id', 'text', 'reply_in'])
+    expect(properties.reply_in.enum).toEqual(['channel', 'thread'])
+    expect(Object.hasOwn(properties.reply_in, 'default')).toBe(false)
+    expect(properties.thread_ts.description).toContain('required for reply_in="thread"')
+    expect(properties.thread_ts.description).toContain('omit for reply_in="channel"')
+    expect(properties.files.description).toContain('with or without text')
+    expect(properties.message_id.description).toContain('never chooses a place')
+  })
+
   test('b.1pn: offered reply files description explains protected paths', async () => {
     const { client } = await openPersonaSession(h.alpha)
     const { tools } = await client.listTools()
@@ -4648,7 +4729,7 @@ describe('tool list and instructions', () => {
         tools.map((t) => [t.name, { properties: Object.keys(t.inputSchema.properties ?? {}), required: t.inputSchema.required }]),
       ),
     ).toEqual({
-      reply: { properties: ['chat_id', 'text', 'thread_ts', 'files', 'message_id'], required: ['chat_id', 'text'] },
+      reply: { properties: ['chat_id', 'text', 'reply_in', 'thread_ts', 'files', 'message_id'], required: ['chat_id', 'text', 'reply_in'] },
       react: { properties: ['chat_id', 'message_id', 'emoji'], required: ['chat_id', 'message_id', 'emoji'] },
       edit_message: { properties: ['chat_id', 'message_id', 'text'], required: ['chat_id', 'message_id', 'text'] },
       fetch_messages: { properties: ['channel', 'limit', 'thread_ts', 'cursor'], required: ['channel'] },
@@ -4758,7 +4839,7 @@ describe('tool list and instructions', () => {
     expect(MCP_INSTRUCTIONS).toContain('end a turn with no terminal text unless a terminal reader needs it.')
     expect(MCP_INSTRUCTIONS).toMatch(/user ID \(U\.\.\. or W\.\.\.\) as chat_id/)
     expect(MCP_INSTRUCTIONS).toContain('With DMs off you have no DM target. Any other target is refused.')
-    expect(MCP_INSTRUCTIONS).toContain('To remove the ack reaction, reply with message_id (the triggering message ts) or react to that message.')
+    expect(MCP_INSTRUCTIONS).toContain('To remove the ack reaction, include message_id (the triggering message ts) in reply, or react to that message.')
     const lastLine = MCP_INSTRUCTIONS.split('\n').at(-1)!
     expect(lastLine).toMatch(/fetch_messages.*thread_hybrid.*next_cursor.*cursor.*whole thread/)
     expect(MCP_INSTRUCTIONS).not.toContain('conversations.history')
@@ -4842,7 +4923,7 @@ describe('reply before delivery', () => {
     applyPersona(h.alpha, true)
     if (target === USER_U) stubOf(h.alpha).script.open.push(openedDm(OPENED_DM))
     const session = await openWithSettings(h.alpha)
-    const result = await session.call('reply', { chat_id: target, text: 'early', message_id: MSG_TS })
+    const result = await session.call('reply', { reply_in: 'channel', chat_id: target, text: 'early', message_id: MSG_TS })
     expect(result.isError).toBeUndefined()
     const channel = target === USER_U ? OPENED_DM : A_ALL
     const adds: string[] = []
@@ -4857,7 +4938,7 @@ describe('reply before delivery', () => {
   test('failed reply cannot suppress the later delivery reaction', async () => {
     stubOf(h.alpha).web.chat.postMessage = async () => { throw new Error('Slack refused') }
     const session = await openWithSettings(h.alpha)
-    const result = await session.call('reply', { chat_id: A_ALL, text: 'early', message_id: MSG_TS })
+    const result = await session.call('reply', { reply_in: 'channel', chat_id: A_ALL, text: 'early', message_id: MSG_TS })
     expect(result.isError).toBe(true)
     let added = false
     await addDeliveryAck(h.alpha.key, A_ALL, MSG_TS, async () => { added = true }, async () => {})

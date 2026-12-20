@@ -144,7 +144,14 @@ export const check24: CheckDef<CheckContext> = {
     // Save immediately: teardown must recover this item even if a later assertion fails.
     ctx.shared.waitingMessage = { ts, mark: m2 }
     f.add(`TS ${ts}`)
-    await pause(ctx, 2 * MINUTE)
+    await pause(ctx, 30 * SECOND)
+    const early = await human.everythingAfter(ids.aHome, ts)
+    f.expect(!early.some(x => isFrom(x, bot(ctx, 'a')) && messageText(x).includes('*Messages waiting*')), 'Messages waiting appeared during the default grace period')
+    await pause(ctx, 90 * SECOND)
+    await waitFor(async () => {
+      const found = await human.everythingAfter(ids.aHome, ts)
+      return found.some(x => isFrom(x, bot(ctx, 'a')) && messageText(x).includes('*Messages waiting*')) ? true : null
+    }, { timeoutMs: 30 * SECOND, intervalMs: POLL_MS, clock: ctx.clock })
     const received = await deliveryLines(ctx, m2, 'message-received', 'a', ids.coordination, ts)
     f.expect(received.length === 1, `${received.length} correlated message-received lines for the original item, not 1`)
     f.expect(received.every((line) => line.endsWith(` sender_id="${ids.humanUserId}"`)), 'the original item acceptance names another sender')

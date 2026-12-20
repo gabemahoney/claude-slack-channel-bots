@@ -27,6 +27,17 @@ export function isStoreBusyEnvelope(error: unknown, errorClass: { prototype: obj
   return error instanceof (errorClass as typeof Error) && (error as { errName?: unknown }).errName === 'ErrStoreBusy'
 }
 
+/** Fixture-owned reads share the caller's absolute deadline or per-call allowance. */
+export function readAdFixture<T>(
+  verb: string,
+  read: () => Promise<T>,
+  deadline: number,
+  isBusy: (error: unknown) => boolean,
+  clock: ReadRetryClock = { now: Date.now, sleep: Bun.sleep },
+): Promise<T> {
+  return retryAdRead(verb, read, isBusy, deadline, () => { throw new Error('AD read deadline expired') }, clock)
+}
+
 /** The receipt's row read, with the same absolute deadline as its observation. */
 export function readReceiptRow<T>(
   read: () => Promise<T>,
@@ -34,5 +45,5 @@ export function readReceiptRow<T>(
   isBusy: (error: unknown) => boolean,
   clock: ReadRetryClock = { now: Date.now, sleep: Bun.sleep },
 ): Promise<T> {
-  return retryAdRead('get', read, isBusy, deadline, () => { throw new Error('AD read deadline expired') }, clock)
+  return readAdFixture('get', read, deadline, isBusy, clock)
 }

@@ -1600,26 +1600,28 @@ credentials workflow, never these requests or chat.
 
 - **State:** the persona stays `up`; this is about its permission prompts,
   stuck-prompt warnings and server notices.
-- **Lines:** one when the failure starts, one when it clears:
-  - `[slack] persona-destination-failed: personas[<i>] "<name>" (key=<key>): <step> failed for destination=<dest> with error <code>; holding its permission prompts and notices and retrying with backoff`
-  - `[slack] persona-destination-failed: personas[<i>] "<name>" (key=<key>): cleared: destination=<dest> accepts posts again (was <step> error <code>); delivering what was held`
+- **Lines:** one when each audience's failure starts, one when it clears:
+  - Ordinary: `[slack] persona-destination-failed: personas[<i>] "<name>" (key=<key>): <step> failed for destination=<dest> with error <code>; holding its permission prompts and notices and retrying with backoff`
+  - Box-admin: `[slack] persona-destination-failed: personas[<i>] "<name>" (key=<key>): <step> failed for destination=<dest> with error <code>; holding its box-admin notices and retrying with backoff`
+  - Either clear: `[slack] persona-destination-failed: personas[<i>] "<name>" (key=<key>): cleared: destination=<dest> accepts posts again (was <step> error <code>); delivering what was held`
 
-  `<dest>` is a channel ID or `dm`:
-  - **Both modes:** its required `permission_prompts` value. The lines above apply to both modes; there is no implicit destination.
+  `<dest>` is resolved from the failed audience's setting in either mode:
+  - **Both modes:** ordinary posts use the required `permission_prompts` value, a channel ID or `dm`.
+  - **Box-admin:** the optional `box_admin_channel` channel ID, used by Handover copies and unclean-stop Thread Memory notices.
 
   `<step>` is `conversations.open` (opening the DM with `dm.contact`,
   for `dm` only) or `chat.postMessage` (the post). For `missing_scope` on
   `conversations.open` the start line has
   ` — the Slack app lacks the im:write scope: re-install the app with im:write to grant it`
   after the code.
-- **Meaning:** Slack definitely refused a post to the persona's destination,
-  or opening its destination DM failed before any post. The server holds
-  that persona's prompts and notices and retries them:
-  - nothing more is tried for the persona until its next retry, 5 s after the
-    failure, then doubling to one every 300 s, with no limit on attempts. A
-    rate-limit wait is never shorter than Slack asks for;
-  - server notices wait in order, at most 20 per persona (past that the
-    oldest is dropped with a line; see
+- **Meaning:** Slack definitely refused a post to that audience's destination,
+  or opening the ordinary destination DM failed before any post. Ordinary
+  prompts/notices and box-admin notices are held and retried independently:
+  - nothing more is tried for the failed audience until its next retry,
+    5 s after the failure, then doubling to one every 300 s, with no limit
+    on attempts. A rate-limit wait is never shorter than Slack asks for;
+  - server notices wait in order within each audience, at most 20 per persona
+    across both (past that the oldest is dropped with a line; see
     [Other lines you may see](#other-lines-you-may-see)). Shared-state
     reports are held the same way, including when an affected channel is the
     destination (see
@@ -1627,8 +1629,7 @@ credentials workflow, never these requests or chat.
   - a permission request stays open in agent-director. Its prompt is posted
     at the first retry that succeeds, if the request is still open then;
   - the line is logged once per episode. Failed retries log nothing, except
-    that when a confirmed change during the episode moved the destination
-    (a change of `permission_prompts`), the first failure at a destination the
+    that after a confirmed ordinary `permission_prompts` change, the first failure at a destination the
     episode hasn't named yet logs one more start line naming it. A mode switch preserves the destination.
   - a spawn-failure notice that fails at startup writes a `spawn-failure-post`
     record to `startup-errors.log` at its first failed attempt. The notice is
@@ -1636,7 +1637,7 @@ credentials workflow, never these requests or chat.
     notice's delivery.
 
   An issued post with an unknown outcome does not open, clear or advance a
-  destination-failure episode. Ordinary notices, including the stuck-prompt
+  destination-failure episode. Notices, including the ordinary stuck-prompt
   warning, are consumed without reposting because they may already be visible.
   Action prompts are the A2 exception: an unknown prompt is re-derived and may
   appear twice, because a lost prompt blocks a bot while a duplicate is a
@@ -1653,7 +1654,7 @@ credentials workflow, never these requests or chat.
     It covers the scope, the re-install and the check for a changed bot
     token. The server keeps retrying, so once the app has `im:write`, a later
     retry delivers what was held.
-  - `not_in_channel`: the app is absent from its selected `permission_prompts` channel in either mode. An unchanged validated destination stays selected after verified leave, even with zero entries and DMs disabled; it does not recreate a choice or membership. Invite the app back (`/invite @<app name>`), or confirm a valid new destination; current verified rejoin uses the applied mode's new-entry default unless a fresh choice was explicitly assigned.
+  - `not_in_channel`: invite the app to the failed audience's channel named by `destination=<dest>`: `permission_prompts` for ordinary posts or `box_admin_channel` for admin notices. Use `/invite @<app name>` in that channel. For the ordinary audience, an unchanged validated destination stays selected after verified leave, even with zero entries and DMs disabled; it does not recreate a choice or membership. You can confirm a valid new ordinary destination instead; current verified rejoin uses the applied mode's new-entry default unless a fresh choice was explicitly assigned.
   - `timeout` with `conversations.open`: opening the destination DM did not
     answer within 10 seconds. Simultaneous posts sharing that open use the
     same deadline, even if one starts later. Check the host's connectivity
@@ -1668,21 +1669,22 @@ credentials workflow, never these requests or chat.
     persona's app is still installed, and that the server's host can reach
     Slack. DM opening has the 10-second bound above; a timed-out open may
     still finish at Slack, but CSCB does not post from that late answer.
-  - To send the persona's prompts and notices somewhere else instead, change
-    its destination setting in `config.json`: its required
+  - To send the persona's prompts and notices somewhere else for the ordinary audience, change
+    the persona's destination setting in `config.json`: its required
     `permission_prompts` (in either mode, a channel listed in its `channels`
     whose app is in it, or `"dm"` with `dm.enabled` on and a `dm.contact`;
     there is no default), or its `dm.contact`. The edit becomes pending (see
     [Pending changes](#pending-changes)); once confirmed (see
     [Confirming a pending change](#confirming-a-pending-change)) it applies
     in place, with no restart, and the persona keeps its instance and
-    conversation. What is held goes to the new destination at its next retry;
+    conversation. Held ordinary prompts and notices use the new destination at the next retry;
     prompts already posted stay where they are and can still be answered; a
     changed `dm.contact` gets a fresh DM at the next prompt or notice (see
     [A persona's routing settings were changed by a confirmed change](#a-personas-routing-settings-were-changed-by-a-confirmed-change)).
-- **Recovery:** No server restart is needed. At the next retry (at most
+  - To move box-admin notices, confirm a `box_admin_channel` edit; it takes effect at the next server start. Restarting drops held notices rather than replaying them.
+- **Recovery:** Fixing channel access or DM opening needs no server restart. At the next retry (at most
   5 minutes after the fix) the held notices and any still-open prompt appear
-  at the destination under the persona's name and avatar, and `server.log`
+  at the repaired audience's destination under the persona's name and avatar, and `server.log`
   has the `cleared:` line. With nothing held and no prompt pending, no retry
   runs: the `cleared:` line comes with the persona's next prompt or notice.
   A later failure starts a new episode with a new line. A server restart
@@ -2463,7 +2465,7 @@ may still complete after cancellation.
 ### Handover held
 
 - **Meaning:** `Handover held` names the persona, elapsed hold and currently held message count after a continuous `handover_in_progress` wait lasting more than about 15 minutes, while agent-director reports covered delivery and `delivery.awaiting_turn_start` greater than zero. Other waits and zero pending Turn Starts do not raise it. This is separate from **Delivery stuck**.
-- **Destinations:** The persona's notice destination and, when set, server-wide `box_admin_channel`. Both use that persona's Slack identity; invite its app to the box-admin channel. Identical channel destinations get one copy. A failed box-admin post retries independently without holding ordinary persona notices. The `persona-destination-failed` line names the failed channel and says `holding its box-admin notices and retrying with backoff`; fix the Slack error as for a normal destination.
+- **Destinations:** The persona's notice destination and, when set, server-wide `box_admin_channel`. Both use that persona's Slack identity; invite its app to the box-admin channel. Identical channel destinations get one copy. A failed box-admin post retries independently without holding ordinary persona notices. The `persona-destination-failed` line names the failed channel and says `holding its box-admin notices and retrying with backoff`; follow the box-admin remedies in [`persona-destination-failed`](#persona-destination-failed).
 - **Fix (human only):** End this persona's Launch with `claude-slack-channel-bots clean_restart <persona>` (the notice supplies its key), or use `agent-director pause --instance-id cscb_<key>`, check that it ended, then `agent-director resume --instance-id cscb_<key> --delivery busy_send`. Named restart needs the running server's automatic restart enabled; with `session_restart_delay: 0`, use the agent-director steps. Keep queued messages; do not resend them.
 - **Clear:** One `Handover hold cleared` line goes to the same destination roles when the qualifying hold clears or the queue drains, only if an alert was raised. No repeat alert while the same hold continues; a later hold starts a new interval. Persona teardown and server shutdown forget the in-memory episode silently; a CSCB restart starts a new interval.
 - **Setting:** `box_admin_channel` is optional, server-wide only, and accepts a Slack channel ID starting `C` or `G`, never a channel name, user ID, `dm` or `null`. Confirm the edit and restart the server for it to take effect. Unset leaves only the persona destination.
@@ -2644,6 +2646,23 @@ States: `down`, `down at its restart limit`, `down with automatic restarts off`,
 The persona must be up for this notice; a live bot with automatic restarts off or
 at the restart limit alone does not qualify.
 
+For `down`, `down at its restart limit`, `down with automatic restarts off`,
+`waiting on an old life` and `waiting for its upgrade replacement`, the first
+notice waits for the server-wide `messages_waiting_grace_period` (120 seconds,
+or 2 minutes, by default), so a short restart can finish silently. Set it to
+`0` to post at once; [confirm the change and restart the server](../../docs/reload.md#when-next-launch-and-server-wide-changes-take-effect)
+because this setting takes effect at the next server start.
+
+The grace starts when this server run first sees queued work in one of those
+states, regardless of the oldest message's age. A server restart starts it
+again; if the bot comes up before posting and goes down again, its grace starts
+again too. Changes between the five delayed states keep the same clock.
+`latched`, `held on invalid flags` and `held after a failed kill` need operator
+action and still post immediately, including when they replace a delayed state.
+After posting, the wording and episode rule above still apply. A grace longer
+than five minutes can allow [Delivery stuck](#delivery-stuck) to appear first;
+the grace does not delay other notices or reminders.
+
 ### Queue record unreadable
 
 ```text
@@ -2660,7 +2679,7 @@ at the restart limit alone does not qualify.
 
 A persona with a `thread_hybrid` channel keeps its Joined Threads in its own Thread Memory, `<state dir>/threads/<key>.jsonl`. One seal file, `<state dir>/thread-memory-seal.json`, covers all personas.
 
-The five notice reports below go to the persona's notice destination and to `server.log`; the log-only entries post nothing and add no startup-errors entry. Each entry describes its frequency. Reports carry channel IDs, Thread Roots, message timestamps and paths, never message text or credential values; configured names and paths remain complete except for the *Joins lost* name excerpt described below, safely quoted and Slack-escaped in notices, while untrusted error descriptions are redacted, including paths quoted inside an error.
+The five notice reports below go to `server.log`. Their Slack notices use the persona's notice destination, except the unclean-stop form in [`thread-memory-changed-while-stopped`](#thread-memory-changed-while-stopped). Log-only entries post nothing and add no startup-errors entry. Each entry describes its frequency. Reports carry channel IDs, Thread Roots, message timestamps and paths, never message text or credential values; configured names and paths remain complete except for the *Joins lost* name excerpt described below, safely quoted and Slack-escaped in notices, while untrusted error descriptions are redacted, including paths quoted inside an error.
 
 Compaction, seal-write and hold-resolution failures each log one onset per episode, suppress repeated retry lines, then log one corresponding recovery. Later healthy operations stay silent; recurrence opens a new episode. Changed error text, retry counts or `written_but_not_synced` do not open another episode.
 
@@ -2942,13 +2961,13 @@ If that still does not fit, it keeps complete identifier lines in order and repl
 
 ### `thread-memory-changed-while-stopped`
 
-Changed wording:
+Changed wording (persona notice destination and `server.log`):
 
 ```text
 :warning: *Thread Memory changed while stopped* — "Alpha" (key=alpha); channels: C0123. Some Joined Threads may be missing, or may be ones the bot should have forgotten. CSCB uses the Thread Memory it found. Check the threads the bot should be in; a new @mention puts it back in a thread.
 ```
 
-Unclean wording:
+Unclean wording (`box_admin_channel` and `server.log` only; log-only when unset or equal to this persona's notice destination):
 
 ```text
 :warning: *Thread Memory changed while stopped* — "Alpha" (key=alpha); channels: C0123. CSCB didn't shut down cleanly, so it can't tell whether Thread Memory changed. CSCB uses the Thread Memory it found. Check the threads the bot should be in; a new @mention puts it back in a thread.
@@ -2964,7 +2983,8 @@ Unclean wording:
   [slack] thread-memory-changed-while-stopped: persona=alpha channels=["C0123"] case=unclean-stop wording=unclean CSCB didn't shut down cleanly; cannot tell whether Thread Memory changed; check threads, a new @mention puts the bot back
   ```
 
-- **Meaning:** CSCB uses the Thread Memory it found, but cannot guarantee that its Joined Threads match what should remain. This report appears at most once per persona per server run, whether detected at start or on the first successful read; a later matching observation does not post again.
+- **Destination:** Each affected persona posts under its own Slack identity and names itself, so invite its app to the box-admin channel for unclean-stop reports. A failed box-admin post retries independently of ordinary persona notices; it never falls back to the persona destination. The report's server-log line is written even when its Slack post is cancelled, held or fails, with no startup-errors entry.
+- **Meaning:** CSCB uses the Thread Memory it found, but cannot guarantee that its Joined Threads match what should remain. This report appears at most once per persona per server run, whether detected at start or on the first successful read; a later matching observation does not post or log again, even when the first report was log-only.
 - **Cause:** The first applicable case below supplies `case` and `wording`. The two line forms above differ only in those fields and the fixed explanation for changed versus unclean.
 - **Fix:** Check the threads the bot should be in; a new @mention puts it back in a thread. Never delete Thread Memory files to clear the report.
 
@@ -5789,7 +5809,7 @@ registers again with its history. If the new token is refused too, a new
   line. Nothing is posted.
 - **Same cause, prompts and notices:** a persona with a `"dm"` destination
   (its `permission_prompts` is `"dm"`, in either mode) opens its DM with `dm.contact` the same way, so its permission
-  prompts, stuck-prompt warnings and server notices can't be posted either.
+  prompts, stuck-prompt warnings and ordinary server notices can't be posted either.
   They are held, not lost: `server.log` has one
   [`persona-destination-failed`](#persona-destination-failed) line naming
   `conversations.open`, `missing_scope` and `im:write`, and the server
@@ -7801,6 +7821,7 @@ This is retained provenance, not an operator-supplied exception flag; only a con
 | Server-wide type and range errors: `<key> must be a non-negative number.`, `<key> is invalid. Allowed values are: ….`, `<key> must be a boolean.`, `<key> must be a non-empty string when set.`, `<key> must be a string when set.`, `<key> must be a positive integer (>= 1) when set.`, `agent_director_poll_interval_ms must be a positive integer in [200, 3600000].`, `agent_director_call_timeout_ms must be a positive integer in [1000, 3600000].`, `cron_table_path must be a non-empty string.`, `cron_log_path must be a non-empty string.` | A server-wide setting has the wrong type or is out of range. | Correct the named key. |
 | `box_admin_channel must be a Slack channel ID matching ^[CG][A-Z0-9]+$ when set.` | The optional server-wide alert channel is not a channel ID; the rejected value is never echoed. | Set a `C…` or `G…` channel ID, or remove the field; confirm the edit and restart the server. |
 | `channel_mode is invalid. Allowed values are: strict, open.` | Unsupported channel mode. | Use `"strict"` or `"open"`; absence defaults to strict. |
+| `messages_waiting_grace_period must be a finite non-negative number.` | The server-wide grace is not a finite number of seconds at least zero. | Set a non-negative number (`120` is the default, `0` posts at once); confirm the edit and restart the server. A persona entry cannot set it. |
 
 ### Persona entries
 
@@ -9475,13 +9496,15 @@ A new @mention in a thread puts the bot back in it; send each listed message aga
 
 ### Symptom: A persona posts a *Thread Memory changed while stopped* notice
 
-Check the threads the bot should be in; a new @mention puts it back in a thread. Never delete Thread Memory files to clear it. See [`thread-memory-changed-while-stopped`](#thread-memory-changed-while-stopped).
+Look in the box-admin destination for the unclean-stop wording, or the persona notice destination for the changed wording; both are logged. Check the threads the bot should be in; a new @mention puts it back in a thread. Never delete Thread Memory files to clear it. See [`thread-memory-changed-while-stopped`](#thread-memory-changed-while-stopped).
 
 ### Symptom: A persona posts a *Thread Memory recovered* notice
 
 No action is needed; a separate holds-not-resolved line still needs its own storage fix. See [`thread-memory-recovered`](#thread-memory-recovered).
 
 ### Symptom: A Thread Memory line in server.log with no notice
+
+An unclean-stop `thread-memory-changed-while-stopped` report is log-only when `box_admin_channel` is unset or equals the persona notice destination.
 
 For `thread-memory-quarantined`, `-compaction-failed`, `-removal-failed`, `-seal-unreadable`, `-seal-not-saved` or `-holds-not-resolved`, follow the named entry's storage remedy and preserve its files. See the entries from [`thread-memory-quarantined`](#thread-memory-quarantined) on, under [Thread Memory reports and log lines](#thread-memory-reports-and-log-lines).
 

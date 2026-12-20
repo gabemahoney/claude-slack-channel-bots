@@ -588,7 +588,7 @@ call_tool() {
 tool_post() {
     local step="$1" chat="$2" body="$3" thread="${4:-}" args re
     args="$(jq -c -n --arg c "${chat}" --arg t "${body}" --arg th "${thread}" \
-        '{chat_id: $c, text: $t} + (if $th == "" then {} else {thread_ts: $th} end)')"
+        '{chat_id: $c, text: $t} + (if $th == "" then {reply_in: "channel"} else {reply_in: "thread", thread_ts: $th} end)')"
     call_tool "${ALPHA_DIR}" reply "${args}"
     re="^Sent 1 message\\(s\\) to ${chat} \\[ts: ([0-9]+\\.[0-9]{6})\\]$"
     [[ "${CALL_IS_ERROR}" == false && "${CALL_TEXT}" =~ ${re} ]] \
@@ -874,7 +874,7 @@ notice_turn() {
 # answer <step> <chat> <ts>: alpha replies to an ordinary message in its turn
 # (message_id set), so it is no Reply Reminder candidate.
 answer() {
-    call_tool "${ALPHA_DIR}" reply "$(jq -c -n --arg c "$2" --arg m "$3" '{chat_id: $c, text: "t50 answer", message_id: $m}')"
+    call_tool "${ALPHA_DIR}" reply "$(jq -c -n --arg c "$2" --arg m "$3" '{chat_id: $c, reply_in: "channel", text: "t50 answer", message_id: $m}')"
     [[ "${CALL_IS_ERROR}" == false && "${CALL_TEXT}" == "Sent 1 message(s) to $2 [ts: "* ]] \
         || fail "$1: alpha's answer to $3 read '${CALL_TEXT}'"
 }
@@ -1594,7 +1594,7 @@ bravo_react() {
 b2b_post() {
     local step="$1" mark re
     mark="$(rec_lines)"
-    call_tool "$2" reply "$(jq -c -n --arg c "${BB}" --arg t "$4" '{chat_id: $c, text: $t}')"
+    call_tool "$2" reply "$(jq -c -n --arg c "${BB}" --arg t "$4" '{chat_id: $c, reply_in: "channel", text: $t}')"
     re="^Sent 1 message\\(s\\) to ${BB} \\[ts: ([0-9]+\\.[0-9]{6})\\]$"
     [[ "${CALL_IS_ERROR}" == false && "${CALL_TEXT}" =~ ${re} ]] \
         || fail "${step}: the reply to ${BB} answered '${CALL_TEXT}' (isError ${CALL_IS_ERROR})"

@@ -4106,6 +4106,8 @@ export async function main(): Promise<void> {
   // delivery clients and retry ownership even with health checks disabled.
   deliveryReporting = createDeliveryReporting({
     queue: deliveryQueue!, episodes: noticeEpisodes,
+    messagesWaitingGracePeriod: personaConfig.messages_waiting_grace_period,
+    reportingStatus: key => deliveryEngines?.reportingStatus(key),
     postOriginalNotice: createOriginalConversationPoster({ clientFor, ownPosts }),
     persona: getAppliedPersona,
     state: key => ({

@@ -35,7 +35,7 @@ import {
 } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { DurableWriteUnsyncedError, durableWriteFileSync } from '../src/atomic-write.ts'
+import { DurableWriteUnsyncedError } from '../src/atomic-write.ts'
 import {
   createCronLog,
   cronLogPruneOffset,
@@ -166,14 +166,21 @@ function newestWithin(lines: readonly string[], cap: number): string {
   return kept
 }
 
-/** A `write` seam that records each rewrite's byte count, then does the real durable rewrite. */
+/** Exercise prune-by-rename without fsync cost; durability is covered in atomic-write.test.ts. */
+const nonFsyncWriter: CronLogWriter = (path, bytes) => {
+  const tempPath = `${path}.test-tmp`
+  writeFileSync(tempPath, bytes)
+  renameSync(tempPath, path)
+}
+
+/** A `write` seam that records each rewrite's byte count, then replaces the file without fsync. */
 function recordingWriter(): { write: CronLogWriter; rewrites: number[] } {
   const rewrites: number[] = []
   return {
     rewrites,
     write: (path, bytes) => {
       rewrites.push(bytes.length)
-      durableWriteFileSync(path, bytes)
+      nonFsyncWriter(path, bytes)
     },
   }
 }
@@ -692,13 +699,13 @@ describe('cron_log_max_bytes — whole-line pruning of the log', () => {
   function openLogAtCap(): { log: CronLog; cap: number; before: string[] } {
     const before = Array.from({ length: 4 }, (_, i) => fireLine(i))
     const cap = Buffer.byteLength(before.join(''))
-    const log = createCronLog(logPath, { maxBytes: cap })
+    const log = createCronLog(logPath, { maxBytes: cap, write: nonFsyncWriter })
     appendFires(log, before.length)
     return { log, cap, before }
   }
 
   test('REGRESSION: with a 1 KB cap, appends past it leave the file within the cap — oldest whole lines gone, newest intact, no partial head', () => {
-    const log = createCronLog(logPath, { maxBytes: CAP })
+    const log = createCronLog(logPath, { maxBytes: CAP, write: nonFsyncWriter })
     const written = appendWithinCap(log, CAP, 60, 0)
     expect(Buffer.byteLength(written.join(''))).toBeGreaterThan(2 * CAP)
     // Exactly the newest whole lines that fit: the head is a whole line, the
@@ -719,7 +726,8 @@ describe('cron_log_max_bytes — whole-line pruning of the log', () => {
     expect(rewrites).toEqual([])
   })
 
-  test('a log already past the cap when the key is set is pruned at the first append', () => {
+  // Keep one default durable-writer case, with a single prune rewrite.
+  test('a log already past the cap when the key is set is pruned at the first append by the default durable writer', () => {
     const older = Array.from({ length: 60 }, (_, i) => fireLine(i))
     writeFileSync(logPath, older.join(''))
     const log = createCronLog(logPath, { maxBytes: CAP })
@@ -744,7 +752,7 @@ describe('cron_log_max_bytes — whole-line pruning of the log', () => {
     let failing = true
     const write: CronLogWriter = (path, bytes) => {
       if (failing) throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
-      durableWriteFileSync(path, bytes)
+      nonFsyncWriter(path, bytes)
     }
     // The second append takes the file one byte over the cap.
     const cap = Buffer.byteLength(fireLine(0) + fireLine(1)) - 1
@@ -765,7 +773,7 @@ describe('cron_log_max_bytes — whole-line pruning of the log', () => {
 
   test('a rewrite that renamed but could not sync its directory counts as done: no error line, and later lines land in the pruned log', () => {
     const write: CronLogWriter = (path, bytes) => {
-      durableWriteFileSync(path, bytes)
+      nonFsyncWriter(path, bytes)
       throw new DurableWriteUnsyncedError(path, Object.assign(new Error('i/o error'), { code: 'EIO' }))
     }
     const log = createCronLog(logPath, { maxBytes: 200, write })
@@ -781,7 +789,7 @@ describe('cron_log_max_bytes — whole-line pruning of the log', () => {
     writeFileSync(realPath, '')
     symlinkSync(realPath, logPath)
 
-    const log = createCronLog(logPath, { maxBytes: 200 })
+    const log = createCronLog(logPath, { maxBytes: 200, write: nonFsyncWriter })
     const written = appendFires(log, 10)
 
     expect(lstatSync(logPath).isSymbolicLink()).toBe(true)

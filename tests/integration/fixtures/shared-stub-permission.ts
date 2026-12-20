@@ -174,9 +174,14 @@ function writeNoticeEvidence(path: string, value: object, exclusive = false): vo
 type NoticeClient = Pick<import('agent-director').Client, 'get' | 'sendKeys' | 'resume'>
 async function noticeControl(client: NoticeClient, command: string, id: string, key: string, work: string,
   evidence: string, modes: string, stubText: string, bound: (row: Awaited<ReturnType<NoticeClient['get']>>) => void) {
-  const read = async () => {
+  const read = async (deadline = Date.now() + 5000) => {
     failureFacts.check = 'ad-read'
-    const row = await client.get({ instance_id: id }); bound(row); return row
+    const get = () => client.get({ instance_id: id })
+    // Preserve the existing final observation: one plain attempt at/after its deadline.
+    const row = Date.now() >= deadline ? await get() : await readReceiptRow(get, deadline,
+      error => isStoreBusyEnvelope(error, AgentDirectorError!),
+      { now: () => Date.now(), sleep: ms => Bun.sleep(ms) })
+    bound(row); return row
   }
   const first = await read()
   const clean = (row: typeof first) => noticeFact('clean-requests', row.permission_requests.length === 0 && row.unproven_requests.length === 0)
@@ -325,7 +330,7 @@ async function noticeControl(client: NoticeClient, command: string, id: string, 
   let last: boolean
   do {
     last = Date.now() >= deadline
-    const row = await read()
+    const row = await read(deadline)
     if (row.state === wanted) {
       clean(row)
       save(command === 'notice-end' ? 'ended' : 'resumed', row)
@@ -377,8 +382,14 @@ async function reconnectControl(client: Pick<NoticeClient, 'get'>, command: stri
     renameSync(temp, path)
     console.error('stub-lifecycle-summary: ' + JSON.stringify(summary))
   }
+  let observeBy: number | undefined
   const observe = async (initial?: any): Promise<import('./shared-stub-lifecycle.ts').LifecycleSnapshot> => {
-    const row = initial ?? await client.get({ instance_id: first.instance_id })
+    const deadline = observeBy ?? Date.now() + 5000
+    const get = () => client.get({ instance_id: first.instance_id })
+    // The owner's final observation remains one plain attempt, including a busy failure.
+    const row = initial ?? (Date.now() >= deadline ? await get() : await readReceiptRow(get, deadline,
+      error => isStoreBusyEnvelope(error, AgentDirectorError!),
+      { now: () => Date.now(), sleep: ms => Bun.sleep(ms) }))
     failureState = ['waiting', 'working', 'ask_user', 'check_permission', 'pending', 'missing', 'ended'].includes(row.state) ? row.state : 'invalid'
     requireFact(row.instance_id === first.instance_id && row.agent === 'claude' && row.busy_send === 'covered', "reconnect-row")
     const identity = { instance_id: row.instance_id, session_id: row.session_id, state: row.state,
@@ -461,7 +472,11 @@ async function reconnectControl(client: Pick<NoticeClient, 'get'>, command: stri
       if (command === 'reconnect-observe') { last = await observe(first); saveRead(last) }
       else {
         const after = await waitForCoveredReconnect(before, { observe, trace: s => { last = s; saveRead(s) },
-          now: () => Date.now(), sleep: ms => Bun.sleep(ms), restartAt: receipt?.restart_at,
+          now: () => {
+            const now = Date.now()
+            observeBy ??= now + 20000 // Same start and default window as waitForCoveredReconnect.
+            return now
+          }, sleep: ms => Bun.sleep(ms), restartAt: receipt?.restart_at,
           afterReceipt: command === 'reconnect-tail' ? receipt : undefined })
         requireFact(after.row.session_id === before.row.session_id, "reconnect-session")
         if (command === 'reconnect-tail') {
@@ -552,7 +567,9 @@ async function run() {
     }
     const id = personaInstanceId(key)
     failureStep = 'session binding'
-    const first = await client.get({ instance_id: id })
+    const first = await readReceiptRow(() => client.get({ instance_id: id }), Date.now() + 5000,
+      error => isStoreBusyEnvelope(error, AgentDirectorError!),
+      { now: () => Date.now(), sleep: ms => Bun.sleep(ms) })
     const session = first.session_id
     requireFact(/^[a-f0-9-]{36}$/.test(session), "session-id")
     if (command.startsWith('reconnect-')) {
@@ -596,7 +613,9 @@ async function run() {
       // A token must first have been observed for this exact scratch session.
       const observed = scratchPath(root, join(bin, `stub-claude-hooks.${session}.observed`))
       requireFact(boundedText(observed).split('\n').includes(token), "outcome-observed")
-      bind(await client.get({ instance_id: id }))
+      bind(await readReceiptRow(() => client.get({ instance_id: id }), Date.now() + 5000,
+      error => isStoreBusyEnvelope(error, AgentDirectorError!),
+      { now: () => Date.now(), sleep: ms => Bun.sleep(ms) }))
       console.log(JSON.stringify({ instance_id: id, session_id: session, request_token: token,
         decision: result.decision, delivery: result.delivery }))
       return
@@ -708,8 +727,12 @@ async function run() {
     }
     // A completion's waiting must follow its Stop, never precede it.
     failureStep = 'control append'
-    requireFact(!complete || bind(await client.get({ instance_id: id })).state !== 'waiting', "completion-not-waiting")
-    bind(await client.get({ instance_id: id }))
+    requireFact(!complete || bind(await readReceiptRow(() => client.get({ instance_id: id }), Date.now() + 5000,
+      error => isStoreBusyEnvelope(error, AgentDirectorError!),
+      { now: () => Date.now(), sleep: ms => Bun.sleep(ms) })).state !== 'waiting', "completion-not-waiting")
+    bind(await readReceiptRow(() => client.get({ instance_id: id }), Date.now() + 5000,
+      error => isStoreBusyEnvelope(error, AgentDirectorError!),
+      { now: () => Date.now(), sleep: ms => Bun.sleep(ms) }))
     appendControl(control, (releaseHash ? `receipt:${releaseHash}` : command) + '\n')
     failureStep = 'registered hook evidence'
     // The appended control's evidence has its own bound, not what the

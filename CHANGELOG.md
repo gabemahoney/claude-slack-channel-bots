@@ -6,7 +6,15 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ## Unreleased
 
+- Development only: integration Tests 0, 14 and 16 verify recovery marks through confirmed agent-director store evidence, with strict caller checks and recovery trail records corroborating when retained. Failed scenarios retain bounded, masked AD trail and original shim/completion evidence before scenario-root deletion (b.3mw).
+
 - Permission verdicts and notices now retain each message copy's original tool and input section, including its truncation or short payload-rejection summary, replacing only the buttons or previous status. Requests first seen after relay fallback or a recorded decision include their request section without buttons; rejected posts retry with the short section plus notice. Messages whose request text was already erased by an earlier version are not repaired (b.v34).
+
+- **Breaking:** Every `reply` call now requires `reply_in`: `"channel"` for the main conversation (including a DM), or `"thread"` with `thread_ts` naming the thread. Missing/invalid choices, unnamed threads and `"channel"` with `thread_ts` are refused before posting anything. Files follow that choice; with `"channel"`, they post top level instead of under the first text message. `message_id` never selects a place. Update custom bot prompts and tool callers; see [Tools](docs/bots.md#tools).
+
+- *Messages waiting* now gives down bots and old-life or upgrade-replacement waits a 2-minute grace, so a short restart can finish without that notice. The server-wide `messages_waiting_grace_period` is in seconds, defaults to `120`, and accepts `0` for immediate notices. Confirmed changes take effect at the next server start. Latched, invalid-flags and failed-kill holds remain immediate; other alerts keep their timing. See [Messages waiting](skills/debug-slack-channel-bots/SKILL.md#messages-waiting) (b.a4n).
+
+- After an unclean stop, *Thread Memory changed while stopped* goes only to `box_admin_channel` and `server.log`, once per affected persona; when unset or equal to the persona's own Notice Destination, it goes to the log only. The other, changed wording keeps its persona destination and log. See [server settings](docs/server-settings.md#server-wide-settings) (b.qr3).
 
 - Resume now handles AD's `ErrSessionInUse` refusal with the uncounted `session-in-use` retry cause, preserving the persona's row, conversation and queue. It never kills or attaches to the holder or starts a replacement in response. Covered reconnect defers through its existing retry owner.
 
