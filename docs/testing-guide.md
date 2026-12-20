@@ -1230,8 +1230,11 @@ test-37/38 with the matching candidate runtime and client establish acceptance.
 Ordinary `ad_capture` makes one attempt, including dynamic argv and timed
 snapshot/readiness reads. `ad_capture_retry` explicitly opts into at most five
 attempts for `get`/`list`/`status`. Callers include Test 19's untimed
-`t19_row_get` snapshots and Test 29's `shared-stub-permission.ts` receipt and
-registered-hook observation reads, within their existing 20 s windows.
+`t19_row_get` snapshots; `shared-stub-permission.ts` receipt, registered-hook,
+notice, reconnect and binding reads; `displayed-states.ts` fixture observations;
+`stub-submission-audit.ts` worker evidence; and `busy-send-driver.ts` assertion
+reads. Fixture retries use their existing observation windows or per-call
+allowances; receipt and registered-hook observations retain their 20 s windows.
 
 The opt-in retries only a nonzero exit with one valid stderr JSON envelope naming
 `ErrStoreBusy`, with 250 ms between attempts. Each attempt keeps separate
