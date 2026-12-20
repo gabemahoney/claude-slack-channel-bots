@@ -16,9 +16,9 @@ const bounds = {
 interface Activity {
   durationMs: number
   controlled?: boolean
-  // Controlled steps only: keep the released command running this long, so
-  // the helper samples again before it exits (b.x2z regression).
-  exitDelayMs?: number
+  // Controlled steps only: keep the released command running until the
+  // helper has sampled the spent plan once more (b.x2z regression).
+  holdForPostReleaseSample?: boolean
   bytes?: number
   burst?: number
   stopWritingMs?: number
@@ -432,7 +432,9 @@ if (typeof step === 'object') {
     rmSync(join(dir, 'window-release'), { force: true })
     writeFileSync(join(dir, 'window-ready'), 'ready')
     while (!existsSync(join(dir, 'window-release'))) await Bun.sleep(1)
-    if (step.exitDelayMs) await Bun.sleep(step.exitDelayMs)
+    if (step.holdForPostReleaseSample) {
+      while (!existsSync(join(dir, 'window-post-release-sample'))) await Bun.sleep(1)
+    }
   }
   if (step.stubbornGrandchild) {
     process.on('SIGTERM', () => {})
@@ -709,7 +711,10 @@ if (existsSync(join(dir, 'window-ready')) && !existsSync(join(dir, 'window-stopp
     // exiting when the helper's next tick samples again (b.x2z). Publish
     // nothing: the clock and files stay frozen at the release sample. A plan
     // that runs out before release is still a fixture error.
-    if (existsSync(join(dir, 'window-release'))) process.exit(0)
+    if (existsSync(join(dir, 'window-release'))) {
+      appendFileSync(join(dir, 'window-post-release-sample'), 'sample\n')
+      process.exit(0)
+    }
     throw new Error('unexpected extra sample')
   }
   const archives = join(process.env.CSCB_APT_ROOT, 'var/cache/apt/archives/partial')
@@ -944,12 +949,13 @@ find() {
       { time: '102.00', bytes: 10, completed: { path: 'var/lib/apt/lists/index', text: 'b' } },
       { time: '102.50', bytes: 20, release: true },
     ]
-    // The held exit spans many 10 ms ticks, so the helper always samples the
-    // spent plan before the phase ends.
-    const result = await timed({ curl: [{ controlled: true, exitDelayMs: 300, durationMs: 0 }] }, {
+    // The released command stays alive until the helper has sampled the spent
+    // plan, so the post-release sample always happens.
+    const result = await timed({ curl: [{ controlled: true, holdForPostReleaseSample: true, durationMs: 0 }] }, {
       args: ['nodesource-20'], env: { ...controlledWindow(samples), CSCB_APT_TOTAL_SECONDS: '100' },
     })
     expect(result.code, result.output).toBe(0)
+    expect(existsSync(join(scratch, 'window-post-release-sample'))).toBe(true)
     expectAttempts(result.output, 1)
     expect(result.output).not.toContain('result=stalled')
     expect(result.output).not.toContain('progress-read-failed')
