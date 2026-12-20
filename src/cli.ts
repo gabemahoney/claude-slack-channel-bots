@@ -719,7 +719,7 @@ function isClientTooOldRefusal(err: unknown): boolean {
  * ), and no wait after the last call. Answers the last answer;
  * the caller decides what an answer that still asks for another try means.
  * The one source of the CLI's "3 calls 2 s apart" tries: the precheck's
- * `get` and `read-pane` retry UNAVAILABLE; the teardown's `pause` also retries
+ * `get` and `read-pane` retry UNAVAILABLE or ErrStoreBusy; the teardown's `pause` also retries
  * definite conditional refusals; `clean_restart`'s answer
  * check retries its `list` on any error. `waitBeforeRetry` allows an immediate
  * next call after a definite no-action refusal. Never throws unless
@@ -1345,7 +1345,7 @@ export function createCli(deps: CliDeps): CliHandlers {
 
   /**
    * One precheck call and its verdict, the call made again while it answers
-   * UNAVAILABLE (`callWithCliTries`): at most PRECHECK_TRIES calls,
+   * UNAVAILABLE or ErrStoreBusy (`callWithCliTries`): at most PRECHECK_TRIES calls,
    * PRECHECK_TRY_SPACING_MS apart on the injected clock (
    * step 3). A retry verdict that stands after the last try is the
    * persona's failure.

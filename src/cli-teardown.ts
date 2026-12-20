@@ -22,10 +22,10 @@
  * (step 2), whatever its `liveness_note` (a note alone fails
  * nothing): pass, and the `read-pane` follows;
  *   - a `read-pane` answering a pane, GONE or `ErrSpawnNotFound`: pass;
- *   - UNAVAILABLE (timeouts included), from either call: retry;
+ *   - UNAVAILABLE (timeouts included) or ErrStoreBusy, from either call: retry;
  *   - CONFIG (`ErrConfigMalformed`), from either call: fail at once, naming
  *     the config file;
- *   - CONFLICT, UNUSABLE NAME, ENVIRONMENT or UNCLASSIFIED, from either call:
+ *   - CONFLICT, UNUSABLE NAME, ENVIRONMENT or other UNCLASSIFIED, from either call:
  *     fail, with no retry.
  *
  * At a `get` every other class (GONE, a STATE name other than
@@ -40,7 +40,7 @@
  * Recognition is by class through `src/ad-error-class.ts` (`classifyAdError`,
  * `isAdErrorInstance`), never by an error's name or a message text.
  *
- * A call that answers UNAVAILABLE is made at most {@link PRECHECK_TRIES}
+ * A call that answers UNAVAILABLE or ErrStoreBusy is made at most {@link PRECHECK_TRIES}
  * times, {@link PRECHECK_TRY_SPACING_MS} apart, on the CLI's injected clock
  * (`CliDeps.sleep`), then counts as a failure; only that call is repeated.
  *
@@ -185,7 +185,7 @@ import {
   type AdErrorClass,
 } from './ad-error-class.ts'
 import { AD_CONFIG_FILE_DISPLAY_NAME } from './ad-config-file.ts'
-import { ERR_INTERNAL_NAME, ErrSpawnNotFound } from './agent-director-errors.ts'
+import { ERR_INTERNAL_NAME, ErrSpawnNotFound, ErrStoreBusy } from './agent-director-errors.ts'
 import {
   KILL_OUTCOME_KILLED,
   KILL_OUTCOME_NOT_KILLED,
@@ -256,7 +256,7 @@ export { AD_CONFIG_FILE_DISPLAY_NAME }
 
 /**
  * Most calls the precheck makes of one `get` or `read-pane` that answers
- * UNAVAILABLE (step 3); also the most `pause` calls of one
+ * UNAVAILABLE or ErrStoreBusy (step 3); also the most `pause` calls of one
  * persona's teardown and the most `list` calls of `clean_restart`'s
  * answer check.
  */
@@ -320,7 +320,7 @@ export type PrecheckAnswer = PrecheckGetAnswer | PrecheckPaneAnswer | PrecheckEr
 export const PRECHECK_VERDICT_SKIP = 'skip'
 /** A `get` of a live row (the `read-pane` follows), or a `read-pane` that passes the persona. */
 export const PRECHECK_VERDICT_PASS = 'pass'
-/** UNAVAILABLE: the same call is made again, up to {@link PRECHECK_TRIES} calls in all. */
+/** UNAVAILABLE or ErrStoreBusy: the same call is made again, up to {@link PRECHECK_TRIES} calls in all. */
 export const PRECHECK_VERDICT_RETRY = 'retry'
 /** The persona fails, with no retry. */
 export const PRECHECK_VERDICT_FAIL = 'fail'
@@ -382,7 +382,7 @@ function getErrorVerdict(error: unknown): PrecheckVerdict {
   if (isAdErrorInstance(error, ErrSpawnNotFound)) return VERDICT_SKIP
   const { errorClass } = classifyAdError(error)
   const description = describeReportedAdFailure(error)
-  if (errorClass === AD_ERROR_CLASS_UNAVAILABLE) return { kind: PRECHECK_VERDICT_RETRY, errorClass, description }
+  if (errorClass === AD_ERROR_CLASS_UNAVAILABLE || isAdErrorInstance(error, ErrStoreBusy)) return { kind: PRECHECK_VERDICT_RETRY, errorClass, description }
   if (errorClass === AD_ERROR_CLASS_CONFIG) return configVerdict(description)
   return { kind: PRECHECK_VERDICT_FAIL, errorClass: reportedClassOf(errorClass), description }
 }
@@ -394,6 +394,9 @@ function getErrorVerdict(error: unknown): PrecheckVerdict {
 function readPaneErrorVerdict(error: unknown): PrecheckVerdict {
   const failure = paneReadFailureOf(error)
   const description = describeReportedAdFailure(error)
+  if (isAdErrorInstance(error, ErrStoreBusy)) {
+    return { kind: PRECHECK_VERDICT_RETRY, errorClass: AD_ERROR_CLASS_UNCLASSIFIED, description }
+  }
   switch (failure.kind) {
     case PANE_READ_GONE:
     case PANE_READ_ABSENT:

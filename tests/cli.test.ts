@@ -326,6 +326,7 @@ import {
   cannedListRow,
   cannedStatusResult,
   errCallTimeout,
+  errStoreBusy,
   errConfigMalformed,
   errCwdNotFound,
   errGeneric,
@@ -3943,6 +3944,41 @@ describe('precheck before anything is stopped', () => {
     expectWentOn(b, command)
     expect(b.pauseCalls).toEqual([idOf(OPS_PERSONA)])
     assertNoLeak({ stderr, consoleErrorArgs: errorSpy.mock.calls })
+  })
+
+  test.each(forEachCommand<PrecheckCall>([
+    ['get', PRECHECK_CALL_GET], ['read-pane', PRECHECK_CALL_READ_PANE],
+  ]))('%s: %s ErrStoreBusy once recovers within the existing precheck tries', async (command, _label, call, [, make, run]) => {
+    let tries = 0
+    const flaky = <T>(answer: T) => async (): Promise<T> => {
+      if (++tries === 1) throw errStoreBusy(call)
+      return answer
+    }
+    let reads = 0
+    const b = make({
+      ...(call === PRECHECK_CALL_GET ? { directorGet: flaky(LIVE_ROW) } : { directorReadPane: flaky(undefined) }),
+      teardownRead: async () => (++reads === 1 ? { state: 'waiting' } : { state: 'ended' }),
+    })
+    await run(b)
+    assertNoLeak({ stderr, consoleErrorArgs: errorSpy.mock.calls, files: writtenTeardownLogs() })
+    expect(tries).toBe(2)
+    const times = b.directorCallTimes.filter(([c]) => c.startsWith(`${call}:`)).map(([, at]) => at)
+    expect(times.slice(0, 2)).toEqual([0, PRECHECK_TRY_SPACING_MS])
+    expectWentOn(b, command)
+  })
+
+  test.each(forEachCommand<PrecheckCall>([
+    ['get', PRECHECK_CALL_GET], ['read-pane', PRECHECK_CALL_READ_PANE],
+  ]))('%s: %s ErrStoreBusy exhausts exactly the existing tries with the original report', async (command, _label, call, [, make, run]) => {
+    const error = errStoreBusy(call)
+    const throwIt = async (): Promise<never> => { throw error }
+    const b = make(call === PRECHECK_CALL_GET ? { directorGet: throwIt } : { directorReadPane: throwIt })
+    await run(b)
+    const times = b.directorCallTimes.filter(([c]) => c.startsWith(`${call}:`)).map(([, at]) => at)
+    expect(times).toEqual(Array.from({ length: PRECHECK_TRIES }, (_, i) => i * PRECHECK_TRY_SPACING_MS))
+    expectPrecheckFailed(b, command, [[OPS_PERSONA, call, error, AD_ERROR_CLASS_UNCLASSIFIED]])
+    expect(stderr[0]).toContain('UNCLASSIFIED: ErrStoreBusy message="connection operation: context deadline exceeded"')
+    assertNoLeak({ stderr, consoleErrorArgs: errorSpy.mock.calls, files: writtenTeardownLogs() })
   })
 
   // -------------------------------------------------------------------------

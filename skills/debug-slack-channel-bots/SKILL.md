@@ -6993,7 +6993,7 @@ one is skipped. When the check fails, the command stops nothing and exits 1.
   before. The check latches nothing, posts no notice and writes no record.
   A conflicting-labels note on an instance fails nothing on its own. Every
   selected persona is checked, even after one fails. Each of its two calls per
-  persona is tried up to 3 times, 2 s apart, each call bounded by
+  persona retries `UNAVAILABLE` or `ErrStoreBusy` up to 3 times, 2 s apart, each call bounded by
   `agent_director_call_timeout_ms`.
 - **Fix:** fix the cause the class names, below, then, with the operator's
   say-so, run the command again.
@@ -7005,7 +7005,7 @@ one is skipped. When the check fails, the command stops nothing and exits 1.
 | `CONFIG` | agent-director refuses its config file. The description starts `agent-director refuses its config file ~/.config/agent-director/config.toml:`. Not retried. | `~/.config/agent-director/config.toml` is malformed. | As under **agent-director refuses its config file** in [agent-director refuses a persona](#agent-director-refuses-a-persona-it-is-retried-on-its-own). |
 | `ENVIRONMENT` | tmux can't be used for the persona. | tmux is missing or not usable on the host. | As under **tmux isn't available** in [agent-director refuses a persona](#agent-director-refuses-a-persona-it-is-retried-on-its-own). |
 | `UNAVAILABLE` | agent-director didn't answer after 3 tries, 2 s apart. | It is unreachable, it timed out, or it gave an error name this agent-director client doesn't recognise. | As under [agent-director can't report a persona's state](#agent-director-cant-report-a-personas-state); a call that keeps timing out may need a longer call timeout ([The call timeout](#the-call-timeout)). |
-| `UNCLASSIFIED` | An answer the check doesn't handle. | An `ErrInternal` that isn't an unusable session name; a store agent-director can't open (`ErrSchemaMismatch`, `ErrSchemaMigrationRequired`, `ErrStoreOpen`); `ErrSystemInstallDisappeared`; any other error name agent-director reports; or an answer the check gives no meaning: a STATE name other than `ErrSpawnNotFound`, a LAUNCH FAILURE or a DIRECTORY answer, from either call, or a GONE answer to the `get`. A GONE answer to the `read-pane` passes the persona. | Report the line to the operator as written; take no action on it. |
+| `UNCLASSIFIED` | `ErrStoreBusy` after 3 tries, 2 s apart, or an answer the check doesn't handle. | Store-lock contention (`ErrStoreBusy`); an `ErrInternal` that isn't an unusable session name; a store agent-director can't open (`ErrSchemaMismatch`, `ErrSchemaMigrationRequired`, `ErrStoreOpen`); `ErrSystemInstallDisappeared`; any other error name agent-director reports; or an answer the check gives no meaning: a STATE name other than `ErrSpawnNotFound`, a LAUNCH FAILURE or a DIRECTORY answer, from either call, or a GONE answer to the `get`. A GONE answer to the `read-pane` passes the persona. | Report the line to the operator as written; take no action on it. |
 
 A passed check doesn't prove that the session running under a persona's
 name is that persona's own: the teardown that follows acts only on the

@@ -42,7 +42,7 @@ import {
   ErrSubmissionUnconfirmed,
 } from 'agent-director'
 import type { UnreachableReason } from 'agent-director'
-import { ErrCantSend, ErrDeliveryMissing, ErrDeliveryUnsupported } from '../../src/agent-director-errors.ts'
+import { ErrCantSend, ErrDeliveryMissing, ErrDeliveryUnsupported, ErrStoreBusy } from '../../src/agent-director-errors.ts'
 import type {
   ClientOptions,
   Confirmation,
@@ -454,6 +454,11 @@ export function errSystemInstallTooOld(detected: string = '0.5.0', required: str
 /** Build an ErrSystemInstallUnreachable with a UnreachableReason value. */
 export function errSystemInstallUnreachable(reason: UnreachableReason = 'other', diagnostic: string | null = null, binaryPath: string = '/usr/local/bin/agent-director'): ErrSystemInstallUnreachable {
   return new ErrSystemInstallUnreachable(binaryPath, reason, { diagnostic })
+}
+
+/** Build the transient store-lock envelope returned by AD reads. */
+export function errStoreBusy(verb: string = 'get'): ErrStoreBusy {
+  return new ErrStoreBusy(verb, 'ErrStoreBusy', 'connection operation: context deadline exceeded')
 }
 
 /** Build an ErrCallTimeout (any verb; per-call timeout exceeded). */
