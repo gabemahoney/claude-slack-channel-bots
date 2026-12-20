@@ -54,8 +54,9 @@ export type HandoffAnswer =
 
 /**
  * Only a complete echo authorizes a handoff stop. A key-only 200 may be
- * from an older server. Return only the correlation ID or the refusal
- * reason for the CLI's safe renderer, never the response body.
+ * from an older server. Acceptance here proves neither adoption nor
+ * report-in. The CLI uses the ID to find the server's outcome after the
+ * relaunch wait. Only the ID or refusal reason leaves this parser.
  */
 export function parseHandoffAnswer(answer: ClearLatchDialAnswer, key: string, fromAgent: string): HandoffAnswer {
   if (typeof answer?.body !== 'string' || typeof answer.status !== 'number') return { kind: 'unsupported' }

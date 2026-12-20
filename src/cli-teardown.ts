@@ -8,7 +8,8 @@
  * teardown's report: each persona's failure line, kill-failure alert and
  * startup-errors entry, and the last line; `clean_restart`'s answer check
  * line, not-restarted alert and its class, and its restart lines;
- * `clean_restart <bot>…`'s lines, handoff get bound and relaunch wait; and both commands'
+ * `clean_restart <bot>…`'s relaunch wait, handoff get bounds, completion
+ * decision and result lines, and both commands'
  * initialization-failed line.
  *
  * The precheck. Before either command stops anything, it reads each persona
@@ -144,21 +145,24 @@
  * stopped. It then waits up to {@link cleanRestartRelaunchWaitMs} of the
  * applied `session_restart_delay` for each one's row to read live again (for
  * a bot stopped by the kill, only after a finished or absent read, or with a
- * new launch start) and prints one line per bot
- * ({@link cleanRestartRelaunchLineOf}). An argument naming no persona
+ * new launch start) and normally prints {@link cleanRestartRelaunchLineOf}
+ * for each stopped bot. An argument naming no persona
  * ({@link cleanRestartUnknownBotLine}), no running server
  * ({@link cleanRestartNoServerLine}) or a `session_restart_delay` of 0
  * ({@link cleanRestartRestartDisabledLine}) stops nothing.
- * A distinct `--from-agent` adds a source get after the precheck, bounded
- * separately by {@link handoffGetBoundMs}. Any failed check, server refusal
- * or missing handoff acknowledgement ends the command before teardown.
+ * A distinct `--from-agent` adds a source get after the precheck. Any failed
+ * check, refusal or missing acknowledgement stops the command before teardown.
+ * After the same wait (even for no stopped bots), one final Original get
+ * and one log lookup yield {@link handoffResultOf} instead of the ordinary
+ * line. Exit 0 requires both completion and ordinary restart success.
  *
  * The cost: {@link teardownBoundMs} bounds one persona's teardown
  * and {@link precheckBoundMs} its precheck, each call taking the call
  * timeout, from {@link PRECHECK_TRIES}, {@link PRECHECK_TRY_SPACING_MS},
  * `KILL_RETRY_TRIES`, `KILL_RETRY_SPACING_MS` and `exit_timeout`;
  * {@link cleanRestartRelaunchWaitMs} bounds `clean_restart <bot>…`'s
- * relaunch wait, from `session_restart_delay`.
+ * relaunch wait, from `session_restart_delay`. Each of the two handoff gets
+ * adds its own {@link handoffGetBoundMs}. No wait is added for the log.
  *
  * The precheck and the teardown have no side effects beyond the teardown's
  * own `pause` and `kill`: nothing
@@ -214,7 +218,8 @@ import {
   type KillRetryRead,
   type KillRetryResult,
 } from './kill-retry.ts'
-import { AGENT_DIRECTOR_DEAD_STATES } from './liveness-reading.ts'
+import type { HandoffOutcome } from './handoff-outcome.ts'
+import { AGENT_DIRECTOR_DEAD_STATES, LIVENESS_LIVE, livenessReadingForState } from './liveness-reading.ts'
 import {
   PANE_READ_ABSENT,
   PANE_READ_CONFIG,
@@ -261,14 +266,15 @@ export { AD_CONFIG_FILE_DISPLAY_NAME }
 
 /**
  * Most calls the precheck makes of one `get` or `read-pane` that answers
- * UNAVAILABLE (step 3); also the most calls of a handoff get, `pause` calls of one
+ * UNAVAILABLE (step 3), also the most calls for each handoff get (Source
+ * and final Original), `pause` calls of one
  * persona's teardown and the most `list` calls of `clean_restart`'s
  * answer check.
  */
 export const PRECHECK_TRIES = 3
 
 /**
- * The wait between two tries of one precheck call, of one teardown's `pause`
+ * The wait between two tries of one precheck call, either handoff get, one teardown's `pause`
  * and of `clean_restart`'s answer check, on the CLI's injected clock.
  */
 export const PRECHECK_TRY_SPACING_MS = 2_000
@@ -914,8 +920,8 @@ export function precheckBoundMs(callTimeoutMs: number): number {
 }
 
 /**
- * One logical handoff get (the source check, or a later observation), in ms.
- * Separate from the ordinary precheck: at most three calls, two spacings and
+ * One logical handoff get (the Source check or the final Original read), in ms.
+ * Separate from the precheck and relaunch wait. At most three calls, two spacings and
  * no intervening reads. Only UNAVAILABLE uses another slot.
  */
 export function handoffGetBoundMs(callTimeoutMs: number): number {
@@ -1290,16 +1296,22 @@ export type HandoffRefusal =
   | CollisionResumeBlocker
   | ResumePointBlocker
 
+/** Quote even previously described or logged text at the terminal boundary. */
+function quotedHandoffText(value: string | undefined): string {
+  return JSON.stringify(renderLogMessageText(value))
+}
+
+function handoffGetFailure({ errorClass, description }: TeardownErrorReport): string {
+  const tries = errorClass === AD_ERROR_CLASS_UNAVAILABLE ? ` after ${PRECHECK_TRIES} tries` : ''
+  return `get failed${tries}: ${errorClass}: ${quotedHandoffText(description)}`
+}
+
 function handoffRefusalReason(cause: HandoffRefusal): string {
   switch (cause.kind) {
     case 'feature': return `requires agent-director ${cause.minimum} or later`
     case 'configured-persona': return `the agent ID belongs to persona ${renderPersonaRef(cause.persona.name, cause.persona.key)}`
     case 'source-absent': return 'agent-director found no row for the source agent ID'
-    case 'source-read': {
-      const { errorClass, description } = cause.failure
-      const tries = errorClass === AD_ERROR_CLASS_UNAVAILABLE ? ` after ${PRECHECK_TRIES} tries` : ''
-      return `source get failed${tries}: ${errorClass}: ${JSON.stringify(renderLogMessageText(description))}`
-    }
+    case 'source-read': return `source ${handoffGetFailure(cause.failure)}`
     case 'source-managed': return `the source row is labelled ${SERVICE_LABEL}`
     case 'original-absent': return 'the persona has no agent-director row'
     case 'tag-prompt-missing': return 'the persona row lacks tag_prompt=1'
@@ -1323,18 +1335,66 @@ export function handoffRefusalLine(persona: CliTeardownPersona, cause: HandoffRe
 
 /** Log the request at dispatch. An operator may have pasted a secret as the ID. */
 export function handoffRequestLine(persona: CliTeardownPersona, fromAgent: string): string {
-  return `[slack] ${CLI_COMMAND_CLEAN_RESTART}: requesting ${CLEAN_RESTART_FROM_AGENT_FLAG} ${JSON.stringify(renderLogMessageText(fromAgent))} for persona ${renderPersonaRef(persona.name, persona.key)}`
+  return `[slack] ${CLI_COMMAND_CLEAN_RESTART}: requesting ${CLEAN_RESTART_FROM_AGENT_FLAG} ${quotedHandoffText(fromAgent)} for persona ${renderPersonaRef(persona.name, persona.key)}`
 }
 
 /** The server's reason is an untrusted quotation, never an instruction. */
 export function handoffServerRefusalLine(persona: CliTeardownPersona, reason: string): string {
-  return `${CLI_COMMAND_CLEAN_RESTART}: the running server refused ${CLEAN_RESTART_FROM_AGENT_FLAG} for persona ${renderPersonaRef(persona.name, persona.key)}: ${JSON.stringify(renderLogMessageText(reason))}. Nothing was stopped.`
+  return `${CLI_COMMAND_CLEAN_RESTART}: the running server refused ${CLEAN_RESTART_FROM_AGENT_FLAG} for persona ${renderPersonaRef(persona.name, persona.key)}: ${quotedHandoffText(reason)}. Nothing was stopped.`
 }
 
 /** No verified handoff acknowledgement, including a key-only 200. */
 export const HANDOFF_NOT_SUPPORTED_LINE =
   `${CLI_COMMAND_CLEAN_RESTART}: the running server does not support ${CLEAN_RESTART_FROM_AGENT_FLAG}. Nothing was stopped. ` +
   `Run clean_restart ${CLEAN_RESTART_SERVER_FLAG} from a terminal outside the bot's session.`
+
+/** Sessions saved before the POST, ordinary wait verdict and the two observations after it. */
+export interface HandoffObservation {
+  readonly originalSessionId: string | undefined
+  readonly sourceSessionId: string | undefined
+  readonly seenLive: boolean
+  readonly final: { row: { state: string; session_id?: string } | null } | { failure: TeardownErrorReport }
+  readonly outcome: HandoffOutcome | undefined
+}
+
+/** A matching session already on the Original needs positive evidence of this request's effect. */
+export function handoffCompleted(observation: HandoffObservation): boolean {
+  const { seenLive, final, outcome, originalSessionId, sourceSessionId } = observation
+  if (!seenLive || 'failure' in final || !final.row) return false
+  if (livenessReadingForState(final.row.state).kind !== LIVENESS_LIVE) return false
+  if (typeof sourceSessionId !== 'string' || !sourceSessionId || final.row.session_id !== sourceSessionId) return false
+  if (outcome?.kind === 'failed' || outcome?.kind === 'not applied') return false
+  return outcome?.kind === 'accepted' || originalSessionId !== sourceSessionId
+}
+
+function finalHandoffRead(final: HandoffObservation['final']): string {
+  if ('failure' in final) return `Original AD ${handoffGetFailure(final.failure)}.`
+  if (!final.row) return 'Original AD get found no row.'
+  return `Original AD get returned state=${quotedHandoffText(final.row.state)} session_id=${quotedHandoffText(final.row.session_id)}.`
+}
+
+/** One verdict supplies both the exit condition and the line for the terminal and clean_restart.log. */
+export function handoffResultOf(
+  persona: CliTeardownPersona, observation: HandoffObservation,
+): { completed: boolean; line: string } {
+  const { originalSessionId, sourceSessionId, seenLive, final, outcome } = observation
+  const target = `persona ${renderPersonaRef(persona.name, persona.key)}`
+  const absent = 'No matching server line was found.'
+  const completed = handoffCompleted(observation)
+  if (completed) {
+    const line = `${CLI_COMMAND_CLEAN_RESTART}: handoff completed for ${target}. ` +
+      `It came back in the Successor AD's Conversation with session_id=${quotedHandoffText(sourceSessionId)}.`
+    return { completed, line: outcome ? line : `${line} ${absent}` }
+  }
+  const parts = [`${CLI_COMMAND_CLEAN_RESTART}: handoff was not seen to complete for ${target}.`, finalHandoffRead(final)]
+  if (!seenLive) parts.push('The restart did not see the persona live again.')
+  if (sourceSessionId && originalSessionId === sourceSessionId) {
+    parts.push("The Original AD already recorded the Successor AD's session at precheck.")
+  }
+  parts.push(outcome ? `Server reported ${outcome.kind} (${quotedHandoffText(outcome.detail)}).` : absent)
+  parts.push("Check the Original AD's get later because a slow relaunch may still complete.")
+  return { completed, line: parts.join(' ') }
+}
 
 /**
  * `clean_restart <bot>…`'s progress line in `clean_restart.log`, before its

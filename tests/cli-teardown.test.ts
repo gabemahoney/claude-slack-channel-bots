@@ -146,6 +146,7 @@ import {
   handoffGetBoundMs,
   handoffRefusalLine,
   handoffRequestLine,
+  handoffResultOf,
   handoffServerRefusalLine,
   onlyServerStoppedLine,
   pauseVerdictAfterLastTry,
@@ -171,6 +172,7 @@ import {
   type CleanRestartFailedPersona,
   type CliTeardownCommand,
   type CliTeardownPersona,
+  type HandoffObservation,
   type HandoffRefusal,
   type PauseVerdict,
   type PersonaTeardownOutcome,
@@ -1535,6 +1537,77 @@ describe('clean_restart --from-agent diagnostics', () => {
     for (const line of lines) {
       expect(line).toContain(JSON.stringify(rendered))
       expect(line).not.toMatch(/[\r\n\u2028\u2029]|tail/)
+    }
+  })
+
+  const observation: HandoffObservation = {
+    originalSessionId: 'before', sourceSessionId: 'after', seenLive: true,
+    final: { row: { state: 'waiting', session_id: 'after' } }, outcome: undefined,
+  }
+  const incomplete = `clean_restart: handoff was not seen to complete for persona ${ref}. `
+  const missing = 'No matching server line was found.'
+  const later = " Check the Original AD's get later because a slow relaunch may still complete."
+
+  test('the two result lines identify the persona, missing evidence and safe next step', () => {
+    const success = `clean_restart: handoff completed for persona ${ref}. It came back in the Successor AD's Conversation with session_id="after".`
+    const row = 'Original AD get returned state="waiting" session_id="after". '
+    const same = "The Original AD already recorded the Successor AD's session at precheck. "
+    const outcome = { kind: 'failed', requestId: 'request', detail: 'refused' } as const
+    const results = [
+      handoffResultOf(REPORT_PERSONA, observation),
+      handoffResultOf(REPORT_PERSONA, { ...observation, outcome: { ...outcome, kind: 'accepted' } }),
+      handoffResultOf(REPORT_PERSONA, { ...observation, originalSessionId: 'after' }),
+      handoffResultOf(REPORT_PERSONA, { ...observation, originalSessionId: 'after', outcome }),
+      handoffResultOf(REPORT_PERSONA, { ...observation, seenLive: false, final: { row: null } }),
+    ]
+    assertNoLeak(results)
+    expect(results).toEqual([
+      { completed: true, line: `${success} ${missing}` },
+      { completed: true, line: success },
+      { completed: false, line: incomplete + row + same + missing + later },
+      { completed: false, line: incomplete + row + same + 'Server reported failed ("refused").' + later },
+      { completed: false, line: incomplete + 'Original AD get found no row. The restart did not see the persona live again. ' + missing + later },
+    ])
+    expect(results.flatMap(({ line }) => sessionEndingCommandsIn(line))).toEqual([])
+  })
+
+  test('a final read failure quotes only the described AD reason and keeps its retry count and class', () => {
+    const message = `refused "tmux kill-session"\r\n${sentinelInMessage('final')}`
+    const error = Object.assign(errTmuxUnresponsive(PRECHECK_CALL_GET, message), { data: LEAK_SENTINEL, original: LEAK_SENTINEL })
+    const failure = teardownErrorReportOf(error)
+    const result = handoffResultOf(REPORT_PERSONA, { ...observation, final: { failure } })
+    assertNoLeak({ failure, result })
+    const safe = JSON.stringify(`refused "tmux kill-session" ${REDACTED_SENTINEL_TAIL}`)
+    const quote = JSON.stringify(`${ERR_TMUX_UNRESPONSIVE_NAME} message=${safe}`)
+    expect(result.line).toBe(incomplete +
+      `Original AD get failed after ${PRECHECK_TRIES} tries: ${AD_ERROR_CLASS_UNAVAILABLE}: ${quote}. ` +
+      missing + later)
+    expect(sessionEndingCommandsIn(result.line.replace(quote, ''))).toEqual([])
+  })
+
+  test('render untrusted session, state, parsed server detail and final description again at the display boundary', () => {
+    const name = fakeToken(BOT_TOKEN_PREFIX, 'display')
+    const persona = { name, key: personaKey(name) }
+    const hostile = (label: string) => `${label} ${sentinelInMessage(label)}\r\n"\u001b\u2028\u2029${'x'.repeat(MAX_LOGGED_MESSAGE_LENGTH)} tail`
+    const session = hostile('session'), state = hostile('state'), detail = hostile('detail'), description = hostile('failure')
+    const outcome = { kind: 'unknown', requestId: fakeToken(APP_TOKEN_PREFIX, 'request'), detail } as const
+    const results = [
+      handoffResultOf(persona, { ...observation, sourceSessionId: session, final: { row: { state: 'working', session_id: session } } }),
+      handoffResultOf(persona, { ...observation, final: { row: { state, session_id: session } }, outcome }),
+      handoffResultOf(persona, { ...observation, final: { failure: { errorClass: AD_ERROR_CLASS_CONFLICT, description } } }),
+    ]
+    assertNoLeak(withoutName(results, name, persona.key))
+    for (const [i, fields] of [[session], [state, session, detail], [description]].entries()) {
+      const { line } = results[i]!
+      expect(line).toContain(renderPersonaRef(name, persona.key))
+      expect(line).not.toMatch(/[\r\n\u001b\u2028\u2029]| tail/)
+      for (const field of fields) {
+        const safe = renderLogMessageText(field)
+        expect(safe).toHaveLength(MAX_LOGGED_MESSAGE_LENGTH)
+        expect(safe).toContain(REDACTED_SENTINEL_TAIL)
+        expect(line).toContain(JSON.stringify(safe))
+      }
+      expect(sessionEndingCommandsIn(line)).toEqual([])
     }
   })
 })

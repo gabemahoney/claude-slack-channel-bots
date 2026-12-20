@@ -224,6 +224,7 @@ import {
   handoffGetBoundMs,
   handoffRefusalLine,
   handoffRequestLine,
+  handoffResultOf,
   handoffServerRefusalLine,
   onlyServerStoppedLine,
   precheckBoundMs,
@@ -239,6 +240,7 @@ import {
   type CleanRestartFailedPersona,
   type CliTeardownCommand,
   type CliTeardownPersona,
+  type HandoffObservation,
   type HandoffRefusal,
   type PrecheckCall,
   type PrecheckFailure,
@@ -284,6 +286,15 @@ import {
   type PersonaConfigInput,
 } from '../src/config.ts'
 import { RESUME_FROM_MIN_VERSION } from '../src/covered-delivery.ts'
+import {
+  HANDOFF_OUTCOME_LOG_FILE_NAME,
+  handoffAcceptedLine,
+  handoffFailedLine,
+  handoffNotAppliedLine,
+  handoffUnknownLine,
+  parseHandoffOutcomeLine,
+  type HandoffOutcome,
+} from '../src/handoff-outcome.ts'
 import { freshStartLine } from '../src/live-row-sequence.ts'
 import { AD_BELOW_AGENT_DELIVERY_FLOOR, AD_BELOW_PHASE1_FLOOR, AD_SYSTEM_INSTALL_NOT_FOUND, AD_SYSTEM_INSTALL_TOO_OLD } from '../src/install-check.ts'
 import {
@@ -618,6 +629,8 @@ interface Overrides {
   directorReadPane?: (id: string, nLines: number) => Promise<void>
   /** Script shared by teardown's initial get and later status reads. */
   teardownRead?: (id: string) => Promise<PrecheckRow | null>
+  /** Further gets of the same Original after teardown's single get. */
+  finalGet?: CliDeps['directorGet']
   /** Production adapter, when composing createDirectorOps. */
   directorStatus?: CliDeps['directorStatus']
   directorPause?: (id: string) => Promise<void>
@@ -677,7 +690,7 @@ interface Bundle {
   closedFds: number[]
   logInits: string[]
   loadPaths: string[]
-  /** The id of each `get`, in call order (precheck and teardown). */
+  /** The id of each `get`, in call order (precheck, teardown and final observation). */
   getCalls: string[]
   /** Gets before teardown, including handoff source reads and retries. */
   precheckGetCalls: string[]
@@ -861,6 +874,7 @@ function makeDeps(o: Overrides = {}): Bundle {
       const at = clock.now()
       await directorCall(`${PRECHECK_CALL_GET}:${id}`)
       if (prechecked.has(id)) {
+        if (o.finalGet && stateReadCalls.includes(id)) return o.finalGet(id)
         stateReadCalls.push(id)
         stateReadCallTimes.push(at)
         return o.teardownRead ? o.teardownRead(id) : o.directorGet ? o.directorGet(id) : null
@@ -2233,6 +2247,7 @@ describe('start — server.log descriptor', () => {
     expect(props.get('openLogAppend')).toBe("(path) => openSync(path, 'a')")
     expect(props.get('closeFd')).toBe('(fd) => closeSync(fd)')
     expect(props.get('initLogging')).toBe('initLogging')
+    expect(props.get('appendCleanRestartLine')).toBe('appendLogLine')
     expect(code).toMatch(/import\s*\{[^}]*\binitLogging\b[^}]*\}\s*from\s*'\.\/logging\.ts'/)
   })
 })
@@ -3029,8 +3044,14 @@ describe(NAMED_RESTART_SUITE, () => {
   const livePrecheck = [originalGet, `read-pane:${otherId()}`]
   const withSource = [...livePrecheck, `get:${sourceId}`]
   const teardown = [originalGet, `pause:${otherId()}`, `status:${otherId()}`, `status:${otherId()}`]
+  const sourceSession = 'source-session'
+  const adopted = { state: 'waiting', session_id: sourceSession }
+  const observed: HandoffObservation = {
+    originalSessionId: 'original-session', sourceSessionId: sourceSession,
+    seenLive: true, final: { row: adopted }, outcome: undefined,
+  }
   const sourceRow = (id = sourceId) => cannedGetResult({
-    instance_id: id, state: 'working', labels: { service: 'external' }, session_id: 'source-session',
+    instance_id: id, state: 'working', labels: { service: 'external' }, session_id: sourceSession,
   })
   const ack = (id = sourceId) => ({ ok: true, persona: target.key, from_agent: id, request_id: crypto.randomUUID() })
   const answer = (body: unknown, status = 200) => ({ status, body: JSON.stringify(body) })
@@ -3040,8 +3061,29 @@ describe(NAMED_RESTART_SUITE, () => {
   const below = patch > 0 ? `${major}.${minor}.${patch - 1}` : `${major}.${minor - 1}.99`
   const later = `${major}.${minor}.${patch + 1}`
 
-  // Use the production projection for the precheck and Source. relaunchingRows
-  // independently scripts the later teardown get and status reads.
+  const currentLog = () => join(stateDir, HANDOFF_OUTCOME_LOG_FILE_NAME)
+  type Kind = HandoffOutcome['kind']
+  function serverLine(kind: Kind, requestId: string) {
+    const binding = { ...handoffBindingFor(requestId, 0), requestId, fromAgent: sourceId }
+    switch (kind) {
+      case 'accepted': return handoffAcceptedLine(target.key, binding)
+      case 'failed': return handoffFailedLine(target.key, binding, 'adoption refused', 'adoption-refusal')
+      case 'unknown': return handoffUnknownLine(target.key, binding)
+      case 'not applied': return handoffNotAppliedLine(target.key, binding, 'replaced', 0)
+    }
+  }
+  const record = (kind: Kind, id: string) => `${serverLine(kind, id)}\n`
+
+  // The parser supplies only the builder's detail text. The expected kind,
+  // selected file and verdict come from each case, independently of the CLI.
+  function evidence(kind: Kind, requestId: string, line = serverLine(kind, requestId)) {
+    const parsed = parseHandoffOutcomeLine(line, requestId)
+    expect(parsed?.kind).toBe(kind)
+    return parsed!
+  }
+
+  // Use the production projection for the precheck and Source. Neither a
+  // teardown get nor a status poll consumes an answer from the final script.
   function handoffBundle(options: {
     version?: string
     original?: CannedGetResult | Error
@@ -3058,36 +3100,97 @@ describe(NAMED_RESTART_SUITE, () => {
       readPaneResults: [cannedReadPaneResult(FAKE_PANE)],
     })
     const ops = createDirectorOps(() => client as unknown as DirectorClient)
+    const reply = ack()
     const b = bundle({
       ...relaunchingRows().overrides, config,
       directorGet: ops.directorGet, directorReadPane: ops.directorReadPane,
       directorClient: () => client,
-      dialNamedRestart: async () => answer(ack()),
+      dialNamedRestart: async () => answer(reply),
+      finalGet: scripted(adopted),
       ...options.overrides,
     })
-    return { b, calls }
+    // Untrusted input is separate from both the redirected output and the
+    // scratch files inspected by assertNoLeak. Unscripted files really miss.
+    const files = new Map<string, string | Error | (() => string)>()
+    const read = b.deps.readFileSync
+    b.deps.readFileSync = path => {
+      const input = files.get(path)
+      if (input instanceof Error) throw input
+      return typeof input === 'function' ? input() : input ?? read(path)
+    }
+    return { b, calls, files, requestId: reply.request_id }
   }
 
   /** Capture the public routes separately from deliberately poisoned get and POST inputs. */
-  async function restart(b: Bundle, args = handoffArgs(), logging = true) {
+  async function restart(b: Bundle, args = handoffArgs(), logging: boolean | 'write' | 'reopen' | 'throw' | 'no writer' = true) {
     const log: string[] = [], rawLog: unknown[][] = [], stdout: unknown[][] = []
+    const appends: Array<Parameters<typeof appendLogLine>> = []
     const start = stderr.length
     const terminal = console.error
     const print = console.log
     const init = b.deps.initLogging
+    const retained = () => treeSnapshot(stateDir, { extended: true }).slice(1)
+      .filter(entry => ![logPath, startupErrorsPath()].some(path => entry.startsWith(`${basename(path)}:`)))
+    const before = retained()
     const reads: string[] = []
+    const timeline: Array<[string, number]> = []
+    const mark = (event: string) => { timeline.push([event, b.clock.now()]) }
+    const file = (op: string, path: string) => {
+      if (path === pidPath || path === serverPortFilePath(stateDir)) return
+      reads.push(`${op}:${path}`)
+      mark(`${op}:${path}`)
+    }
     const cli = createCli({
       ...b.deps,
-      readFileSync: path => { reads.push(path); return b.deps.readFileSync(path) },
-      readFileFrom: (path, at) => { reads.push(path); return b.deps.readFileFrom(path, at) },
-      fileSize: path => { reads.push(path); return b.deps.fileSize(path) },
+      existsSync: path => { file('exists', path); return b.deps.existsSync(path) },
+      readFileSync: path => { file('read', path); return b.deps.readFileSync(path) },
+      readFileFrom: (path, at) => { file('tail', path); return b.deps.readFileFrom(path, at) },
+      fileSize: path => { file('size', path); return b.deps.fileSize(path) },
+      directorGet: async id => {
+        mark(`get:${id}`)
+        try { return await b.deps.directorGet(id) } finally { mark('get settled') }
+      },
+      directorStatus: async id => {
+        try { return await b.deps.directorStatus(id) } finally { mark('status settled') }
+      },
+      dialNamedRestart: async (...args) => {
+        const reply = await b.deps.dialNamedRestart(...args)
+        mark('answered')
+        return reply
+      },
+      dialAbandonMessage: (...args) => { mark('abandon'); return b.deps.dialAbandonMessage(...args) },
+      sleep: ms => { mark(`sleep:${ms}`); return b.deps.sleep(ms) },
+      exit: code => { mark('exit'); return b.deps.exit(code) },
+      appendCleanRestartLine: logging === 'no writer' ? undefined : (...args) => {
+        appends.push(args)
+        mark('append')
+        if (typeof logging === 'string') {
+          const error = Object.assign(new Error(sentinelInMessage(logging)), {
+            code: logging === 'write' ? 'ENOSPC' : 'ENOENT', data: LEAK_SENTINEL,
+          })
+          if (logging === 'throw') throw error
+          return { written: false, error }
+        }
+        log.push(args[1])
+        return { written: true }
+      },
       initLogging: path => {
         init(path)
         if (!logging) throw Object.assign(new Error(sentinelInMessage('log')), { data: LEAK_SENTINEL })
+        const fallback = console.error
         redirectTo(log, rawLog)()
+        const redirected = console.error
+        console.error = (...args) => {
+          // Like the production redirect, a broken writer echoes to the
+          // terminal itself. Mirroring such a write would duplicate it.
+          if (typeof logging === 'string' && reads.length) return fallback(...args)
+          mark('log')
+          redirected(...args)
+        }
       },
     })
     try {
+      console.error = (...args) => { mark('terminal'); terminal(...args) }
       console.log = (...args: unknown[]) => { stdout.push(args) }
       await settled(cli.clean_restart(args))
     } catch (error) {
@@ -3096,15 +3199,17 @@ describe(NAMED_RESTART_SUITE, () => {
     } finally {
       console.error = terminal
       console.log = print
-      assertNoLeak({ stderr, stdout, args: errorSpy.mock.calls, log, rawLog, exits: b.exitCodes, files: writtenFile(stateDir) })
+      assertNoLeak({ stderr, stdout, args: errorSpy.mock.calls, log, rawLog, appends, exits: b.exitCodes, files: writtenFile(stateDir) })
     }
     expect(stdout).toEqual([])
-    expect(b.logInits).toEqual([join(stateDir, 'clean_restart.log')])
-    expect(reads.filter(path => path !== pidPath && path !== serverPortFilePath(stateDir))).toEqual([])
+    expect(b.logInits).toEqual([currentLog()])
+    if (!b.restartDials[0]?.[2] || !b.stateReadCalls.length) expect([reads, appends]).toEqual([[], []])
+    expect(timeline.some(([op]) => op === 'abandon')).toBe(false)
     expect([b.logOpens, b.closedFds, b.spawnCalls, b.daemonSpawns, b.serverSignals, b.unlinked]).toEqual([[], [], [], [], [], []])
     expect(b.startServerCalled).toBe(false)
     expect(b.clock.pending()).toEqual([])
-    return { b, terminal: stderr.slice(start), log }
+    expect(retained()).toEqual(before)
+    return { b, terminal: stderr.slice(start), log, reads, timeline, logging, appends }
   }
 
   type Restart = Awaited<ReturnType<typeof restart>>
@@ -3118,23 +3223,95 @@ describe(NAMED_RESTART_SUITE, () => {
     expect(run.log).toEqual(lines)
   }
 
-  function expectDispatch(run: Restart, id: string, before: string[], refusal?: string) {
+  interface ExpectedResult {
+    completed: boolean
+    observation?: Partial<HandoffObservation>
+    persona?: CliTeardownPersona
+    rotated?: boolean
+    tries?: number
+    callMs?: number
+    failure?: ExpectedReport
+  }
+
+  // Assert the effect boundary independently of the total AD budget. Only
+  // the final get can retry here. Even zero-cost calls must settle in order.
+  function expectResult(run: Restart, expected: ExpectedResult) {
+    const { b, timeline, logging } = run
+    const { completed, observation, persona = target, tries = 1, callMs = 0, failure } = expected
+    const facts = { ...observed, ...observation }
+    const result = handoffResultOf(persona, facts)
+    assertNoLeak(result)
+    expect(result.completed).toBe(completed)
+    const { line } = result
+    const summary = failure ? [teardownNotStoppedLine(CLI_COMMAND_CLEAN_RESTART, 1)] : []
+    const output = [...(failure?.lines ?? []), line, ...summary]
+    const done = '[slack] clean_restart: done'
+    const tail: Array<typeof done> = completed ? [done] : []
+    if (logging) expect(run.terminal).toEqual(logging === true ? output : [...output, ...tail])
+    else expect(run.log).toEqual([])
+    expect(run.terminal.filter(l => l === line)).toEqual([line])
+    expect(run.log.filter(l => l === line)).toEqual(logging === true ? [line] : [])
+    const destination = logging === true ? run.log : run.terminal
+    expect(destination.slice(-(output.length + tail.length))).toEqual([...output, ...tail])
+    expect([...run.log, ...run.terminal].filter(l => l === done)).toEqual(tail)
+    expect(b.exitCodes).toEqual(completed ? [] : [1])
+    expect(serverLogTexts(timeline.at(-1)![1])).toEqual(failure ? [...failure.lines] : [])
+    expect(startupErrorEntries()).toEqual(failure ? [failure.entry] : [])
+
+    const paths = [currentLog()]
+    if (expected.rotated ?? !facts.outcome) paths.push(`${currentLog()}.1`)
+    const lookups = paths.map(path => `read:${path}`)
+    expect(run.reads).toEqual(lookups)
+    const get = `get:${personaInstanceId(persona.key)}`
+    const ops = timeline.map(([op]) => op)
+    const ackAt = ops.indexOf('answered')
+    expect(ackAt).toBeGreaterThan(-1)
+    expect(ops[ackAt + 1]).toBe(get)
+    const start = ops.lastIndexOf('status settled') + 1
+    const index = failure ? ops.lastIndexOf(get) : start
+    expect(index).toBeGreaterThan(ackAt + 1)
+    const at = timeline[index]![1]
+    if (!failure) expect(at).toBe(timeline[index - 1]![1])
+    const end = at + tries * callMs + (tries - 1) * PRECHECK_TRY_SPACING_MS
+    const suffix: Array<[string, number]> = []
+    for (let i = 0; i < tries; i++) {
+      const tick = at + i * (callMs + PRECHECK_TRY_SPACING_MS)
+      if (i) suffix.push([`sleep:${PRECHECK_TRY_SPACING_MS}`, tick - PRECHECK_TRY_SPACING_MS])
+      suffix.push([get, tick], ['get settled', tick + callMs])
+    }
+    for (const read of lookups) suffix.push([read, end])
+    const finalLines = [line, ...summary, ...tail]
+    const attemptsAppend = logging && logging !== 'no writer'
+    expect(run.appends).toEqual(attemptsAppend ? finalLines.map(text => [currentLog(), text, end]) : [])
+    for (const text of finalLines) {
+      if (attemptsAppend) suffix.push(['append', end])
+      if (text !== done || logging !== true) suffix.push(['terminal', end])
+    }
+    if (!completed) suffix.push(['exit', end])
+    expect(timeline.slice(index)).toEqual(suffix)
+    expect(timeline.at(-1)![1] - at).toBeLessThanOrEqual(handoffGetBoundMs(callMs))
+    expect(b.exitTimes).toEqual(completed ? [] : [end])
+    expect(b.directorCallTimes.slice(-tries)).toEqual(suffix.filter(([op]) => op === get))
+    return line
+  }
+
+  function expectDispatch(run: Restart, id: string, before: string[], verdict: string | ExpectedResult = { completed: true }) {
     const { b, terminal, log } = run
+    const progress = run.logging ? log : terminal
     expect(b.restartDials.map(([port, key, from]) => [port, key, from])).toEqual([[23456, target.key, id]])
     const sent = handoffRequestLine(target, id)
-    expect(log.slice(0, 2)).toEqual([CLEAN_RESTART_NAMED_BOTS_LINE, sent])
-    expect(log.filter(line => line === sent)).toHaveLength(1)
-    const after = refusal ? [] : teardown
+    expect(progress.slice(0, 2)).toEqual([CLEAN_RESTART_NAMED_BOTS_LINE, sent])
+    expect(progress.filter(line => line === sent)).toHaveLength(1)
+    const refused = typeof verdict === 'string'
+    const after = refused ? [] : [...teardown, ...Array(verdict.tries ?? 1).fill(originalGet)]
     expect(trace(b)).toEqual([...before, ...after])
     expect(b.events.filter(e => e !== 'sleep')).toEqual(['initLogging', 'loadConfig', 'initClient', ...before, 'dialNamedRestart', ...after])
-    expect(b.exitCodes).toEqual(refusal ? [1] : [])
-    expect(b.pauseCalls).toEqual(refusal ? [] : [otherId()])
+    expect(b.pauseCalls).toEqual(refused ? [] : [otherId()])
     expect(b.killCalls).toEqual([])
-    const line = refusal ?? cleanRestartRelaunchedLine(target)
-    expect(terminal).toEqual([line])
-    expect(log.filter(l => l === line)).toEqual([line])
-    if (refusal) expect(log).toEqual([CLEAN_RESTART_NAMED_BOTS_LINE, sent, refusal])
-    else expect(log.at(-1)).toBe('[slack] clean_restart: done')
+    if (!refused) return expectResult(run, verdict)
+    expect(b.exitCodes).toEqual([1])
+    expect(terminal).toEqual([verdict])
+    expect(log).toEqual([CLEAN_RESTART_NAMED_BOTS_LINE, sent, verdict])
   }
 
   test.each(['relaunch', 'precheck failure', 'old server refusal', 'teardown failure'] as const)(
@@ -3270,7 +3447,7 @@ describe(NAMED_RESTART_SUITE, () => {
     expectRefused(await restart(b), [originalGet, `get:${sourceId}`], handoffRefusalLine(target, { kind: 'original-absent' }))
   })
 
-  test.each([
+  const terminalGetErrors = [
     [AD_ERROR_CLASS_CONFIG, () => errConfigMalformed()],
     [AD_ERROR_CLASS_CONFLICT, () => errTmuxSessionConflict('get', 'not-this-launch')],
     [AD_ERROR_CLASS_ENVIRONMENT, () => errTmuxNotAvailable(undefined, 'get')],
@@ -3281,7 +3458,8 @@ describe(NAMED_RESTART_SUITE, () => {
     [AD_ERROR_CLASS_DIRECTORY, () => errCwdNotFound('get')],
     [AD_ERROR_CLASS_UNCLASSIFIED, () => Object.assign(errGeneric('get', ERR_SPAWN_NOT_FOUND_NAME,
       `not the class (${sentinelInMessage('lookup')})\nsecond line`), { data: LEAK_SENTINEL })],
-  ] as const)('Source get %s is terminal with its own class and safe description', async (errorClass, make) => {
+  ] as const
+  test.each(terminalGetErrors)('Source get %s is terminal with its own class and safe description', async (errorClass, make) => {
     const error = make()
     const failure = teardownErrorReportOf(error)
     expect(failure.errorClass).toBe(errorClass)
@@ -3320,7 +3498,7 @@ describe(NAMED_RESTART_SUITE, () => {
       expect(observedEnd - start).toBeLessThanOrEqual(handoffGetBoundMs(call))
       const beforeDispatch = b.events.slice(0, b.restartDials.length ? b.events.indexOf('dialNamedRestart') : undefined)
       expect(beforeDispatch.filter(e => e === 'sleep')).toHaveLength(count - 1)
-      if (outcome === 'recovers') expectDispatch(run, sourceId, expected)
+      if (outcome === 'recovers') expectDispatch(run, sourceId, expected, { completed: true, callMs: call })
       else {
         const failure = teardownErrorReportOf(last)
         expect(failure.errorClass).toBe(outcome === 'then CONFIG' ? AD_ERROR_CLASS_CONFIG : AD_ERROR_CLASS_UNAVAILABLE)
@@ -3339,8 +3517,12 @@ describe(NAMED_RESTART_SUITE, () => {
       instance_id: sourceId, state: 'pending', agent: 'codex', cwd: join(root, 'elsewhere'),
       session_id: '', transcript_status: 'no_session', labels: { account: 'other', private: LEAK_SENTINEL },
     })
-    const { b } = handoffBundle({ source })
-    expectDispatch(await restart(b), sourceId, withSource)
+    const row = { state: 'waiting', session_id: '' }
+    const { b, files, requestId } = handoffBundle({ source, overrides: { finalGet: scripted(row) } })
+    files.set(currentLog(), record('accepted', requestId))
+    expectDispatch(await restart(b), sourceId, withSource, {
+      completed: false, observation: { sourceSessionId: '', final: { row }, outcome: evidence('accepted', requestId) },
+    })
   })
 
   test('check 5 uses the successful Original get and session after a retry, never pane data or a fresh get', async () => {
@@ -3523,24 +3705,31 @@ describe(NAMED_RESTART_SUITE, () => {
   test('interleaved handoffs cannot borrow the other command’s acknowledgement', async () => {
     const blocked = Promise.withResolvers<ClearLatchDialAnswer>()
     const wait = Promise.withResolvers<void>()
-    const first = handoffBundle({ overrides: { dialNamedRestart: () => blocked.promise, sleep: () => wait.promise } }).b
+    const { b: first, files } = handoffBundle({ overrides: { dialNamedRestart: () => blocked.promise, sleep: () => wait.promise } })
+    let firstLookups = 0
+    files.set(currentLog(), () => { firstLookups++; return '' })
     const secondId = 'second-agent'
     const second = handoffBundle({ overrides: { dialNamedRestart: async () => answer(ack(secondId)) } }).b
+    const reason = 'already bound'
     // No global redirect while the two commands overlap.
     const pending = settled(createCli(first.deps).clean_restart(handoffArgs()))
-    await first.clock.flush()
-    expect(first.restartDials).toEqual([[23456, target.key, sourceId, 0]])
-    expect(trace(first)).toEqual(withSource)
-    await settled(createCli(second.deps).clean_restart(handoffArgs(secondId)))
-    expect(second.restartDials).toEqual([[23456, target.key, secondId, 0]])
-    expect(trace(second)).toEqual([...livePrecheck, `get:${secondId}`, ...teardown])
-    expect(second.exitCodes).toEqual([])
-    expect(trace(first)).toEqual(withSource)
-    const reason = 'already bound'
-    blocked.resolve(answer({ error: reason }, 409))
-    await pending
-    wait.resolve()
-    await first.clock.flush()
+    try {
+      await first.clock.flush()
+      expect(first.restartDials).toEqual([[23456, target.key, sourceId, 0]])
+      expect(trace(first)).toEqual(withSource)
+      await settled(createCli(second.deps).clean_restart(handoffArgs(secondId)))
+      expect(second.restartDials).toEqual([[23456, target.key, secondId, 0]])
+      expect(trace(second)).toEqual([...livePrecheck, `get:${secondId}`, ...teardown, originalGet])
+      const result = handoffResultOf(target, observed)
+      expect(result.completed).toBe(true)
+      expect(stderr.filter(line => line === result.line)).toEqual([result.line])
+      expect(second.exitCodes).toEqual([])
+      expect(trace(first)).toEqual(withSource)
+    } finally {
+      blocked.resolve(answer({ error: reason }, 409))
+      try { await pending } finally { wait.resolve(); await first.clock.flush() }
+    }
+    expect(firstLookups).toBe(0)
     expect(first.exitCodes).toEqual([1])
     expect(trace(first)).toEqual(withSource)
     expect(stderr.at(-1)).toBe(handoffServerRefusalLine(target, reason))
@@ -3609,15 +3798,15 @@ describe(NAMED_RESTART_SUITE, () => {
     } })
     const run = await restart(b, handoffArgs(sourceId, bot))
     expect(b.restartDials).toEqual([[23456, OPS_PERSONA.key, sourceId, 0]])
-    expect(b.getCalls).toEqual([opsId(), sourceId, opsId()])
+    expect(b.getCalls).toEqual([opsId(), sourceId, opsId(), opsId()])
     expect(b.pauseCalls).toEqual([opsId()])
     expect(b.killCalls).toEqual([])
-    expect(run.terminal).toEqual([cleanRestartRelaunchedLine(OPS_PERSONA)])
+    expectResult(run, { completed: true, persona: OPS_PERSONA })
     expect(run.log).toContain(handoffRequestLine(OPS_PERSONA, sourceId))
     expect(b.exitCodes).toEqual([])
   })
 
-  test('after handoff ACK a live poll protects the next life and skips any completion lookup', async () => {
+  test('after handoff ACK a live poll protects the next life before the final get and lookup', async () => {
     const { b } = handoffBundle({ overrides: { teardownRead: scripted(WAITING_ROW, NEXT_LIFE_PENDING_ROW, WAITING_ROW) } })
     const run = await restart(b)
     expectDispatch(run, sourceId, withSource)
@@ -3626,27 +3815,228 @@ describe(NAMED_RESTART_SUITE, () => {
 
   test('after handoff ACK a failed teardown keeps the ordinary report and skips relaunch', async () => {
     const error = errConfigMalformed()
-    const { b } = handoffBundle({ overrides: { directorPause: scripted<void>(thrown(error)) } })
+    const { b, files, requestId } = handoffBundle({ overrides: { directorPause: scripted<void>(thrown(error)) } })
+    files.set(currentLog(), record('accepted', requestId))
     const run = await restart(b)
     const failure = failedReport(CLI_COMMAND_CLEAN_RESTART, target, error, AD_ERROR_CLASS_CONFIG)
-    expect(trace(b)).toEqual([...withSource, originalGet, `pause:${otherId()}`])
-    expect(run.terminal).toEqual([...failure.lines, teardownNotStoppedLine(CLI_COMMAND_CLEAN_RESTART, 1)])
+    expect(trace(b)).toEqual([...withSource, originalGet, `pause:${otherId()}`, originalGet])
+    expectResult(run, { completed: false, failure, observation: { seenLive: false, outcome: evidence('accepted', requestId) } })
     expect(run.log.filter(line => line === handoffRequestLine(target, sourceId))).toHaveLength(1)
     expect(startupErrorEntries()).toEqual([failure.entry])
     expect(b.exitCodes).toEqual([1])
   })
 
-  test('after handoff ACK the ordinary relaunch deadline and exit 1 stand when the bot stays ended', async () => {
-    const { b } = handoffBundle({ overrides: { teardownRead: scripted(WAITING_ROW, ENDED_ROW) } })
+  test('after handoff ACK the ordinary deadline and exit 1 stand even if the final get shows late adoption', async () => {
+    const { b, files, requestId } = handoffBundle({ overrides: { teardownRead: scripted(WAITING_ROW, ENDED_ROW) } })
+    files.set(currentLog(), record('accepted', requestId))
     const run = await restart(b)
     const wait = cleanRestartRelaunchWaitMs(twoBots().session_restart_delay)
-    expect(b.getCalls).toEqual([otherId(), sourceId, otherId()])
+    expect(b.getCalls).toEqual([otherId(), sourceId, otherId(), otherId()])
     expect(b.pauseCalls).toEqual([otherId()])
     expect(b.killCalls).toEqual([])
     expect(b.statusCalls.every(id => id === otherId())).toBe(true)
     expect(b.exitTimes).toEqual([callTimesOf(b, 'status', otherId())[1]! + wait])
-    expect(run.terminal).toEqual([cleanRestartNotRelaunchedLine(target, wait)])
+    expectResult(run, { completed: false, observation: { seenLive: false, outcome: evidence('accepted', requestId) } })
     expect(b.exitCodes).toEqual([1])
+  })
+
+  // SR-7.8: the before/after comparison below is against the saved precheck,
+  // even when the intervening teardown get says exactly the opposite.
+  test.each<[string, Kind | undefined, boolean]>([
+    ['different', 'accepted', true],
+    ['different', 'failed', false],
+    ['different', 'not applied', false],
+    ['different', 'unknown', true],
+    ['different', undefined, true],
+    ['same', 'accepted', true],
+    ['same', 'failed', false],
+    ['same', 'not applied', false],
+    ['same', 'unknown', false],
+    ['same', undefined, false],
+  ])('saved Original and Source %s, outcome %p, completed and exits zero = %p', async (before, kind, completed) => {
+    const config = twoBots()
+    const originalSessionId = before === 'same' ? sourceSession : 'other-session'
+    const original = cannedGetResult({ session_id: originalSessionId }, requireSupportedPersona(config.personas[0]), homedir())
+    const intervening = { ...WAITING_ROW, session_id: before === 'same' ? 'other-session' : sourceSession }
+    const { b, files, requestId } = handoffBundle({ original, overrides: {
+      config, teardownRead: scripted<PrecheckRow>(intervening, ENDED_ROW, WAITING_ROW),
+    } })
+    if (kind) files.set(currentLog(), record(kind, requestId))
+    const outcome = kind && evidence(kind, requestId)
+    expectDispatch(await restart(b), sourceId, withSource, { completed, observation: { originalSessionId, outcome } })
+  })
+
+  test('after a precheck retry only the successful Original session counts for a repeated handoff', async () => {
+    const config = twoBots()
+    const original = cannedGetResult({ session_id: sourceSession }, requireSupportedPersona(config.personas[0]), homedir())
+    const { b } = handoffBundle({ overrides: {
+      config, directorGet: scripted<CliGetRow>(thrown(errCallTimeout('get')), original, sourceRow()),
+    } })
+    expectDispatch(await restart(b), sourceId, [originalGet, ...withSource], {
+      completed: false, observation: { originalSessionId: sourceSession },
+    })
+  })
+
+  test('absent Source and final sessions cannot prove adoption even with an accepted line', async () => {
+    const source = sourceRow()
+    Reflect.deleteProperty(source, 'session_id')
+    const { b, requestId, files } = handoffBundle({ source, overrides: { finalGet: scripted(WAITING_ROW) } })
+    files.set(currentLog(), record('accepted', requestId))
+    expectDispatch(await restart(b), sourceId, withSource, { completed: false, observation: {
+      sourceSessionId: undefined, final: { row: WAITING_ROW }, outcome: evidence('accepted', requestId),
+    } })
+  })
+
+  test.each<[string, CliGetRow | null, boolean]>([
+    ...[...AGENT_DIRECTOR_LIVE_STATES].filter(state => state !== AGENT_DIRECTOR_PENDING_STATE)
+      .map((state): [string, CliGetRow, boolean] => [state, { ...adopted, state }, true]),
+    ...[AGENT_DIRECTOR_PENDING_STATE, ...AGENT_DIRECTOR_DEAD_STATES, UNKNOWN_STATE]
+      .map((state): [string, CliGetRow, boolean] => [state, { ...adopted, state }, false]),
+    ['wrong session', { ...WAITING_ROW, session_id: 'unrelated' }, false],
+    ['empty session', { ...WAITING_ROW, session_id: '' }, false],
+    ['no session', WAITING_ROW, false],
+    ['null', null, false],
+    ['ErrSpawnNotFound', null, false],
+  ])('accepted does not replace the final Original get — %s', async (label, row, completed) => {
+    const finalGet = scripted<CliGetRow | null>(label === 'ErrSpawnNotFound' ? thrown(errSpawnNotFound()) : row)
+    const { b, requestId, files } = handoffBundle({ overrides: { finalGet } })
+    files.set(currentLog(), record('accepted', requestId))
+    expectDispatch(await restart(b), sourceId, withSource, {
+      completed, observation: { final: { row }, outcome: evidence('accepted', requestId) },
+    })
+  })
+
+  test.each(terminalGetErrors)('final Original get %s stops on that call, reports the class and never refuses', async (errorClass, make) => {
+    const error = make()
+    const failure = teardownErrorReportOf(error)
+    expect(failure.errorClass).toBe(errorClass)
+    const callMs = DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS
+    const { b, files, requestId } = handoffBundle({ overrides: { callMs, finalGet: scripted<CliGetRow>(thrown(error)) } })
+    files.set(currentLog(), record('accepted', requestId))
+    const line = expectDispatch(await restart(b), sourceId, withSource, {
+      completed: false, callMs, observation: { final: { failure }, outcome: evidence('accepted', requestId) },
+    })!
+    expect(line).toContain(errorClass)
+    expect(line).toContain(JSON.stringify(renderLogMessageText(failure.description)))
+    if (errorClass === AD_ERROR_CLASS_UNCLASSIFIED) expect(line).toContain(REDACTED_SENTINEL_TAIL)
+  })
+
+  test.each(['recovers', 'exhausted', 'then CONFIG'] as const)(
+    'final Original get at full configured cost — UNAVAILABLE %s, no trailing sleep', async scenario => {
+      const callMs = MIN_AGENT_DIRECTOR_CALL_TIMEOUT_MS
+      const config = twoBots({ agent_director_call_timeout_ms: callMs })
+      const tries = scenario === 'then CONFIG' ? 2 : PRECHECK_TRIES
+      const completed = scenario === 'recovers'
+      const last = scenario === 'then CONFIG' ? errConfigMalformed()
+        : Object.assign(errTmuxUnresponsive('get', untrusted('final')), { data: LEAK_SENTINEL })
+      const unavailable = Array.from({ length: tries - 1 }, () => thrown(errCallTimeout('get')))
+      const finalGet = scripted<CliGetRow>(...unavailable, completed ? adopted : thrown(last))
+      const { b, files, requestId } = handoffBundle({ overrides: { config, callMs, finalGet } })
+      files.set(currentLog(), record('accepted', requestId))
+      const run = await restart(b)
+      expect(b.initClientCalls).toEqual([callMs])
+      const final = completed ? { row: adopted } : { failure: teardownErrorReportOf(last) }
+      const line = expectDispatch(run, sourceId, withSource, {
+        completed, tries, callMs, observation: { final, outcome: evidence('accepted', requestId) },
+      })!
+      const start = callTimesOf(b, 'status', otherId()).at(-1)! + callMs
+      const elapsed = b.clock.now() - start
+      expect(elapsed).toBe(tries * callMs + (tries - 1) * PRECHECK_TRY_SPACING_MS)
+      expect(elapsed).toBeLessThanOrEqual(handoffGetBoundMs(callMs))
+      if (scenario === 'exhausted') {
+        expect(line).toContain(AD_ERROR_CLASS_UNAVAILABLE)
+        expect(line).toContain(REDACTED_SENTINEL_TAIL)
+        expect(line).not.toMatch(/[\r\n\u001b]| tail/)
+      }
+      if (scenario === 'then CONFIG') expect(line).toContain(AD_ERROR_CLASS_CONFIG)
+    },
+  )
+
+  test.each([false, 'write', 'reopen', 'throw', 'no writer'] as const)(
+    'one terminal result with unchanged exit when logging fails (initial open = false) — %p', async logging => {
+      for (const kind of ['accepted', 'failed'] as const) {
+        const { b, files, requestId } = handoffBundle()
+        files.set(currentLog(), record(kind, requestId))
+        const run = await restart(b, handoffArgs(), logging)
+        expectDispatch(run, sourceId, withSource, {
+          completed: kind === 'accepted', observation: { outcome: evidence(kind, requestId) },
+        })
+      }
+    },
+  )
+
+  type LogInput = Kind | 'wrong request' | 'malformed' | 'unreadable' | 'absent'
+  test.each<[string, LogInput, LogInput, Kind | undefined, boolean, boolean]>([
+    ['current acceptance wins', 'accepted', 'failed', 'accepted', false, true],
+    ['current failure wins', 'failed', 'accepted', 'failed', false, false],
+    ['wrong current request', 'wrong request', 'failed', 'failed', true, false],
+    ['malformed current', 'malformed', 'not applied', 'not applied', true, false],
+    ['no current file', 'absent', 'failed', 'failed', true, false],
+    ['current read fails', 'unreadable', 'accepted', 'accepted', true, true],
+    ['no matching ID', 'wrong request', 'wrong request', undefined, true, true],
+    ['neither readable', 'unreadable', 'unreadable', undefined, true, true],
+    ['rotation absent', 'malformed', 'absent', undefined, true, true],
+  ])('one lookup for this ACK — %s', async (_label, current, rotation, selected, rotated, completed) => {
+    const { b, files, requestId } = handoffBundle()
+    function supply(path: string, input: LogInput) {
+      switch (input) {
+        case 'absent': return
+        case 'wrong request': return files.set(path, record('failed', crypto.randomUUID()))
+        case 'malformed': return files.set(path, `${serverLine('accepted', requestId).slice(0, -1)}\n`)
+        case 'unreadable': return files.set(path, Object.assign(new Error(sentinelInMessage('read')), { data: LEAK_SENTINEL }))
+        default: return files.set(path, `ordinary progress\n${record(input, requestId)}more progress\n`)
+      }
+    }
+    supply(currentLog(), current)
+    supply(`${currentLog()}.1`, rotation)
+    files.set(`${currentLog()}.2`, record('failed', requestId))
+    const outcome = selected && evidence(selected, requestId)
+    expectDispatch(await restart(b), sourceId, withSource, { completed, rotated, observation: { outcome } })
+  })
+
+  test.each(['complete rotation', 'partial rotation'] as const)(
+    'ignore an unterminated action even when its prefix parses — %s', async rotation => {
+      const config = twoBots()
+      const original = cannedGetResult({ session_id: sourceSession }, requireSupportedPersona(config.personas[0]), homedir())
+      const { b, files, requestId } = handoffBundle({ original, overrides: { config } })
+      const binding = { ...handoffBindingFor(requestId, 0), requestId, fromAgent: sourceId }
+      const partial = handoffNotAppliedLine(target.key, binding, { action: 'spawned' }, 0).slice(0, -'pawned'.length)
+      // A nonempty action is valid in isolation. Only the file reader knows
+      // that a writer has yet to finish this record.
+      expect(parseHandoffOutcomeLine(partial, requestId)?.kind).toBe('not applied')
+      files.set(currentLog(), `${record('failed', crypto.randomUUID())}${partial}`)
+      const complete = rotation === 'complete rotation'
+      files.set(`${currentLog()}.1`, serverLine('accepted', requestId) + (complete ? '\r\n' : ''))
+      const outcome = complete ? evidence('accepted', requestId) : undefined
+      expectDispatch(await restart(b), sourceId, withSource, {
+        completed: complete, rotated: true, observation: { originalSessionId: sourceSession, outcome },
+      })
+    },
+  )
+
+  test('a repeated handoff cannot rely on a late line after a failed rotation read', async () => {
+    const config = twoBots()
+    const original = cannedGetResult({ session_id: sourceSession }, requireSupportedPersona(config.personas[0]), homedir())
+    const { b, files, requestId } = handoffBundle({ original, overrides: { config } })
+    files.set(`${currentLog()}.1`, () => {
+      files.set(currentLog(), record('accepted', requestId))
+      throw new Error(sentinelInMessage('rotation'))
+    })
+    expectDispatch(await restart(b), sourceId, withSource, { completed: false, observation: { originalSessionId: sourceSession } })
+    expect(files.has(currentLog())).toBe(true)
+  })
+
+  test('a matching line with unsanitized detail is quoted, redacted and capped again before both writes', async () => {
+    const { b, files, requestId } = handoffBundle()
+    const hostile = untrusted('quoted AD reason').replace(/\r\n/g, ' ')
+    const raw = serverLine('failed', requestId).replace('adoption refused', () => hostile)
+    const outcome = evidence('failed', requestId, raw)
+    expect(outcome.detail).toContain(LEAK_SENTINEL)
+    files.set(currentLog(), `${raw}\r\n`)
+    const line = expectDispatch(await restart(b), sourceId, withSource, { completed: false, observation: { outcome } })!
+    expect(line).toContain(JSON.stringify(renderLogMessageText(outcome.detail)))
+    expect(line).toContain(REDACTED_SENTINEL_TAIL)
+    expect(line).not.toMatch(/[\r\n\u001b]| tail/)
   })
 
   /** A status read error during the relaunch wait. */
@@ -3892,6 +4282,83 @@ describe(NAMED_RESTART_SUITE, () => {
   /** The old life's `pending` row with its launch start, as read before the pause. */
   const OLD_PENDING_ROW: PrecheckRow = Object.freeze({ state: AGENT_DIRECTOR_PENDING_STATE, launch_started_at: SAMPLE_LAUNCH_START_DEFAULT })
   const KILL_SENT = (): KillCase['kills'] => [cannedKillResult(true)]
+
+  const afterKill = (reads: KillCase['reads'], tries = 1) => killCaseOverrides(BOTS_KILL_PATHS[0]![1](),
+    stops([...Array.from({ length: tries - 1 }, () => thrown(errTmuxUnresponsive(KILL_VERB))), ...KILL_SENT()],
+      [tries, tries - 1], reads))
+  type RestartVerdict = 'launched' | 'relaunched' | 'missed' | 'failed'
+  test.each<[string, () => Overrides, RestartVerdict]>([
+    ['already finished', () => ({ teardownRead: scripted(ENDED_ROW, WAITING_ROW) }), 'launched'],
+    ['no row', () => ({ teardownRead: scripted<PrecheckRow | null>(null, WAITING_ROW) }), 'launched'],
+    ['pause succeeded, next life', () => rowsAfterPause({ [otherId()]: [NEXT_LIFE_PENDING_ROW, WAITING_ROW] }), 'relaunched'],
+    ['pause refused', () => ({ directorPause: scripted<void>(thrown(errConfigMalformed())) }), 'failed'],
+    ['pause underway, launch changed', () => ({
+      teardownRead: scripted(OLD_PENDING_ROW, OLD_PENDING_ROW, NEXT_LIFE_PENDING_ROW, WAITING_ROW),
+      directorPause: scripted<void>(thrown(errSpawnNotPausable('pause', 'pause_in_progress'))),
+    }), 'relaunched'],
+    ['pause retries to the last slot', () => ({
+      teardownRead: scripted(WAITING_ROW, ENDED_ROW, WAITING_ROW),
+      directorPause: scripted<void>(...Array.from({ length: PRECHECK_TRIES - 1 }, () => thrown(errCallTimeout('pause'))), undefined),
+    }), 'relaunched'],
+    ['checked kill retries to the last slot', () => afterKill([
+      ...Array.from({ length: KILL_RETRY_TRIES - 1 }, () => WAITING_ROW), ENDED_ROW, WAITING_ROW,
+    ], KILL_RETRY_TRIES), 'relaunched'],
+    ['kill retry sees a changed launch', () => killCaseOverrides(BOTS_KILL_PATHS[0]![1](),
+      stops([thrown(errTmuxUnresponsive(KILL_VERB))], [1, 1], [NEXT_LIFE_PENDING_ROW])), 'relaunched'],
+    ['killed row stays stale live', () => afterKill([WAITING_ROW]), 'missed'],
+    ['killed row stale until finished', () => afterKill([WAITING_ROW, ENDED_ROW, WAITING_ROW]), 'relaunched'],
+    ['status failure then relaunch', () => rowsAfterPause({ [otherId()]: [ENDED_ROW, thrown(READ_ERROR), WAITING_ROW] }), 'relaunched'],
+    ['status failures to deadline', () => rowsAfterPause({ [otherId()]: [ENDED_ROW, thrown(READ_ERROR)] }), 'missed'],
+  ])('ACK with matching final session and acceptance preserves Named Restart — %s', async (_label, make, verdict) => {
+    const alerts: string[] = [], entries: StartupErrorEntry[] = []
+    // Both start from the same eligible precheck. Give each a fresh copy
+    // of the stop/wait script and keep the reference's alerts in memory.
+    const stopScript = () => {
+      const { directorGet: _precheck, ...stop } = make()
+      return stop
+    }
+    const reference = handoffBundle({ overrides: {
+      ...stopScript(),
+      dialNamedRestart: async (_port, key) => answer({ ok: true, persona: key }),
+      appendServerLogLine: line => { alerts.push(line); return { written: true } },
+      recordStartupErrorEntry: (classLabel, message) => { entries.push({ classLabel, message }) },
+    } })
+    const ordinary = await restart(reference.b, [OTHER_BOT])
+    const { b, files, requestId } = handoffBundle({ overrides: stopScript() })
+    files.set(currentLog(), record('accepted', requestId))
+    const run = await restart(b)
+    const completed = verdict === 'launched' || verdict === 'relaunched'
+    const failure = verdict === 'failed'
+      ? failedReport(CLI_COMMAND_CLEAN_RESTART, target, errConfigMalformed(), AD_ERROR_CLASS_CONFIG) : undefined
+    const result = expectResult(run, {
+      completed, failure, observation: { seenLive: completed, outcome: evidence('accepted', requestId) },
+    })
+    const common = (bundle: Bundle) => bundle.events.slice(bundle.events.indexOf('dialNamedRestart'))
+    expect(common(b)).toEqual([...common(ordinary.b), originalGet])
+    // Capture the reference's actual publication/exit time. The losing
+    // HTTP timeout can advance its fake clock after the command returns.
+    const ordinaryEnd = ordinary.timeline.at(-1)![1]
+    expect(b.directorCallTimes.slice(withSource.length)).toEqual([
+      ...ordinary.b.directorCallTimes.slice(livePrecheck.length), [originalGet, ordinaryEnd],
+    ])
+    expect(trace(b).slice(0, withSource.length)).toEqual(withSource)
+    expect(b.restartDials).toEqual([[23456, target.key, sourceId, 0]])
+    expect(b.stateReadCalls).toEqual(ordinary.b.stateReadCalls)
+    expect(b.directorCallTimes.filter(([call]) => call.endsWith(`:${callerId()}`))).toEqual([])
+    expect(b.exitCodes).toEqual(ordinary.b.exitCodes)
+    expect(b.exitTimes).toEqual(ordinary.b.exitTimes)
+    expect(b.killCalls.length).toBeLessThanOrEqual(KILL_RETRY_TRIES)
+    expect(b.pauseCalls.length).toBeLessThanOrEqual(PRECHECK_TRIES)
+    const waitMs = cleanRestartRelaunchWaitMs(twoBots().session_restart_delay)
+    const relaunch = verdict === 'launched' ? cleanRestartNotRunningLaunchedLine(target)
+      : verdict === 'missed' ? cleanRestartNotRelaunchedLine(target, waitMs) : cleanRestartRelaunchedLine(target)
+    expect(ordinary.terminal).toEqual(failure ? [...failure.lines, teardownNotStoppedLine(CLI_COMMAND_CLEAN_RESTART, 1)] : [relaunch])
+    expect(run.log.filter(l => l !== result && l !== handoffRequestLine(target, sourceId)))
+      .toEqual(ordinary.log.filter(l => l !== relaunch))
+    expect(alerts).toEqual(serverLogTexts(ordinaryEnd))
+    expect(entries).toEqual(startupErrorEntries())
+    assertNoLeak({ alerts, entries })
+  })
 
   test.each(BOTS_KILL_PATHS.flatMap(([path, overrides]) => ([
     ['the old life\'s live state, unchanged after the kill, until the wait runs out', () => stops(KILL_SENT(), [1, 0], [WAITING_ROW]), WAITING_ROW, false],

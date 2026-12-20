@@ -8547,42 +8547,159 @@ describe('handoff outcomes stay local to the two log writes', () => {
     expect(dispatch(server.replace('Bun.serve({', "Bun.serve({ routes: { '/handoff-outcome': lookup },"))).not.toEqual(routes)
   })
 
-  const localCalls = new Set([
-    'join', 'append', 'deps.now', 'deps.log', 'JSON.stringify', 'renderLogMessageText', 'retiredKeyRef',
-    'outcomeLead', 'isHandoffBindingInWindow', 'sink', 'handoffNotAppliedLine', 'handoffAcceptedLine',
-    'handoffFailedLine', 'handoffUnknownLine', 'reportResumeOutcome', 'launchOutcomeSink', 'reportHandoffDiscards',
-    'retiredKeyStore?.handoffBinding', 'store.handoffBinding', 'store.removeHandoffBinding', '_now', 'console.error',
-    'takeLaunchHandoff', 'launch', 'callWithBusySendTiming', 'buildCurrentResumeParams', 'client.resume',
-    'resumeFrom', 'invoke', 'invoke(false).catch', 'handledRefusal', 'classifyResumeFromError', 'onRefusal',
-    'isAdErrorInstance', 'describeReportedAdFailure',
-  ])
+  function owner(file: ts.SourceFile, name: string): ts.FunctionDeclaration {
+    const matches = file.statements.filter(ts.isFunctionDeclaration).filter(fn => fn.name?.text === name)
+    expect(matches).toHaveLength(1)
+    expect(matches[0]!.body).toBeDefined()
+    return matches[0]!
+  }
 
-  function effects(owner: ts.Node): string[] {
+  const calls = {
+    manager: new Set([
+      'isHandoffBindingInWindow', 'handoffAcceptedLine', 'handoffFailedLine', 'handoffUnknownLine',
+      'reportResumeOutcome', 'launchOutcomeSink', 'reportHandoffDiscards', 'retiredKeyStore?.handoffBinding',
+      'store.handoffBinding', 'store.removeHandoffBinding', '_now', 'console.error', 'takeLaunchHandoff',
+      'launch', 'callWithBusySendTiming', 'buildCurrentResumeParams', 'client.resume', 'resumeFrom', 'invoke',
+      'invoke(false).catch', 'handledRefusal', 'classifyResumeFromError', 'onRefusal',
+      'isAdErrorInstance', 'describeReportedAdFailure',
+    ]),
+    sink: new Set(['join', 'append', 'deps.now', 'deps.log']),
+    discard: new Set(['sink', 'handoffNotAppliedLine']),
+    render: new Set(['JSON.stringify', 'renderLogMessageText', 'retiredKeyRef', 'outcomeFields', 'outcomeLead', 'isHandoffBindingInWindow']),
+    pattern: new Set(['outcomeFields']),
+    parser: new Set([
+      'line.startsWith', 'line.slice', 'OUTCOME_PREFIXES.find', 'OUTCOME_FIELDS.exec', 'Date.parse',
+      'Number.isFinite', 'new Date(time).toISOString', 'JSON.parse', 'key.startsWith', 'PERSONA_KEY_RE.test',
+      'completeDetail', 'detail.endsWith', 'detail.startsWith', 'detail.slice', 'Object.values',
+      'Object.values(DISCARD_DETAILS).includes',
+    ]),
+  }
+
+  function effects(root: ts.Node, scope: keyof typeof calls): string[] {
     const problems: string[] = []
-    forEachNode(owner, node => {
-      if (ts.isCallExpression(node) && !localCalls.has(node.expression.getText())) problems.push(node.expression.getText())
-      if (ts.isNewExpression(node)) problems.push(node.getText())
+    forEachNode(root, node => {
+      if (ts.isCallExpression(node) && !calls[scope].has(node.expression.getText())) {
+        const callee = node.expression
+        if (scope !== 'parser' || !ts.isPropertyAccessExpression(callee) ||
+            !ts.isRegularExpressionLiteral(callee.expression) || !['test', 'exec'].includes(callee.name.text)) {
+          problems.push(callee.getText())
+        }
+      }
+      if (ts.isNewExpression(node) && !(scope === 'parser' && node.getText() === 'new Date(time)')) problems.push(node.getText())
+      if (ts.isTaggedTemplateExpression(node) || ts.isDeleteExpression(node) || ts.isPostfixUnaryExpression(node) ||
+          (ts.isPrefixUnaryExpression(node) && [ts.SyntaxKind.PlusPlusToken, ts.SyntaxKind.MinusMinusToken].includes(node.operator))) {
+        problems.push(node.getText())
+      }
       if (ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
           node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
-        // Only stack-local result/error assignments and the kind of pending call survive here.
-        if (!/^(result|refusal|continuation\.ordinaryResumePending)$/.test(node.left.getText())) problems.push(node.getText())
+        if (scope === 'manager' && /^(result|refusal|continuation\.ordinaryResumePending)$/.test(node.left.getText())) return
+        if (scope === 'parser' && node.left.getText() === 'line' && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) return
+        problems.push(node.getText())
       }
     })
     return problems
   }
 
-  test('the sink, renderers, attempt and resume path retain no outcome and do no polling or pane inspection', () => {
-    const outcome = parseSource('handoff-outcome.ts', source('handoff-outcome.ts'))
-    expect(effects(outcome)).toEqual([])
-    for (const statement of outcome.statements.filter(ts.isVariableStatement)) {
-      expect(statement.declarationList.flags & ts.NodeFlags.Const).toBe(ts.NodeFlags.Const)
-      for (const declaration of statement.declarationList.declarations) expect(ts.isStringLiteral(declaration.initializer!)).toBe(true)
+  function serverEffects(text: string): string[] {
+    const file = parseSource('handoff-outcome.ts', text)
+    const problems = effects(owner(file, 'createHandoffOutcomeSink'), 'sink')
+    problems.push(...effects(owner(file, 'reportHandoffDiscards'), 'discard'))
+    for (const name of ['outcomeFields', 'outcomeLead', 'handoffAcceptedLine', 'handoffFailedLine',
+      'handoffUnknownLine', 'handoffNotAppliedLine']) {
+      problems.push(...effects(owner(file, name), 'render'))
     }
+    return problems
+  }
+
+  // Even a bare read (e.g. process.env or a module cache) needs no call.
+  // Permit local bindings and the fixed grammar, including in nested callbacks.
+  function outsideReads(root: ts.Node, allowed: string[]): string[] {
+    const names = new Set(allowed)
+    const problems: string[] = []
+    forEachNode(root, node => {
+      if ((ts.isParameter(node) || ts.isVariableDeclaration(node) || ts.isBindingElement(node)) &&
+          ts.isIdentifier(node.name)) names.add(node.name.text)
+      if (!ts.isIdentifier(node) || names.has(node.text)) return
+      const parent = node.parent
+      if (ts.isTypeReferenceNode(parent) || (ts.isFunctionDeclaration(parent) && parent.name === node) ||
+          (ts.isPropertyAccessExpression(parent) && parent.name === node)) return
+      problems.push(node.text)
+    })
+    return problems
+  }
+
+  function parserEffects(text: string): string[] {
+    const file = parseSource('handoff-outcome.ts', text)
+    const parser = owner(file, 'parseHandoffOutcomeLine')
+    expect(parser.parameters.map(p => [p.name.getText(), p.type?.getText()])).toEqual([['line', 'string'], ['requestId', 'string']])
+    expect(parser.body!.statements.some(s => ts.isReturnStatement(s) && s.expression && ts.isObjectLiteralExpression(s.expression))).toBe(true)
+    // The parser pattern is constructed at import using the server's field formatter.
+    const problems = outsideReads(owner(file, 'outcomeFields'), [])
+    for (const fn of [parser, owner(file, 'completeDetail')]) {
+      expect(ts.getCombinedModifierFlags(fn) & ts.ModifierFlags.Async).toBe(0)
+      problems.push(...effects(fn, 'parser'), ...outsideReads(fn, [
+        'Date', 'Number', 'JSON', 'Object', 'PERSONA_KEY_RE', 'OUTCOME_PREFIXES', 'OUTCOME_FIELDS', 'completeDetail',
+        'ACCEPTED_DETAIL', 'ORDINARY_CONTINUATION', 'RESUME_ERROR_CONTINUATION', 'DISCARD_DETAILS', 'ACTION_LEAD', 'WINDOW_LEAD',
+      ]))
+    }
+    return problems
+  }
+
+  test('only constant text, discard descriptions and the fixed parser grammar are initialized on import', () => {
+    const file = parseSource('handoff-outcome.ts', source('handoff-outcome.ts'))
+    for (const statement of file.statements) {
+      if (ts.isFunctionDeclaration(statement) || ts.isImportDeclaration(statement) ||
+          ts.isTypeAliasDeclaration(statement) || ts.isInterfaceDeclaration(statement)) continue
+      if (!ts.isVariableStatement(statement)) throw new Error(statement.getText())
+      expect(statement.declarationList.flags & ts.NodeFlags.Const).toBe(ts.NodeFlags.Const)
+      for (const declaration of statement.declarationList.declarations) {
+        const value = declaration.initializer!
+        switch (declaration.name.getText()) {
+          case 'DISCARD_DETAILS':
+            expect(ts.isObjectLiteralExpression(value) && value.properties.every(p => ts.isPropertyAssignment(p) &&
+              !ts.isComputedPropertyName(p.name) && ts.isStringLiteral(p.initializer))).toBe(true)
+            break
+          case 'OUTCOME_PREFIXES':
+            expect(ts.isAsExpression(value) && ts.isArrayLiteralExpression(value.expression) &&
+              value.expression.elements.every(row => ts.isArrayLiteralExpression(row) && row.elements.every(item =>
+                ts.isStringLiteral(item) || (ts.isIdentifier(item) && /^HANDOFF_\w+_PREFIX$/.test(item.text))))).toBe(true)
+            break
+          case 'QUOTED':
+            expect(ts.isTaggedTemplateExpression(value) && value.tag.getText() === 'String.raw' &&
+              ts.isNoSubstitutionTemplateLiteral(value.template)).toBe(true)
+            break
+          case 'OUTCOME_FIELDS':
+            if (!ts.isNewExpression(value) || value.expression.getText() !== 'RegExp') throw new Error(value.getText())
+            expect(value.arguments).toHaveLength(1) // No stateful g/y flags.
+            expect(effects(value.arguments![0]!, 'pattern')).toEqual([])
+            expect(outsideReads(value.arguments![0]!, ['outcomeFields', 'QUOTED'])).toEqual([])
+            break
+          default:
+            expect(ts.isStringLiteral(value)).toBe(true)
+        }
+      }
+    }
+  })
+
+  test('the parser and detail check use only text inputs, local values and the fixed grammar', () => {
+    expect(parserEffects(source('handoff-outcome.ts'))).toEqual([])
+  })
+
+  test.each([
+    'readFileSync(line)', 'setTimeout(retry)', 'client.get(requestId)', 'client.readPane(requestId)',
+    'process.on("exit", retry)', 'void process.env', 'void cachedOutcome', 'last = line',
+    'DISCARD_DETAILS.cleared = line', 'OUTCOME_FIELDS.lastIndex++',
+  ])('parser rejects an outside effect or read: %s', extra => {
+    const text = source('handoff-outcome.ts')
+    const at = owner(parseSource('handoff-outcome.ts', text), 'parseHandoffOutcomeLine').body!.getStart() + 1
+    expect(parserEffects(text.slice(0, at) + extra + ';' + text.slice(at)).length).toBeGreaterThan(0)
+  })
+
+  test('the sink, renderers, attempt and resume path retain no outcome and do no polling or pane inspection', () => {
+    expect(serverEffects(source('handoff-outcome.ts'))).toEqual([])
     const manager = parseSource('session-manager.ts', source('session-manager.ts'))
     for (const name of ['handoffAtStart', 'takeLaunchHandoff', 'finishLaunch', 'resumeWithHandoff', 'resumeFrom', 'reportResumeOutcome']) {
-      const owners = manager.statements.filter(s => ts.isFunctionDeclaration(s) && s.name?.text === name)
-      expect(owners).toHaveLength(1)
-      expect(effects(owners[0]!)).toEqual([])
+      expect(effects(owner(manager, name), 'manager')).toEqual([])
     }
     const fields = (file: ts.SourceFile, name: string) => file.statements.filter(ts.isInterfaceDeclaration)
       .filter(s => s.name.text === name).flatMap(s => s.members.map(m => m.name?.getText()))
@@ -8594,11 +8711,13 @@ describe('handoff outcomes stay local to the two log writes', () => {
   })
 
   test('stack-local diagnostics are legal, retaining a payload or scheduling work after logging is not', () => {
-    const plant = (extra: string) => effects(parseSource('handoff-outcome.ts',
-      source('handoff-outcome.ts').replace('deps.log(line)', 'deps.log(line); ' + extra)))
+    const plant = (extra: string) => serverEffects(source('handoff-outcome.ts').replace('deps.log(line)', 'deps.log(line); ' + extra))
     expect(plant('const copy = line /* cache.push(line) */')).toEqual([])
     for (const extra of ['last = line', 'state.event = line', 'cache.set(key, line)', 'setTimeout(retry)', 'client.get(key)', 'client.readPane(key)']) {
       expect(plant(extra).length).toBeGreaterThan(0)
+    }
+    for (const extra of ['state.event = binding', 'setTimeout(retry)']) {
+      expect(serverEffects(source('handoff-outcome.ts').replace('return outcomeLead(', extra + '; return outcomeLead('))).toHaveLength(1)
     }
   })
 })

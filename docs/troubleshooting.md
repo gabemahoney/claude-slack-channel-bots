@@ -1,6 +1,6 @@
 # Troubleshooting
 
-The `debug-slack-channel-bots` skill has an entry for every persona log class, every `config.json` rejection and each recovery step; run `/debug-slack-channel-bots` from Claude Code for a guided diagnosis. This page lists common symptoms, then the server log and startup-error log.
+Run `/debug-slack-channel-bots` in Claude Code for guided diagnosis, or follow a symptom below to its full entry.
 
 **A channel request or confirmation is refused** Check current intent and review the fresh preview before confirming again. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-channel-request-or-confirmation-is-refused).
 
@@ -10,7 +10,7 @@ The `debug-slack-channel-bots` skill has an entry for every persona log class, e
 
 **The server refuses agent-director with `ad-below-agent-delivery-floor`** Install this CSCB release and agent-director 0.21.1 together, following [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery). This is fatal at start or runtime re-check. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-the-server-refuses-agent-director-with-ad-below-agent-delivery-floor).
 
-**config.json not found** With no last-applied record, `start` exits with `missing prerequisite: config.json not found at <path>, and no config.json.last-applied at <path>`. Run `bun src/postinstall.ts` from the installed package directory to create the skeleton, or create the file, and check that `SLACK_STATE_DIR` names the directory you populated. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-configjson-not-found).
+**config.json not found** Check that `SLACK_STATE_DIR` points to the directory you populated. To create a skeleton, run `bun src/postinstall.ts` from the installed package directory. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-configjson-not-found).
 
 **The server won't start: last-applied record error** Preserve authority and prepared input, then use [reviewed recovery](../skills/debug-slack-channel-bots/SKILL.md#reload-shared-recovery) for the named record error. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-the-server-wont-start-last-applied-record-error).
 
@@ -96,9 +96,7 @@ Covered reconnect handles a missing or never-written current transcript by bring
 
 **Delivery order changed** The named message may arrive after a later message; CSCB keeps it for delivery. Check the affected requests in `server.log` and avoid sending a duplicate. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-delivery-order-changed).
 
-**A persona on a Mac keeps retyping a long message** On a macOS host CSCB types a long message in parts of at most about 880 bytes each. A message queued before an upgrade can keep larger parts; a restart does not split it again.
-
-Later messages wait until the bot takes it in or an operator abandons it. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-on-a-mac-keeps-retyping-a-long-message).
+**A persona on a Mac keeps retyping a long message** Later messages wait for receipt or operator abandonment. [Check the message parts](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-on-a-mac-keeps-retyping-a-long-message), especially for messages queued before an upgrade.
 
 **A persona posts a *Thread Memory not saved* notice** Check the named path's disk, mount and permissions; saving retries on its own and nothing needs resending. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-thread-memory-not-saved-notice).
 
@@ -150,9 +148,11 @@ Later messages wait until the bot takes it in or an operator abandons it. [Full 
 
 For a refused or unsupported `clean_restart <bot> --from-agent <agent id>`, read the named refusal in `clean_restart.log` and follow its [recovery steps](../skills/debug-slack-channel-bots/SKILL.md#handoff-restart-refusals).
 
+For [handoff results](../skills/debug-slack-channel-bots/SKILL.md#handoff-restart-results), including missing output when the bot restarts itself or the CLI is killed, check `clean_restart.log` and the Original AD's `get` for its state and current session.
+
 **The server and every bot are down after `clean_restart --server` run from a bot** Start from a separate terminal with `claude-slack-channel-bots start`; `clean_restart --server` must also run outside a bot's session. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-the-server-and-every-bot-are-down-after-clean_restart---server-run-from-a-bot).
 
-**`clean_restart <bot>…` says a bot was `not seen relaunched`** Read the bot’s `server.log` lines for its relaunch schedule or refusal; a pending restart-delay change may require a server restart. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-clean_restart-bot-says-a-bot-was-not-seen-relaunched).
+**`clean_restart <bot>…` says a bot was `not seen relaunched`** For an ordinary named restart, read the bot’s `server.log` lines for its relaunch schedule or refusal; a pending restart-delay change may require a server restart. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-clean_restart-bot-says-a-bot-was-not-seen-relaunched).
 
 **`stop --stop-bots` exits non-zero with `only the server was stopped`** Restore a compatible agent-director installation before retrying the bot stop. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-stop---stop-bots-exits-non-zero-with-only-the-server-was-stopped).
 
