@@ -90,25 +90,46 @@ serve() {
     done
 }
 run_through_launcher() {
-    local request out err writer spec remote='' word value status='' rc profile='' signal_rc='' deadline='' line='' chunk
+    local request='' out='' err='' writer='' spec='' remote='' word value status='' rc profile='' signal_rc='' deadline='' line='' chunk
+    local signal_ready=0 signal_draining=0 signal_head=0 pending_signals=()
+    drain_signals() {
+        (( signal_ready && ! signal_draining )) || return 0
+        signal_draining=1
+        while (( signal_head < ${#pending_signals[@]} )); do
+            printf '%s\n' "${pending_signals[signal_head]}" >&7
+            ((signal_head+=1))
+        done
+        signal_draining=0
+        # A trap may append after the loop check but before the unlock.
+        (( signal_head == ${#pending_signals[@]} )) || drain_signals
+    }
+    relay_signal() {
+        # One command records the signal and the first interruption's status.
+        pending_signals+=("$1") signal_rc="${signal_rc:-$2}" deadline="${deadline:-$((SECONDS + 6))}"
+        drain_signals
+    }
+    trap 'relay_signal TERM 143' TERM
+    trap 'relay_signal INT 130' INT
+    trap 'relay_signal HUP 129' HUP
+    setup_failed() {
+        [[ -z ${request} ]] || rm -rf -- "${request}"
+        exit "${signal_rc:-$1}"
+    }
     if [[ -n ${BUN_OPTIONS:-} ]]; then
         [[ ${BUN_OPTIONS} == '--preload /tests/integration/fixtures/cpu-profile-preload.ts' ]] || exit 64
         profile="${CSCB_TEST_CPU_PROFILE_DIR:-}"
         [[ -n ${profile} ]] || exit 64
     fi
-    request="$(mktemp -d "${SPOOL}/jobs/request.XXXXXX")" || exit 70
-    mkfifo -m 0600 "${request}/spec" "${request}/out" "${request}/err" "${request}/status" "${request}/signals" || exit 70
-    exec 7<> "${request}/signals"
-    exec 4<> "${request}/status"
+    request="$(mktemp -d "${SPOOL}/jobs/request.XXXXXX")" || setup_failed 70
+    mkfifo -m 0600 "${request}/spec" "${request}/out" "${request}/err" "${request}/status" "${request}/signals" || setup_failed 70
+    exec 7<> "${request}/signals" || setup_failed 70
+    # Setup can be interrupted before the signal FIFO exists. Queue those
+    # signals without touching fd 7, retaining the first interruption's deadline.
+    signal_ready=1
+    drain_signals
+    exec 4<> "${request}/status" || setup_failed 70
     cat "${request}/out" & out=$!
     cat "${request}/err" >&2 & err=$!
-    relay_signal() {
-        printf '%s\n' "$1" >&7
-        if [[ -z ${deadline} ]]; then signal_rc="$2"; deadline=$((SECONDS + 6)); fi
-    }
-    trap 'relay_signal TERM 143' TERM
-    trap 'relay_signal INT 130' INT
-    trap 'relay_signal HUP 129' HUP
     timeout 30 bash -c 'printf "%s\n" "$1" > "$2"' server-start "${request##*/}" "${SPOOL}/requests" & writer=$!
     printf '%s\0' start "${SCENARIO_ROOT:-}" "${SLACK_STATE_DIR:-}" "${SLACK_DRY_RUN:-0}" \
         "${CSCB_SLACK_API_URL:-}" "${CSCB_TEST_DIAGNOSTICS:-0}" "${profile}" > "${request}/spec" & spec=$!
@@ -134,9 +155,16 @@ run_through_launcher() {
             (( rc == 0 )) || { status=70; break; }
         fi
     done
-    kill -TERM "${writer}" "${spec}" 2>/dev/null || :
-    wait "${writer}" "${spec}" 2>/dev/null || :
+    for rc in "${writer}" "${spec}"; do
+        [[ -n ${rc} ]] || continue
+        kill -TERM "${rc}" 2>/dev/null || :
+    done
+    for rc in "${writer}" "${spec}"; do
+        [[ -n ${rc} ]] || continue
+        wait "${rc}" 2>/dev/null || :
+    done
     for rc in "${out}" "${err}"; do
+        [[ -n ${rc} ]] || continue
         if [[ -n ${deadline} ]]; then
             while kill -0 "${rc}" 2>/dev/null && (( SECONDS < deadline )); do sleep 0.05; done
             kill -KILL "${rc}" 2>/dev/null || :
@@ -144,7 +172,7 @@ run_through_launcher() {
         wait "${rc}" 2>/dev/null || :
     done
     exec 4>&- 7>&-
-    rm -rf -- "${request}"
+    [[ -z ${request} ]] || rm -rf -- "${request}"
     [[ ${status} =~ ^[0-9]+$ ]] || exit 70
     exit "${status}"
 }
