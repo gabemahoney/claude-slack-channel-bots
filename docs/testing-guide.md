@@ -1229,8 +1229,9 @@ test-37/38 with the matching candidate runtime and client establish acceptance.
 
 Ordinary `ad_capture` makes one attempt, including dynamic argv and timed
 snapshot/readiness reads. `ad_capture_retry` explicitly opts into at most five
-attempts for `get`/`list`/`status`; its only script caller is Test 19's untimed
-`t19_row_get` snapshots.
+attempts for `get`/`list`/`status`. Callers include Test 19's untimed
+`t19_row_get` snapshots and Test 29's `shared-stub-permission.ts` receipt and
+registered-hook observation reads, within their existing 20 s windows.
 
 The opt-in retries only a nonzero exit with one valid stderr JSON envelope naming
 `ErrStoreBusy`, with 250 ms between attempts. Each attempt keeps separate

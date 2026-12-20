@@ -5,6 +5,7 @@ import { createHash, randomUUID } from 'node:crypto'
 
 if (!existsSync('/etc/cscb-ci-image')) { console.error('busy-kill-resume requires the CI image'); process.exit(2) }
 
+const { retryAdRead } = await import('./ad-read-retry.ts')
 const proof = await import('./busy-kill-resume-proof.ts')
 const [root, binary, work, stubDir] = process.argv.slice(2)
 if (!root || !binary || !work || !stubDir || resolve(root) !== process.env.SCENARIO_ROOT) throw new Error('invalid scenario arguments')
@@ -35,7 +36,7 @@ try {
       // Harness reads only, matching scenario.sh's ad_capture policy. Keep
       // every attempt in evidence. Timed consumers pass their absolute
       // deadline; expired replies are diagnostic only, never observations.
-      for (let attempt = 1; ; attempt++) {
+      return retryAdRead(verb, async () => {
         const started = performance.now(), at = Date.now()
         if (started >= deadline) return { answer: null, completed: started, late: true }
         const child = Bun.spawn([binary!, verb, ...args], { stdout: 'pipe', stderr: 'pipe', timeout: 35_000 })
@@ -49,13 +50,12 @@ try {
         if (late) return { answer: null, completed, late: true }
         let errorName: unknown
         try { errorName = JSON.parse(stderr).err_name } catch { /* Not a retryable envelope. */ }
-        if (code !== 0 && ['get', 'list', 'status'].includes(verb) && errorName === 'ErrStoreBusy' && attempt < 5) {
-          await Bun.sleep(Math.min(250, Math.max(0, deadline - completed)))
-          continue
-        }
-        if (code !== 0 || answer === null) throw new Error(`${verb} failed (exit ${code}); see verbatim reply`)
+        if (code !== 0 || answer === null) throw Object.assign(
+          new Error(`${verb} failed (exit ${code}); see verbatim reply`), { err_name: code !== 0 ? errorName : undefined })
         return { answer, completed }
-      }
+      }, error => (error as { err_name?: unknown })?.err_name === 'ErrStoreBusy', deadline,
+      () => ({ answer: null, completed: performance.now(), late: true }),
+      { now: () => performance.now(), sleep: ms => Bun.sleep(ms) })
     }
     const identity = ['--instance-id', instance]
     const watches = () => rows(join(stubDir!, 'stub-claude-watches.jsonl')).filter(r => r.instance_id === instance)
