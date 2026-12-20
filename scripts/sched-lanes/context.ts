@@ -143,7 +143,8 @@ export function baseDockerfile(source: string): string {
   // Classic scheduler builds do not support COPY --chmod. Permissions below
   // are restored explicitly after upload, including the base's checker.
   base = base.replace(/COPY --chmod=0755 /g, 'COPY ')
-  base = once(base, /^ARG AD_CLIENT_VERSION=/m, 'RUN chmod 0755 /opt/agent-director/check/ad-client-check.sh\nARG AD_CLIENT_VERSION=')
+  base = once(base, /^COPY docker\/ad-client-check\.sh \/opt\/agent-director\/check\/ad-client-check\.sh\n\n/m,
+    'COPY docker/ad-client-check.sh /opt/agent-director/check/ad-client-check.sh\n\nRUN chmod 0755 /opt/agent-director/check/ad-client-check.sh\n')
   base = once(base, /^    gosu \\/m, '    gosu tini \\')
   if (/--mount=|--build-context|CSCB_AD_SRC_DIR|gh_token|GH_TOKEN/.test(base)) throw new Error('Generated Dockerfile still needs host build inputs')
   return base

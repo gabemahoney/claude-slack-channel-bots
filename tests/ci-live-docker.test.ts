@@ -82,7 +82,7 @@
  *   (`docker/Dockerfile.test.base`) reads the client-under-test check
  *   (`AD_CLIENT_CHECK_SOURCE`) and the two native agent installers from the
  *   repo context (never `package.json`), and only `install.sh` from its one named build context
- *   (no release-candidate context, no SHA256SUMS); pins the approved current
+ *   (no separate release-candidate context; the optional kit manifest is checked against the same pins); pins the approved current
  *   runtime independently of CSCB's Phase 1 floor and `package.json`'s npm
  *   client pin, with its commit and SHA-256s; checks `install.sh`
  *   against its SHA-256 before installing it off PATH; installs the release's
@@ -198,7 +198,8 @@ import { isLiveRunnerPid, lockHolder, lockPid, nodeLockDeps, RunLock, type LockD
 import { AD_CLIENT_CHECK, AD_CLIENT_CHECK_SOURCE } from '../ci-live/lib/ad-client-check.ts'
 import { NotRunnableError } from '../ci-live/lib/secrets.ts'
 import { DEBUG_SKILL_PATH, meetsPhase1Floor, PHASE1_FLOOR_VERSION } from '../src/ad-version-gate.ts'
-import { LEGACY_DISPLAYED_STATE_AD_VERSION, LEGACY_DISPLAYED_STATE_AD_COMMIT, CI_AD_CLIENT_VERSION, CI_AD_RUNTIME_COMMIT, CI_AD_RUNTIME_VERSION, LIVE_CLAUDE_CODE_VERSION, MIN_CLAUDE_CODE_VERSION, OLD_AD_VERSION, PHASE1_RC_VERSION } from './test-helpers/agent-director-versions.ts'
+import { LEGACY_DISPLAYED_STATE_AD_VERSION, LEGACY_DISPLAYED_STATE_AD_COMMIT, LIVE_CLAUDE_CODE_VERSION, MIN_CLAUDE_CODE_VERSION, OLD_AD_VERSION, PHASE1_RC_VERSION } from './test-helpers/agent-director-versions.ts'
+import { CI_AD_CLIENT_VERSION, CI_AD_RUNTIME_COMMIT, CI_AD_RUNTIME_VERSION } from './test-helpers/ci-agent-director-versions.ts'
 import { balancedAfter, callArguments, callsOf, indicesOf, objectProperties, onlyCallArguments, shellScriptCommands, splitTopLevel, stripComments } from './test-helpers/source-audit.ts'
 import { APP_TOKEN_PREFIX, assertNoLeak, BOT_TOKEN_PREFIX, fakeToken, LEAK_SENTINEL, writtenFile } from './test-helpers/credentials.ts'
 
@@ -2737,6 +2738,7 @@ const GLOBAL_CLIENT_DIR = '/root/.bun/install/global/node_modules/agent-director
 
 /** The base's one package install: the global agent-director client from npm at exactly the release's version. */
 const GLOBAL_CLIENT_INSTALL = 'bun add -g --ignore-scripts "agent-director@${AD_CLIENT_VERSION}"'
+const KIT_CLIENT_INSTALL = 'bun add -g --ignore-scripts "${CLIENT_TGZ}"'
 
 /** The release pins the base checks downloads against. */
 const RELEASE_SHA256_ARGS = ['AD_SHA256', 'AD_ADMIN_SHA256', 'AD_INSTALL_SH_SHA256', 'AD_CLIENT_TGZ_SHA256'] as const
@@ -2892,8 +2894,7 @@ function previousBaseTag(): string {
 /**
  * What is wrong with a base Dockerfile text (`docker/Dockerfile.test.base`'s
  * shape): empty when it reads only the apt helper, client check and native agent installers from the repo context
- * and only the install script from its one named context (no
- * release-candidate context, no SHA256SUMS); pins the current runtime and
+ * and only the install script from its one named context (the optional kit uses the same context and fixed digest checks); pins the current runtime and
  * independently pins the released client above CSCB's host floor, with release hashes;
  * checks install.sh against its pin before installing it off PATH; installs
  * the release's binaries with that install.sh's `--from-release` of the
@@ -2922,13 +2923,15 @@ function baseLayoutProblems(text: string): string[] {
   const nativeInstallers = 'COPY docker/install-real-agents.sh docker/install-real-codex.sh /opt/cscb-ci/'
   if (JSON.stringify(copies) !== JSON.stringify([aptHelper, copy, nativeInstallers])) problems.push(`the repo context is read by ${JSON.stringify(copies)}, not only ${aptHelper}, ${copy} and ${nativeInstallers}`)
   const installs = statements.filter((s) => /\bnpm\s+(i|install|add)\b|\bbun\s+(add|install)\b|\s(-g|--global)\b/.test(s))
-  if (installs.length !== 1 || installs[0] !== GLOBAL_CLIENT_INSTALL) problems.push(`the package installs are ${JSON.stringify(installs)}, not only ${GLOBAL_CLIENT_INSTALL}`)
+    .map(s => s.replace(/^(?:then|else)\s+/, ''))
+  if (JSON.stringify(installs) !== JSON.stringify([KIT_CLIENT_INSTALL, GLOBAL_CLIENT_INSTALL])) problems.push(`the package installs are ${JSON.stringify(installs)}, not the kit and registry branches`)
+  if (args.AD_SOURCE !== 'release') problems.push('the default AD source is not release')
 
   const stages = instructions.flatMap((i) => /^FROM\s+\S+\s+AS\s+(\S+)$/i.exec(i)?.[1] ?? [])
   if (JSON.stringify([...mounts.keys()]) !== JSON.stringify([INSTALL_CONTEXT]) || JSON.stringify(stages) !== JSON.stringify([INSTALL_CONTEXT])) {
     problems.push(`the named contexts are ${JSON.stringify([...mounts.keys()])} with fallback stages ${JSON.stringify(stages)}, not only ${INSTALL_CONTEXT}`)
   }
-  if (instructions.some((i) => i.includes('SHA256SUMS'))) problems.push('a SHA256SUMS is read')
+  if (/sha256sum\s+(?:-c|--check)\s+[^;]*SHA256SUMS/.test(text)) problems.push('an unrestricted SHA256SUMS check is run')
 
   const version = args.AD_VERSION ?? ''
   if (!PLAIN_RELEASE.test(version)) problems.push(`AD_VERSION ${version || '(none)'} is not a plain major.minor.patch release`)
@@ -2949,6 +2952,14 @@ function baseLayoutProblems(text: string): string[] {
   const release = releaseRuns[0]!
   const vars = shellVars(release, args)
   const releaseStatements = shellStatements([release])
+  for (const fragment of [
+    'if [ "${AD_SOURCE}" = kit ]; then',
+    '"${AD_SHA256} agent-director-linux-amd64"', '"${AD_ADMIN_SHA256} agent-director-admin-linux-amd64"',
+    '"${AD_INSTALL_SH_SHA256} install.sh"', '"${AD_CLIENT_TGZ_SHA256} agent-director-${AD_CLIENT_VERSION}.tgz"',
+    'grep -Fxq "${digest}  ${asset}" "${INSTALL_CTX}/SHA256SUMS"',
+    '"${INSTALL_CTX}/${asset}" | sha256sum --check --status',
+    '--binary "${INSTALL_CTX}/agent-director-linux-amd64" --admin-binary "${INSTALL_CTX}/agent-director-admin-linux-amd64"',
+  ]) if (!release.includes(fragment)) problems.push(`the checked kit path lacks ${fragment}`)
   const placed = installStatements(release, vars)
   const placedOne = (file: string) => {
     const all = placed.filter((p) => basename(p.source) === file)
@@ -3019,6 +3030,10 @@ function baseLayoutProblems(text: string): string[] {
   const at = instructions.indexOf(client)
   const clientVars = shellVars(client, args)
   const clientStatements = shellStatements([client])
+  const compactClient = client.replace(/\s+/g, ' ')
+  if (!compactClient.includes('if [ "${AD_SOURCE}" = kit ]; then bun add -g --ignore-scripts "${CLIENT_TGZ}"')) problems.push('the local client install is not guarded by kit mode')
+  if (!compactClient.includes('else bun add -g --ignore-scripts "agent-director@${AD_CLIENT_VERSION}"')) problems.push('the published client install is not the registry branch')
+  if (!compactClient.includes('CANDIDATE_OVERLAY=false; if [ "${AD_SOURCE}" = kit ]; then CANDIDATE_OVERLAY=true;')) problems.push('only kit mode must mark a candidate overlay')
   const copyAt = instructions.indexOf(copy)
   if (copyAt < 0 || copyAt > at || instructions.indexOf(release) > at) problems.push('the client layer runs before the client check is copied or the release is installed')
   if (!/^RUN set -[a-z]*e[a-z]*;/.test(client)) problems.push('the client layer does not run under set -e')
@@ -3028,7 +3043,7 @@ function baseLayoutProblems(text: string): string[] {
   if (tgzCheck < 0 || tgzCheck > client.indexOf('release.json')) problems.push('the npm client tarball is not checked against AD_CLIENT_TGZ_SHA256 before the release record names it')
   const record = ['--arg version "${AD_VERSION}"', '--arg commit "${AD_COMMIT}"', '--arg client_version "${AD_CLIENT_VERSION}"', '--arg client_tarball "${CLIENT_TGZ}"'].filter((field) => !client.includes(field))
   if (record.length > 0) problems.push(`the release record lacks ${record.join(', ')}`)
-  const install = clientStatements.indexOf(GLOBAL_CLIENT_INSTALL)
+  const install = clientStatements.findIndex(s => s.replace(/^(?:then|else)\s+/, '') === GLOBAL_CLIENT_INSTALL)
   const check = clientStatements.indexOf('"${AD_CHECK}" --client "${GLOBAL_CLIENT}"')
   if (install < 0 || check < install) problems.push("the global client is not checked with the client check's --client after its install")
   const swaps = swapStatements(statements, /node_modules|\$\{GLOBAL_CLIENT\}/)
@@ -3126,7 +3141,11 @@ const rcLayoutProblems = (text: string): string[] => leftoversIn(text, RC_LAYOUT
  * release candidate's version and passes.
  */
 function rcPinProblems(text: string, releaseCommit: string, file: string): string[] {
-  const leftovers = leftoversIn(text, RC_LEFTOVERS)
+  // The checked local kit uses a manifest in this existing context only.
+  // Old RC layouts and literal RC versions remain forbidden everywhere.
+  const permittedManifest = file === BASE_DOCKERFILE || file === CI_BASE_BUILD_STEP
+  const leftovers = leftoversIn(text, RC_LEFTOVERS.filter(([name]) => !permittedManifest || name !== 'a SHA256SUMS file'))
+  if (permittedManifest && /sha256sum\s+(?:-c|--check)\s+[^;\n]*SHA256SUMS/.test(text)) leftovers.push('an unrestricted SHA256SUMS check is run')
   // Only the reviewed base ARG may name the legacy release commit. Strip
   // exactly one whole line, never globally allowlist that hash in other code.
   const audited = file === BASE_DOCKERFILE
@@ -3349,12 +3368,12 @@ describe('the /ci images (source audit)', () => {
   // Each row plants one change in the real base text; the audit must name it.
   test.each<[string, (text: string) => string, string]>([
     ['the release-candidate context back', (t) => planted(planted(t, `FROM ubuntu:22.04 AS ${INSTALL_CONTEXT}`, `FROM ubuntu:22.04 AS agent-director-rc\nFROM ubuntu:22.04 AS ${INSTALL_CONTEXT}`), `--mount=type=bind,from=${INSTALL_CONTEXT},`, `--mount=type=bind,from=agent-director-rc,target=/mnt/agent-director-rc \\\n    --mount=type=bind,from=${INSTALL_CONTEXT},`), 'the named contexts are ["agent-director-rc","agent-director-install"]'],
-    ['a SHA256SUMS check', (t) => planted(t, '    STAGE=$(mktemp -d); \\', '    sha256sum -c "${INSTALL_CTX}/SHA256SUMS"; \\\n    STAGE=$(mktemp -d); \\'), 'a SHA256SUMS is read'],
+    ['an unrestricted SHA256SUMS check', (t) => planted(t, '    STAGE=$(mktemp -d); \\', '    sha256sum -c "${INSTALL_CTX}/SHA256SUMS"; \\\n    STAGE=$(mktemp -d); \\'), 'an unrestricted SHA256SUMS check is run'],
     ["a release candidate's version pin", (t) => planted(t, /^ARG AD_VERSION=\S+$/m, `ARG AD_VERSION=${PHASE1_RC_VERSION}`), `AD_VERSION ${PHASE1_RC_VERSION} is not a plain major.minor.patch release`],
     ['the old runtime instead of the release gate\'s', (t) => planted(t, /^ARG AD_VERSION=\S+$/m, `ARG AD_VERSION=${OLD_AD_VERSION}`), `AD_VERSION ${OLD_AD_VERSION} is not the release-gate runtime`],
     ['a foreign runtime commit', (t) => planted(t, /^ARG AD_COMMIT=\S+$/m, `ARG AD_COMMIT=${'0'.repeat(40)}`), 'AD_COMMIT is not the release-gate runtime\'s commit'],
     ['install.sh unchecked', (t) => planted(t, '!= "${AD_INSTALL_SH_SHA256}"', '= ""'), 'install.sh is not checked against AD_INSTALL_SH_SHA256'],
-    ['install.sh run without its pinned SHA-256s', (t) => planted(t, ' --sha256 "${AD_SHA256}" --admin-sha256 "${AD_ADMIN_SHA256}"', ''), 'install.sh --from-release runs without --sha256 "${AD_SHA256}", --admin-sha256 "${AD_ADMIN_SHA256}"'],
+    ['install.sh run without its pinned SHA-256s', (t) => planted(t, / --sha256 "\$\{AD_SHA256\}" --admin-sha256 "\$\{AD_ADMIN_SHA256\}"/g, ''), 'install.sh --from-release runs without --sha256 "${AD_SHA256}", --admin-sha256 "${AD_ADMIN_SHA256}"'],
     ['the binary SHA-256 check dropped', (t) => planted(t, '"${BIN_SHA256}" != "${AD_SHA256}"', '-z "${BIN_SHA256}"'), 'the installed binary is not checked against AD_SHA256'],
     ['the version check dropped', (t) => planted(t, '"${REPORTED_VERSION}" != "${AD_VERSION}"', '-z "${REPORTED_VERSION}"'), 'the installed binary is not checked against AD_VERSION'],
     ['the commit check dropped', (t) => planted(t, '"${REPORTED_COMMIT}" != "${AD_COMMIT}"', '-z "${REPORTED_COMMIT}"'), 'the installed binary is not checked against AD_COMMIT'],
@@ -3369,6 +3388,10 @@ describe('the /ci images (source audit)', () => {
     ['a swap of the global client', (t) => planted(t, '    "${AD_CHECK}" --client "${GLOBAL_CLIENT}"', '    tar -xzf "${CLIENT_TGZ}" -C "${GLOBAL_CLIENT}" --strip-components=1; \\\n    "${AD_CHECK}" --client "${GLOBAL_CLIENT}"'), 'files are written into the global client'],
     ['the global client losing its check', (t) => planted(t, '    "${AD_CHECK}" --client "${GLOBAL_CLIENT}"', '    ls "${GLOBAL_CLIENT}"'), "0 RUNs run the client check's --client, not one"],
     ['the client tarball unchecked', (t) => planted(t, '!= "${AD_CLIENT_TGZ_SHA256}"', '= ""'), 'the npm client tarball is not checked against AD_CLIENT_TGZ_SHA256'],
+    ['a kit manifest not checked against the pin', (t) => planted(t, 'grep -Fxq "${digest}  ${asset}"', 'true "${digest}  ${asset}"'), 'the checked kit path lacks grep -Fxq'],
+    ['kit bytes unchecked', (t) => planted(t, '"${INSTALL_CTX}/${asset}" | sha256sum --check --status', '"${INSTALL_CTX}/${asset}" | cat'), 'the checked kit path lacks'],
+    ['kit mode as the default', (t) => planted(t, 'ARG AD_SOURCE=release', 'ARG AD_SOURCE=kit'), 'the default AD source is not release'],
+    ['a candidate overlay on the default path', (t) => planted(t, 'CANDIDATE_OVERLAY=false;', 'CANDIDATE_OVERLAY=true;'), 'only kit mode must mark a candidate overlay'],
   ])('a base with %s is refused', (_name, mutate, problem) => {
     const problems = baseLayoutProblems(mutate(repoFile(BASE_DOCKERFILE)))
     expect(problems.filter((p) => p.includes(problem)).length).toBeGreaterThan(0)
@@ -3402,7 +3425,7 @@ describe('the /ci images (source audit)', () => {
     expect(ciLiveSkillProblems(planted(skill, `--dry-run ${AGENT_DIRECTOR_BINARY_OPTION} <AD_BIN>`, `--dry-run ${AGENT_DIRECTOR_BINARY_OPTION} "\${CSCB_AD_RC_DIR}/agent-director-linux-amd64"`))[0]).toContain('not the downloaded <AD_BIN>')
   })
 
-  test("no image file, ci-live/lib module or skill pins a release candidate: no release-candidate version, context, directory variable, SHA256SUMS, swap helper or pin, and no commit but the release's AD_COMMIT", () => {
+  test("no image file, ci-live/lib module or skill pins a release candidate: no release-candidate version, context, directory variable, swap helper or pin; only the checked kit manifest is allowed, and no commit but the release's AD_COMMIT", () => {
     const files = rcAuditFiles()
     for (const rel of [BASE_DOCKERFILE, LIVE_DOCKERFILE, AD_CLIENT_CHECK_SOURCE, join('ci-live', 'lib', 'docker.ts'), CI_BASE_BUILD_STEP, CI_SKILL, CI_LIVE_SKILL, DEBUG_SKILL_PATH]) expect(files).toContain(rel)
     const commit = baseImage().args.AD_COMMIT!
@@ -3449,7 +3472,7 @@ describe('the /ci images (source audit)', () => {
     ["a release candidate's version", () => `ARG AD_VERSION=${PHASE1_RC_VERSION}`, () => [`a release-candidate version: ${PHASE1_RC_VERSION}`]],
     ["a commit other than the release's", (c) => `ARG AD_COMMIT=${otherCommit(c)}`, (c) => [`a commit other than the release's: ${otherCommit(c)}`]],
     ["the release candidate's build context", () => '--build-context agent-director-rc="${CSCB_AD_RC_DIR}"', () => ["the release candidate's build context or directory: agent-director-rc", "the release candidate's directory variable: CSCB_AD_RC_DIR"]],
-    ['a SHA256SUMS check', () => 'sha256sum -c SHA256SUMS', () => ['a SHA256SUMS file: SHA256SUMS']],
+    ['a SHA256SUMS check', () => 'sha256sum -c SHA256SUMS', () => ['an unrestricted SHA256SUMS check is run']],
     ['the swap helper', () => 'COPY docker/rc-client-check.sh /opt/check.sh', () => ['the swap helper: rc-client']],
     ['a release-candidate pin', () => 'ARG AD_RC_COMMIT=x', () => ['a release-candidate pin: AD_RC_COMMIT']],
     ["the contract's release-candidate-counts wording (excepted)", () => `# any ${PHASE1_FLOOR_VERSION}-rc.N counts as ${PHASE1_FLOOR_VERSION} (release candidates included)`, () => []],

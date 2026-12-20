@@ -520,7 +520,8 @@ import {
   type UnavailableRetryRowRead,
   type UnavailableRetryTriggerSink
 } from '../src/unavailable-retry.ts'
-import { AGENT_DELIVERY_VERSION, AGENT_DELIVERY_LATER_PATCH, DEV_PLACEHOLDER_VERSION, PHASE1_RC_VERSION, CODEX_BOTS_VERSION, CODEX_BOTS_LATER_PATCH, CI_AD_RUNTIME_VERSION, COVERED_AD_VERSION, PRE_AGENT_DELIVERY_AD_VERSION } from './test-helpers/agent-director-versions.ts'
+import { AGENT_DELIVERY_VERSION, AGENT_DELIVERY_LATER_PATCH, DEV_PLACEHOLDER_VERSION, PHASE1_RC_VERSION, CODEX_BOTS_VERSION, CODEX_BOTS_LATER_PATCH, COVERED_AD_VERSION, PRE_AGENT_DELIVERY_AD_VERSION } from './test-helpers/agent-director-versions.ts'
+import { CI_AD_RUNTIME_VERSION } from './test-helpers/ci-agent-director-versions.ts'
 import { buildTempArchiveDb, messagesSince } from './test-helpers/archive-db.ts'
 import {
   CONFLICT_CASE_ROWS,

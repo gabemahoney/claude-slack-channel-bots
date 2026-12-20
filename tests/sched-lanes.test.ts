@@ -1146,9 +1146,14 @@ describe('contained entries and clean image recipe', () => {
   test('0.10.0 binary uses its fixed digest without requesting a nonexistent sums asset', () => {
     const source = readFileSync(join(repo, 'docker/Dockerfile.test.base'), 'utf8'), generated = baseDockerfile(source)
     expect(generated).toContain('a64c84133cee4a7f981c6967645fbbdd3bcf7979adc6e8a772bad33362493540')
-    expect(generated).not.toContain('/SHA256SUMS')
+    expect(generated.split('\nARG AD_VERSION=')[0]).not.toContain('/SHA256SUMS')
     expect(generated).toContain('sha256sum --check --status')
     expect(generated).toContain('"$d/agent-director" version')
+    const copy = generated.indexOf('COPY docker/ad-client-check.sh /opt/agent-director/check/ad-client-check.sh')
+    const chmod = generated.indexOf('RUN chmod 0755 /opt/agent-director/check/ad-client-check.sh')
+    expect(copy).toBeGreaterThan(0)
+    expect(chmod).toBeGreaterThan(copy)
+    expect(chmod).toBeLessThan(generated.indexOf('    AD_CHECK='))
     for (const replacement of ['ARG AD_PREV_VERSION=0.10.1', 'ARG AD_PREV_VERSION=latest', '']) {
       expect(() => baseDockerfile(source.replace('ARG AD_PREV_VERSION=0.10.0', replacement))).toThrow('AD_PREV_VERSION')
     }

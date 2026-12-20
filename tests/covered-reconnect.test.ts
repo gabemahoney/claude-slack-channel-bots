@@ -5,7 +5,8 @@ import { COVERED_RESUME_DEFERRED, COVERED_RESUME_REPLACEMENT, COVERED_RESUME_RES
 import { createDeliveryLifecycle } from '../src/delivery-lifecycle.ts'
 import type { GetResult } from 'agent-director'
 import { cannedGetResult, errCallTimeout, errSpawnNotPausableExitUncertain, errTmuxSessionCreate, makeStubClient } from './test-helpers/agent-director-stub.ts'
-import { CI_AD_RUNTIME_VERSION, PRE_AGENT_DELIVERY_AD_VERSION, COVERED_AD_VERSION, COVERED_AD_RC_VERSION, DEV_UNPARSEABLE_VERSION } from './test-helpers/agent-director-versions.ts'
+import { PRE_AGENT_DELIVERY_AD_VERSION, COVERED_AD_VERSION, COVERED_AD_RC_VERSION, DEV_UNPARSEABLE_VERSION } from './test-helpers/agent-director-versions.ts'
+import { CI_AD_RUNTIME_VERSION } from './test-helpers/ci-agent-director-versions.ts'
 
 function fixture(binaryVersion: string | undefined = COVERED_AD_VERSION, capability = true) {
   const client = { ...makeStubClient(), binaryVersion: binaryVersion as string | undefined, getDelivery: capability ? makeStubClient().getDelivery : undefined }

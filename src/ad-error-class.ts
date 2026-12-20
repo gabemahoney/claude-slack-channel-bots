@@ -161,6 +161,7 @@ import {
   ErrStoreOpen,
   ErrCallTimeout,
   ErrCantSend,
+  ErrSessionInUse,
   ErrCwdNotADirectory,
   ErrCwdNotFound,
   ErrDeliveryMissing,
@@ -481,7 +482,7 @@ export function resumePreparationCauseOf(value: unknown): ResumePreparationCause
   return undefined
 }
 
-/** Validated facts from the pinned client's undeclared resume-refusal envelope. */
+/** Validated facts from native and legacy session-in-use resume refusals. */
 export interface SessionInUseDetails {
   readonly session_id: string
   readonly holder_instance_id: string
@@ -490,7 +491,7 @@ export interface SessionInUseDetails {
 }
 
 /**
- * Decode only the exact undeclared session refusal on resume. Native classes
+ * Decode the native or exact legacy session refusal on resume. Native classes
  * retain their meaning even if renamed; descriptions and holder identifiers
  * confer no authority to act on another row. Pure and never throws.
  */
@@ -498,7 +499,10 @@ export function sessionInUseDetailsOf(value: unknown): SessionInUseDetails | und
   try {
     if (!isAgentDirectorError(value)) return undefined
     let details: unknown
-    if (Object.getPrototypeOf(value) === AgentDirectorError.prototype) {
+    if (isAdErrorInstance(value, ErrSessionInUse)) {
+      if (readProp(value, 'verb') !== 'resume') return undefined
+      details = readProp(value, 'errDetails')
+    } else if (Object.getPrototypeOf(value) === AgentDirectorError.prototype) {
       if (readProp(value, 'verb') !== 'resume' || readProp(value, 'errName') !== 'ErrSessionInUse') return undefined
       details = readProp(value, 'errDetails')
     } else if (isAdErrorInstance(value, ErrUnknownErrorName)) {

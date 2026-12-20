@@ -6,7 +6,7 @@ import type { ResumePreparationCause } from '../../src/ad-error-class.ts'
 import { mkdirSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { AgentDirectorError, ErrAlreadyDecided, ErrBunVersionTooOld, ErrCallTimeout, ErrCwdNotADirectory, ErrCwdNotFound, ErrInstanceIdCollision, ErrInvalidFlags, ErrInternal, ErrConfigMalformed, ErrSchemaMismatch, ErrJsonlMissing, ErrJsonlNeverWritten, ErrNoOpenPermissionRequest, ErrNoSessionId, ErrPauseTimeout, ErrRelayFallenBack, ErrRelayModeOff, ErrSendKeysWhileRelayed, ErrSpawnNotFound, ErrSpawnDeniedFlag, ErrSpawnNotInteractive, ErrSpawnNotPausable, ErrSpawnNotResumable, ErrSystemInstallDisappeared, ErrSystemInstallNotFound, ErrSystemInstallTooOld, ErrSystemInstallUnreachable, ErrTmuxCaptureFailed, ErrTmuxNotAvailable, ErrTmuxSendKeys, ErrTmuxSessionCreate, ErrTemplateExists, ErrTemplateMalformed, ErrTemplateNameUnsafe, ErrUnknownErrorName, ErrSubmissionUnconfirmed, type UnreachableReason, type ClientOptions, type Confirmation, type Confirmations, type ContextReading, type DecideParams, type DecideResult, type FindMissingParams, type FindMissingResult, type GetParams, type GetResult, type KillParams, type KillResult, type ListParams, type ListRow, type ListResult, type MakeTemplateParams, type MakeTemplateResult, type PauseParams, type PauseResult, type ReadPaneParams, type ReadPaneResult, type ResumeParams, type ResumeResult, type SendKeysParams, type SendKeysResult, type SpawnParams, type SpawnResult, type StatusParams, type StatusResult, type VersionParams, type VersionResult } from 'agent-director'
-import { ErrCantSend, ErrDeliveryMissing, ErrDeliveryUnsupported, ERR_SCHEMA_MISMATCH_NAME, ERR_TMUX_KILL_FAILED_NAME, ERR_TMUX_SESSION_CONFLICT_NAME, ERR_TMUX_UNRESPONSIVE_NAME, ErrTmuxKillFailed, ErrTmuxSessionConflict, ErrTmuxUnresponsive, ErrDialogMaybeOpen, ErrPaneChanged } from '../../src/agent-director-errors.ts'
+import { ErrCantSend, ErrSessionInUse, ErrDeliveryMissing, ErrDeliveryUnsupported, ERR_SCHEMA_MISMATCH_NAME, ERR_TMUX_KILL_FAILED_NAME, ERR_TMUX_SESSION_CONFLICT_NAME, ERR_TMUX_UNRESPONSIVE_NAME, ErrTmuxKillFailed, ErrTmuxSessionConflict, ErrTmuxUnresponsive, ErrDialogMaybeOpen, ErrPaneChanged } from '../../src/agent-director-errors.ts'
 import type { PermissionRequestRow } from '../../src/permission-poller.ts'
 import { type GetPermissionParams, type GetPermissionResult, resetClientForTests, setClientForTests } from '../../src/agent-director-client.ts'
 import type { Persona } from '../../src/config.ts'
@@ -582,7 +582,7 @@ export function errJsonlNeverWritten(): ErrJsonlNeverWritten {
   )
 }
 
-/** Unknown resume names arrive as this base envelope with the pinned client. */
+/** Retained base/unknown wire forms from clients predating the native class. */
 export function errSessionInUse(
   details: unknown = { session_id: 'shared-conversation', holder_instance_id: 'cscb_holder', holder_state: 'waiting' },
   form: 'base' | 'unknown' = 'base',
@@ -591,7 +591,10 @@ export function errSessionInUse(
   if (form === 'unknown') return new ErrUnknownErrorName('ErrSessionInUse', {
     err_name: 'ErrSessionInUse', err_description: description, err_details: details,
   })
-  return new AgentDirectorError('resume', 'ErrSessionInUse', description, details as Readonly<Record<string, unknown>> | null)
+  // Rewind the native error to the exact older base prototype, preserving its
+  // fields while ensuring regression cases exercise the legacy decoder.
+  return Object.setPrototypeOf(new ErrSessionInUse('resume', 'ErrSessionInUse', description,
+    details as Readonly<Record<string, unknown>> | null), AgentDirectorError.prototype) as AgentDirectorError
 }
 
 /** Ordinary text, deliberately not token-shaped: redaction must not satisfy exclusion checks. */

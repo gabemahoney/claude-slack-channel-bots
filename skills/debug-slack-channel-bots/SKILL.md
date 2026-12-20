@@ -2406,7 +2406,7 @@ a message whose outcome is unknown.
 
 | Log text or AD outcome | Meaning and next step |
 |---|---|
-| `covered delivery requires AD E2 client getDelivery` | The installed client lacks `getDelivery`; the bundled `agent-director@0.21.1` provides it. Restore the supported client; an already-submitted pair stays lookup-only after its no-resend warning, even after client restoration. See [Compatibility](../../docs/agent-director.md#delivery-and-reconnect-compatibility). |
+| `covered delivery requires AD E2 client getDelivery` | The installed client lacks `getDelivery`; the bundled `agent-director@0.21.2` provides it. Restore the supported client; an already-submitted pair stays lookup-only after its no-resend warning, even after client restoration. See [Compatibility](../../docs/agent-director.md#delivery-and-reconnect-compatibility). |
 | Non-Final `held`, `queued`, `sent_unconfirmed` | AD still owns the outcome. CSCB polls without a second send. |
 | `covered-delivery-held: request=<delivery_request_id> class=<class> reason=<reason> wait_reason=<wait.reason>` | Info: AD still holds the message; CSCB is waiting on AD custody. `class` is the AD outcome class, `reason` its outcome reason, and `wait_reason` its current wait reason (`none` when absent). If the hold persists after resume without native take-in, escalate to AD with the request ID and instance ID (`cscb_<key>`). |
 | `route_unavailable: requesting conditional covered reconnect` | AD retains the message while CSCB requests conditional pause and resume, even with MCP connected. Busy refusals retry; successful recovery runs once for that held delivery. It is not death evidence and never authorizes resending. |
@@ -3541,7 +3541,7 @@ holds and latches retain their usual operator remedy. Reconnect adds no competin
 Held requests from the replaced conversation keep their lookup identity; only
 agent-director's explicit safe-new-id result permits offering them anew.
 
-The bundled 0.21.1 client supports conditional covered reconnect when
+The bundled 0.21.2 client supports conditional covered reconnect when
 agent-director reports coverage and meets the 0.19.0 binary requirement above.
 Unsupported clients, malformed pause calls, or inconsistent coverage retain
 the restart notice above and disable this reconnect attempt's automatic retry.
@@ -7906,7 +7906,7 @@ these four classes; see [Found while the server was running](#found-while-the-se
 
 - **Meaning:** the startup check refused the binary before any Bot Launch. This global requirement applies even when every Bot uses Claude. One fatal entry is recorded; there is no Slack notice or install-skill block. The [runtime form](#found-while-the-server-was-running) instead reports a server stop.
 - **Cause:** the binary passes the client minimum, Phase 1 and Agent Delivery floors but is below 0.20.0. Earlier floors retain their own refusals; a successful host check with a note permits installation but not server start.
-- **Fix:** Follow [coordinated installation](../../docs/migration.md) to install agent-director 0.21.1 and verify that exact version in the launcher environment before restarting CSCB. The 0.20.0 serving floor admits 0.20.0-rc.N. This skill changes no binary and starts no server after a refusal.
+- **Fix:** Follow [coordinated installation](../../docs/migration.md) to install agent-director 0.21.2 and verify that exact version in the launcher environment before restarting CSCB. The 0.20.0 serving floor admits 0.20.0-rc.N. This skill changes no binary and starts no server after a refusal.
 
 ### `ad-below-agent-delivery-floor`
 
@@ -7915,7 +7915,7 @@ The binary meets the client's minimum and the Phase 1 floor but is below the Age
 For version 0.18.8 at /test/bin/agent-director, the exact startup message is:
 
 ```text
-agent-director version 0.18.8 is below CSCB's Agent Delivery floor: this CSCB release requires agent-director 0.19.0 or later for Agent Delivery. Binary at /test/bin/agent-director; found by the startup check. This CSCB release and agent-director 0.21.1 install together; see docs/migration.md, section "Upgrading to per-Bot Agent Delivery".
+agent-director version 0.18.8 is below CSCB's Agent Delivery floor: this CSCB release requires agent-director 0.19.0 or later for Agent Delivery. Binary at /test/bin/agent-director; found by the startup check. This CSCB release and agent-director 0.21.2 install together; see docs/migration.md, section "Upgrading to per-Bot Agent Delivery".
 ```
 
 Follow [Upgrading to per-Bot Agent Delivery](../../docs/migration.md#upgrading-to-per-bot-agent-delivery) for the current compatible pair; the retained 0.19.0 diagnostic identifies the earlier floor that failed. A host-check pass with a note does not admit server start. This skill changes no binary and starts no server after a refusal. For a runtime stop, see [Found while the server was running](#found-while-the-server-was-running).
@@ -7996,7 +7996,7 @@ entry, right after the binary path). The Agent Delivery entry retains this
 exact ending in both forms:
 
 ```text
-This CSCB release and agent-director 0.21.1 install together; see docs/migration.md, section "Upgrading to per-Bot Agent Delivery".
+This CSCB release and agent-director 0.21.2 install together; see docs/migration.md, section "Upgrading to per-Bot Agent Delivery".
 ```
 
 For version 0.19.1 at /test/bin/agent-director, the exact Codex Bots runtime message is:
@@ -9802,7 +9802,7 @@ An unresolved write may already be installed. Preserve authority, prepared input
 
 ### Symptom: The server refuses agent-director with `ad-below-codex-bots-floor`
 
-The start launches no Bot, or a runtime re-check stops the server nonzero. Follow the [class entry and coordinated installation](#ad-below-codex-bots-floor) to install agent-director 0.21.1 and verify that exact version in the launcher environment before starting again. A host-check pass with a note does not admit server start.
+The start launches no Bot, or a runtime re-check stops the server nonzero. Follow the [class entry and coordinated installation](#ad-below-codex-bots-floor) to install agent-director 0.21.2 and verify that exact version in the launcher environment before starting again. A host-check pass with a note does not admit server start.
 
 ### Symptom: The server refuses agent-director with `ad-below-agent-delivery-floor`
 
@@ -10144,7 +10144,7 @@ still needs separate review before resend.
 CSCB has retained a covered submission whose outcome is unknown or needs repair.
 Read the persona's `server.log` lines and keep the queue; do not resend uncertain
 work. A client without `getDelivery` also holds covered delivery; the pinned
-0.21.1 client provides it. See [Covered delivery is held or unconfirmed](#covered-delivery-is-held-or-unconfirmed).
+0.21.2 client provides it. See [Covered delivery is held or unconfirmed](#covered-delivery-is-held-or-unconfirmed).
 
 ### Symptom: A persona can't reconnect: conditional pause refused
 
@@ -10373,7 +10373,7 @@ recorded verdict.
 Do not repeatedly decide an already-decided request or
 answer a request AD shows closed or proven gone.
 
-For `relay-fallen-back`, follow [the released pane-answer contract](https://github.com/gabemahoney/agent-director/blob/v0.21.1/docs/permissions.md#answering-at-the-pane).
+For `relay-fallen-back`, follow [the released pane-answer contract](https://github.com/gabemahoney/agent-director/blob/v0.21.2/docs/permissions.md#answering-at-the-pane).
 Read the matching session with `agent-director read-pane --instance-id <id>`
 and judge the specific request before choosing any input. Confirm that it
 is still answerable, with no uncertain response already in flight.
@@ -10405,7 +10405,7 @@ refused. Recording closes that unanswered-request hold, but is not proof the
 dialog is gone: ordinary input may then meet `ErrDialogMaybeOpen`; follow
 the [dialog-hold recovery](#delivery-stuck-1). A missing dialog on an abandoned
 Codex request is not permission for blind input; follow the released
-[abandoned-request procedure](https://github.com/gabemahoney/agent-director/blob/v0.21.1/docs/caller-contract.md#abandoned-codex-permission-requests).
+[abandoned-request procedure](https://github.com/gabemahoney/agent-director/blob/v0.21.2/docs/caller-contract.md#abandoned-codex-permission-requests).
 
 **Already-observed Codex Escape.** Only if the human actually interrupted an undecided Codex main-agent request with Escape while its relay hook polled: the hook ends, the command does not run and no dialog follows, but the request falls back and stays open. Check that exact token with `get-permission`, then, once the hook has been gone for at least two seconds, inspect a normal ANSI-stripped read and record the observed denial using its `pane_sha256`:
 
@@ -10420,7 +10420,7 @@ A `fallen_back` field, Agent, row state or absent prompt alone does not establis
 
 On `ErrClaimTooSoon`, wait until `err_details.not_before` when supplied, then re-inspect before a human makes another claim. A still-running hook grants no claim.
 
-On `ErrPaneChanged`, inspect a fresh `read-pane` and use that read's hash. See [Answering at the pane](https://github.com/gabemahoney/agent-director/blob/v0.21.1/docs/permissions.md#answering-at-the-pane) for the hash and matching-line-count rules.
+On `ErrPaneChanged`, inspect a fresh `read-pane` and use that read's hash. See [Answering at the pane](https://github.com/gabemahoney/agent-director/blob/v0.21.2/docs/permissions.md#answering-at-the-pane) for the hash and matching-line-count rules.
 
 A claim grants no permission authority. Other requests and agent-director guards still apply. CSCB performs no automatic permission key, claim, retry, restart or hold bypass.
 

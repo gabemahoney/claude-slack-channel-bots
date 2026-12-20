@@ -5,11 +5,13 @@
  */
 import { describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { AGENT_DELIVERY_FLOOR_VERSION, CODEX_BOTS_FLOOR_VERSION, PHASE1_FLOOR_VERSION } from '../src/ad-version-gate.ts'
-import { BELOW_CLIENT_MIN_VERSION, CLIENT_MIN_VERSION, PRE_CODEX_BOTS_AD_VERSION, CODEX_BOTS_VERSION, CODEX_BOTS_RC_VERSION, CI_AD_CLIENT_VERSION, CI_AD_RUNTIME_COMMIT, CI_AD_RUNTIME_VERSION, OLD_AD_VERSION, PRE_AGENT_DELIVERY_AD_VERSION } from './test-helpers/agent-director-versions.ts'
+import { BELOW_CLIENT_MIN_VERSION, CLIENT_MIN_VERSION, PRE_CODEX_BOTS_AD_VERSION, CODEX_BOTS_VERSION, CODEX_BOTS_RC_VERSION, OLD_AD_VERSION, PRE_AGENT_DELIVERY_AD_VERSION } from './test-helpers/agent-director-versions.ts'
+import { CI_AD_CLIENT_VERSION, CI_AD_RUNTIME_COMMIT, CI_AD_RUNTIME_VERSION } from './test-helpers/ci-agent-director-versions.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 
 const repo = join(import.meta.dir, '..')
@@ -31,7 +33,7 @@ function shell(program: string, extras: Record<string, string> = {}, files: Reco
     const result = spawnSync('bash', ['-c', `set -euo pipefail\n${program}`], {
       cwd: repo,
       env: hostSafeChildEnv(home, {
-        tools: ['bash', 'bun', 'head', 'jq', 'cat', 'sed', 'mktemp', 'rm'],
+        tools: ['bash', 'bun', 'head', 'jq', 'cat', 'sed', 'mktemp', 'rm', 'grep', 'sha256sum', 'cp'],
         extras: { TMPDIR: tmpdir(), SLACK_STATE_DIR: join(home, 'state'), ...extras },
       }),
       encoding: 'utf8', timeout: 3000,
@@ -45,6 +47,85 @@ function shell(program: string, extras: Record<string, string> = {}, files: Reco
 }
 
 describe('b.iy3 current AD runtime provenance', () => {
+  test.each([
+    ['', 0, ''],
+    ['--sha256 "${AD_SHA256}" --admin-sha256 "${AD_ADMIN_SHA256}"', 2, '--sha256 only applies with --from-release'],
+    ['--admin-sha256 "${AD_ADMIN_SHA256}"', 2, '--admin-sha256 only applies with --from-release'],
+    ['--from-release "${AD_TAG}"', 2, '--from-release and --binary are mutually exclusive'],
+  ] as const)('local kit installer argument validation: %s', (extra, status, message) => {
+    // Execute only the real installer's copied parser/validation block. The
+    // supplied paths need not exist, and no install or binary can be reached.
+    const call = /bash "\$\{AD_INSTALL_SH\}" \\\n([\s\S]*?)\s+> "\$\{STAGE\}\/install.out"/.exec(source('docker/Dockerfile.test.base'))
+    expect(call).not.toBeNull()
+    const args = call![1]!.replace(/\\\n/g, ' ').replace(/\\\s*$/, '').trim()
+    expect(args).toContain('--binary "${INSTALL_CTX}/agent-director-linux-amd64"')
+    expect(args).toContain('--admin-binary "${INSTALL_CTX}/agent-director-admin-linux-amd64"')
+    const result = shell(`
+INSTALL_CTX="$HOME/inert-inputs"
+set -- ${args} ${extra}
+${source('tests/fixtures/ad-installer-arguments.sh')}
+printf 'argument-validation-only\\n'
+`, { AD_SHA256: 'a'.repeat(64), AD_ADMIN_SHA256: 'b'.repeat(64), AD_TAG: 'inert-release' })
+    expect(result.status).toBe(status)
+    expect(result.stderr.trim()).toBe(message ? `install.sh: ${message}` : '')
+    expect(result.stdout).toBe(status === 0 ? 'argument-validation-only\n' : '')
+  })
+
+  test.each(['valid', 'missing asset', 'missing manifest', 'bad manifest', 'bad bytes', 'relative kit', 'build failure'])('checked local kit: %s', mode => {
+    const assets = {
+      'agent-director-linux-amd64': 'inert CLI, never run',
+      'agent-director-admin-linux-amd64': 'inert admin, never run',
+      'install.sh': '#!/bin/sh\nexit 77\n',
+      [`agent-director-${CI_AD_CLIENT_VERSION}.tgz`]: 'inert tarball, never extracted on the host',
+    }
+    const digests = Object.fromEntries(Object.entries(assets).map(([name, bytes]) => [name, createHash('sha256').update(bytes).digest('hex')]))
+    const files: Record<string, string> = {
+      'docker/Dockerfile.test.base': [
+        `ARG AD_VERSION=${CI_AD_RUNTIME_VERSION}`, `ARG AD_CLIENT_VERSION=${CI_AD_CLIENT_VERSION}`,
+        `ARG AD_SHA256=${digests['agent-director-linux-amd64']}`, `ARG AD_ADMIN_SHA256=${digests['agent-director-admin-linux-amd64']}`,
+        `ARG AD_INSTALL_SH_SHA256=${digests['install.sh']}`, `ARG AD_CLIENT_TGZ_SHA256=${digests[`agent-director-${CI_AD_CLIENT_VERSION}.tgz`]}`,
+      ].join('\n') + '\n',
+      'kit/SHA256SUMS': Object.entries(digests).map(([name, digest]) => `${digest}  ${name}`).join('\n') + '\n',
+      'kit/private-file': 'must not enter the build context',
+      ...Object.fromEntries(Object.entries(assets).map(([name, bytes]) => [`kit/${name}`, bytes])),
+    }
+    if (mode === 'missing asset') delete files['kit/agent-director-linux-amd64']
+    if (mode === 'missing manifest') delete files['kit/SHA256SUMS']
+    if (mode === 'bad manifest') files['kit/SHA256SUMS'] = 'not the pinned manifest\n'
+    if (mode === 'bad bytes') files['kit/install.sh'] += 'corrupt\n'
+    const result = shell(`
+cd "$HOME"
+CSCB_AD_KIT_DIR="$HOME/kit"
+[[ "$KIT_TEST_MODE" != 'relative kit' ]] || CSCB_AD_KIT_DIR=kit
+gh() { return 1; }
+docker() {
+    local arg context='' source=''
+    for arg in "$@"; do
+        case "$arg" in
+            agent-director-install=*) context="\${arg#*=}" ;;
+            AD_SOURCE=*) source="\${arg#*=}" ;;
+        esac
+    done
+    [[ "$source" == kit && -f "$context/SHA256SUMS" && -f "$context/install.sh" && ! -e "$context/private-file" ]] || return 91
+    set -- "$context"/*
+    [[ "$#" == 5 ]] || return 92
+    printf 'context=%s\\n' "$context"
+    [[ "$KIT_TEST_MODE" != 'build failure' ]] || return 47
+}
+source '${join(repo, 'scripts/ci-base-build.sh')}'
+`, { KIT_TEST_MODE: mode }, files)
+    expect(result.status).toBe(mode === 'valid' ? 0 : mode === 'build failure' ? 47 : 1)
+    const context = /^context=(.+)$/m.exec(result.stdout)?.[1]
+    if (mode === 'valid' || mode === 'build failure') {
+      expect(context).toBeDefined()
+      expect(existsSync(context!)).toBe(false)
+      expect(result.stderr).toBe('')
+    } else {
+      expect(context).toBeUndefined()
+      expect(result.stderr).toContain('non-runnable:')
+    }
+  })
+
   test('base build selects the approved runtime installer tag, regardless of source checkout HEAD', () => {
     const result = shell(`
 CSCB_AD_SRC_DIR="$HOME/source-checkout"

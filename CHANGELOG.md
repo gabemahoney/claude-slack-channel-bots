@@ -6,6 +6,8 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ## Unreleased
 
+- The bundled agent-director client and CI runtime use `0.21.2`, which supplies the Codex readiness contract for the supported Codex version. Existing runtime floors stay unchanged. The client recognises native and legacy session-in-use refusals with the same recovery policy.
+
 - Permission verdicts and notices now retain each message copy's original tool and input section, including its truncation or short payload-rejection summary, replacing only the buttons or previous status. Requests first seen after relay fallback or a recorded decision include their request section without buttons; rejected posts retry with the short section plus notice. Messages whose request text was already erased by an earlier version are not repaired (b.v34).
 
 - Development only: `/ci-live` adds Claude-hosted and Codex-hosted Guided Setup paths for a new Codex Bot, with terminal-only credential/sign-in handoffs and required same-run pair evidence; native acceptance is pending. See [Guided Setup live checks](ci-live/README.md#run-the-guided-setup-pair).
@@ -29,7 +31,7 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
   When the tag is missing, `/ci` builds the base automatically through `scripts/ci-base-build.sh`. Follow the [missing-base prerequisites](docker/README.md#how-the-base-gets-the-release) and [pinned-release check](docker/README.md#pinned-agent-director-release-check).
 
-  The native harness checks published agent-director `0.21.1` readiness before input and binds session and path evidence afterward. Fresh capture, transfer verification and final native qualification remain pending for Codex `0.179.0`. The [Codex gate and heavy AI](tests/README.md#codex-gate-and-heavy-ai) results for `0.166.0` cannot qualify this release.
+  The native harness checks published agent-director `0.21.2` readiness before input and binds session and path evidence afterward. Fresh capture, transfer verification and final native qualification remain pending for Codex `0.179.0`. The [Codex gate and heavy AI](tests/README.md#codex-gate-and-heavy-ai) results for `0.166.0` cannot qualify this release.
 
 - Release operators: the scheduler lanes' Codex part now runs on `gmahoney-test2` with that host's own login; `/ci` memory preflight falls back to the process's own cgroup when the namespace root has no `memory.max`; image builds also accept containerd manifest targets. Burst isolation now defaults to `exclusive-per-host`, pinning each exclusive batch to `gmahoney-test` or `gmahoney-test3`; unpinned modes remain explicit options. Use the operator entry and pinned SSH configuration described in [scheduler lanes](docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run) (b.r8k).
 
@@ -41,13 +43,13 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 - Fixed Busy Send holding a previous Typed send indefinitely because unrelated older transcripts had been removed or could no longer contain its receipt. Current and recorded-send transcripts remain required; a decided receipt records delivery or permits one covered resend. The `covered-legacy-held` log now distinguishes `receipt-incomplete` from `receipt-unavailable` and identifies incomplete candidates and reasons. See [Held legacy input](docs/troubleshooting.md#held-legacy-input) (b.ehq).
 
-- **Development only.** The v20 base retains the published agent-director runtime and client pins at `0.21.1` and bounded Ubuntu apt fail-over through [`docker/ubuntu-apt-install.sh`](docker/README.md#bounded-ubuntu-apt-builds) (b.jjf). Scheduler lane, heavy, Collab1 and AD gate contexts use the same helper.
+- **Development only.** The v20 base retains the published agent-director runtime and client pins at `0.21.2` and bounded Ubuntu apt fail-over through [`docker/ubuntu-apt-install.sh`](docker/README.md#bounded-ubuntu-apt-builds) (b.jjf). Scheduler lane, heavy, Collab1 and AD gate contexts use the same helper.
 
   The TLA job image remains unchanged (follow-up b.4ix).
 
 - **Claude and Codex personas are supported.** Codex Bots support Codex 0.179.0 or later. CSCB performs no runtime Codex version check and infers no version failure from a missing program, sign-in failure or `pending` row; agent-director 0.20.0 or later (release candidates included) is required for every serving host.
 
-  The bundled client and CI runtime move from 0.19.1 in CSCB 0.19.5 to published `agent-director@0.21.1` (commit `d5a80380`), independently of that serving floor. The Phase 1 (0.12.0) and Agent Delivery (0.19.0) checks remain in place. Install this release and agent-director 0.21.1 together and verify that exact version in the launcher environment. See [configuration](docs/configuration.md#personas-configjson), [Running a Codex persona](docs/bots.md#running-a-codex-persona) and the [coordinated installation](docs/migration.md#upgrading-to-per-bot-agent-delivery).
+  The bundled client and CI runtime move from 0.19.1 in CSCB 0.19.5 to published `agent-director@0.21.2` (see the CI base release identity), independently of that serving floor. The Phase 1 (0.12.0) and Agent Delivery (0.19.0) checks remain in place. Install this release and agent-director 0.21.2 together and verify that exact version in the launcher environment. See [configuration](docs/configuration.md#personas-configjson), [Running a Codex persona](docs/bots.md#running-a-codex-persona) and the [coordinated installation](docs/migration.md#upgrading-to-per-bot-agent-delivery).
 
   Stuck-launch notices now use fixed Readiness Reason lines: `executable_unavailable` says the Codex program could not be found and names human installation/launcher checks; `resume_goal` asks a human to answer any resume-goal choice and give a first prompt in the Bot's pane, warning that provider or goal lookup can fail with no visible choice. Legacy `version_unqualified` on a retained Launch says only "Codex version not supported", with no version prescription. An unknown value yields `Readiness Reason: unknown.` without echoing it; an absent reason or Claude row gets no reason line. See [Troubleshooting](docs/troubleshooting.md#troubleshooting) and the [full reason entries](skills/debug-slack-channel-bots/SKILL.md#a-persona-posts-a-launch-stuck-or-session-not-starting-notice).
 
@@ -61,7 +63,7 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ### Breaking changes
 
-- Every serving client now requires agent-director 0.20.0 or later (0.20.0-rc.N included), even with only Claude Bots. A binary passing the older floors but below this one produces `ad-below-codex-bots-floor` at startup or a runtime stop; host checks still pass with a note. Follow the maintained [coordinated installation](docs/migration.md#upgrading-to-per-bot-agent-delivery) before starting; the exact client pin is `agent-director@0.21.1`.
+- Every serving client now requires agent-director 0.20.0 or later (0.20.0-rc.N included), even with only Claude Bots. A binary passing the older floors but below this one produces `ad-below-codex-bots-floor` at startup or a runtime stop; host checks still pass with a note. Follow the maintained [coordinated installation](docs/migration.md#upgrading-to-per-bot-agent-delivery) before starting; the exact client pin is `agent-director@0.21.2`.
 
 - Every persona now requires `agent`; supported values are exact `"claude"` and `"codex"`. Upgrade from 0.19.5 straight to this release; a 0.19.4 host follows [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery), which installs this release. Either way, this release refuses each Bot until you add `"agent": "claude"` to every Bot, read the preview and confirm, then verify successful application; follow [Upgrading to agent selection](docs/migration.md#upgrading-to-agent-selection).
 
@@ -136,7 +138,7 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
   See [Delivery stuck](docs/troubleshooting.md#delivery-stuck) and [permission recovery](skills/debug-slack-channel-bots/SKILL.md#agent-director-permission-recovery) (b.x8y).
 
-- Startup refusals, runtime stops and install-check host notes now name agent-director 0.21.1 as this CSCB release's install pair, independently of the unchanged 0.19.0 Agent Delivery floor. Follow [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery) (b.41e).
+- Startup refusals, runtime stops and install-check host notes now name agent-director 0.21.2 as this CSCB release's install pair, independently of the unchanged 0.19.0 Agent Delivery floor. Follow [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery) (b.41e).
 - Release operators: `/publish promote` now creates a GitHub release after pushing the tag, using the prepared commit's version section in `CHANGELOG.md` and an install-pair line from its pinned agent-director client. Final versions use `--latest`; prereleases use `--prerelease`; existing releases are skipped.
 
   Before any push or publish, promote requires `gh` on PATH, valid version/notes/pin metadata in the prepared commit and one supported github.com push destination for origin; release lookup/create explicitly target that repository. GitHub release failure exits 53 and preserves the manifest for an operator retry; tag-push recovery also reruns promote. See the [release process](CONTRIBUTING.md#what-happens-during-a-release) (b.41e).

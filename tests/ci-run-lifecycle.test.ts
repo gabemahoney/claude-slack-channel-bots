@@ -2327,7 +2327,7 @@ describe('image preparation: the run\'s images and tags', () => {
         expect(baseBuildStepProblems(text)).toEqual([...problems])
       })
 
-      test('every line but the shebang, header and note is the /ci skill\'s base-build line at the commit the header names, byte for byte, less the three-space list indent and with the current base tag; only the guard, its fi and the test-image build are left out', () => {
+      test('non-AD build lines retain the original CI skill commands and current base tag; AD source selection is covered by runtime and layout checks', () => {
         const commit = /commands at ([0-9a-f]{7,40})\b/.exec(STEP_TEXT)?.[1]
         // Test data: fixes the commit the step's lines were moved from.
         expect(commit).toBe('946be79')
@@ -2372,7 +2372,15 @@ describe('image preparation: the run\'s images and tags', () => {
 
         // The step's own lines: the shebang, its header and its note, every one a comment at column 0.
         const stepLines = STEP_TEXT.replace(/\n$/, '').split('\n')
-        expect(stepLines.filter((line) => !line.startsWith('#'))).toEqual(current)
+        const outsideAdSelection = (lines: string[]): string[] => {
+          const start = lines.findIndex(line => line.includes('# The agent-director release'))
+          const end = lines.findIndex(line => line.includes('# The base layer fetches'))
+          expect(start).toBeGreaterThan(0)
+          expect(end).toBeGreaterThan(start)
+          return [...lines.slice(0, start), ...lines.slice(end)]
+            .filter(line => !line.startsWith('#') && !line.includes('--build-arg AD_SOURCE='))
+        }
+        expect(outsideAdSelection(stepLines)).toEqual(outsideAdSelection(current))
       })
 
       /** How the stubs behave in one run of the step. */
@@ -2496,8 +2504,9 @@ describe('image preparation: the run\'s images and tags', () => {
         imageAssertNoLeak({ stdout: run.stdout, stderr: run.stderr })
       }
 
-      /** The step's own `non-runnable:` lines, in order, as written in it (`${NAME}` unexpanded). */
+      /** Default release-path refusals; isolated kit refusal cases live in ci-ad-runtime.test.ts. */
       const NON_RUNNABLE_LINES = [...STEP_TEXT.matchAll(/^\s*echo "(non-runnable: [^"]*)" >&2$/gm)].map((m) => m[1]!)
+        .filter(line => /docker\/Dockerfile|CSCB_AD_SRC_DIR|could not extract/.test(line))
 
       /** A `non-runnable:` line with its `${NAME}` references expanded from `values`. */
       function expanded(line: string, values: Readonly<Record<string, string>>): string {

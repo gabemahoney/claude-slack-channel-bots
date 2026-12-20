@@ -15,6 +15,8 @@
 # release's own install.sh (`--from-release`, both assets checked against
 # their pinned SHA-256). Its TypeScript client stays at the independent
 # AD_CLIENT_VERSION, matching CSCB's shipped client and minimum.
+# Optional AD_SOURCE=kit uses checked assets in the same named context;
+# see docker/README.md for staging and the non-gate preparation limits.
 #
 # Fixed paths (all readable by every user, testuser included, except the
 # global client under /root, which is root-only):
@@ -206,11 +208,18 @@ RUN --mount=type=secret,id=gh_token set -eu; \
 # AD_VERSION and AD_COMMIT. The build then checks that the first
 # agent-director on PATH is the release's, that no other PATH directory holds
 # one, and that no agent-director-admin is on PATH.
-ARG AD_VERSION=0.21.1
-ARG AD_COMMIT=d5a8038014ac47afd793526b777edb58aa050330
-ARG AD_SHA256=e3b2238573dab4f2881578c13691d7cd0c32605a7745532a9c5eeca837fd081e
-ARG AD_ADMIN_SHA256=f9059682c6534588511a17cddea3b1f38e9b7f5f58a06e3f15466c4bf1dad98b
-ARG AD_INSTALL_SH_SHA256=e0b8e966e3bcab7c2b9a05cce4321cb4c7676e49fad033e9870cdb4af45eb2ff
+# Release identity: keep this block together. Build steps and test helpers read it.
+ARG AD_VERSION=0.21.2
+ARG AD_COMMIT=a33647db88aa23f5931b1dd0ce20f88b893396de
+ARG AD_SHA256=c6b8f7fb48c0bd70bb0bce1d674874bd6464ffafb541e4f8ffaa0a00ee2e4585
+ARG AD_ADMIN_SHA256=88026a595551065eaf95ec55b445041928637183fa9d871240f40fe51d9f2390
+ARG AD_INSTALL_SH_SHA256=1c07ff25ffaaf78c5196cc7e79dfe8543ed382e51d4b1d4d5db915f19bcf2423
+ARG AD_CLIENT_VERSION=0.21.2
+ARG AD_CLIENT_TGZ_SHA256=dbf3b181c230b6bfb469f3f4434c52d64c4e227de95c10e761a30dfbdabfc046
+ARG AD_CLIENT_INTEGRITY=sha512-VQ0TdgqpCa88B1q762caOsxpMNs1fVQGoI9tPKzum2PIs0BBGqWVHbIwWodcjrztDV0ZBh0tE88FodLa2atoJQ==
+
+# Optional verified kit in the same named context; release remains the default.
+ARG AD_SOURCE=release
 RUN --mount=type=bind,from=agent-director-install,target=/mnt/agent-director-install \
     set -eu; \
     AD_TAG="v${AD_VERSION}"; \
@@ -233,6 +242,20 @@ RUN --mount=type=bind,from=agent-director-install,target=/mnt/agent-director-ins
         echo "ERROR: install.sh in the agent-director-install build context has SHA-256 ${INSTALL_SH_SHA256}, not the pinned ${AD_INSTALL_SH_SHA256} (agent-director ${AD_TAG})" >&2; \
         exit 1; \
     fi; \
+    if [ "${AD_SOURCE}" = kit ]; then \
+        [ -f "${INSTALL_CTX}/SHA256SUMS" ] || { echo "ERROR: local AD kit has no SHA256SUMS" >&2; exit 1; }; \
+        for entry in "${AD_SHA256} agent-director-linux-amd64" "${AD_ADMIN_SHA256} agent-director-admin-linux-amd64" "${AD_INSTALL_SH_SHA256} install.sh" "${AD_CLIENT_TGZ_SHA256} agent-director-${AD_CLIENT_VERSION}.tgz"; do \
+            digest=${entry%% *}; asset=${entry#* }; \
+            grep -Fxq "${digest}  ${asset}" "${INSTALL_CTX}/SHA256SUMS" \
+                || { echo "ERROR: local AD kit manifest differs from pin for ${asset}" >&2; exit 1; }; \
+            printf '%s  %s\n' "${digest}" "${INSTALL_CTX}/${asset}" | sha256sum --check --status \
+                || { echo "ERROR: local AD kit digest mismatch for ${asset}" >&2; exit 1; }; \
+        done; \
+        mkdir -p "${AD_ROOT}/client"; \
+        cp "${INSTALL_CTX}/agent-director-${AD_CLIENT_VERSION}.tgz" "${AD_ROOT}/client/"; \
+    elif [ "${AD_SOURCE}" != release ]; then \
+        echo "ERROR: AD_SOURCE must be release or kit" >&2; exit 1; \
+    fi; \
     mkdir -p "${AD_INSTALL_DIR}"; \
     install -m 0755 "${STAGE}/install.sh" "${AD_INSTALL_SH}"; \
     AD_HOME="${STAGE}/home"; \
@@ -240,11 +263,20 @@ RUN --mount=type=bind,from=agent-director-install,target=/mnt/agent-director-ins
     mkdir -p "${AD_HOME}" "${SHIM_DIR}"; \
     printf '%s\n' '#!/bin/sh' 'echo "claude: build-time stand-in for install.sh pre-flight (no Claude Code in this image)"' > "${SHIM_DIR}/claude"; \
     chmod 0755 "${SHIM_DIR}/claude"; \
+    if [ "${AD_SOURCE}" = kit ]; then \
+        if ! HOME="${AD_HOME}" PATH="${SHIM_DIR}:${PATH}" bash "${AD_INSTALL_SH}" \
+                --binary "${INSTALL_CTX}/agent-director-linux-amd64" --admin-binary "${INSTALL_CTX}/agent-director-admin-linux-amd64" \
+                --no-hooks --no-symlink \
+                > "${STAGE}/install.out" 2> "${STAGE}/install.err"; then \
+            echo "ERROR: checked local AD kit install failed: $(tr -s '\n\t ' ' ' < "${STAGE}/install.err" | cut -c1-800)" >&2; exit 1; \
+        fi; \
+    else \
     if ! HOME="${AD_HOME}" PATH="${SHIM_DIR}:${PATH}" bash "${AD_INSTALL_SH}" --from-release "${AD_TAG}" \
             --sha256 "${AD_SHA256}" --admin-sha256 "${AD_ADMIN_SHA256}" --no-hooks --no-symlink \
             > "${STAGE}/install.out" 2> "${STAGE}/install.err"; then \
         echo "ERROR: ${AD_INSTALL_SH} --from-release ${AD_TAG} failed: $(tr -s '\n\t ' ' ' < "${STAGE}/install.err" | cut -c1-800)" >&2; \
         exit 1; \
+    fi; \
     fi; \
     INSTALLED_BIN="${AD_HOME}/.config/agent-director/bin/agent-director"; \
     INSTALLED_ADMIN="${AD_HOME}/.config/agent-director/admin/agent-director-admin"; \
@@ -283,6 +315,9 @@ RUN --mount=type=bind,from=agent-director-install,target=/mnt/agent-director-ins
         echo "ERROR: the release's binary ${AD_BIN} reports commit ${REPORTED_COMMIT}, not the pinned AD_COMMIT ${AD_COMMIT}" >&2; \
         exit 1; \
     fi; \
+    "${AD_ADMIN}" version | jq -e --arg version "${AD_VERSION}" --arg commit "${AD_COMMIT}" \
+        '.version == $version and .commit == $commit' >/dev/null \
+        || { echo "ERROR: installed AD admin identity mismatch" >&2; exit 1; }; \
     chmod -R a+rX "${AD_ROOT}"; \
     chmod 0755 "${AD_ADMIN_DIR}" "${AD_ADMIN}"; \
     if [ "$(command -v agent-director)" != "${AD_BIN}" ]; then \
@@ -318,8 +353,6 @@ COPY --chmod=0755 docker/ad-client-check.sh /opt/agent-director/check/ad-client-
 # equal the tarball's, it exports the Phase 1 classes, and it pairs with the
 # release's binary first on PATH. The check's summary line is the last line
 # this layer prints.
-ARG AD_CLIENT_VERSION=0.21.1
-ARG AD_CLIENT_TGZ_SHA256=b490c3eceebb9675919a6c57b745237a6a414186feefad9420d35ac1c10c4847
 RUN set -eu; \
     AD_CHECK=/opt/agent-director/check/ad-client-check.sh; \
     CLIENT_DIR=/opt/agent-director/client; \
@@ -327,20 +360,30 @@ RUN set -eu; \
     CLIENT_TGZ_URL="https://registry.npmjs.org/agent-director/-/agent-director-${AD_CLIENT_VERSION}.tgz"; \
     GLOBAL_CLIENT=/root/.bun/install/global/node_modules/agent-director; \
     mkdir -p "${CLIENT_DIR}"; \
+    CANDIDATE_OVERLAY=false; \
+    if [ "${AD_SOURCE}" = kit ]; then \
+        CANDIDATE_OVERLAY=true; \
+    else \
     curl -fsSL -o "${CLIENT_TGZ}" "${CLIENT_TGZ_URL}" \
         || { echo "ERROR: could not download the agent-director ${AD_CLIENT_VERSION} client tarball from ${CLIENT_TGZ_URL}" >&2; exit 1; }; \
+    fi; \
     CLIENT_TGZ_SHA256=$(sha256sum "${CLIENT_TGZ}" | cut -d' ' -f1); \
     if [ "${CLIENT_TGZ_SHA256}" != "${AD_CLIENT_TGZ_SHA256}" ]; then \
         echo "ERROR: the agent-director ${AD_CLIENT_VERSION} client tarball from npm has SHA-256 ${CLIENT_TGZ_SHA256}, not the pinned AD_CLIENT_TGZ_SHA256 ${AD_CLIENT_TGZ_SHA256}" >&2; \
         exit 1; \
     fi; \
-    jq -n --arg version "${AD_VERSION}" --arg commit "${AD_COMMIT}" \
+    jq -n --arg version "${AD_VERSION}" --arg commit "${AD_COMMIT}" --argjson candidate_overlay "${CANDIDATE_OVERLAY}" \
         --arg binary_sha256 "${AD_SHA256}" --arg admin_sha256 "${AD_ADMIN_SHA256}" --arg installer_sha256 "${AD_INSTALL_SH_SHA256}" --arg client_version "${AD_CLIENT_VERSION}" --arg client_tarball "${CLIENT_TGZ}" --arg client_tarball_sha256 "${AD_CLIENT_TGZ_SHA256}" \
-        '{version: $version, commit: $commit, binary_sha256: $binary_sha256, admin_sha256: $admin_sha256, installer_sha256: $installer_sha256, client_version: $client_version, client_tarball: $client_tarball, client_tarball_sha256: $client_tarball_sha256}' \
+        '{version: $version, commit: $commit, binary_sha256: $binary_sha256, admin_sha256: $admin_sha256, installer_sha256: $installer_sha256, client_version: $client_version, client_tarball: $client_tarball, client_tarball_sha256: $client_tarball_sha256} + (if $candidate_overlay then {candidate_overlay: true} else {} end)' \
         > "${CLIENT_DIR}/release.json"; \
     chmod -R a+rX "${CLIENT_DIR}"; \
+    if [ "${AD_SOURCE}" = kit ]; then \
+        bun add -g --ignore-scripts "${CLIENT_TGZ}" > /tmp/ad-client-install.log 2>&1 \
+            || { echo "ERROR: bun add -g from checked AD kit failed" >&2; exit 1; }; \
+    else \
     bun add -g --ignore-scripts "agent-director@${AD_CLIENT_VERSION}" > /tmp/ad-client-install.log 2>&1 \
         || { echo "ERROR: bun add -g agent-director@${AD_CLIENT_VERSION} failed: $(tail -n 1 /tmp/ad-client-install.log)" >&2; exit 1; }; \
+    fi; \
     rm -f /tmp/ad-client-install.log; \
     if [ ! -f "${GLOBAL_CLIENT}/package.json" ]; then \
         echo "ERROR: bun add -g agent-director@${AD_CLIENT_VERSION} left no client at ${GLOBAL_CLIENT}" >&2; \

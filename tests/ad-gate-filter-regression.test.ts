@@ -2,9 +2,8 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import {
-  AGENT_DELIVERY_VERSION, CI_AD_CLIENT_VERSION, PRE_AGENT_DELIVERY_AD_VERSION,
-} from './test-helpers/agent-director-versions.ts'
+import { AGENT_DELIVERY_VERSION, PRE_AGENT_DELIVERY_AD_VERSION } from './test-helpers/agent-director-versions.ts'
+import { CI_AD_CLIENT_VERSION } from './test-helpers/ci-agent-director-versions.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
 

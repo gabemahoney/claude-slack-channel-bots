@@ -31,7 +31,7 @@ exception is `hgx`, which takes a value only as an argument (see
 - On the VM, install Docker, Google Chrome (`google-chrome --version`) and
   Bun >=1.4.1 (tested on 1.4.4). Set `CSCB_AD_SRC_DIR` to an agent-director
   checkout holding the base's release tag (`ARG AD_VERSION` in
-  `docker/Dockerfile.test.base`, `v0.21.1`).
+  `docker/Dockerfile.test.base`, `v0.21.2`).
 
   Check the base with
   `bun scripts/safe-docker-inspect.ts docker image inspect cscb-ci-base:v20`.
@@ -46,7 +46,7 @@ exception is `hgx`, which takes a value only as an argument (see
   running it on the host.
 
   The build checks the version, commit and SHA-256 against the runtime
-  record and proves the independently pinned `0.21.1` client accepts it.
+  record and proves the independently pinned `0.21.2` client accepts it.
   Without the option the runner stages the host's own agent-director binary,
   which the build refuses unless it matches [that release](../docker/README.md#the-live-images-agent-director).
 
@@ -88,7 +88,7 @@ its group to the files. After a reboot, check the modes with the `stat`
 above before a run.
 
 The base pins Bun to `1.4.4` and the agent-director runtime and bundled client
-to `0.21.1`. The runtime's peeled release commit is `d5a8038014ac47afd793526b777edb58aa050330`.
+to `0.21.2`. The runtime's peeled release commit is `AD_COMMIT` in that block.
 
 These pins are independent of the [host CLI checks](../docs/agent-director.md#checking-your-agent-director-install).
 The Codex Bots check sets the serving minimum at `0.20.0` (release candidates

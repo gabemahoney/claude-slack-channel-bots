@@ -18,7 +18,8 @@ import {
   AD_FIXTURE_NEWER_VERSION, AD_FIXTURE_OTHER_COMMIT, AD_FIXTURE_OTHER_DIGEST,
   AD_FIXTURE_OTHER_VERSION, adBytes, adIntegrity, adJson, makeAdLatestFixture, treeAdSources,
 } from './test-helpers/ad-latest.ts'
-import { CI_AD_CLIENT_SHA256, CI_AD_CLIENT_INTEGRITY, CI_AD_INSTALLER_SHA256, CI_AD_RUNTIME_VERSION } from './test-helpers/agent-director-versions.ts'
+import { HISTORICAL_AD_LATEST_RELEASE } from './test-helpers/agent-director-versions.ts'
+import { CI_AD_CLIENT_SHA256, CI_AD_CLIENT_INTEGRITY, CI_AD_INSTALLER_SHA256, CI_AD_RUNTIME_VERSION } from './test-helpers/ci-agent-director-versions.ts'
 import * as baseDiagnostics from '../scripts/lib/ad-latest.ts'
 import type { AdCheckError } from '../scripts/lib/ad-latest.ts'
 
@@ -374,20 +375,26 @@ describe('pinned published AD check', () => {
       expect(clock.pendingCount()).toBe(0)
     })
 
-    test('the tree pins match canned, verified public release bytes', async () => {
+    test('the frozen public release bytes match their historical pins', async () => {
       const dir = join(import.meta.dir, 'fixtures/ad-latest')
-      const f = makeAdLatestFixture({ installer: gunzipSync(readFileSync(join(dir, 'install.sh.gz'))), tarball: readFileSync(join(dir, 'agent-director.tgz.bin')) })
-      expect(f.pins.installerSha256).toBe(CI_AD_INSTALLER_SHA256)
-      expect(f.pins.clientTarballSha256).toBe(CI_AD_CLIENT_SHA256)
-      expect(f.pins.clientIntegrity).toBe(CI_AD_CLIENT_INTEGRITY)
-      const parsed = parseAdPins(treeAdSources())
-      expect(parsed.ok).toBe(true)
-      if (!parsed.ok) return
-      expect(await check(parsed.value, { fetchAd: f.fetchAd, clock: createFakeClock() })).toEqual({ ok: true, value: {
+      const { version, commit, binarySha256, adminSha256, clientVersion } = HISTORICAL_AD_LATEST_RELEASE
+      const f = makeAdLatestFixture({ identity: { version, commit, binarySha256, adminSha256, clientVersion },
+        installer: gunzipSync(readFileSync(join(dir, 'install.sh.gz'))), tarball: readFileSync(join(dir, 'agent-director.tgz.bin')) })
+      expect(f.pins).toEqual(HISTORICAL_AD_LATEST_RELEASE)
+      expect(await check(f.pins, { fetchAd: f.fetchAd, clock: createFakeClock() })).toEqual({ ok: true, value: {
         runtimeVersion: f.pins.version, runtimeCommit: f.pins.commit, clientVersion: f.pins.clientVersion,
         binarySha256: f.pins.binarySha256, adminSha256: f.pins.adminSha256,
         installerSha256: f.pins.installerSha256, clientTarballSha256: f.pins.clientTarballSha256, clientIntegrity: f.pins.clientIntegrity,
       } })
+    })
+
+    test('the current tree pins retain their independent installer and client digests', () => {
+      const parsed = parseAdPins(treeAdSources())
+      expect(parsed.ok).toBe(true)
+      if (!parsed.ok) return
+      expect(parsed.value.installerSha256).toBe(CI_AD_INSTALLER_SHA256)
+      expect(parsed.value.clientTarballSha256).toBe(CI_AD_CLIENT_SHA256)
+      expect(parsed.value.clientIntegrity).toBe(CI_AD_CLIENT_INTEGRITY)
     })
   })
 })

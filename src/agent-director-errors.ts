@@ -200,6 +200,7 @@ export {
   ErrStoreBusy,
   ErrTrailWrite,
   ErrCantSend,
+  ErrSessionInUse,
   ErrExperimentalAgentDisabled,
   ErrAgentCapabilityUnsupported,
   ErrModelMissing,

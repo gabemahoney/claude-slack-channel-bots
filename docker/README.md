@@ -70,9 +70,9 @@ build is a one-time per-host cost per version tag. `/ci` builds no
 not build the base: it stops (exit 2) and asks for one `/ci` run when the base
 is missing.
 
-The images run agent-director `0.21.1` (commit `d5a8038014ac47afd793526b777edb58aa050330`), pinned in
+The images run agent-director `0.21.2` (identity in the base release pin block), pinned in
 `docker/Dockerfile.test.base` by `AD_VERSION` and `AD_COMMIT`. The npm client
-is independently pinned by `AD_CLIENT_VERSION` to `0.21.1`, matching CSCB's
+is independently pinned by `AD_CLIENT_VERSION` to `0.21.2`, matching CSCB's
 exact package and lockfile dependency.
 
 These pins are independent of the [host CLI checks](../docs/agent-director.md#checking-your-agent-director-install).
@@ -82,6 +82,28 @@ included), even on Claude-only hosts. CSCB retains the Phase 1 check at
 
 A separate off-PATH `0.17.0` fixture exercises
 legacy displayed states, alongside the retained `0.10.0` migration fixtures.
+
+For preparation against a local agent-director kit, run the base step with
+`CSCB_AD_KIT_DIR` set to its absolute directory instead of `CSCB_AD_SRC_DIR`:
+
+```sh
+CSCB_AD_KIT_DIR=/absolute/path/to/verified-ad-kit bash scripts/ci-base-build.sh
+```
+
+The kit holds `SHA256SUMS`, `agent-director-linux-amd64`,
+`agent-director-admin-linux-amd64`, `install.sh` and the client tarball named
+by `AD_CLIENT_VERSION`. Keep all release identity and digest values in the
+contiguous `AD_*` pin block in `docker/Dockerfile.test.base`; helpers read it.
+The script stages only these assets and the manifest. Both staging and the
+image check the assets against the same pins; the image also checks installed
+version/commit and client content. The checked installer uses `--binary` and
+`--admin-binary`, and Bun installs the checked client tarball. Direct builds
+use the same named context with `--build-arg AD_SOURCE=kit`.
+Kit records carry `candidate_overlay: true` for the existing candidate
+version/source checks, so this is SELECTIVE/non-gate evidence. Final release
+gating uses the default GitHub/npm path with kit mode unset. A malformed kit
+fails without falling back to a download; credentials enter only through the
+existing BuildKit secret, never the kit or a build argument.
 
 The runtime binaries come from agent-director's GitHub release. The build
 installs and runs them only inside the image. Its install script reaches the
@@ -347,13 +369,13 @@ Every path is readable by every user, `testuser` included, except the global cli
 
 | Path | What it is |
 |---|---|
-| `/opt/agent-director/bin/agent-director` | The current release's binary (agent-director `0.21.1`, commit `AD_COMMIT`), the image's default agent-director. Its directory holds nothing else and is first on the default `PATH` (`/opt/agent-director/bin:/usr/local/sbin:/usr/local/bin:…`). An fmk script (test-0, and every script whose name carries `-fmk-`) drops this directory from its `PATH` and installs its selected runtime into its own HOME; bun stays available. `/usr/local/bin` holds no agent-director. In the live image the runner's staged binary takes this path (see [The live image's agent-director](#the-live-images-agent-director)), and `docker/live/`'s scripts put this directory first on their `PATH` |
+| `/opt/agent-director/bin/agent-director` | The current release's binary (agent-director `0.21.2`, commit `AD_COMMIT`), the image's default agent-director. Its directory holds nothing else and is first on the default `PATH` (`/opt/agent-director/bin:/usr/local/sbin:/usr/local/bin:…`). An fmk script (test-0, and every script whose name carries `-fmk-`) drops this directory from its `PATH` and installs its selected runtime into its own HOME; bun stays available. `/usr/local/bin` holds no agent-director. In the live image the runner's staged binary takes this path (see [The live image's agent-director](#the-live-images-agent-director)), and `docker/live/`'s scripts put this directory first on their `PATH` |
 | `/opt/agent-director/admin/agent-director-admin` | The release's operator tool (`delete`, `kill-finished`), from the same install. It and its directory are mode 0755, so a scenario harness running as `testuser` can run it by this path; `install.sh --binary` takes it as `--admin-binary`, as the fmk harness's install does (`install_ad_release` in `tests/integration/lib/scenario.sh`). Never on `PATH`: the build fails if `command -v agent-director-admin` finds one |
-| `/opt/agent-director/install/install.sh` | The runtime release's install script (mode 0755), from agent-director's source tree at `v0.21.1`, checked against `AD_INSTALL_SH_SHA256`. Off `PATH`; its directory holds nothing else |
-| `/opt/agent-director/client/agent-director-0.21.1.tgz` | The independently pinned TypeScript client tarball (`AD_CLIENT_VERSION`), from npm, checked against `AD_CLIENT_TGZ_SHA256` |
+| `/opt/agent-director/install/install.sh` | The runtime release's install script (mode 0755), from agent-director's source tree at `v0.21.2`, checked against `AD_INSTALL_SH_SHA256`. Off `PATH`; its directory holds nothing else |
+| `/opt/agent-director/client/agent-director-0.21.2.tgz` | The independently pinned TypeScript client tarball (`AD_CLIENT_VERSION`), from npm, checked against `AD_CLIENT_TGZ_SHA256` |
 | `/opt/agent-director/client/release.json` | Runtime provenance: `version`, `commit`, `binary_sha256`, `admin_sha256`, `installer_sha256`; independent client provenance: `client_version`, `client_tarball` (the path above), `client_tarball_sha256` |
 | `/opt/agent-director/check/ad-client-check.sh` | The client-under-test check (`docker/ad-client-check.sh`, mode 0755; `ci-live/lib/ad-client-check.ts` exports the path as `AD_CLIENT_CHECK`). Off `PATH`, outside the binary's directory. See [The client under test](#the-client-under-test) |
-| `/root/.bun/install/global/node_modules/agent-director` | The global agent-director client: installed with `bun add -g --ignore-scripts agent-director@0.21.1` from npm at `AD_CLIENT_VERSION` (it has no dependencies), then checked against the current runtime with `ad-client-check.sh --client`. Root-only (`/root` is 0700): this base build and `docker/Dockerfile.live` read it, both as root; `testuser` cannot |
+| `/root/.bun/install/global/node_modules/agent-director` | The global agent-director client: installed with `bun add -g --ignore-scripts agent-director@0.21.2` from npm at `AD_CLIENT_VERSION` (it has no dependencies), then checked against the current runtime with `ad-client-check.sh --client`. Root-only (`/root` is 0700): this base build and `docker/Dockerfile.live` read it, both as root; `testuser` cannot |
 | `/opt/agent-director-0.17.0/` | Separate legacy displayed-state fixture: `bin/agent-director`, `admin/agent-director-admin`, `install/install.sh` and `release.json`. All off `PATH`. Its record holds `version`, `commit`, `binary_sha256`, `admin_sha256` and `installer_sha256`; no separate npm client. Test 43 installs it only into a fresh scenario HOME/store/socket |
 | `/opt/agent-director-0.10.0/bin/agent-director` | agent-director 0.10.0's binary, off `PATH` |
 | `/opt/agent-director-0.10.0/agent-director-0.10.0.tgz` | The published agent-director 0.10.0 client, from npm |
@@ -628,8 +650,10 @@ against Anthropic's direct endpoint.
 Every `/ci` admission validates the tree's literal runtime and client pins,
 even with a cached base, for full, selective, injected and candidate runs. It verifies
 the GitHub release by tag `v<AD_VERSION>` and npm's
-`agent-director/<AD_CLIENT_VERSION>` version metadata. A GitHub pre-release
-is allowed; a draft is refused. The npm dist-tag does not matter, and a newer
+`agent-director/<AD_CLIENT_VERSION>` version metadata. The GitHub release must
+be non-draft and have the exact tag; its `prerelease` flag may be either `true`
+or `false`. Release `v0.21.2` is published as a GitHub prerelease.
+The npm dist-tag does not matter, and a newer
 AD release does not invalidate a published pin. The check
 peels the release tag to `AD_COMMIT`, compares the binary/admin asset digests,
 hashes the installer at that commit, and verifies the npm tarball's registry
@@ -2887,8 +2911,8 @@ sampled. `results.json` has them under
 
 ### The live image's agent-director
 
-The live image pairs the base's independently pinned npm client (`0.21.1`)
-with the current runtime (`0.21.1`): the build checks the staged binary
+The live image pairs the base's independently pinned npm client (`0.21.2`)
+with the current runtime (`0.21.2`): the build checks the staged binary
 against the runtime record and proves the client accepts it.
 
 - **The client.** The live image installs no agent-director client and reads
@@ -3919,7 +3943,7 @@ and does not apply that fix automatically.
 
 ### Candidate agent-director dist
 
-The committed 0.21.1 client/runtime meets the serving floor without an overlay. Use the retained overlay mechanism for future candidates. A candidate record relaxes exact package-pin equality and version syntax only. Package checks still enforce native minimum → Phase 1 → Agent Delivery → Codex Bots, plus content, hash and runtime identity checks. A published dist used through this overlay still yields SELECTIVE/non-gate evidence; it does not replace final published gating or authorize a candidate on the native collab1 Codex route.
+The committed 0.21.2 client/runtime meets the serving floor without an overlay. Use the retained overlay mechanism for future candidates. A candidate record relaxes exact package-pin equality and version syntax only. Package checks still enforce native minimum → Phase 1 → Agent Delivery → Codex Bots, plus content, hash and runtime identity checks. A published dist used through this overlay still yields SELECTIVE/non-gate evidence; it does not replace final published gating or authorize a candidate on the native collab1 Codex route.
 
 For an AD release candidate, add `--ad-candidate-dist ABSOLUTE_DIR` to the
 run command. As with `/ci`, supply the option once, with a separate absolute

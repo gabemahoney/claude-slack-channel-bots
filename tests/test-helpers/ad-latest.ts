@@ -3,7 +3,8 @@ import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { AdBaseReleaseRecord, AdFetch, AdHttpOptions, AdHttpResponse, AdPins, AdPinSources } from '../../scripts/lib/ad-latest.ts'
-import { AD_FIXTURE_OTHER_VERSION, AD_FIXTURE_NEWER_VERSION, CI_AD_ADMIN_SHA256, CI_AD_BINARY_SHA256, CI_AD_CLIENT_VERSION, CI_AD_RUNTIME_COMMIT, CI_AD_RUNTIME_VERSION } from './agent-director-versions.ts'
+import { AD_FIXTURE_OTHER_VERSION, AD_FIXTURE_NEWER_VERSION } from './agent-director-versions.ts'
+import { CI_AD_ADMIN_SHA256, CI_AD_BINARY_SHA256, CI_AD_CLIENT_VERSION, CI_AD_RUNTIME_COMMIT, CI_AD_RUNTIME_VERSION } from './ci-agent-director-versions.ts'
 
 export { AD_FIXTURE_OTHER_VERSION, AD_FIXTURE_NEWER_VERSION }
 

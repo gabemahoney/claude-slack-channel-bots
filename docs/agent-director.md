@@ -1,6 +1,6 @@
 # agent-director
 
-CSCB requires agent-director CLI 0.20.0 or later (0.20.0-rc.N included) for server start and Bot Launches, even with only Claude Bots; its exact bundled client pin is `agent-director@0.21.1`. This CSCB release and agent-director 0.21.1 install together. Follow [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery).
+CSCB requires agent-director CLI 0.20.0 or later (0.20.0-rc.N included) for server start and Bot Launches, even with only Claude Bots; its exact bundled client pin is `agent-director@0.21.2`. This CSCB release and agent-director 0.21.2 install together; 0.21.2 supplies readiness for the Supported Codex Version. Follow [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery).
 
 Covered busy-send instances have additional compatibility limits below. Claude workers require Claude Code 2.1.280 or later.
 
@@ -19,7 +19,7 @@ agent-director get --instance-id <instance_id>
 
 ## Delivery and reconnect compatibility
 
-CSCB chooses delivery per persona from agent-director's `get` result. Instances with `busy_send` absent or `not_covered` support delivery and automatic reconnect with the pinned client. The bundled `agent-director@0.21.1` client also supports covered delivery when agent-director reports `busy_send: covered` and the persona is connected and ready for delivery. A successful install check does not establish covered-delivery support.
+CSCB chooses delivery per persona from agent-director's `get` result. Instances with `busy_send` absent or `not_covered` support delivery and automatic reconnect with the pinned client. The bundled `agent-director@0.21.2` client also supports covered delivery when agent-director reports `busy_send: covered` and the persona is connected and ready for delivery. A successful install check does not establish covered-delivery support.
 
 With a matching busy-send client and agent-director 0.19.0 or later (release candidates included), covered reconnect conditionally pauses the waiting persona, then resumes with current applied Claude delivery and Busy Send timing, replacing its worker once and keeping the same Conversation when its Agent still matches the configured Agent. A switch already visible before the pause leaves the running conversation untouched and the persona unconnected until its next Launch; use `clean_restart <bot>` to apply it (`clean_restart --server` when `session_restart_delay` is 0). A difference first found after the pause starts a new conversation on the configured Agent. Startup recovery, restored service after a Claude Agent Delivery refusal and missing delivery route recovery also run with `session_restart_delay: 0`.
 
@@ -91,7 +91,7 @@ The skill is not auto-installed by `bun install`; fetch it from CSCB's GitHub re
    /install-cscb
    ```
 
-The skill names the current joint installation, [downgrade procedure](migration.md#downgrading-to-an-earlier-release) and bundled `agent-director@0.21.1` client. It repeats `bun run install-check` and relays its notes exactly; it installs or upgrades nothing.
+The skill names the current joint installation, [downgrade procedure](migration.md#downgrading-to-an-earlier-release) and bundled `agent-director@0.21.2` client. It repeats `bun run install-check` and relays its notes exactly; it installs or upgrades nothing.
 
 The Codex Bots note for 0.19.1, the Agent Delivery note for 0.18.8 and the Phase 1 note for `0.0.0-dev` are successful diagnostic checks. None permits server start. Unknown note text stays visible for diagnosis.
 
