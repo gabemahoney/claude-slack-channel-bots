@@ -60,20 +60,24 @@ if (import.meta.main) {
   const ready = join(dir, 'live-ready.json')
   if (existsSync(ready)) {
     const { pid, hostPid, identity } = JSON.parse(readFileSync(ready, 'utf8'))
-    let live = false
-    try {
-      const fields = readFileSync('/proc/' + hostPid + '/stat', 'utf8').split(') ').at(-1)!.split(' ')
-      live = fields[19] === identity && fields[0] !== 'Z'
-    } catch { /* Previous phase was stopped. */ }
-    if (live) {
+    const live = () => {
+      try {
+        const fields = readFileSync('/proc/' + hostPid + '/stat', 'utf8').split(') ').at(-1)!.split(' ')
+        return fields[19] === identity && !['Z', 'X'].includes(fields[0]!)
+      } catch { return false /* Previous phase was stopped. */ }
+    }
+    if (live()) {
       const trace = join(dir, 'live-trace.jsonl')
       const index = existsSync(trace) ? readFileSync(trace, 'utf8').trim().split('\n')
         .filter(line => JSON.parse(line).pid === pid).length : 0
       const request = join(dir, 'live-request-' + pid + '-' + index)
       writeFileSync(request, 'sample')
-      const until = performance.now() + 1500
+      // The recorded dispatcher belongs to the owning timed() child budget.
+      // Teardown kills it if that backstop fires; its identity/lifetime then
+      // cancels this wait and releases the traversal's output pipes. A shorter
+      // wall deadline would mistake host descheduling for a failed sample.
       while (!existsSync(request + '.ack')) {
-        if (performance.now() > until) throw new Error('live acquisition did not acknowledge sample')
+        if (!live()) { rmSync(ready, { force: true }); break }
         await Bun.sleep(1)
       }
     } else rmSync(ready, { force: true })

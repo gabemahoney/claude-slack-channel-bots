@@ -238,7 +238,16 @@ wait() {
   fi
   return "$tw_rc"
 }
-if [[ ${0##*/} == ubuntu-apt-install.sh ]]; then tw_register; fi
+# Bash 5.1 has not assigned the script to $0 while sourcing BASH_ENV.
+# Keep registration limited to the helper, using this shell's actual argv.
+tw_wait_helper_invocation() {
+  local -a tw_wait_argv=()
+  builtin mapfile -d '' -t tw_wait_argv 2>/dev/null < /proc/self/cmdline || return 1
+  local tw_wait_script=${tw_wait_argv[1]-}
+  [[ ${tw_wait_script##*/} == ubuntu-apt-install.sh ]]
+}
+if tw_wait_helper_invocation; then tw_register; fi
+builtin unset -f tw_wait_helper_invocation
 if [[ -n $TW_REAL_EXIT ]]; then
   # A wait function's redirection can remain active through EXIT. These real
   # disposal cases must use the helper's unwrapped builtin, so that cannot

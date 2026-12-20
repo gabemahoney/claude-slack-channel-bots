@@ -103,8 +103,19 @@ and is not copied into the context by `prepare.py`.
 
 Each requested sample writes real growth under the scratch lists or archives
 tree, optionally writes apt `dlstatus` records to fd 3, and advances the
-child-only clock before acknowledging the helper's traversal. The helper
-still runs its real watcher, process groups and GNU timeout.
+child-only clock before acknowledging the helper's traversal. The consumer
+waits for acknowledgement while its recorded dispatcher is alive, cancels
+when that owner ends, and is bounded by the owning `timed()` backstop.
+
+The helper still runs its real watcher, process groups and GNU timeout. In
+the controlled-grace soft/hard-edge and twelve-second reserve cases, the
+timeout shim records the helper's requested argv before running GNU timeout
+with `-k 0s 0s` (both wall timers disabled).
+
+The helper sends TERM at a soft edge; the controlled deadline adapter supplies
+TERM at a hard edge (the hard and reserve rows). The helper's own KILL follows
+five controlled grace seconds. The first grace advance waits for the
+stubborn grandchild's recorded TERM receipt.
 
 Completed and partial Ubuntu/third-party index markers and archive markers
 let the tests observe retention across attempts.

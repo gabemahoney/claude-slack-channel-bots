@@ -84,9 +84,9 @@ const TIMED_PRODUCTION_CASE_BACKSTOP_MS = TIMED_PRODUCTION_CHILD_BACKSTOP_MS + 2
 const GROUP_CHILD_BACKSTOP_MS = 70_000
 const GROUP_CASE_BACKSTOP_MS = GROUP_CHILD_BACKSTOP_MS + 2_000
 
-// The reserve case measured 5.65 s with an 8 s total; its 12 s product total
-// still needs the full 5 s TERM grace plus 5 s exit verification before the
-// child backstop.
+// The controlled reserve case configures a 12 s product total. Its child
+// backstop still covers that total plus 5 s TERM grace and 5 s verification;
+// the case leaves another 2 s for output, assertions and teardown.
 const RESERVE_CHILD_BACKSTOP_MS = 22_000
 const RESERVE_CASE_BACKSTOP_MS = RESERVE_CHILD_BACKSTOP_MS + 2_000
 
@@ -505,7 +505,7 @@ if (existsSync(join(dir, 'window-ready')) && !existsSync(join(dir, 'window-stopp
     const hook = join(scratch, 'phase-clock.sh')
     // Inert commands advance the clock by their planned work, bounded by the
     // actual timeout argument. A shorter product limit simulates timeout 124;
-    // the real-clock reserve test separately exercises TERM/KILL supervision.
+    // the live-clock grace cases separately exercise real TERM/KILL signals.
     writeFileSync(hook, controlledClockRead + String.raw`
 read() {
   if [[ $BASHPID != $$ && /proc/self/fd/0 -ef /proc/self/stat ]]; then
@@ -1385,8 +1385,14 @@ fi
     expect(result.liveAtExit).toEqual([])
   }, TIMED_PRODUCTION_CASE_BACKSTOP_MS)
 
-  test.each(['soft', 'hard'] as const)('b.ief supervision: %s edge sends one TERM and preserves its five-second grace', async edge => {
+  function controlledGrace() {
     const env = livePhases()
+    // Real process groups/signals, controlled deadlines: neither GNU wall
+    // timer may expire while a dispatcher or TERM acknowledgement is delayed.
+    const timeoutPath = join(bin, 'timeout')
+    writeFileSync(timeoutPath, readFileSync(timeoutPath, 'utf8').replace(
+      `exec "${Bun.which('timeout')!}" "$@"`,
+      `exec "${Bun.which('timeout')!}" -k 0s 0s "\${@:4}"`))
     // Trace the actual builtin signal used by both stop_phase and the virtual
     // GNU-timeout adapter. command builtin avoids recursing into this wrapper.
     writeFileSync(env.BASH_ENV, readFileSync(env.BASH_ENV, 'utf8') + String.raw`
@@ -1411,17 +1417,33 @@ kill() {
 }
 `)
     writeFileSync(join(scratch, 'grace-sample.mjs'), String.raw`
-import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 const dir = process.env.APT_TEST_DIR
 const path = join(dir, 'phase-clock')
-const time = Number(readFileSync(path, 'utf8')) + 1
 const owner = JSON.parse(readFileSync(join(dir, 'grandchild-ready'), 'utf8'))
-let alive = false
-try {
-  const fields = readFileSync('/proc/' + owner.hostPid + '/stat', 'utf8').split(') ').at(-1).split(' ')
-  alive = fields[19] === owner.start && !['Z', 'X'].includes(fields[0])
-} catch {}
+function ownerAlive() {
+  try {
+    const fields = readFileSync('/proc/' + owner.hostPid + '/stat', 'utf8').split(') ').at(-1).split(' ')
+    return fields[19] === owner.start && !['Z', 'X'].includes(fields[0])
+  } catch { return false }
+}
+const received = join(dir, 'grace-term-received')
+if (!existsSync(received)) {
+  // Keep virtual time frozen until this live identity records TERM receipt.
+  // The owning child backstop/teardown ends the writer and therefore this
+  // wait too; no shorter wall-clock verdict races its JS signal handler.
+  const terms = join(dir, 'grandchild-terms.jsonl')
+  for (;;) {
+    if (!ownerAlive()) throw new Error('grace writer ended before TERM acknowledgement')
+    const lines = existsSync(terms) ? readFileSync(terms, 'utf8').split('\n').slice(0, -1) : []
+    if (lines.some(line => JSON.parse(line).pid === owner.pid)) break
+    await Bun.sleep(1)
+  }
+  writeFileSync(received, JSON.stringify({ pid: owner.pid, start: owner.start }))
+}
+const time = Number(readFileSync(path, 'utf8')) + 1
+const alive = ownerAlive()
 appendFileSync(join(dir, 'grace-samples.jsonl'), JSON.stringify({ time, alive, pid: owner.pid, at: Date.now() }) + '\n')
 writeFileSync(path, time.toFixed(2) + '\n')
 `)
@@ -1431,6 +1453,11 @@ writeFileSync(path, time.toFixed(2) + '\n')
     const graceSleep = `if [[ $1 == 0.05 && -e "$APT_TEST_DIR/grace-term" && ! -e "$APT_TEST_DIR/grace-kill" ]]; then\n  "${process.execPath}" "$APT_TEST_DIR/grace-sample.mjs" || exit $?\n  exec "${sleep}" 0.01\nfi\n`
     const sleepPath = join(bin, 'sleep')
     writeFileSync(sleepPath, readFileSync(sleepPath, 'utf8').replace(`if [[ $1 == 1 ]]`, () => graceSleep + 'if [[ $1 == 1 ]]'), { mode: 0o700 })
+    return env
+  }
+
+  test.each(['soft', 'hard'] as const)('b.ief supervision: %s edge sends one TERM and preserves its five-second grace', async edge => {
+    const env = controlledGrace()
     const configured = mirrors.slice(0, edge === 'soft' ? 2 : 1)
     const activity = edge === 'soft' ? acquisition(330, { estimate: 1100 }) : acquisition(600, { estimate: 330 })
     const result = await timed({ update: [{ ...activity, stubbornGrandchild: true }, 0] }, { stallDefaults: true,
@@ -1470,16 +1497,32 @@ writeFileSync(path, time.toFixed(2) + '\n')
   }, TIMED_PRODUCTION_CASE_BACKSTOP_MS)
 
   test('b.89g reserve: cleanup leaves a turn for the second mirror with a twelve-second total', async () => {
-    const result = await timed({ update: [{ durationMs: 20000, bytes: 8192, stubbornGrandchild: true }, 0] }, {
+    const env = controlledGrace()
+    const result = await timed({ update: [{ ...acquisition(0.5, { complete: false }), stubbornGrandchild: true }, 0] }, {
       backstopMs: RESERVE_CHILD_BACKSTOP_MS,
-      env: { CSCB_APT_TOTAL_SECONDS: '12', CSCB_APT_MIRRORS: mirrors.slice(0, 2).join(' ') },
+      env: { ...env, CSCB_APT_TOTAL_SECONDS: '12', CSCB_APT_MIRRORS: mirrors.slice(0, 2).join(' ') },
     })
-    expect(aptCalls().filter(call => call.phase === 'update')).toHaveLength(2)
+    const updates = aptCalls().filter(call => call.phase === 'update')
+    expect(updates, result.output).toHaveLength(2)
     expect(result.code, result.output).toBe(0)
-    expect(result.output).toContain(' reserve=11.50\n')
+    expect(result.output, result.output).toContain(' reserve=11.50\n')
     expectAttempts(result.output, 2, mirrors.slice(0, 2))
-    expect(result.output).toContain(`CSCB-APT switch attempt=1 mirror=${mirrors[0]} next=${mirrors[1]} reason=share\n`)
-    expect(result.liveAtExit).toEqual([])
+    expect(result.output, result.output).toContain(`CSCB-APT switch attempt=1 mirror=${mirrors[0]} next=${mirrors[1]} reason=share\n`)
+    expect(result.liveAtExit, result.output).toEqual([])
+    const [termAt, group] = readFileSync(join(scratch, 'grace-term'), 'utf8').trim().split(' ')
+    const killAt = Number(readFileSync(join(scratch, 'grace-kill'), 'utf8'))
+    const samples: { time: number; alive: boolean }[] = readFileSync(join(scratch, 'grace-samples.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    const writer: OwnedProcess = JSON.parse(readFileSync(join(scratch, 'grandchild-ready'), 'utf8'))
+    expect(Number(termAt), result.output).toBe(10050)
+    expect(killAt - Number(termAt), result.output).toBe(500)
+    expect(group, result.output).toBe(`-${writer.pgid}`)
+    expect(samples.map(sample => sample.time), result.output).toEqual([101.5, 102.5, 103.5, 104.5, 105.5])
+    expect(samples.every(sample => sample.alive), result.output).toBe(true)
+    expect(readFileSync(join(scratch, 'grandchild-terms.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line).pid), result.output).toContain(writer.pid)
+    for (const owner of ownedProcesses().filter(owner => owner.pgid === writer.pgid)) {
+      expect(updates[1]!.livePids, result.output).not.toContain(owner.pid)
+    }
+    expect(timeoutSeconds(calls().find(call => call.kind === 'timeout' && call.argv.includes('update'))!), result.output).toBe(0.5)
   }, RESERVE_CASE_BACKSTOP_MS)
 
   test('b.89g reserve: combined network and local phases leave the second mirror a turn at production bounds', async () => {
@@ -1699,11 +1742,11 @@ find() {
 
   function expectAttempts(output: string, count: number, configured = mirrors) {
     const attempts = output.split('\n').filter(line => line.startsWith('CSCB-APT ') && /\border=/.test(line))
-    expect(attempts).toHaveLength(count)
+    expect(attempts, output).toHaveLength(count)
     attempts.forEach((line, index) => {
-      expect(line).toMatch(new RegExp(`\\battempt=${index + 1}\\b`))
-      expect(line).toContain(`mirror=${configured[index]}`)
-      expect(line).toContain(`order=${[...configured.slice(index), ...configured.slice(0, index)].join(',')}`)
+      expect(line, output).toMatch(new RegExp(`\\battempt=${index + 1}\\b`))
+      expect(line, output).toContain(`mirror=${configured[index]}`)
+      expect(line, output).toContain(`order=${[...configured.slice(index), ...configured.slice(0, index)].join(',')}`)
     })
   }
 

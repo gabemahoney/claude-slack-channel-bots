@@ -1,6 +1,18 @@
 # Only the canonical helper owns these functions/traps. Fresh execs of Bash
 # (the inert timeout/apt wrappers) must keep their normal startup semantics.
-[[ ${0##*/} == ubuntu-apt-install.sh ]] || return 0
+# Bash 5.1 sets $0 after BASH_ENV. A builtin reads this shell's actual argv;
+# /proc/self also works when local PIDs differ from the mounted /proc's PIDs.
+tw_exit_helper_invocation() {
+  local -a tw_exit_argv=()
+  builtin mapfile -d '' -t tw_exit_argv 2>/dev/null < /proc/self/cmdline || return 1
+  local tw_exit_script=${tw_exit_argv[1]-}
+  [[ ${tw_exit_script##*/} == ubuntu-apt-install.sh ]]
+}
+if ! tw_exit_helper_invocation; then
+  builtin unset -f tw_exit_helper_invocation
+  return 0
+fi
+builtin unset -f tw_exit_helper_invocation
 
 # DEBUG runs at a function's definition line before its first body command.
 # Match that line, supplied from the actual helper, to observe each entry once
