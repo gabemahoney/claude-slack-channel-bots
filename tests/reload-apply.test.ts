@@ -7129,6 +7129,10 @@ describe('at apply: no credential value in any log line, error, notice, tool res
 })
 
 describe('delivery and Joined Threads survive destination changes', () => {
+  // Measured scheduler median: 234–271 ms. A host stall reached 4.9 s in job
+  // j20261220003107-ba6696. This is a host-stall backstop, not the case's cost:
+  // 20 s leaves over 3× margin above that stall plus the case's work.
+  const DESTINATION_CHANGE_CASE_TIMEOUT_MS = 20_000
   test.each((['strict', 'open'] as const).flatMap(mode =>
     (['off', 'mentions', 'all', 'thread_hybrid'] as const).map(delivery => ({ mode, delivery }))))(
     '$mode / $delivery keeps choices, stamps and joins through confirmed destinations and mode switches', async ({ mode, delivery }) => {
@@ -7246,7 +7250,7 @@ describe('delivery and Joined Threads survive destination changes', () => {
     ])
     await assertUnchanged()
     expectNoPostNoLeak(run)
-  })
+  }, DESTINATION_CHANGE_CASE_TIMEOUT_MS)
 })
 
 describe('durable queues across confirmed persona changes', () => {
