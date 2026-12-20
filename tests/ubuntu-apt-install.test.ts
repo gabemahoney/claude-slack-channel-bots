@@ -16,6 +16,9 @@ const bounds = {
 interface Activity {
   durationMs: number
   controlled?: boolean
+  // Controlled steps only: keep the released command running this long, so
+  // the helper samples again before it exits (b.x2z regression).
+  exitDelayMs?: number
   bytes?: number
   burst?: number
   stopWritingMs?: number
@@ -341,7 +344,7 @@ test.each(['missing timeout', 'function callback', 'test.skipIf', 'invalid TOTAL
       "const childEnv = { CSCB_APT_TOTAL_SECONDS: '540' }; childEnv.CSCB_APT_TOTAL_SECONDS = '600'; const result = run({}, { env: childEnv })")
     expect(changed).not.toBe(target.getText(source))
     const result = auditCaseTimeouts(original.slice(0, target.getStart(source)) + changed + original.slice(target.end))
-    expect(result.calls).toBe(54)
+    expect(result.calls).toBe(56)
     expect(result.failures.length).toBeGreaterThan(0)
     expect(result.auditedCalls).toBeLessThan(result.calls)
     if (mutation !== 'unknown registration') expect(result.failures.join('\n')).toContain('first mirror success')
@@ -429,6 +432,7 @@ if (typeof step === 'object') {
     rmSync(join(dir, 'window-release'), { force: true })
     writeFileSync(join(dir, 'window-ready'), 'ready')
     while (!existsSync(join(dir, 'window-release'))) await Bun.sleep(1)
+    if (step.exitDelayMs) await Bun.sleep(step.exitDelayMs)
   }
   if (step.stubbornGrandchild) {
     process.on('SIGTERM', () => {})
@@ -700,7 +704,14 @@ if (existsSync(join(dir, 'window-ready')) && !existsSync(join(dir, 'window-stopp
   const count = existsSync(trace) ? readFileSync(trace, 'utf8').trim().split('\n').length : 0
   const plan = JSON.parse(readFileSync(join(dir, 'window-plan.json'), 'utf8'))
   const sample = plan[count]
-  if (!sample) throw new Error('unexpected extra sample')
+  if (!sample) {
+    // A release sample ends the plan, but the released command can still be
+    // exiting when the helper's next tick samples again (b.x2z). Publish
+    // nothing: the clock and files stay frozen at the release sample. A plan
+    // that runs out before release is still a fixture error.
+    if (existsSync(join(dir, 'window-release'))) process.exit(0)
+    throw new Error('unexpected extra sample')
+  }
   const archives = join(process.env.CSCB_APT_ROOT, 'var/cache/apt/archives/partial')
   mkdirSync(archives, { recursive: true })
   writeFileSync(join(archives, 'controlled-growth'), Buffer.alloc(sample.bytes, 'x'))
@@ -923,6 +934,39 @@ find() {
     expect(result.code, result.output).toBe(0)
     expectAttempts(result.output, 1)
     expect(result.output).not.toContain('result=stalled')
+    expect(windowSamples()).toEqual(samples)
+  }, TIMED_WINDOW_CASE_BACKSTOP_MS)
+
+  test('b.x2z: samples taken while a released command exits change nothing', async () => {
+    const samples = [
+      { time: '100.50', bytes: 8192 },
+      { time: '101.00', bytes: 0, completed: { path: 'var/lib/apt/lists/index', text: 'a' } },
+      { time: '102.00', bytes: 10, completed: { path: 'var/lib/apt/lists/index', text: 'b' } },
+      { time: '102.50', bytes: 20, release: true },
+    ]
+    // The held exit spans many 10 ms ticks, so the helper always samples the
+    // spent plan before the phase ends.
+    const result = await timed({ curl: [{ controlled: true, exitDelayMs: 300, durationMs: 0 }] }, {
+      args: ['nodesource-20'], env: { ...controlledWindow(samples), CSCB_APT_TOTAL_SECONDS: '100' },
+    })
+    expect(result.code, result.output).toBe(0)
+    expectAttempts(result.output, 1)
+    expect(result.output).not.toContain('result=stalled')
+    expect(result.output).not.toContain('progress-read-failed')
+    expect(windowSamples()).toEqual(samples)
+  }, TIMED_WINDOW_CASE_BACKSTOP_MS)
+
+  test('b.x2z: a plan that runs out before release still fails the sample', async () => {
+    const samples = [
+      { time: '100.50', bytes: 8192 },
+      { time: '101.00', bytes: 8192 },
+    ]
+    const result = await timed({ curl: [{ controlled: true, durationMs: 0 }] }, {
+      args: ['nodesource-20'], env: { ...controlledWindow(samples), CSCB_APT_TOTAL_SECONDS: '100' },
+    })
+    expect(result.code, result.output).toBe(2)
+    expect(result.output).toContain('unexpected extra sample')
+    expect(result.stderr).toContain('CSCB-APT result=invalid reason=progress-read-failed')
     expect(windowSamples()).toEqual(samples)
   }, TIMED_WINDOW_CASE_BACKSTOP_MS)
 
