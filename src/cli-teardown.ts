@@ -187,6 +187,7 @@ import {
   type AdErrorClass,
 } from './ad-error-class.ts'
 import { AD_CONFIG_FILE_DISPLAY_NAME } from './ad-config-file.ts'
+import { AD_CALL_TRIES, AD_CALL_TRY_SPACING_MS } from './ad-call-tries.ts'
 import { ERR_INTERNAL_NAME, ErrSpawnNotFound, ErrStoreBusy } from './agent-director-errors.ts'
 import {
   KILL_OUTCOME_KILLED,
@@ -262,13 +263,13 @@ export { AD_CONFIG_FILE_DISPLAY_NAME }
  * calls on ErrStoreBusy, `pause` calls and `list` calls of `clean_restart`'s
  * answer check.
  */
-export const PRECHECK_TRIES = 3
+export const PRECHECK_TRIES = AD_CALL_TRIES
 
 /**
  * The wait between two tries of one precheck call, of one teardown's initial `get` or `pause`
  * and of `clean_restart`'s answer check, on the CLI's injected clock.
  */
-export const PRECHECK_TRY_SPACING_MS = 2_000
+export const PRECHECK_TRY_SPACING_MS = AD_CALL_TRY_SPACING_MS
 
 // ---------------------------------------------------------------------------
 // Answers

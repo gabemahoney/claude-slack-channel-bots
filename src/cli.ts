@@ -152,6 +152,7 @@ import { join, resolve } from 'path'
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, statSync, unlinkSync } from 'fs'
 import { spawn, spawnSync } from 'child_process'
 import { childEnv, scrubProcessEnv } from './child-env.ts'
+import { callWithAdTries } from './ad-call-tries.ts'
 import { dialNamedRestart, NAMED_RESTART_WAIT_MS, namedRestartAcknowledged, namedRestartNotAcknowledgedLine } from './clean-restart-intent.ts'
 import { isProcessRunning } from './pid.ts'
 import { ABANDON_MESSAGE_COMMAND, ABANDON_MESSAGE_USAGE, ABANDON_MESSAGE_USAGE_ENTRY, ABANDON_MESSAGE_WAIT_MS,
@@ -733,12 +734,7 @@ export async function callWithCliTries<A>(
   sleep: (ms: number) => Promise<void>,
   waitBeforeRetry: (answer: A) => boolean = () => true,
 ): Promise<A> {
-  let answer = await call()
-  for (let tries = 1; retry(answer) && tries < PRECHECK_TRIES; tries++) {
-    if (waitBeforeRetry(answer)) await sleep(PRECHECK_TRY_SPACING_MS)
-    answer = await call()
-  }
-  return answer
+  return callWithAdTries(call, retry, sleep, waitBeforeRetry)
 }
 
 // ---------------------------------------------------------------------------

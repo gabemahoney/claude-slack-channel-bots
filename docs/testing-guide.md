@@ -507,11 +507,11 @@ broker accepts only `/tmp/test-*` roots.
 
 ### Agent-director call-budget checks
 
-The startup sweep makes one service-filtered `list` and one initial `get` per supported applied persona's own `cscb_<key>` row, live or finished. An initial `pending` response with no valid launch start follows the [shared settle qualification budget](architecture.md#reads-of-a-personas-own-row): one required confirmation after T (immediate at zero), then only recent AD raw-change evidence permits further reads until the elapsed cap; only the final answer is judged, and a stuck row takes two gets.
+The startup sweep makes one service-filtered `list` and one initial logical `get` per supported applied persona's own `cscb_<key>` row, live or finished. Each startup Full Row read may make up to `AD_CALL_TRIES` (3) physical gets, 2 s apart, only when agent-director answers native `ErrStoreBusy`; the list stays single-attempt. An initial `pending` response with no valid launch start follows the [shared settle qualification budget](architecture.md#reads-of-a-personas-own-row): one required confirmation after T (immediate at zero), then only recent AD raw-change evidence permits further reads until the elapsed cap; only the final answer is judged, and a stuck row takes two logical gets (two physical gets on the non-busy path).
 
-Every other initial shape keeps one get. Initial reads stay in list order, qualification waits overlap, and the all-settled barrier precedes latch/cwd/retirement/kill verdicts.
+Every other initial shape keeps one logical get, with one physical get on the non-busy path. Initial logical reads stay in list order, qualification waits overlap, and the all-settled barrier precedes latch/cwd/retirement/kill verdicts.
 
-Failed, gone or cancelled own enrichment protects associated persona rows from cleanup. A stray gets one `get` just before its kill when a hold needs its directory. Kept pre-persona rows and strays swept without holds get none.
+Failed, gone or cancelled own enrichment protects associated persona rows from cleanup. A stray gets one logical `get`, with the same native-busy retry bound, just before its kill when a hold needs its directory. Kept pre-persona rows and strays swept without holds get none.
 
 An unchanged configured refused identity gets no service get, kill, read or retirement; the shared list/sweep remains available for other identities and previously authorized old-life evidence. `tests/session-manager.test.ts` checks Light Row inputs, exact read counts/order, missing-data safety, directory/session use and old-life holds.
 
@@ -521,9 +521,11 @@ Unconfigured own-ID verdicts and retired-entry clears need only light facts; not
 
 The same conditional budget applies to shared own-row get/status, direct health/reconnect status, delivery/reminder get, dedicated latch re-checks and configured old-life reads. Require the confirmation invocation at or after initial completion plus the cached effective settle interval T (unknown uses `AD_STATE_SETTLE_MAX_MS`), and judge only the final answer/error.
 
+Separately from settle qualification, opted-in recovery/restart own-row gets may make up to `AD_CALL_TRIES` (3) physical gets, 2 s apart, only after native `ErrStoreBusy`. This applies to an initial get and each already-authorized qualification get; only the final answer/error reaches qualification, refusal handling and outage reporting. The non-busy path, delivery/turn-end/reminder reads, status and its evidence gets, dedicated latch re-checks, whole-store calls and SR-8 N3 counting are unchanged; recovery calls remain counted.
+
 At the four status sites, a confirmation still pending without a valid launch start and carrying no `state_changed_at` permits one `get` for timestamp evidence when T > 0 and the elapsed cap has not passed. Only its recent `state_changed_at` X permits a fresh status at or after X + T; the get supplies no state verdict and cannot repeat within that qualification.
 
-A stuck status row takes `status/status/get` within the cap; at T = 0 it takes `status/status` with no evidence get. Get-based qualification keeps its existing two-get stuck-row budget and evidence-driven extensions.
+A stuck status row takes `status/status/get` within the cap; at T = 0 it takes `status/status` with no evidence get. Get-based qualification keeps its existing two-logical-get stuck-row budget and evidence-driven extensions, with unchanged physical counts on the non-busy path.
 
 Preserve original persona client, outage path and per-call budget; ordinary shapes and unconfigured controls keep their one-read ceilings. Cancellation is captured before the initial await and remains effective through late success/error; it must prevent new timers, confirmation and effects. No normal-row or empty-queue budget is widened.
 

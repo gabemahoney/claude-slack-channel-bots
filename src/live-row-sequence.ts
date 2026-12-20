@@ -329,7 +329,7 @@ export const LIVE_ROW_READ_SKIPPED = 'skipped'
 
 /** What one `get` of P's row through the shared own-row read answered. */
 export type LiveRowSequenceRead =
-  | { readonly kind: typeof LIVE_ROW_READ_SKIPPED }
+  | { readonly kind: typeof LIVE_ROW_READ_SKIPPED; readonly stopReason?: LiveRowSequenceStopReason }
   | { readonly kind: typeof LIVE_ROW_READ_ROW; readonly row: LiveRowSequenceRow }
   | { readonly kind: typeof LIVE_ROW_READ_ABSENT }
   | { readonly kind: typeof LIVE_ROW_READ_REFUSED; readonly error: unknown }
@@ -855,6 +855,8 @@ function callIsolated(fn: () => void): void {
 
 /** What step 1's and step 4's kill is given. */
 export interface LiveRowSequenceKillOptions {
+  /** The exact sequence stop, including cancellation of nested busy-read waits. */
+  readonly stop?: LiveRowSequenceStopSignal
   /** between-try reads retain upgrade eligibility. */
   readonly tagUpgrade?: boolean
   /** The row state last read: the kill retry's seed (`killRetrySeedOfState`). */
@@ -887,9 +889,9 @@ export interface LiveRowSequenceDeps {
   /** G in effect, read at every check of the step-2 wait (the accessor itself, never a copy). */
   readonly graceMs: () => number
   /** One `get` of P's row through the shared own-row read. */
-  readRow(key: string, ref: string): Promise<LiveRowSequenceRead>
+  readRow(key: string, ref: string, stop?: LiveRowSequenceStopSignal): Promise<LiveRowSequenceRead>
   /** One bypassing `find-missing` run with P's key as its next-step `get`, read for `instanceId` against `stateBefore`. */
-  runFindMissing(key: string, instanceId: string, stateBefore: string): Promise<LiveRowSequenceRunPlacement>
+  runFindMissing(key: string, instanceId: string, stateBefore: string, stop?: LiveRowSequenceStopSignal): Promise<LiveRowSequenceRunPlacement>
   /** One kill through the bounded retry over the deferred-report persona-kill binding. */
   killWithRetry(key: string, options: LiveRowSequenceKillOptions): Promise<KillRetryResult>
   /** Latch P on a kill's CONFLICT or UNUSABLE NAME with the state last read; answers whether it latched. */
@@ -1479,6 +1481,7 @@ export async function runLiveRowSequence(
     counts.kills++
     const seed = lastRead.kind === 'state' ? lastRead.state : LIVE_ROW_SEQUENCE_NO_ROW
     const retried = await deps.killWithRetry(key, {
+      stop,
       tagUpgrade: request.tagUpgrade,
       lastReadState: seed,
       wait: (ms: number) => pause(ms).then(() => undefined),
@@ -1557,8 +1560,8 @@ export async function runLiveRowSequence(
   const getStep = async (step: 2 | 3 | 4): Promise<GetAnswer> => {
     const stopped = halted()
     if (stopped) return { end: stopped }
-    const read = await deps.readRow(key, ref)
-    if (read.kind === LIVE_ROW_READ_SKIPPED) return { end: { kind: LIVE_ROW_OUTCOME_STOPPED, reason: LIVE_ROW_STOP_NOT_UP } }
+    const read = await deps.readRow(key, ref, stop)
+    if (read.kind === LIVE_ROW_READ_SKIPPED) return { end: { kind: LIVE_ROW_OUTCOME_STOPPED, reason: read.stopReason ?? LIVE_ROW_STOP_NOT_UP } }
     log(liveRowSequenceGetLine(ref, step, read))
     const droppedBy = dropStop()
     if (droppedBy !== undefined) {
@@ -1585,7 +1588,7 @@ export async function runLiveRowSequence(
     if (stopped) return stopped
     counts.runs++
     const stateBefore = lastRead.kind === 'state' ? lastRead.state : LIVE_ROW_SEQUENCE_NO_ROW
-    const placement = await deps.runFindMissing(key, request.instanceId, stateBefore)
+    const placement = await deps.runFindMissing(key, request.instanceId, stateBefore, stop)
     log(liveRowSequenceRunLine(ref, step, counts.runs, placement))
     const droppedBy = dropStop()
     if (droppedBy !== undefined) {

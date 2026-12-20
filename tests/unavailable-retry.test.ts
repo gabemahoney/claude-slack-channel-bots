@@ -1,6 +1,11 @@
 import { expectRejection, expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import * as sessionInUseRetry from '../src/unavailable-retry.ts'
 import { errSessionInUse } from './test-helpers/agent-director-stub.ts'
+import { errStoreBusy } from './test-helpers/agent-director-stub.ts'
+import { adLaunchBoundMsInEffect } from '../src/ad-settings.ts'
+import { _setFindMissingMemoTtlMs } from '../src/session-manager.ts'
+import { launchOwnPending, scriptModelLaunch } from './test-helpers/recovery-harness.ts'
+import { PENDING_ROW_MODEL_NO_ROW } from './test-helpers/pending-row-model.ts'
 import { readPersonaOwnRow, readPersonaOwnRowStatus } from '../src/session-manager.ts'
 import { setOwnRowSettleServices } from '../src/own-row-settle.ts'
 import { isSupportedPersona } from '../src/config.ts'
@@ -2304,15 +2309,15 @@ describe('unavailable retry: the full-mode retry on the recovery harness', () =>
   }
 
   test.each<[string, RowState, boolean, Record<string, number>, string | ReArmed]>([
-    ['live and connected with its stream: nothing left to recover, no launch', 'waiting', true, { statusCalls: 1 }, UNAVAILABLE_RETRY_STOP_RECOVERED],
-    ['live and not connected: a reconnect that succeeds, never a spawn, and nothing left to recover', 'waiting', false, { statusCalls: 2, getCalls: 4, sendKeysCalls: 2 }, UNAVAILABLE_RETRY_STOP_RECOVERED],
+    ['live and connected with its stream: nothing left to recover, no launch', 'waiting', true, { statusCalls: 1, getCalls: 1 }, UNAVAILABLE_RETRY_STOP_RECOVERED],
+    ['live and not connected: a reconnect that succeeds, never a spawn, and nothing left to recover', 'waiting', false, { statusCalls: 2, getCalls: 5, sendKeysCalls: 2 }, UNAVAILABLE_RETRY_STOP_RECOVERED],
     // A `pending` liveness reading is deferred by the restart work itself
     // whatever the connection shows: its one status read,
     // and no reconnect (so no second status read), send-keys, kill or spawn;
     // the deferral's one `get` finds the row covered and arms the pending-row
     // cause on the running timer, which stays in full mode.
-    ['pending and not connected: the liveness read defers it, no reconnect and never a spawn, and the timer runs on in full mode, its last row read pending', 'pending', false, { statusCalls: 1, getCalls: 1 }, { reason: UNAVAILABLE_RETRY_AGAIN_PENDING_DEFERRED, mode: UNAVAILABLE_RETRY_MODE_FULL, lastRow: UNAVAILABLE_RETRY_ROW_PENDING }],
-    ['pending and connected with its stream: never nothing left to recover; the liveness read defers it, and the timer runs on in full mode, its last row read pending', 'pending', true, { statusCalls: 1, getCalls: 1 }, { reason: UNAVAILABLE_RETRY_AGAIN_PENDING_DEFERRED, mode: UNAVAILABLE_RETRY_MODE_FULL, lastRow: UNAVAILABLE_RETRY_ROW_PENDING }],
+    ['pending and not connected: the liveness read defers it, no reconnect and never a spawn, and the timer runs on in full mode, its last row read pending', 'pending', false, { statusCalls: 1, getCalls: 2 }, { reason: UNAVAILABLE_RETRY_AGAIN_PENDING_DEFERRED, mode: UNAVAILABLE_RETRY_MODE_FULL, lastRow: UNAVAILABLE_RETRY_ROW_PENDING }],
+    ['pending and connected with its stream: never nothing left to recover; the liveness read defers it, and the timer runs on in full mode, its last row read pending', 'pending', true, { statusCalls: 1, getCalls: 2 }, { reason: UNAVAILABLE_RETRY_AGAIN_PENDING_DEFERRED, mode: UNAVAILABLE_RETRY_MODE_FULL, lastRow: UNAVAILABLE_RETRY_ROW_PENDING }],
     // The launch arms its pending-only watch, adding the pending-row cause.
     // No kill before it: the liveness read read the row finished.
     ['ended: a launch with no kill, and the timer runs on in pending-only mode, its last row read the launch’s pending', 'ended', false, { statusCalls: 1, spawnCalls: 1 }, { reason: UNAVAILABLE_RETRY_AGAIN_LAUNCHED, mode: UNAVAILABLE_RETRY_MODE_PENDING_ONLY, lastRow: UNAVAILABLE_RETRY_ROW_PENDING }],
@@ -2380,9 +2385,9 @@ describe('unavailable retry: the full-mode retry on the recovery harness', () =>
     await retryNow(h, key)
 
     expect(h.attempts).toEqual([{ key, retry: 1, causes: [UNAVAILABLE_RETRY_CAUSE_UNAVAILABLE], mode: UNAVAILABLE_RETRY_MODE_FULL, at: armedAt + waitMs(0) }])
-    // Its liveness read, and nothing else: no reconnect read, send-keys,
+    // Its liveness and tag-upgrade reads: no reconnect read, send-keys,
     // pane read, kill, spawn or resume.
-    expect(callCounts(h)).toEqual({ statusCalls: 1 })
+    expect(callCounts(h)).toEqual({ statusCalls: 1, getCalls: 1 })
     expect(deferred).toEqual([[key, { kind: LIVENESS_PENDING, launchStartedAt: SAMPLE_LAUNCH_START_FRACTIONAL }]])
     expect(h.errors.filter((line) => line.includes(`persona=${key}`) && line.includes(SAMPLE_LAUNCH_START_FRACTIONAL))).toHaveLength(1)
     expect(getFailureCount(key)).toBe(1)
@@ -2408,7 +2413,7 @@ describe('unavailable retry: the full-mode retry on the recovery harness', () =>
     await retryNow(h, key)
 
     expect(h.attempts.map((a) => [a.retry, a.mode])).toEqual([[1, UNAVAILABLE_RETRY_MODE_FULL], [2, UNAVAILABLE_RETRY_MODE_FULL]])
-    expect(callsSince(h, before)).toEqual({ statusCalls: 1 })
+    expect(callsSince(h, before)).toEqual({ statusCalls: 1, getCalls: 1 })
     expect(deferred).toHaveLength(1)
     expect(retryLinesOf(h, key).at(-1)).toBe(stoppedLine(key, UNAVAILABLE_RETRY_STOP_RECOVERED))
     expectStopped(h, key)
@@ -2459,7 +2464,7 @@ describe('unavailable retry: the full-mode retry on the recovery harness', () =>
     await turn
     await h.settle()
 
-    expect(callCounts(h)).toEqual({ statusCalls: 1 })
+    expect(callCounts(h)).toEqual({ statusCalls: 1, getCalls: 1 })
     expect(h.lines).toContain(stoppedLine(key, UNAVAILABLE_RETRY_STOP_RECOVERED))
     expect(h.controller.isArmed(key)).toBe(false)
   })
@@ -2890,8 +2895,8 @@ describe('unavailable retry: pending-only mode on the recovery harness', () => {
     const before = callCounts(h)
     await retryNow(h, key)
     expect(h.attempts).toEqual([{ key, retry: 1, causes: [UNAVAILABLE_RETRY_CAUSE_PENDING_ROW, UNAVAILABLE_RETRY_CAUSE_UNAVAILABLE], mode: UNAVAILABLE_RETRY_MODE_FULL, at: dueAt }])
-    // The deferral's one get finds the row covered.
-    expect(callsSince(h, before)).toEqual({ statusCalls: 1, getCalls: 1 })
+    // The upgrade get precedes the deferral's get, which finds the row covered.
+    expect(callsSince(h, before)).toEqual({ statusCalls: 1, getCalls: 2 })
     expect(h.lines).toContain(reArmedLine(key, 1, UNAVAILABLE_RETRY_AGAIN_PENDING_DEFERRED, 1))
     expect(h.controller.view(key)).toMatchObject({ mode: UNAVAILABLE_RETRY_MODE_FULL, lastRow: UNAVAILABLE_RETRY_ROW_PENDING })
   })
@@ -2919,10 +2924,10 @@ describe('unavailable retry: pending-only mode on the recovery harness', () => {
     })
     expect(h.clock.pending().map((t) => t.dueAt)).toEqual([dueAt])
 
-    // The full decision: its liveness read defers the pending row, its one status read, and the deferral's one get; it answers pending-deferred, not the pending-only row-pending.
+    // The full decision: its liveness status, tag-upgrade get and deferral get; it answers pending-deferred, not the pending-only row-pending.
     await retryNow(h, key)
     expect(h.attempts.map((a) => [a.mode, a.at])).toEqual([[UNAVAILABLE_RETRY_MODE_FULL, dueAt]])
-    expect(callCounts(h)).toEqual({ statusCalls: 1, getCalls: 1 })
+    expect(callCounts(h)).toEqual({ statusCalls: 1, getCalls: 2 })
     expect(h.lines).toContain(reArmedLine(key, 1, UNAVAILABLE_RETRY_AGAIN_PENDING_DEFERRED, 1))
   })
 
@@ -3131,7 +3136,7 @@ describe('unavailable retry: the covered-row triggers and the pending-only retry
 
     expect(await runRestartRetry(key, personaOf(h, key).working_directory, isLaunchInFlight)).toBe(RESTART_OUTCOME_PENDING_DEFERRED)
 
-    expect(callCounts(h)).toEqual({ statusCalls: 1, getCalls: 1 })
+    expect(callCounts(h)).toEqual({ statusCalls: 1, getCalls: 2 })
     expectArmedPendingOnlyNow(h, key)
     expect(h.controller.isArmed(other)).toBe(false)
     expect(getFailureCount(key)).toBe(0)
@@ -3319,7 +3324,7 @@ describe('unavailable retry: the pending-row rule at each retry of P\'s timer', 
 
     const dueAt = await retryNow(h, key)
 
-    expect(verbsAt(h, key, dueAt)).toEqual(['status', 'get', 'findMissing', 'get'])
+    expect(verbsAt(h, key, dueAt)).toEqual(['status', 'get', 'get', 'findMissing', 'get'])
     expect(ruleLinesOf(h, key)).toHaveLength(1)
     expect(h.lines).toContain(reArmedLine(key, 1, UNAVAILABLE_RETRY_AGAIN_PENDING_DEFERRED, 1))
     expect(h.controller.view(key)).toMatchObject({ phase: 'waiting', mode: UNAVAILABLE_RETRY_MODE_FULL, lastRow: UNAVAILABLE_RETRY_ROW_PENDING })
@@ -3333,7 +3338,7 @@ describe('unavailable retry: the pending-row rule at each retry of P\'s timer', 
 
     const dueAt = await retryNow(h, key)
 
-    expect(verbsAt(h, key, dueAt).slice(0, 4)).toEqual(['status', 'get', 'findMissing', 'get'])
+    expect(verbsAt(h, key, dueAt).slice(0, 5)).toEqual(['status', 'get', 'get', 'findMissing', 'get'])
     expectLaunchedWithNoKill(h, key, LIVENESS_DEAD_ROW_MISSING)
     expect(row.callTimes('spawn')).toEqual([dueAt])
     expect(h.stub.calls.killCalls).toEqual([])
@@ -3503,7 +3508,7 @@ describe('unavailable retry: the tmux-unresponsive condition’s ends and the re
 
     await retryNow(h, key)
 
-    expect(callsSince(h, before)).toEqual({ statusCalls: 1 })
+    expect(callsSince(h, before)).toEqual(arm === FULL_MODE_ARM ? { statusCalls: 1, getCalls: 1 } : { statusCalls: 1 })
     expect(h.tmuxUnresponsive.holds(key)).toBe(false)
     expect(conditionLines(h, key).at(-1)).toBe(conditionEndedLine(key, TMUX_UNRESPONSIVE_END_RETRY))
     // The retry is still running when it ends the condition, so the entry
@@ -3517,7 +3522,7 @@ describe('unavailable retry: the tmux-unresponsive condition’s ends and the re
   // A row read `pending` also gets the pending-row step's one `get`, which
   // finds it covered.
   test.each<[string, ConditionArm, RowState, boolean, Record<string, number>, (key: string) => string, boolean]>([
-    ['in full mode reads its row pending, connected with its stream (deferred on the pending row; the timer runs on)', FULL_MODE_ARM_ON_PENDING, 'pending', true, { statusCalls: 1, getCalls: 1 }, (key) => reArmedLine(key, 1, UNAVAILABLE_RETRY_AGAIN_PENDING_DEFERRED, 1), true],
+    ['in full mode reads its row pending, connected with its stream (deferred on the pending row; the timer runs on)', FULL_MODE_ARM_ON_PENDING, 'pending', true, { statusCalls: 1, getCalls: 2 }, (key) => reArmedLine(key, 1, UNAVAILABLE_RETRY_AGAIN_PENDING_DEFERRED, 1), true],
     ['in pending-only mode reads its row pending, connected with its stream (the timer runs on)', PENDING_ONLY_ARM, 'pending', true, { statusCalls: 1, getCalls: 1 }, (key) => reArmedLine(key, 1, UNAVAILABLE_RETRY_AGAIN_ROW_PENDING, 1, { ranPendingOnly: true }), true],
     ['in pending-only mode reads its row live (waiting) but not connected (the pending-only row rule stops the timer, not a condition end)', PENDING_ONLY_ARM, 'waiting', false, { statusCalls: 1 }, (key) => pendingOnlyStoppedLine(key, UNAVAILABLE_RETRY_STOP_ROW_LIVE, 'waiting'), false],
   ])('a retry that %s leaves the condition holding with its first refusal’s time and never reaches the condition-end entry', async (_what, arm, state, connected, calls, last, armed) => {
@@ -3554,7 +3559,7 @@ describe('unavailable retry: the tmux-unresponsive condition’s ends and the re
 
     await retryNow(h, key)
 
-    expect(callsSince(h, before)).toEqual({ statusCalls: 2, getCalls: 1, readPaneCalls: 1 })
+    expect(callsSince(h, before)).toEqual({ statusCalls: 2, getCalls: 2, readPaneCalls: 1 })
     expect(h.tmuxUnresponsive.holds(key)).toBe(false)
     expect(conditionLines(h, key).at(-1)).toBe(conditionEndedLine(key, TMUX_UNRESPONSIVE_END_TMUX_VERB))
     expect(h.conditionEnds).toEqual([{ key, reading: undefined, result: 'deferred' }])
@@ -3783,7 +3788,7 @@ describe('unavailable retry: the tmux-unresponsive condition’s ends and the re
 
     // The reconnect's text call has an uncertain result and keeps its input
     // intent while the unavailable condition and retry timer stay armed.
-    expect(callsSince(h, before)).toEqual({ statusCalls: 2, getCalls: 3, sendKeysCalls: 1 })
+    expect(callsSince(h, before)).toEqual({ statusCalls: 2, getCalls: 4, sendKeysCalls: 1 })
     expect(h.stub.calls.sendKeysCalls).toEqual([
       { instance_id: personaInstanceId(key), text: `/mcp reconnect ${MCP_SERVER_NAME}`, no_enter: true },
     ])
@@ -3807,7 +3812,7 @@ describe('unavailable retry: the tmux-unresponsive condition’s ends and the re
     await h.advance(waitMs(1) - 1)
     expect(callsSince(h, beforeSecond)).toEqual({})
     await retryNow(h, key)
-    expect(callsSince(h, beforeSecond)).toEqual({ statusCalls: 2, getCalls: 4, sendKeysCalls: 1 })
+    expect(callsSince(h, beforeSecond)).toEqual({ statusCalls: 2, getCalls: 5, sendKeysCalls: 1 })
     expect(h.stub.calls.sendKeysCalls).toEqual([
       { instance_id: personaInstanceId(key), text: `/mcp reconnect ${MCP_SERVER_NAME}`, no_enter: true },
       { instance_id: personaInstanceId(key), key: 'Enter' },
@@ -5177,7 +5182,7 @@ describe('unavailable retry: ENVIRONMENT arms from any verb, is never counted, i
 
     await retryNow(h, key)
 
-    expect(callsSince(h, before)).toEqual({ statusCalls: 2, getCalls: 3, sendKeysCalls: 1 })
+    expect(callsSince(h, before)).toEqual({ statusCalls: 2, getCalls: 4, sendKeysCalls: 1 })
     expect([...getOutageFlags(key)]).toEqual(['tmux-unavailable'])
     expect(h.outageNotices).toEqual([tmuxUnavailableOnset(key)])
     expect(h.outageClears).toEqual([])
@@ -5196,7 +5201,7 @@ describe('unavailable retry: ENVIRONMENT arms from any verb, is never counted, i
 
     await retryNow(h, key)
 
-    expect(callsSince(h, before)).toEqual({ statusCalls: 2, getCalls: 4, sendKeysCalls: 2 })
+    expect(callsSince(h, before)).toEqual({ statusCalls: 2, getCalls: 5, sendKeysCalls: 2 })
     expect(h.outageNotices).toEqual([tmuxUnavailableOnset(key), tmuxUnavailableAllClear(key)])
     expect(getOutageFlags(key).size).toBe(0)
     // The clear reaches the condition-end entry once, while the retry runs.
@@ -5217,7 +5222,7 @@ describe('unavailable retry: ENVIRONMENT arms from any verb, is never counted, i
 
     await retryNow(h, key)
 
-    expect(callsSince(h, before)).toEqual({ statusCalls: 1 })
+    expect(callsSince(h, before)).toEqual({ statusCalls: 1, getCalls: 1 })
     expect(h.outageNotices).toEqual([tmuxUnavailableOnset(key), tmuxUnavailableAllClear(key)])
     expect(h.outageClears).toEqual([{ key, reading: LIVENESS_LIVE, result: 'deferred' }])
     expect(retryLinesOf(h, key).at(-1)).toBe(stoppedLine(key, UNAVAILABLE_RETRY_STOP_RECOVERED))
@@ -5376,7 +5381,7 @@ describe('unavailable retry: a re-bound tmux socket gives onset and no kill, del
       const before = callCounts(h)
       expect(await retryNow(h, key)).toBe(dueAt)
       expect([n, h.attempts.at(-1)]).toEqual([n, { key, retry: n + 1, causes: [UNAVAILABLE_RETRY_CAUSE_ENVIRONMENT], mode: UNAVAILABLE_RETRY_MODE_FULL, at: dueAt }])
-      expect([n, callsSince(h, before)]).toEqual([n, { statusCalls: 2, getCalls: 3, sendKeysCalls: 1 }])
+      expect([n, callsSince(h, before)]).toEqual([n, { statusCalls: 2, getCalls: 4, sendKeysCalls: 1 }])
       expect([n, retryLinesOf(h, key).at(-1)]).toEqual([n, reArmedLine(key, n + 1, UNAVAILABLE_RETRY_AGAIN_RECONNECT_DEFERRED, n + 1)])
       expect([n, h.controller.view(key)]).toEqual([n, expect.objectContaining({ phase: 'waiting', dueAt: dueAt + waitMs(n + 1), waitMs: waitMs(n + 1), refusals: n + 1 })])
       expect([n, getFailureCount(key)]).toEqual([n, 0])
@@ -5405,7 +5410,7 @@ describe('unavailable retry: a re-bound tmux socket gives onset and no kill, del
     const before = callCounts(h)
     expect(await retryNow(h, key)).toBe(dueAt)
 
-    expect(callsSince(h, before)).toEqual({ statusCalls: 2, getCalls: 4, sendKeysCalls: 2 })
+    expect(callsSince(h, before)).toEqual({ statusCalls: 2, getCalls: 5, sendKeysCalls: 2 })
     expect(h.outageNotices).toEqual([reBoundOnset, tmuxUnavailableAllClear(key)])
     expect(getOutageFlags(key).size).toBe(0)
     expect(h.outageClears).toEqual([{ key, reading: undefined, result: 'deferred' }])
@@ -5846,7 +5851,7 @@ describe('unavailable retry: CONFIG arms from any verb in any context, takes no 
     const before = callCounts(h)
     expect(await retryNow(h, key)).toBe(dueAt)
 
-    expect(callsSince(h, before)).toEqual({ statusCalls: 1 })
+    expect(callsSince(h, before)).toEqual({ statusCalls: 1, getCalls: 1 })
     expect(h.outageNotices).toEqual([configOnset(key, config.err), configAllClear(key)])
     expect(getOutageFlags(key).size).toBe(0)
     // The clear of this class never reaches the condition-end entry.
@@ -7813,7 +7818,7 @@ describe('unavailable retry: a running live-row sequence blocks P\'s retry and i
     const before = personaCallCounts(h, key)
     await retryNow(h, key)
 
-    expect(callCountsSince(personaCallCounts(h, key), before)).toEqual({ statusCalls: 1 })
+    expect(callCountsSince(personaCallCounts(h, key), before)).toEqual({ statusCalls: 1, getCalls: 1 })
     expect(h.stops).toEqual([{ key: other, reason: UNAVAILABLE_RETRY_STOP_RECOVERED }, { key, reason: UNAVAILABLE_RETRY_STOP_RECOVERED }])
   })
 
@@ -8426,7 +8431,7 @@ describe('unavailable retry: an old-life wait step for a hold Q waits on blocks 
     const before = personaCallCounts(h, q)
     await retryNow(h, q)
 
-    expect(callCountsSince(personaCallCounts(h, q), before)).toEqual({ statusCalls: 1 })
+    expect(callCountsSince(personaCallCounts(h, q), before)).toEqual(pendingOnly ? { statusCalls: 1 } : { statusCalls: 1, getCalls: 1 })
     // Q's row reads live and its session is connected: nothing left to recover (pending-only: live out of pending).
     expect(h.stops).toEqual([{ key: b, reason: UNAVAILABLE_RETRY_STOP_RECOVERED }, { key: q, reason: pendingOnly ? UNAVAILABLE_RETRY_STOP_ROW_LIVE : UNAVAILABLE_RETRY_STOP_RECOVERED }])
   })
@@ -8981,5 +8986,45 @@ describe('b.rdy session-in-use retry cause', () => {
     expect(h.stub.calls.deleteCalls).toEqual([])
     expect(getFailureCount(key)).toBe(0)
     expect([h.notices, h.episodeNotices, h.startupErrors()]).toEqual([[], [], []])
+  })
+})
+
+
+// b.kgd: exercise the reported stuck-launch recovery round, with an injected
+// busy store rather than real contention. No later timer may rescue this round.
+describe('b.kgd first eligible retry after B', () => {
+  test.each(['production inspectUpgrade', 'pending-step get'] as const)('%s retries one busy get and checks its kill in the same round', async path => {
+    const h = harness = makeRecoveryHarness({ harnessNow: true, readRetryClock: true,
+      // Default to production wiring; disable only to cover the formerly
+      // default path where the pending-step get first encounters contention.
+      ...(path === 'pending-step get' ? { restartDeps: { inspectUpgrade: undefined } } : {}),
+    })
+    _setFindMissingMemoTtlMs(Number.MAX_SAFE_INTEGER)
+    const p = h.keys[0]!
+    const row = makePendingRowModel(h, p, { state: PENDING_ROW_MODEL_NO_ROW, launches: [] })
+    scriptModelLaunch(h, row, { takesMs: 60_000, end: LAUNCH_TIMEOUT_FORM_CALL_TIMEOUT })
+    await launchOwnPending(h, row)
+    const retry = async () => {
+      const at = await h.drive(retryNow(h, p, { settle: false }))
+      await h.drive(h.settle())
+      await h.driveSequence(h.sequenceSettled(p))
+      return at
+    }
+    const bound = row.launchStartMs()! + adLaunchBoundMsInEffect()
+    while (h.controller.view(p)!.dueAt! < bound) await retry()
+    expect(row.state()).toBe(AGENT_DIRECTOR_PENDING_STATE)
+    expect(row.callTimes('kill')).toEqual([])
+    const rounds = h.attempts.length
+    row.scriptGet(errStoreBusy('get'))
+
+    const at = await retry()
+
+    expect(at).toBeGreaterThanOrEqual(bound)
+    expect(h.attempts).toHaveLength(rounds + 1)
+    expect(row.callTimes('kill')).toHaveLength(1)
+    expect(row.callTimes('kill')[0]!).toBeGreaterThanOrEqual(at)
+    expect(h.stuckLaunchAbortUsed(p)).toBe(true)
+    expect(unclassifiedStartedLines(h, p).filter(line => line.includes('ErrStoreBusy'))).toEqual([])
+    expect(h.unclassifiedErrorOpen(p)).toBe(false)
   })
 })

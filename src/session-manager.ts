@@ -1,5 +1,5 @@
 import { ownRowRetryReadGoes, ownRowRetryReadScope, runWithOwnRowRecoveryScope } from './unavailable-retry.ts'
-import { qualifyOwnRowRead, launchStartQualified, OwnRowSettleCancelled, cancelOwnRowSettles, cancelAllOwnRowSettles, beginOwnRowRead, openOwnRowReads, closeOwnRowReads, quiesceOwnRowReads, claimOwnRowReadService, onOwnRowReadCancelled, type OwnRowReadOwnership } from './own-row-settle.ts'
+import { qualifyOwnRowRead, launchStartQualified, OwnRowSettleCancelled, cancelOwnRowSettles, cancelAllOwnRowSettles, beginOwnRowRead, openOwnRowReads, closeOwnRowReads, quiesceOwnRowReads, claimOwnRowReadService, onOwnRowReadCancelled, type OwnRowReadOwnership, type OwnRowWaitStop } from './own-row-settle.ts'
 import { captureOwnRowObservation, setOwnRowObservationLatch, type OwnRowObservation } from './own-row-observation.ts'
 import { launchWithBusySendTiming } from './busy-send-timing.ts'
 import { deliveryPermissionHoldOf, submissionUnconfirmedFactsOf, type SubmissionUnconfirmedFacts } from './ad-error-class.ts'
@@ -427,6 +427,7 @@ import { REPLY_TOOL_PREALLOWED_LABEL } from './reply-reminder.ts'
 import type { DeliveryLifecycle, ReconnectInput } from './delivery-lifecycle.ts'
 import { deliveryTextWasRefused } from './delivery-engine.ts'
 import { DeliveryBudgetWait } from './delivery-call-budget.ts'
+import { retryStoreBusyRead, StoreBusyReadCancelled, runWithStoreBusyReadStop, storeBusyReadGoes, captureStoreBusyReadStops } from './own-row-store-busy.ts'
 import { createCoveredReconnect, isCoveredRow, buildCoveredRestartNotice, buildCoveredRecoveryUnconfirmedNotice } from './covered-delivery.ts'
 import type { CoveredReconnectRefusals } from './covered-reconnect-refusals.ts'
 import { decideGate, createDeliveryPolicyState, type DeliveryReading } from './delivery-policy.ts'
@@ -502,6 +503,7 @@ import {
   setOutageEligibilityQuery,
   PersonaEligibilityChanged,
   outageClientFor,
+  isDeliveryAdRead,
   withSpawnDetection,
   type OutageDetectionOptions,
 } from './outage-state.ts'
@@ -513,6 +515,7 @@ import {
   ErrNoSessionId,
   ErrSpawnCapReached,
   ErrSpawnNotFound,
+  ErrStoreBusy,
   ErrSpawnNotInteractive,
   ErrDialogMaybeOpen,
   ErrSpawnNotResumable,
@@ -837,6 +840,7 @@ import {
   LIVE_ROW_SEQUENCE_SITE,
   LIVE_ROW_STOP_HOLD_ENDED,
   LIVE_ROW_STOP_LATCHED,
+  LIVE_ROW_STOP_NOT_UP,
   LIVE_ROW_STOP_SHUTDOWN,
   LIVE_ROW_STOP_TEARDOWN,
   freshStartLine,
@@ -2803,7 +2807,7 @@ export const OWN_ROW_READ_SKIPPED = 'skipped'
 
 /** What one read of a persona's own row answers (`readPersonaOwnRow`). */
 export type OwnRowRead =
-  | { readonly kind: typeof OWN_ROW_READ_SKIPPED }
+  | { readonly kind: typeof OWN_ROW_READ_SKIPPED; readonly retryCancelled?: 'latched' | 'stopped' }
   | { readonly kind: typeof OWN_ROW_READ_ROW; readonly row: GetResult; readonly latched: boolean }
   | { readonly kind: typeof OWN_ROW_READ_ABSENT }
   | { readonly kind: typeof OWN_ROW_READ_REFUSED; readonly error: unknown }
@@ -2811,6 +2815,10 @@ export type OwnRowRead =
 
 /** Who reads, for `readPersonaOwnRow`'s log lines: `[slack] <site>: <what> for <ref>: …`. */
 export interface OwnRowReadSite {
+  /** Recovery full-row gets only; delivery, status and latch re-checks never retry. */
+  readonly retryStoreBusy?: boolean
+  /** Additional caller guard for busy retries only; ordinary read effects keep their existing contract. */
+  readonly busyRetryGoes?: () => boolean
   readonly observation?: OwnRowObservation
   readonly readOwnership?: OwnRowReadOwnership
   /** Explicit ordinary teardown/old-life read; only this row may supply hold evidence. */
@@ -3073,10 +3081,10 @@ export function ownRowObservationAt(key: string, at: OwnRowReadSite): OwnRowRead
 }
 
 /** Preserve the caller's client, outage path and call-budget hook across qualification. */
-export async function qualifyPersonaOwnRowRead<T extends PendingRowFields>(key: string, initial: T, read: () => Promise<T>, at: OwnRowReadSite, readSettleEvidence?: () => Promise<GetResult>): Promise<T> {
+export async function qualifyPersonaOwnRowRead<T extends PendingRowFields>(key: string, initial: T, read: () => Promise<T>, at: OwnRowReadSite, readSettleEvidence?: () => Promise<GetResult>, waitStops?: () => readonly OwnRowWaitStop[]): Promise<T> {
   at.readOwnership?.check()
   if (!configuredReadingOf(key).configured) return initial
-  return qualifyOwnRowRead(initial, read, { owner: key, goes: () => ownRowActGoes(key, at), ownership: at.readOwnership, readSettleEvidence })
+  return qualifyOwnRowRead(initial, read, { owner: key, goes: () => ownRowActGoes(key, at), ownership: at.readOwnership, readSettleEvidence, waitStops })
 }
 
 export async function readPersonaOwnRow(key: string, at: OwnRowReadSite): Promise<OwnRowRead> {
@@ -3086,19 +3094,49 @@ export async function readPersonaOwnRow(key: string, at: OwnRowReadSite): Promis
   if (!oldLife && !personaEligibleNow(key)) return { kind: OWN_ROW_READ_SKIPPED }
   const launchWindow = launchCallWindowOf(key)
   const inputHoldBeforeRead = personaEligibleNow(key) ? submissionInputServices?.holds.get(key) : undefined
+  const retryStoreBusy = at.retryStoreBusy === true && !isDeliveryAdRead(key) && latchRecheckScopeOf(key) === undefined
+  const retryStops = retryStoreBusy ? captureStoreBusyReadStops() : []
+  let busy = false
+  const retryGoes = (): boolean => {
+    return at.readOwnership!.current() && ownRowRetryReadGoes(key) &&
+      (oldLife || personaKillKeepsGoing(key)) && (at.actGoes === undefined || at.actGoes() === true) &&
+      (at.busyRetryGoes === undefined || at.busyRetryGoes() === true) &&
+      !personaLatchedNow(key) && heldGateReadingOf(key) === undefined && !waitsOnKillFailedHold(key) && !hasOpenKillFailureAlert(key)
+  }
+  const retryAllowed = (): boolean => {
+    try { return retryGoes() && storeBusyReadGoes() } catch { return false }
+  }
+  const cancelledRead = (): OwnRowRead => ({
+    kind: OWN_ROW_READ_SKIPPED,
+    ...(personaLatchedNow(key) ? { retryCancelled: 'latched' as const }
+      : !storeBusyReadGoes() ? { retryCancelled: 'stopped' as const } : {}),
+  })
   let row: GetResult
   try {
     let readClient: Client | undefined
-    const read = () => withOutageDetection(key, undefined, 'get', (client) => {
-      readClient = client
-      return client.get({ instance_id: personaInstanceId(key) })
-    }, { ...(oldLife ? { oldLifeInstanceId: at.oldLifeInstanceId } : {}), ...(readClient ? { client: readClient } : {}),
-      isShuttingDown: () => !at.readOwnership!.current() || !ownRowRetryReadGoes(key) || (at.actGoes !== undefined && at.actGoes() !== true) })
+    const get = () => {
+      if (busy && !retryAllowed()) throw new StoreBusyReadCancelled()
+      return withOutageDetection(key, undefined, 'get', (client) => {
+        if (busy && !retryAllowed()) throw new StoreBusyReadCancelled()
+        readClient = client
+        return client.get({ instance_id: personaInstanceId(key) })
+      }, { ...(oldLife ? { oldLifeInstanceId: at.oldLifeInstanceId } : {}), ...(readClient ? { client: readClient } : {}),
+        ...(retryStoreBusy ? { deferStoreBusyReport: true } : {}),
+        isShuttingDown: () => !at.readOwnership!.current() || !ownRowRetryReadGoes(key) || (at.actGoes !== undefined && at.actGoes() !== true) ||
+          (retryStoreBusy && busy && !retryAllowed()) })
+    }
+    const read = retryStoreBusy ? () => retryStoreBusyRead(get, at.readOwnership!, retryGoes, () => { busy = true }) : get
     row = await read()
     at.readOwnership!.check()
-    if (row?.instance_id === personaInstanceId(key) && personaEligibleNow(key)) row = await qualifyPersonaOwnRowRead(key, row, read, at)
+    if (row?.instance_id === personaInstanceId(key) && personaEligibleNow(key)) {
+      row = await qualifyPersonaOwnRowRead(key, row, read, at, undefined, () => busy ? retryStops : [])
+    }
   } catch (err) {
+    if (busy && (err instanceof StoreBusyReadCancelled || !at.readOwnership!.current() ||
+      (isAdErrorInstance(err, ErrStoreBusy) && !retryAllowed()) ||
+      (err instanceof OwnRowSettleCancelled && (!storeBusyReadGoes() || !ownRowActGoes(key, at, false))))) return cancelledRead()
     if (!at.readOwnership!.current()) return { kind: OWN_ROW_READ_SKIPPED }
+    if (err instanceof StoreBusyReadCancelled) return { kind: OWN_ROW_READ_SKIPPED }
     if (err instanceof OwnRowSettleCancelled && !ownRowActGoes(key, at, false)) return { kind: OWN_ROW_READ_SKIPPED }
     if (err instanceof DeliveryBudgetWait || err instanceof OwnRowSettleCancelled) throw err
     if (oldLife && !personaEligibleNow(key)) {
@@ -3110,6 +3148,7 @@ export async function readPersonaOwnRow(key: string, at: OwnRowReadSite): Promis
     if (!ownRowActGoes(key, at)) {
       return isAdErrorInstance(err, ErrSpawnNotFound) ? { kind: OWN_ROW_READ_ABSENT } : { kind: OWN_ROW_READ_REFUSED, error: err }
     }
+    if (retryStoreBusy && isAdErrorInstance(err, ErrStoreBusy)) reportAgentDirectorError(key, err, 'get')
     if (isAdErrorInstance(err, ErrSpawnNotFound)) {
       if (deliveryLifecycle?.active(key)) deliveryLifecycle.observeRow(key, { state: 'missing' })
       // the row is gone; the kill-failure episode ends.
@@ -3130,7 +3169,7 @@ export async function readPersonaOwnRow(key: string, at: OwnRowReadSite): Promis
     if (latchOnUnusableNameRead(key, err, at)) return { kind: OWN_ROW_READ_LATCHED }
     return { kind: OWN_ROW_READ_REFUSED, error: err }
   }
-  if (!at.readOwnership!.current()) return { kind: OWN_ROW_READ_SKIPPED }
+  if (!at.readOwnership!.current()) return busy ? cancelledRead() : { kind: OWN_ROW_READ_SKIPPED }
   if (oldLife && !personaEligibleNow(key)) {
     noteOldLifeRowRead(personaInstanceId(key), { kind: OLD_LIFE_ROW_READ_STATE, state: row.state, cwd: row.cwd }, oldLifeReadName(at))
     return { kind: OWN_ROW_READ_ROW, row, latched: false }
@@ -4001,7 +4040,7 @@ export async function reconnectMcp(
   lastRead: LatchRowState = latchRowStateRead('waiting'),
   ref: string = keyRef(key),
 ): Promise<ReconnectOutcome> {
-  return (await reconnectMcpWithCause(key, lastRead, ref)).outcome
+  return (await reconnectMcpWithCause(key, lastRead, ref, { retryStoreBusy: true })).outcome
 }
 
 
@@ -4009,7 +4048,7 @@ export async function reconnectMcpWithCause(
   key: string,
   lastRead: LatchRowState,
   ref: string = keyRef(key),
-  options: { isStartup?: boolean } = {},
+  options: { isStartup?: boolean; retryStoreBusy?: boolean } = {},
 ): Promise<ReconnectResult> {
   const current = () => ownRowRetryReadGoes(key) && personaEligibleNow(key)
   if (!current()) return { outcome: 'transient' }
@@ -4046,7 +4085,8 @@ export async function reconnectMcpWithCause(
   if (!current()) return { outcome: 'transient' }
   if (personaLatchedNow(key)) { life?.defer(key); return { outcome: 'transient', latched: true } }
   if (isOwnRowOldLifeHeld(key) || heldGateReadingOf(key) !== undefined || waitsOnKillFailedHold(key) || hasOpenKillFailureAlert(key)) return defer()
-  const read = await readPersonaOwnRow(key, { site: 'reconnect', what: 'fresh get' })
+  const read = await readPersonaOwnRow(key, { site: 'reconnect', what: 'fresh get', retryStoreBusy: options.retryStoreBusy,
+    busyRetryGoes: () => current() && !isOwnRowOldLifeHeld(key) && (!life || (life.active(key) && life.owner(key) === 'free')) })
   if (!current()) return { outcome: 'transient' }
   if (read.kind === OWN_ROW_READ_SKIPPED) return { outcome: 'transient' }
   if (read.kind === OWN_ROW_READ_ABSENT) { clearInput(); life?.clearDeferred(key); return { outcome: 'dead-session', deadCause: DEAD_SESSION_CAUSE_ROW_ABSENT } }
@@ -4081,7 +4121,7 @@ export async function reconnectMcpWithCause(
   const priorInput = getInput()
   if (priorInput && (priorInput.session !== row.session_id || priorInput.launchStartedAt !== row.launch_started_at)) clearInput()
   if (noteTagPromptReading(key, row) && !AGENT_DIRECTOR_DEAD_STATES.has(row.state)) {
-    await inspectPersonaUpgrade(key)
+    await inspectPersonaUpgrade(key, undefined, false, options)
     return defer()
   }
   if (life && !await life.recoverBeforeReconnect(key)) return defer()
@@ -4149,7 +4189,7 @@ export async function reconnectMcpWithCause(
         connection: () => getSessionByPersona(key),
         ready,
         readRow: async () => {
-          const fresh = await readPersonaOwnRow(key, { site: 'reconnect', what: 'covered reconnect' })
+          const fresh = await readPersonaOwnRow(key, { site: 'reconnect', what: 'covered reconnect', retryStoreBusy: options.retryStoreBusy, busyRetryGoes: ready })
           if (!current()) return undefined
           if (fresh.kind !== OWN_ROW_READ_ROW || fresh.latched) return undefined
           coveredState = fresh.row.state
@@ -4225,8 +4265,9 @@ export async function reconnectMcpWithCause(
     return inputHoldAdvance.ok
   }
   const clearRecord = (): boolean => !holds || (holdRevision !== undefined && holds.clear(key, holdRevision).ok)
+  const readGoes = () => current() && !isOwnRowOldLifeHeld(key) && (!life || (life.active(key) && life.ownsLease(key, release)))
   try {
-    const textRow = await readPersonaOwnRow(key, { site: 'reconnect', what: 'before text' })
+    const textRow = await readPersonaOwnRow(key, { site: 'reconnect', what: 'before text', retryStoreBusy: options.retryStoreBusy, busyRetryGoes: readGoes })
     if (!current()) return { outcome: 'transient' }
     if (textRow.kind === OWN_ROW_READ_SKIPPED) return { outcome: 'transient' }
     if (textRow.kind !== OWN_ROW_READ_ROW || textRow.latched || textRow.row.labels?.tag_prompt !== '1' || textRow.row.relay_mode !== 'on' ||
@@ -4259,7 +4300,7 @@ export async function reconnectMcpWithCause(
     if (!current()) return { outcome: 'transient' }
     if (life && (!life.active(key) || !life.ownsLease(key, release))) return { outcome: 'transient' }
     if (personaLatchedNow(key) || isOwnRowOldLifeHeld(key) || hasOpenKillFailureAlert(key)) return defer()
-    const enterRow = await readPersonaOwnRow(key, { site: 'reconnect', what: 'before Enter' })
+    const enterRow = await readPersonaOwnRow(key, { site: 'reconnect', what: 'before Enter', retryStoreBusy: options.retryStoreBusy, busyRetryGoes: readGoes })
     if (!current()) return { outcome: 'transient' }
     if (enterRow.kind === OWN_ROW_READ_SKIPPED) return { outcome: 'transient' }
     // the final read is awaited; a teardown, shutdown or
@@ -4313,7 +4354,7 @@ export async function reconnectMcpWithCause(
         }
         holdSubmissionInput(key, facts)
       }
-      const fresh = await readPersonaOwnRow(key, { site: 'reconnect', what: 'submission outcome' })
+      const fresh = await readPersonaOwnRow(key, { site: 'reconnect', what: 'submission outcome', retryStoreBusy: options.retryStoreBusy, busyRetryGoes: readGoes })
       if (fresh.kind === OWN_ROW_READ_SKIPPED || !current()) return { outcome: 'transient' }
       const submissionOutcomeLine = redactSlackLogText(buildAdInputOutcomeLine({ personaRef: ref, site: 'reconnect', facts, state: fresh.kind === OWN_ROW_READ_ROW ? fresh.row.state : undefined }))
       if (submissionInputServices) submissionInputServices.log(submissionOutcomeLine); else console.error(submissionOutcomeLine)
@@ -4324,7 +4365,7 @@ export async function reconnectMcpWithCause(
     }
     if (textCall && deliveryTextWasRefused(err) && !clearRecord()) return holdSubmissionInput(key, unknownInputFacts())
     if (textCall && deliveryTextWasRefused(err) && getInput() === input) clearInput()
-    const deliveryKeyFailureOutcome = await reconnectAnswerTo(key, lastRead, ref, err)
+    const deliveryKeyFailureOutcome = await reconnectAnswerTo(key, lastRead, ref, err, options.retryStoreBusy)
     if (!current()) return { outcome: 'transient' }
     if (deliveryKeyFailureOutcome.outcome === 'dead-session') { if (getInput() === input) clearInput(); life?.clearDeferred(key) }
     else life?.defer(key)
@@ -4358,7 +4399,7 @@ async function confirmTypedReconnect(
  * class (reconnect row; see `reconnectMcpWithCause`
  * for the table). Logs its one line. Local scheduling signals propagate.
  */
-async function reconnectAnswerTo(key: string, lastRead: LatchRowState, ref: string, err: unknown): Promise<ReconnectResult> {
+async function reconnectAnswerTo(key: string, lastRead: LatchRowState, ref: string, err: unknown, retryStoreBusy = false): Promise<ReconnectResult> {
   if (err instanceof DeliveryBudgetWait || err instanceof OwnRowSettleCancelled) throw err
   if (err instanceof PersonaEligibilityChanged || !ownRowRetryReadGoes(key) || !personaEligibleNow(key)) return { outcome: 'transient' }
   if (submissionUnconfirmedFactsOf(err, 'text')) return { outcome: 'input-unconfirmed', facts: submissionUnconfirmedFactsOf(err, 'text')! }
@@ -4405,11 +4446,13 @@ async function reconnectAnswerTo(key: string, lastRead: LatchRowState, ref: stri
     // died without SessionEnd. This refusal itself is never death evidence.
     // Use the bounded shared sweep (including AD's pending grace), then let
     // AD's fresh row alone route the caller into its existing resume path.
-    const sweep = await reconcileMissingSweep(key, 'reconnect dialog hold', ref, { nextStepGetKey: key })
+    const sweep = await reconcileMissingSweep(key, 'reconnect dialog hold', ref, { nextStepGetKey: key, retryStoreBusy,
+      busyRetryGoes: () => !isOwnRowOldLifeHeld(key) })
     if (!ownRowRetryReadGoes(key)) return { outcome: 'transient' }
     if (sweep === FIND_MISSING_LATCHED) return { outcome: 'transient', latched: true }
     if (sweep === FIND_MISSING_REFUSED) return { outcome: 'transient' }
-    const read = await readPersonaOwnRow(key, { site: 'reconnect', what: 'get after dialog-held sweep', ref })
+    const read = await readPersonaOwnRow(key, { site: 'reconnect', what: 'get after dialog-held sweep', ref, retryStoreBusy,
+      busyRetryGoes: () => !isOwnRowOldLifeHeld(key) })
     if (personaLatchedNow(key) || read.kind === OWN_ROW_READ_LATCHED || (read.kind === OWN_ROW_READ_ROW && read.latched)) {
       return { outcome: 'transient', latched: true }
     }
@@ -4942,6 +4985,10 @@ type FindMissingRunKind = typeof FIND_MISSING_RUN_ORDINARY | typeof FIND_MISSING
 
 /** What a findMissing run is asked for (`reconcileMissingSweep`, `sharedFindMissingSweep`). */
 interface FindMissingSweepOptions {
+  /** Additional continuation guard for nested busy retries, without changing ordinary sweep answers. */
+  readonly busyRetryGoes?: () => boolean
+  /** Recovery post-run gets may retry busy; delivery and latch rounds opt out. */
+  readonly retryStoreBusy?: boolean
   /** Authority for the entire continuation, including errors and memoization. */
   readonly goes?: () => boolean
   readonly protectedIds?: ReadonlySet<string>
@@ -5103,9 +5150,18 @@ async function reconcileMissingSweep(
   call: FindMissingCallOptions = {},
 ): Promise<FindMissingSweepAnswer> {
   const scope = ownRowRetryReadScope(key), callerGoes = opts.goes
-  opts = { ...opts, goes: () => (scope === undefined || scope.goes()) && (callerGoes === undefined || callerGoes()) }
+  opts = { ...opts, retryStoreBusy: opts.retryStoreBusy !== false && !isDeliveryAdRead(key) && latchRecheckScopeOf(key) === undefined,
+    goes: () => (scope === undefined || scope.goes()) && (callerGoes === undefined || callerGoes()) }
   const goes = () => findMissingGoes(opts)
-  return sharedFindMissingSweep(
+  // Ancillary reads of other personas retain the sweep starter's authority too.
+  const callerOwners = [...(scope === undefined ? [] : [scope.owner]),
+    ...(configuredReadingOf(key).configured ? [key] : [])]
+  const caller = beginOwnRowRead({}, callerOwners)
+  return runWithStoreBusyReadStop({
+    goes: () => caller.current() && goes() && (opts.oldLifeInstanceId !== undefined || personaEligibleNow(key)) &&
+      (opts.busyRetryGoes === undefined || opts.busyRetryGoes()),
+    onStop: listener => onOwnRowReadCancelled(caller, listener),
+  }, () => sharedFindMissingSweep(
     async () => {
       try {
         if (!goes()) throw new OwnRowSettleCancelled()
@@ -5121,7 +5177,7 @@ async function reconcileMissingSweep(
     ref,
     key,
     opts,
-  )
+  ))
 }
 
 /** AD owns provisional transcript discovery. Share the existing sweep and
@@ -5131,7 +5187,7 @@ export async function refreshDeliveryTranscript(key: string, current: () => bool
   const canRead = () => current() && ownership.current() && personaEligibleNow(key) && (!deliveryLifecycle || deliveryLifecycle.active(key)) && !personaLatchedNow(key)
   if (!canRead()) return false
   const answer = await reconcileMissingSweep(key, 'delivery-transcript', keyRef(key), {
-    nextStepGetKey: key, goes: canRead, postRunGetsGo: canRead,
+    nextStepGetKey: key, goes: canRead, postRunGetsGo: canRead, retryStoreBusy: false,
   })
   return typeof answer === 'object' && answer !== null && canRead()
 }
@@ -5477,6 +5533,7 @@ function startFindMissingRun(
           opts.startSweepRun === true ? START_SWEEP_ROUTED_CONTEXT : undefined,
           opts.postRunGetsGo === undefined ? undefined : () => postRunGetsGo(opts),
           opts.protectedIds,
+          opts.retryStoreBusy === true,
         )
       : noPostRunReads(logPrefix, `${words} for ${ref}`)
     if (findMissingGoes(opts) && (_findMissingLast === null || _findMissingLast.seq < seq)) _findMissingLast = { result, at, seq }
@@ -5596,6 +5653,7 @@ async function readListedPersonaRows(
   unusableNameRoutedIn: string | undefined,
   actGoes: (() => boolean) | undefined,
   protectedIds?: ReadonlySet<string>,
+  retryStoreBusy = false,
 ): Promise<PostRunReads> {
   const latchedKeys = new Set<string>()
   const refusedReads = new Map<string, unknown>()
@@ -5605,8 +5663,8 @@ async function readListedPersonaRows(
   const siteFor = (key: string): OwnRowReadSite => {
     const base: OwnRowReadSite =
       unusableNameRoutedIn === undefined
-        ? { site: logPrefix, what: 'post-sweep get' }
-        : { site: logPrefix, what: 'post-sweep get', unusableNameRoutedIn }
+        ? { site: logPrefix, what: 'post-sweep get', retryStoreBusy }
+        : { site: logPrefix, what: 'post-sweep get', unusableNameRoutedIn, retryStoreBusy }
     if (actGoes === undefined) return base
     return {
       ...base,
@@ -6651,7 +6709,7 @@ export async function waitForWaitingAndReconnectWithCause(
  * `wait` a `transient` one's latch, stop or disabled retry.
  */
 async function reconnectInWait(key: string, ref: string, wait: WorkingRowWait, lastRead: LatchRowState): Promise<WaitEnd> {
-  const result = await reconnectMcpWithCause(key, lastRead, ref)
+  const result = await reconnectMcpWithCause(key, lastRead, ref, { retryStoreBusy: true })
   if (result.outcome === 'dead-session') return { outcome: 'dead-session', deadCause: result.deadCause, ...(result.finishedState === undefined ? {} : { finishedState: result.finishedState }) }
   if (result.outcome === 'transient') {
     if (result.latched) wait.latched = true
@@ -6758,7 +6816,7 @@ async function waitForWorkingRow(
     }
     if (waitMustEnd(key, wait)) return endWait(ref, wait)
     // status has no provenance; read the current row before any old-row action.
-    const upgrade = await inspectPersonaUpgrade(key, config.personas.filter(isSupportedPersona).find(p => p.key === key), true)
+    const upgrade = await inspectPersonaUpgrade(key, config.personas.filter(isSupportedPersona).find(p => p.key === key), true, { retryStoreBusy: true })
     if (waitMustEnd(key, wait)) return endWait(ref, wait)
     if (upgrade === 'replacing') return 'transient'
     if (upgrade !== 'current' && !AGENT_DIRECTOR_DEAD_STATES.has(state)) {
@@ -7587,7 +7645,7 @@ export async function retryPersonaKill(key: string, options: PersonaKillRetryOpt
         killPersonaInstance(key, { context: KILL_CONTEXT_ATTEMPT, rowReadLive: options.rowReadLive, deferUnavailableReport: true }),
       read: async () => {
         if (!options.tagUpgrade) return readPersonaKillRow(key, options.site, options.ref)
-        const read = await readPersonaOwnRow(key, { site: options.site, what: KILL_RETRY_READ_WHAT, ref: options.ref })
+        const read = await readPersonaOwnRow(key, { site: options.site, what: KILL_RETRY_READ_WHAT, ref: options.ref, retryStoreBusy: true, busyRetryGoes: options.keepGoing })
         if (read.kind === OWN_ROW_READ_ROW && !read.latched) {
           upgradeEligible = read.row.labels?.tag_prompt !== '1' && ['waiting', 'pending', 'ask_user'].includes(read.row.state)
           return { kind: KILL_RETRY_READ_STATE, state: read.row.state }
@@ -8380,7 +8438,7 @@ async function diagnoseJsonlMissing(
   // reuse spawn, so `read.lastRead` records what it gave.
   const instanceId = personaInstanceId(key)
   const what = 'ErrJsonlMissing diagnosis get'
-  const ownRead = await readPersonaOwnRow(key, { site: 'spawnForPersona', what, ref })
+  const ownRead = await readPersonaOwnRow(key, { site: 'spawnForPersona', what, ref, retryStoreBusy: true, busyRetryGoes: ready })
   if (ownRead.kind === OWN_ROW_READ_SKIPPED) return { key, action: 'deferred' }
   if (ready?.() === false) return { key, action: SPAWN_ACTION_RETRYING }
   if (ownRead.kind === OWN_ROW_READ_LATCHED) {
@@ -9734,7 +9792,7 @@ export function requestResumeConnectionRead(key: string, current: () => boolean 
   void runOutsideAttempts(async () => {
     await Promise.resolve()
     if (!goes() || unreportedResumes.get(key) !== record || record.outcome !== undefined) return
-    await readPersonaOwnRow(key, { site: 'MCP connected', what: 'observe resumed row', actGoes: goes })
+    await readPersonaOwnRow(key, { site: 'MCP connected', what: 'observe resumed row', actGoes: goes, retryStoreBusy: true })
   }).catch(err => {
     console.error(resumeConnectionReadFailedLine(keyRef(key), describeThrownValue(err)))
   })
@@ -10095,7 +10153,7 @@ export function describePersonaRowReread(reread: PersonaRowReread): string {
  * Never throws.
  */
 async function rereadPersonaRow(key: string, ref: string, site: string, what: string): Promise<PersonaRowReread> {
-  const read = await readPersonaOwnRow(key, { site, what, ref })
+  const read = await readPersonaOwnRow(key, { site, what, ref, retryStoreBusy: true })
   if (read.kind === OWN_ROW_READ_SKIPPED) return { kind: ROW_REREAD_SKIPPED }
   if (read.kind === OWN_ROW_READ_LATCHED || (read.kind === OWN_ROW_READ_ROW && read.latched)) return { kind: ROW_REREAD_LATCHED }
   // the get is awaited, and the persona may have latched elsewhere meanwhile.
@@ -10605,10 +10663,10 @@ export function ladderRuleRetryingLine(ref: string, answer: string): string {
 }
 
 
-export async function readAndStepPendingRow(persona: Persona): Promise<PendingRowStepAnswer> {
+export async function readAndStepPendingRow(persona: Persona, options: { retryStoreBusy?: boolean } = {}): Promise<PendingRowStepAnswer> {
   const { key } = persona
   const ref = personaRef(persona)
-  const read = await readPersonaOwnRow(key, { ...PENDING_ROW_STEP_GET_SITE, ref })
+  const read = await readPersonaOwnRow(key, { ...PENDING_ROW_STEP_GET_SITE, ref, retryStoreBusy: options.retryStoreBusy })
   if (read.kind === OWN_ROW_READ_SKIPPED) return { kind: PENDING_ROW_STEP_SKIPPED }
   if (read.kind === OWN_ROW_READ_LATCHED) return { kind: PENDING_ROW_STEP_LATCHED }
   if (read.kind === OWN_ROW_READ_ABSENT) return { kind: PENDING_ROW_STEP_NO_ROW }
@@ -10664,7 +10722,7 @@ export async function readAndStepPendingRow(persona: Persona): Promise<PendingRo
  */
 export async function retryPendingRowStep(key: string, persona: Persona | undefined): Promise<UnavailableRetryPendingStep> {
   if (persona === undefined || persona.key !== key) return { kind: UNAVAILABLE_RETRY_PENDING_STEP_KEPT }
-  const answer = await readAndStepPendingRow(persona)
+  const answer = await readAndStepPendingRow(persona, { retryStoreBusy: true })
   switch (answer.kind) {
     case PENDING_ROW_COVERED: {
       const ruled = await runPendingRowRuleAtRetry(persona, answer.row)
@@ -10751,7 +10809,7 @@ async function runPendingRowRuleFindMissing(key: string): Promise<PendingRowRunP
 
 /** The step-2 `get` of the pending-row rule: one `get` of persona `key`'s own row through the shared own-row read (its note, launch-start and UNUSABLE NAME latches applying). Never throws. */
 async function readPendingRowRuleRow(key: string, ref: string): Promise<PendingRowRuleGet> {
-  const read = await readPersonaOwnRow(key, { ...PENDING_ROW_RULE_GET_SITE, ref })
+  const read = await readPersonaOwnRow(key, { ...PENDING_ROW_RULE_GET_SITE, ref, retryStoreBusy: true })
   if (read.kind === OWN_ROW_READ_SKIPPED) return { kind: PENDING_ROW_GET_SKIPPED }
   switch (read.kind) {
     case OWN_ROW_READ_ROW:
@@ -11407,7 +11465,7 @@ async function afterLaunchUnavailable(
   const log = (read: string, thisLaunchRow: ThisLaunchRowRecord | undefined, outcome: string): void => {
     console.error(launchUnavailableGetLine(ref, what, formText, read, thisLaunchRow, outcome))
   }
-  const at: OwnRowReadSite = { ...LAUNCH_UNAVAILABLE_GET_SITE, ref }
+  const at: OwnRowReadSite = { ...LAUNCH_UNAVAILABLE_GET_SITE, ref, retryStoreBusy: true }
   const read = await readPersonaOwnRow(key, at)
   if (read.kind === OWN_ROW_READ_SKIPPED) return { key, action: 'deferred' }
   if (read.kind === OWN_ROW_READ_LATCHED || (read.kind === OWN_ROW_READ_ROW && read.latched)) {
@@ -11508,11 +11566,16 @@ let configuredDeliveryConfig: () => PersonaConfig | undefined = () => undefined
 export function setDeliveryPersonaLookup(lookup: (key: string) => Persona | undefined, config: () => PersonaConfig | undefined = () => undefined): void { configuredPersonaForDelivery = lookup; configuredDeliveryConfig = config }
 
 export type TagUpgradeInspection = 'current' | 'deferred' | 'replacing' | 'unreadable'
+/** Production restart/health binding, shared with their recovery harness. */
+export function buildRecoveryUpgradeInspector(): (key: string) => Promise<boolean> {
+  return async key => (await inspectPersonaUpgrade(key, undefined, false, { retryStoreBusy: true })) !== 'current'
+}
 /** Shared reader for health/restart and . It always re-reads provenance before replacement. */
 export function inspectPersonaUpgrade(
   key: string,
   persona: Persona | undefined = configuredPersonaForDelivery(key),
   withinOwnLaunch = false,
+  options: { retryStoreBusy?: boolean } = {},
 ): Promise<TagUpgradeInspection> {
   if (!ownRowRetryReadGoes(key)) return Promise.resolve('unreadable')
   const running = tagUpgradeReads.get(key)
@@ -11520,7 +11583,8 @@ export function inspectPersonaUpgrade(
   const promise = (async (): Promise<TagUpgradeInspection> => {
     if (personaLatchedNow(key) || heldGateReadingOf(key) !== undefined || isKnownUnapplied(key)) return 'unreadable'
     if ((!withinOwnLaunch && isLaunchInFlight(key)) || isLiveRowSequenceRunning(key)) return 'deferred'
-    const read = await readPersonaOwnRow(key, { site: 'tag upgrade', what: 'fresh get' })
+    const read = await readPersonaOwnRow(key, { site: 'tag upgrade', what: 'fresh get', retryStoreBusy: options.retryStoreBusy,
+      busyRetryGoes: () => !isKnownUnapplied(key) && (withinOwnLaunch || !isLaunchInFlight(key)) && !isLiveRowSequenceRunning(key) })
     if (!ownRowRetryReadGoes(key)) return 'unreadable'
     if (read.kind !== OWN_ROW_READ_ROW || read.latched) return 'unreadable'
     if (!noteTagPromptReading(key, read.row)) return 'current'
@@ -12447,7 +12511,7 @@ async function ladderGetThenAct(run: LadderRun): Promise<SpawnPersonaResult> {
   // note on it) ends the ladder here, before the `cwd` and `config_dir` guards and the
   // state branches: no wait, sweep, reconnect, sequence or launch, no
   // notice, nothing counted.
-  const collisionRead = await readPersonaOwnRow(key, { ...COLLISION_GET_SITE, ref })
+  const collisionRead = await readPersonaOwnRow(key, { ...COLLISION_GET_SITE, ref, retryStoreBusy: true })
   if (collisionRead.kind === OWN_ROW_READ_SKIPPED) return { key, action: 'deferred' }
   // an UNUSABLE NAME answer latched the persona: no
   // retry spawn, sequence or launch, no notice, nothing counted.
@@ -12584,7 +12648,7 @@ async function ladderGetThenAct(run: LadderRun): Promise<SpawnPersonaResult> {
     // `row-not-interactive` and `row-absent` are never taken as proof that
     // the worker is gone. A 'transient' answer types
     // nothing and counts nothing.
-    const result = await reconnectMcpWithCause(key, lastRead, ref, { isStartup })
+    const result = await reconnectMcpWithCause(key, lastRead, ref, { isStartup, retryStoreBusy: true })
     if (result.outcome === 'dead-session') return deadSessionRoute(run, row, state, result.deadCause, result.finishedState, lastRead)
     if (result.outcome === 'connection-unconfirmed') return { key, action: SPAWN_ACTION_RETRYING }
     if (result.outcome === 'input-unconfirmed') return { key, action: SPAWN_ACTION_RETRYING }
@@ -13950,6 +14014,11 @@ const LIVE_ROW_SEQUENCE_ARM_CAUSE_LABELS: { readonly [C in LiveRowSequenceArmCau
   [LIVE_ROW_ARM_SESSION_IN_USE]: UNAVAILABLE_RETRY_CAUSE_SESSION_IN_USE,
 })
 
+/** Only new busy tries inherit this stop; already-dispatched answers keep their normal handling. */
+function withSequenceReadRetryStop<T>(stop: LiveRowSequenceStopSignal | undefined, work: () => T): T {
+  return stop === undefined ? work() : runWithStoreBusyReadStop({ goes: () => stop.reason === undefined, onStop: listener => stop.onStop(listener) }, work)
+}
+
 /**
  * The live-row sequence's production dependencies, bound to the shared entries, so `main()` and the recovery
  * harness compose the sequence identically:
@@ -13978,6 +14047,7 @@ const LIVE_ROW_SEQUENCE_ARM_CAUSE_LABELS: { readonly [C in LiveRowSequenceArmCau
  * Every agent-director call goes through `withOutageDetection` inside those
  * entries. The builder reads nothing and starts nothing when called.
  */
+
 export function buildLiveRowSequenceDeps(input: LiveRowSequenceDepsInput): LiveRowSequenceDeps {
   const applied = (key: string): { readonly persona: Persona; readonly config: PersonaConfig } | undefined => {
     const config = input.appliedConfig() ?? undefined
@@ -13990,10 +14060,10 @@ export function buildLiveRowSequenceDeps(input: LiveRowSequenceDepsInput): LiveR
     isLatched: (key) => personaLatchedNow(key),
     isConfigMalformedRaised: (key) => getOutageFlags(key).has('ad-config-malformed'),
     graceMs: adGraceMsInEffect,
-    readRow: (key, ref) => readSequenceRow(key, ref),
-    runFindMissing: (key, instanceId, stateBefore) => runSequenceFindMissing(key, instanceId, stateBefore),
+    readRow: (key, ref, stop) => withSequenceReadRetryStop(stop, () => readSequenceRow(key, ref, stop)),
+    runFindMissing: (key, instanceId, stateBefore, stop) => withSequenceReadRetryStop(stop, () => runSequenceFindMissing(key, instanceId, stateBefore)),
     killWithRetry: (key, options) =>
-      retryPersonaKill(key, {
+      withSequenceReadRetryStop(options.stop, () => retryPersonaKill(key, {
         tagUpgrade: options.tagUpgrade,
         rowReadLive: true,
         lastRead:
@@ -14002,7 +14072,7 @@ export function buildLiveRowSequenceDeps(input: LiveRowSequenceDepsInput): LiveR
         ref: options.ref,
         clock: options.wait,
         keepGoing: options.keepGoing,
-      }),
+      })),
     latchOnKillOutcome: (key, outcome, lastRead, ref) =>
       latchOnKillOutcomeAt(key, outcome, LIVE_ROW_SEQUENCE_SITE, ref, latchRowStateOfSequenceRead(lastRead)),
     raiseKillAlert: (key, retried, context, ref, stopCause) =>
@@ -14036,13 +14106,13 @@ export function buildLiveRowSequenceDeps(input: LiveRowSequenceDepsInput): LiveR
         )
         return { kind: LIVE_ROW_OUTCOME_NOT_LAUNCHED, reason: LIVE_ROW_NOT_LAUNCHED_NOT_APPLIED }
       }
-      const result = await launchForLiveRowSequence(found.persona, found.config, {
+      const result = await withSequenceReadRetryStop(stop, () => launchForLiveRowSequence(found.persona, found.config, {
         kind,
         lastRead: latchRowStateOfSequenceRead(lastRead),
         stop,
         retiredAtStart,
         belowCapAtStart,
-      })
+      }))
       return result.action === LIVE_ROW_OUTCOME_NOT_LAUNCHED
         ? { kind: LIVE_ROW_OUTCOME_NOT_LAUNCHED, reason: result.reason }
         : { kind: LIVE_ROW_LAUNCH_ANSWER_LAUNCHED, result }
@@ -14064,9 +14134,9 @@ function latchRowStateOfSequenceRead(lastRead: LiveRowSequenceLastRead): LatchRo
 }
 
 /** One `get` of persona `key`'s row through the shared own-row read, as the sequence takes it. Never throws. */
-async function readSequenceRow(key: string, ref: string): Promise<LiveRowSequenceRead> {
-  const read = await readPersonaOwnRow(key, { site: LIVE_ROW_SEQUENCE_SITE, what: 'get', ref })
-  if (read.kind === OWN_ROW_READ_SKIPPED) return { kind: LIVE_ROW_READ_SKIPPED }
+async function readSequenceRow(key: string, ref: string, stop?: LiveRowSequenceStopSignal): Promise<LiveRowSequenceRead> {
+  const read = await readPersonaOwnRow(key, { site: LIVE_ROW_SEQUENCE_SITE, what: 'get', ref, retryStoreBusy: true })
+  if (read.kind === OWN_ROW_READ_SKIPPED) return sequenceSkippedRead(read, stop)
   switch (read.kind) {
     case OWN_ROW_READ_ROW:
       // The row whole, so the sequence reads its launch start and session id.
@@ -14077,6 +14147,16 @@ async function readSequenceRow(key: string, ref: string): Promise<LiveRowSequenc
       return { kind: LIVE_ROW_READ_LATCHED }
     case OWN_ROW_READ_REFUSED:
       return { kind: LIVE_ROW_READ_REFUSED, error: read.error }
+  }
+}
+
+/** Only busy cancellation carries a stop reason; ordinary eligibility skips keep their existing meaning. */
+function sequenceSkippedRead(read: Extract<OwnRowRead, { kind: typeof OWN_ROW_READ_SKIPPED }>, stop?: LiveRowSequenceStopSignal): LiveRowSequenceRead {
+  return {
+    kind: LIVE_ROW_READ_SKIPPED,
+    ...(read.retryCancelled === undefined ? {} : {
+      stopReason: stop?.reason ?? (read.retryCancelled === 'latched' ? LIVE_ROW_STOP_LATCHED : LIVE_ROW_STOP_NOT_UP),
+    }),
   }
 }
 
@@ -14564,8 +14644,8 @@ export function buildOldLifeWaitDeps(input: OldLifeWaitDepsInput): LiveRowSequen
       getOutageFlags(oldKey).has('ad-config-malformed') ||
       oldLifeWaitingPersonas(instanceId).some((p) => getOutageFlags(p.key).has('ad-config-malformed')),
     graceMs: adGraceMsInEffect,
-    readRow: (_key, ref) => readOldLifeRow(target, record, ref),
-    runFindMissing: async (_key, runInstanceId, stateBefore) => {
+    readRow: (_key, ref, stop) => withSequenceReadRetryStop(stop, () => readOldLifeRow(target, record, ref, stop)),
+    runFindMissing: async (_key, runInstanceId, stateBefore, stop) => withSequenceReadRetryStop(stop, async () => {
       const answer = await bypassingFindMissingSweep(oldKey, OLD_LIFE_WAIT_SITE, isConfiguredOwnRow(target) ? oldKey : undefined, {
         oldLifeInstanceId: instanceId,
         outage: oldLifeWaitCallOptions(target),
@@ -14574,7 +14654,7 @@ export function buildOldLifeWaitDeps(input: OldLifeWaitDepsInput): LiveRowSequen
       // A completed run (its next-step `get` included) read agent-director's store.
       if (answer !== undefined && answer !== FIND_MISSING_REFUSED && answer !== FIND_MISSING_LATCHED) clearOldLifeWaitConfigOutage(target)
       return runPlacementOf(answer, runInstanceId, stateBefore)
-    },
+    }),
     killWithRetry: async (_key, options) => {
       const seed =
         options.lastReadState === LIVE_ROW_SEQUENCE_NO_ROW
@@ -14680,18 +14760,19 @@ function rowSessionName(row: unknown): string | undefined {
  * old-life read entry (`noteOldLifeRowRead`). A failed read's class is
  * recorded (`noteOldLifeWaitAnswer`). Never throws.
  */
-async function readOldLifeRow(target: OldLifeWaitTarget, record: OldLifeWaitRecord, ref: string): Promise<LiveRowSequenceRead> {
+async function readOldLifeRow(target: OldLifeWaitTarget, record: OldLifeWaitRecord, ref: string, stop?: LiveRowSequenceStopSignal): Promise<LiveRowSequenceRead> {
   const { instanceId, oldKey } = target
   if (isConfiguredOwnRow(target)) {
     const read = await readPersonaOwnRow(oldKey, {
       site: OLD_LIFE_WAIT_SITE,
       what: OLD_LIFE_WAIT_GET_WHAT,
       oldLifeInstanceId: instanceId,
+      retryStoreBusy: true,
       ref,
       unusableNameRoutedIn: OLD_LIFE_WAIT_ROUTED_CONTEXT,
     })
     switch (read.kind) {
-      case OWN_ROW_READ_SKIPPED: return { kind: LIVE_ROW_READ_SKIPPED }
+      case OWN_ROW_READ_SKIPPED: return sequenceSkippedRead(read, stop)
       case OWN_ROW_READ_ROW:
         record.session = rowSessionName(read.row) ?? record.session
         clearOldLifeWaitConfigOutage(target)
@@ -16129,6 +16210,7 @@ export function startSweepPostKillFailedLine(killedCount: number): string {
 async function runStartSweepPostKillFindMissing(pass: SweepPass, killed: readonly SweepRowRecord[], protectedIds: ReadonlySet<string>, refreshProtectedIds: () => void): Promise<void> {
   const r = await sharedFindMissingSweep(() => pass.client.findMissing({}), 'reconcileOrphans', 'the rows the start sweep killed', undefined, {
     startSweepRun: true,
+    retryStoreBusy: true,
     protectedIds,
     postRunGetsGo: () => { refreshProtectedIds(); return !sweepStopsAtShutdown(pass) },
   })
@@ -16182,8 +16264,10 @@ function reportStartSweepHoldUnavailable(pass: SweepPass, instanceId: string): v
 /** Read only applied personas' own rows up front, including finished rows for their note/cwd verdicts. */
 const qualifiedSweepRows = new WeakSet<object>()
 const sweepRowObservations = new WeakMap<object, OwnRowReadSite>()
+const sweepRowCallers = new WeakMap<object, OwnRowReadOwnership>()
 /** Enrichment remains evidence only while its original operation is current. */
 function startSweepRowCurrent(row: SweepRow): boolean {
+  if (sweepRowCallers.get(row)?.current() === false) return false
   const at = sweepRowObservations.get(row), key = ownRowKeyOfRowId(row.instance_id)
   return at === undefined || (key !== undefined && ownRowActGoes(key, at))
 }
@@ -16206,15 +16290,23 @@ async function readStartSweepRows(pass: SweepPass, listed: readonly SweepLightRo
 }
 
 /** One required Full Row read; absence is uncertainty, never authorization to kill a persona row. */
-async function readStartSweepRow(pass: SweepPass, row: SweepRow, ownKey?: string, initialDone?: () => void): Promise<SweepRow> {
+async function readStartSweepRow(pass: SweepPass, row: SweepRow, ownKey?: string, initialDone?: () => void,
+  caller?: { readonly ownership: OwnRowReadOwnership; readonly goes: () => boolean }): Promise<SweepRow> {
   if (sweepStopped(pass)) { initialDone?.(); return row }
   const at = ownKey === undefined ? undefined : ownRowObservationAt(ownKey, START_SWEEP_LIST_SITE)
-  const remember = (result: SweepRow): SweepRow => { if (at) sweepRowObservations.set(result, at); return result }
+  const remember = (result: SweepRow): SweepRow => {
+    if (at) sweepRowObservations.set(result, at)
+    if (caller) sweepRowCallers.set(result, caller.ownership)
+    return result
+  }
   let result: SweepRow
   let reason: string
   try {
-    const goes = () => !sweepStopped(pass) && (ownKey === undefined || personaEligibleNow(ownKey))
-    const read = () => pass.client.get({ instance_id: row.instance_id })
+    const goes = () => !sweepStopped(pass) && (ownKey === undefined || personaEligibleNow(ownKey)) &&
+      (caller === undefined || (caller.ownership.current() && caller.goes()))
+    const get = () => pass.client.get({ instance_id: row.instance_id })
+    const ownership = at?.readOwnership ?? caller?.ownership ?? beginOwnRowRead({})
+    const read = () => retryStoreBusyRead(get, ownership, goes)
     at?.readOwnership?.check()
     let full = await read()
     initialDone?.()
@@ -16232,7 +16324,8 @@ async function readStartSweepRow(pass: SweepPass, row: SweepRow, ownKey?: string
     reason = 'get returned an empty cwd'
   } catch (err) {
     initialDone?.()
-    if (err instanceof OwnRowSettleCancelled || at?.readOwnership?.current() === false || sweepStopped(pass)) return remember({ ...row, fullRowRead: 'failed' })
+    if (err instanceof OwnRowSettleCancelled || at?.readOwnership?.current() === false || sweepStopped(pass) ||
+      (caller !== undefined && (!caller.ownership.current() || !caller.goes()))) return remember({ ...row, fullRowRead: 'failed' })
     const gone = isAdErrorInstance(err, ErrSpawnNotFound)
     result = { ...row, fullRowRead: gone ? 'gone' : 'failed' }
     reason = gone ? 'get found no row (it vanished since list)' : `get failed: ${describeAdFailureForLog(err)}`
@@ -16794,6 +16887,17 @@ function startSweepContextGoes(row: SweepRow, context: StartSweepRowContext): bo
   })
 }
 
+/** A lazy associated read retains the same persona and original enrichment cancellation owners. */
+function startSweepContextReadOwnership(row: SweepRow, context: StartSweepRowContext): OwnRowReadOwnership {
+  const owners: unknown[] = []
+  for (const key of [ownRowKeyOfRowId(row.instance_id), row.labels?.[PERSONA_LABEL_KEY]]) {
+    if (typeof key !== 'string' || !context.personasByKey.has(key)) continue
+    const owned = context.ownedRows.get(key)
+    owners.push(key, ...(owned === undefined ? [] : sweepRowObservations.get(owned)?.readOwnership?.owners ?? []))
+  }
+  return beginOwnRowRead({}, [...new Set(owners)])
+}
+
 /**
  * The start sweep's step 4 for one listed row (`reconcileOrphans`): its
  * record. A row whose persona latched is left for the latch; after a stop
@@ -16813,7 +16917,9 @@ async function sweepListedRow(pass: SweepPass, row: SweepRow, context: StartSwee
   // After the latch pass, any unread live row is a stray on light facts.
   // Its Full Row is needed only if the imminent kill can need a directory hold.
   if (row.fullRowRead === undefined && AGENT_DIRECTOR_LIVE_STATES.has(row.state) && oldLifeHolds !== undefined) {
-    row = await readStartSweepRow(pass, row)
+    row = await readStartSweepRow(pass, row, undefined, undefined, {
+      ownership: startSweepContextReadOwnership(row, context), goes: () => startSweepContextGoes(row, context),
+    })
     if (sweepStopped(pass) || !startSweepContextGoes(row, context)) return { row, disposition: SWEEP_ROW_KEPT }
     beginStartSweepListingHolds(pass, [row])
     noteOldLifeRowRead(
