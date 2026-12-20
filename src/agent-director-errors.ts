@@ -226,6 +226,7 @@ export {
   ErrJsonlMissing,
   ErrJsonlNeverWritten,
   ErrSpawnNotResumable,
+  ErrSessionInUse,
   ErrSpawnNotPausable,
   ErrInvalidFlags,
   ErrAlreadyDecided,

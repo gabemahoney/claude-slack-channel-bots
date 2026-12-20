@@ -42,7 +42,7 @@ import {
   ErrSubmissionUnconfirmed,
 } from 'agent-director'
 import type { UnreachableReason } from 'agent-director'
-import { ErrCantSend, ErrDeliveryMissing, ErrDeliveryUnsupported } from '../../src/agent-director-errors.ts'
+import { ErrCantSend, ErrDeliveryMissing, ErrDeliveryUnsupported, ErrSessionInUse } from '../../src/agent-director-errors.ts'
 import type {
   ClientOptions,
   Confirmation,
@@ -663,16 +663,16 @@ export function errJsonlNeverWritten(): ErrJsonlNeverWritten {
   )
 }
 
-/** Unknown resume names arrive as this base envelope with the pinned client. */
+/** Native resume refusal by default; the unknown envelope retains legacy coverage. */
 export function errSessionInUse(
   details: unknown = { session_id: 'shared-conversation', holder_instance_id: 'cscb_holder', holder_state: 'waiting' },
-  form: 'base' | 'unknown' = 'base',
+  form: 'native' | 'unknown' = 'native',
 ): AgentDirectorError {
   const description = 'another live row records this session; no launch was made'
   if (form === 'unknown') return new ErrUnknownErrorName('ErrSessionInUse', {
     err_name: 'ErrSessionInUse', err_description: description, err_details: details,
   })
-  return new AgentDirectorError('resume', 'ErrSessionInUse', description, details as Readonly<Record<string, unknown>> | null)
+  return new ErrSessionInUse('resume', 'ErrSessionInUse', description, details as Readonly<Record<string, unknown>> | null)
 }
 
 /** Ordinary text, deliberately not token-shaped: redaction must not satisfy exclusion checks. */

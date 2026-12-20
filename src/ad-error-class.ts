@@ -161,6 +161,7 @@ import {
   ErrSpawnNotInteractive,
   ErrSpawnNotPausable,
   ErrSpawnNotResumable,
+  ErrSessionInUse,
   ErrTmuxCaptureFailed,
   ErrTmuxKillFailed,
   ErrTmuxNotAvailable,
@@ -414,6 +415,7 @@ const CLASS_BY_ERROR_CLASS: ReadonlyArray<readonly [AdErrorConstructor, AdErrorC
   [ErrSpawnNotFound, AD_ERROR_CLASS_STATE],
   [ErrInstanceIdCollision, AD_ERROR_CLASS_STATE],
   [ErrSpawnNotResumable, AD_ERROR_CLASS_STATE],
+  [ErrSessionInUse, AD_ERROR_CLASS_STATE],
   [ErrSpawnNotInteractive, AD_ERROR_CLASS_STATE],
   [ErrSpawnNotPausable, AD_ERROR_CLASS_STATE],
   [ErrNoSessionId, AD_ERROR_CLASS_STATE],
@@ -428,7 +430,7 @@ const CLASS_BY_ERROR_CLASS: ReadonlyArray<readonly [AdErrorConstructor, AdErrorC
 // Classifier
 // ---------------------------------------------------------------------------
 
-/** Validated facts from the pinned client's undeclared resume-refusal envelope. */
+/** Validated ordinary session-refusal facts from native or legacy errors. */
 export interface SessionInUseDetails {
   readonly session_id: string
   readonly holder_instance_id: string
@@ -437,7 +439,7 @@ export interface SessionInUseDetails {
 }
 
 /**
- * Decode only the exact undeclared session refusal on resume. Native classes
+ * Decode the native session refusal or an exact legacy envelope on resume. Native classes
  * retain their meaning even if renamed; descriptions and holder identifiers
  * confer no authority to act on another row. Pure and never throws.
  */
@@ -445,7 +447,9 @@ export function sessionInUseDetailsOf(value: unknown): SessionInUseDetails | und
   try {
     if (!isAgentDirectorError(value)) return undefined
     let details: unknown
-    if (Object.getPrototypeOf(value) === AgentDirectorError.prototype) {
+    if (isAdErrorInstance(value, ErrSessionInUse)) {
+      details = readProp(value, 'errDetails')
+    } else if (Object.getPrototypeOf(value) === AgentDirectorError.prototype) {
       if (readProp(value, 'verb') !== 'resume' || readProp(value, 'errName') !== 'ErrSessionInUse') return undefined
       details = readProp(value, 'errDetails')
     } else if (isAdErrorInstance(value, ErrUnknownErrorName)) {

@@ -1,6 +1,6 @@
 import * as sessionRefusalClassifier from '../src/ad-error-class.ts'
 import * as installedAgentDirector from 'agent-director'
-import { errSessionInUse } from './test-helpers/agent-director-stub.ts'
+import { errSessionInUse as nativeSessionInUse } from './test-helpers/agent-director-stub.ts'
 import { ErrDeliveryMissing, ErrDeliveryUnsupported } from '../src/agent-director-errors.ts'
 import { ErrInternal, ErrConfigMalformed, ErrSchemaMismatch } from 'agent-director'
 /**
@@ -2391,7 +2391,15 @@ describe('native delivery refusals disclose only the fixed class name', () => {
 
 
 describe('b.rdy session-in-use compatibility decoder', () => {
-  /** Pure pin-upgrade check; the current 0.21.1 client has no native export. */
+  // Deliberately construct old base errors only in the compatibility test;
+  // ordinary client stubs must use the installed client's native constructor.
+  function errSessionInUse(details?: unknown, form: 'native' | 'base' | 'unknown' = 'native'): AgentDirectorError {
+    if (form !== 'base') return nativeSessionInUse(details, form)
+    const native = nativeSessionInUse(details)
+    return new AgentDirectorError('resume', 'ErrSessionInUse', native.errDescription, native.errDetails)
+  }
+
+  /** Pure canary also rejects local lookalikes when the native export exists. */
   function nativeSessionInUseCanary(namespace: object): boolean {
     const NativeError = Reflect.get(namespace, 'ErrSessionInUse')
     if (NativeError === undefined) return true
@@ -2416,16 +2424,33 @@ describe('b.rdy session-in-use compatibility decoder', () => {
     expect(nativeSessionInUseCanary({ ErrSessionInUse })).toBe(false)
   })
 
-  test.each(['base', 'unknown'] as const)('%s envelope recognises each live holder state without reading descriptions', form => {
+  test('native class identity survives renaming and reveals no holder or description in its classification', () => {
+    const error = errSessionInUse({ session_id: 'private-session', holder_instance_id: 'private-holder', holder_state: 'waiting' })
+    Object.assign(error, { errName: 'RenamedError', errDescription: 'private-provider-description' })
+    expect(sessionRefusalClassifier.sessionInUseDetailsOf(error)).toEqual({
+      session_id: 'private-session', holder_instance_id: 'private-holder', holder_state: 'waiting',
+    })
+    expect(classifyAdError(error)).toEqual({ errorClass: AD_ERROR_CLASS_STATE })
+    Object.defineProperty(error, 'errDetails', { get() { throw new Error('hostile native details') } })
+    expect(sessionRefusalClassifier.sessionInUseDetailsOf(error)).toBeUndefined()
+    expect(classifyAdError(error)).toEqual({ errorClass: AD_ERROR_CLASS_STATE })
+  })
+
+  test.each(['native', 'base', 'unknown'] as const)('%s envelope recognises each live holder state without reading descriptions', form => {
     for (const holder_state of ['pending', 'waiting', 'working', 'ask_user', 'check_permission']) {
       const details = { session_id: 'shared-conversation', holder_instance_id: 'cscb_holder', holder_state }
       const error = errSessionInUse(details, form)
       const descriptionOwner = error instanceof ErrUnknownErrorName ? error.envelope as object : error
-      Object.defineProperty(descriptionOwner, form === 'base' ? 'errDescription' : 'err_description', {
-        get() { throw new Error('description is not a discriminator') },
+      let descriptionReads = 0
+      Object.defineProperty(descriptionOwner, form === 'unknown' ? 'err_description' : 'errDescription', {
+        get() {
+          descriptionReads++
+          throw new Error('description is not a discriminator')
+        },
       })
       expect(classifyAdError(error).errorClass).toBe(AD_ERROR_CLASS_STATE)
       expect(sessionRefusalClassifier.sessionInUseDetailsOf(error)).toEqual(details)
+      expect(descriptionReads).toBe(0)
     }
   })
 
@@ -2440,10 +2465,10 @@ describe('b.rdy session-in-use compatibility decoder', () => {
     { session_id: 's', holder_instance_id: false, holder_state: 'waiting' },
     ...['ended', 'missing', 'idle_screen', 'future-state'].map(holder_state => ({ session_id: 's', holder_instance_id: 'holder', holder_state })),
   ].map(details => ({ details })))('malformed details $details retain conservative fallback', ({ details }) => {
-    for (const form of ['base', 'unknown'] as const) {
+    for (const form of ['native', 'base', 'unknown'] as const) {
       const error = errSessionInUse(details, form)
       expect(sessionRefusalClassifier.sessionInUseDetailsOf(error)).toBeUndefined()
-      expect(classifyAdError(error).errorClass).toBe(form === 'base' ? AD_ERROR_CLASS_UNCLASSIFIED : AD_ERROR_CLASS_UNAVAILABLE)
+      expect(classifyAdError(error).errorClass).toBe(form === 'native' ? AD_ERROR_CLASS_STATE : form === 'base' ? AD_ERROR_CLASS_UNCLASSIFIED : AD_ERROR_CLASS_UNAVAILABLE)
     }
   })
 
@@ -2463,7 +2488,7 @@ describe('b.rdy session-in-use compatibility decoder', () => {
   })
 
   test('forged objects, wrong verbs and renamed declared errors are not session refusals', () => {
-    const genuine = errSessionInUse()
+    const genuine = errSessionInUse(undefined, 'base')
     const renamed = errSpawnNotResumable(), unavailable = errCallTimeout('resume')
     for (const error of [renamed, unavailable]) {
       Object.assign(error, { errName: 'ErrSessionInUse', errDetails: genuine.errDetails })
