@@ -421,7 +421,7 @@ exec "$@"
     writeFileSync(join(bin, 'getconf'), `#!${join(bin, 'bash')}\n[[ $# == 1 && $1 == CLK_TCK ]] || exit 99\nprintf '1000\\n'\n`, { mode: 0o700 })
   }
 
-  function controlledWindow(samples: { time: string; bytes: number; release?: boolean; stopTime?: string; completed?: { path: string; text: string } }[]) {
+  function controlledWindow(samples: { time: string; bytes: number; release?: boolean; stopTime?: string; completed?: { path: string; text: string } }[], growthPhase?: 'update' | 'install' | 'setup') {
     pinClockTicks()
     writeFileSync(join(scratch, 'window-clock'), '100.00\n')
     writeFileSync(join(scratch, 'window-cleanup-clock'), `${(Number(samples.at(-1)!.time) + 6).toFixed(2)}\n`)
@@ -460,7 +460,7 @@ kill() {
   builtin kill "$@"
 }
 `)
-    writeFileSync(join(scratch, 'window-sample.mjs'), String.raw`
+    writeFileSync(join(scratch, 'window-sample.mjs'), `const growthPhase = ${JSON.stringify(growthPhase ?? null)}\n` + String.raw`
 import { appendFileSync, existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 const dir = process.env.APT_TEST_DIR
@@ -471,8 +471,16 @@ if (existsSync(join(dir, 'window-ready')) && !existsSync(join(dir, 'window-stopp
   const sample = plan[count]
   if (!sample) throw new Error('unexpected extra sample')
   const archives = join(process.env.CSCB_APT_ROOT, 'var/cache/apt/archives/partial')
-  mkdirSync(archives, { recursive: true })
-  writeFileSync(join(archives, 'controlled-growth'), Buffer.alloc(sample.bytes, 'x'))
+  let growth = join(archives, 'controlled-growth')
+  if (growthPhase) {
+    const command = readFileSync(join(dir, 'calls.jsonl'), 'utf8').trim().split('\n').map(JSON.parse)
+      .filter(call => call.kind !== 'timeout' && call.phase === growthPhase).at(-1)
+    if (!command) throw new Error('controlled command has not recorded its identity')
+    const tree = growthPhase === 'install' ? 'var/cache/apt/archives/partial' : 'var/lib/apt/lists/partial'
+    growth = join(process.env.CSCB_APT_ROOT, tree, 'progress-' + command.pid)
+  }
+  mkdirSync(dirname(growth), { recursive: true })
+  writeFileSync(growth, Buffer.alloc(sample.bytes, 'x'))
   if (sample.completed) {
     const target = join(process.env.CSCB_APT_ROOT, sample.completed.path)
     mkdirSync(dirname(target), { recursive: true })
@@ -492,6 +500,17 @@ if (existsSync(join(dir, 'window-ready')) && !existsSync(join(dir, 'window-stopp
     rmSync(join(bin, 'sleep'))
     writeFileSync(join(bin, 'sleep'), `#!${join(bin, 'bash')}\nif [[ $1 == 1 ]]; then\n  until [[ -e "$APT_TEST_DIR/window-ready" ]]; do "${sleep}" 0.005; done\n  exec "${sleep}" 0.01\nfi\nexec "${sleep}" "$@"\n`, { mode: 0o700 })
     return { BASH_ENV: hook }
+  }
+
+  function controlledProgressWindow(samples: Parameters<typeof controlledWindow>[0], phase: 'update' | 'install' | 'setup') {
+    const env = controlledWindow(samples, phase)
+    // These schedules own the product deadlines. Keep real GNU timeout and
+    // its requested-argv record, with both independent wall timers disabled.
+    const timeoutPath = join(bin, 'timeout')
+    writeFileSync(timeoutPath, readFileSync(timeoutPath, 'utf8').replace(
+      `exec "${Bun.which('timeout')!}" "$@"`,
+      `exec "${Bun.which('timeout')!}" -k 0s 0s "\${@:4}"`))
+    return env
   }
 
   function windowSamples() {
@@ -620,10 +639,10 @@ read() {
     expectNoRewait()
   }
 
-  function expectStdoutTerminal(stdout: string, terminal?: string) {
+  function expectStdoutTerminal(stdout: string, terminal?: string, message = stdout) {
     const terminals = stdout.split('\n').filter(line => /^CSCB-APT .*result=(?:success|exhausted|invalid)(?: |$)/.test(line))
-    expect(terminals, stdout).toEqual(terminal ? [terminal] : [])
-    if (terminal) expect(stdout.endsWith(terminal + '\n'), stdout).toBe(true)
+    expect(terminals, message).toEqual(terminal ? [terminal] : [])
+    if (terminal) expect(stdout.endsWith(terminal + '\n'), message).toBe(true)
   }
 
   test.each(['tick', 'update', 'configure'] as const)(
@@ -2090,13 +2109,13 @@ read() {
     // The defaults case observes effective caps; the scheduled repro is long.
   }, TIMED_CASE_BACKSTOP_MS)
 
-  function expectStall(output: string, phase: string, floor: number) {
+  function expectStall(output: string, phase: string, floor: number, message?: string) {
     const records = output.split('\n').filter(line => line.includes(`phase=${phase} result=stalled`))
-    expect(records).toHaveLength(1)
-    expect(records[0]).toMatch(new RegExp(`^CSCB-APT attempt=1 phase=${phase} result=stalled bytes_window=\\d+ seconds=1$`))
-    expect(output).not.toMatch(new RegExp(`^CSCB-APT attempt=1 phase=${phase} result=failed\\b`, 'm'))
+    expect(records, message).toHaveLength(1)
+    expect(records[0], message).toMatch(new RegExp(`^CSCB-APT attempt=1 phase=${phase} result=stalled bytes_window=\\d+ seconds=1$`))
+    expect(output, message).not.toMatch(new RegExp(`^CSCB-APT attempt=1 phase=${phase} result=failed\\b`, 'm'))
     const bytes = Number(/bytes_window=(\d+)/.exec(records[0]!)![1])
-    expect(bytes).toBeLessThan(floor)
+    expect(bytes, message).toBeLessThan(floor)
     return bytes
   }
 
@@ -2131,45 +2150,74 @@ read() {
   test('the rolling window forgets an initial burst and preexisting cache bytes', async () => {
     mkdirSync(join(root, 'var/cache/apt/archives'), { recursive: true })
     writeFileSync(join(root, 'var/cache/apt/archives/cached.deb'), Buffer.alloc(262144))
-    const result = await timed({ update: [{ durationMs: 2800, burst: 262144 }, 0] })
+    const samples = [
+      { time: '100.01', bytes: 262144 },
+      { time: '100.99', bytes: 262144 },
+      { time: '101.00', bytes: 262144 },
+      { time: '101.01', bytes: 262144 },
+    ]
+    const result = await timed({ update: [{ durationMs: 0, controlled: true }, 0] }, {
+      env: controlledProgressWindow(samples, 'update'),
+    })
     expect(result.code, result.output).toBe(0)
-    expect(expectStall(result.output, 'update', 1024)).toBe(0)
+    expect(expectStall(result.output, 'update', 1024, result.output), result.output).toBe(0)
     expectAttempts(result.output, 2)
-    expect(completedActivities()).not.toContain(aptCalls()[0]!.pid)
+    expect(completedActivities(), result.output).not.toContain(aptCalls()[0]!.pid)
+    // The burst still counts at 1.00 s; only its 1.01 s expiry may stall.
+    expect(windowSamples(), result.output).toEqual(samples)
+    expect(readFileSync(join(root, 'var/cache/apt/archives/cached.deb')).length, result.output).toBe(262144)
+    expectStdoutTerminal(result.stdout, `CSCB-APT attempt=2 mirror=${mirrors[1]} result=success`, result.output)
+    expect(result.stderr, result.output).toBe('')
+    expect(result.liveAtExit, result.output).toEqual([])
   }, TIMED_CASE_BACKSTOP_MS)
 
-  function expectBudget(result: Awaited<ReturnType<typeof timed>>, total: number) {
+  function expectBudget(result: Awaited<ReturnType<typeof timed>>, total: number, options: { controlledElapsed?: number } = {}) {
     expect(result.code, result.output).toBe(1)
     const terminal = result.stderr.trim().split('\n').filter(line => line.startsWith('CSCB-APT result=exhausted'))
-    expect(terminal).toHaveLength(1)
-    expect(terminal[0]).toMatch(/^CSCB-APT result=exhausted reason=budget elapsed=\d+(?:\.\d+)?$/)
+    expect(terminal, result.output).toHaveLength(1)
+    expect(terminal[0], result.output).toMatch(/^CSCB-APT result=exhausted reason=budget elapsed=\d+(?:\.\d+)?$/)
     const elapsed = Number(/elapsed=([\d.]+)/.exec(terminal[0]!)![1])
-    expect(elapsed).toBeGreaterThanOrEqual(total)
-    expect(result.elapsedMs).toBeGreaterThanOrEqual(total * 1000)
-    // GNU timeout enforces the product deadline independently of scheduling
-    // of this parent or the helper's later budget-observation log.
+    expect(elapsed, result.output).toBeGreaterThanOrEqual(total)
+    if (options.controlledElapsed === undefined) {
+      expect(result.elapsedMs, result.output).toBeGreaterThanOrEqual(total * 1000)
+    } else {
+      expect(elapsed, result.output).toBe(options.controlledElapsed)
+    }
+    // Requested GNU timeout limits stay bounded even when a controlled
+    // deadline adapter supplies the selected cases' actual TERM signal.
     const limits = calls().filter(call => call.kind === 'timeout').map(timeoutSeconds)
-    expect(limits.length).toBeGreaterThan(0)
+    expect(limits.length, result.output).toBeGreaterThan(0)
     for (const seconds of limits) {
-      expect(seconds).toBeGreaterThan(0)
-      expect(seconds).toBeLessThanOrEqual(total)
+      expect(seconds, result.output).toBeGreaterThan(0)
+      expect(seconds, result.output).toBeLessThanOrEqual(total)
     }
     const lastActivity = calls().filter(call => call.kind !== 'timeout').at(-1)!
-    expect(completedActivities()).not.toContain(lastActivity.pid)
-    expect(result.output).not.toContain('attempts=')
-    expect(result.output).not.toContain('result=stalled')
-    expect(result.liveAtExit).toEqual([])
+    expect(completedActivities(), result.output).not.toContain(lastActivity.pid)
+    expect(result.output, result.output).not.toContain('attempts=')
+    expect(result.output, result.output).not.toContain('result=stalled')
+    expect(result.liveAtExit, result.output).toEqual([])
   }
 
   test.each(['update', 'install', 'setup'] as const)('last mirror uses the total ceiling for progressing %s', async phase => {
-    const result = await timed({ [phase === 'setup' ? 'curl' : phase]: [{ durationMs: 3200, bytes: 8192, archive: phase === 'install' }] }, {
-      args: phase === 'setup' ? ['nodesource-20'] : undefined, env: { CSCB_APT_TOTAL_SECONDS: '2', CSCB_APT_MIRRORS: mirrors[0]! },
+    const samples = [
+      { time: '100.50', bytes: 4096 },
+      { time: '100.99', bytes: 8192 },
+      { time: '101.00', bytes: 16384 },
+      { time: '101.50', bytes: 24576 },
+      { time: '101.99', bytes: 32768 },
+      { time: '102.00', bytes: 40960 },
+    ]
+    const result = await timed({ [phase === 'setup' ? 'curl' : phase]: [{ durationMs: 0, controlled: true, archive: phase === 'install' }] }, {
+      args: phase === 'setup' ? ['nodesource-20'] : undefined,
+      env: { ...controlledProgressWindow(samples, phase), CSCB_APT_TOTAL_SECONDS: '2', CSCB_APT_MIRRORS: mirrors[0]! },
     })
-    expectBudget(result, 2)
+    expectBudget(result, 2, { controlledElapsed: 2 })
     expectAttempts(result.output, 1, mirrors.slice(0, 1))
     const writes = calls().find(call => call.phase === phase && call.kind !== 'timeout')!
     const directory = phase === 'install' ? 'var/cache/apt/archives/partial' : 'var/lib/apt/lists/partial'
-    expect(readFileSync(join(root, directory, `progress-${writes.pid}`)).length).toBeGreaterThan(1024)
+    expect(readFileSync(join(root, directory, `progress-${writes.pid}`)).length, result.output).toBeGreaterThan(1024)
+    expect(windowSamples(), result.output).toEqual(samples)
+    expect(result.stderr, result.output).toBe('CSCB-APT result=exhausted reason=budget elapsed=2\n')
   }, TIMED_CASE_BACKSTOP_MS)
 
   test('total clock spans attempts instead of resetting on rotation', async () => {

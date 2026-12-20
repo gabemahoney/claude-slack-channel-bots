@@ -117,6 +117,12 @@ TERM at a hard edge (the hard and reserve rows). The helper's own KILL follows
 five controlled grace seconds. The first grace advance waits for the
 stubborn grandchild's recorded TERM receipt.
 
+Separate `controlledProgressWindow` rows cover burst/cache expiry and
+last-mirror update/install/setup ceilings using `controlledWindow`'s
+growth-phase option. Their timeout shim also records requested argv before
+running GNU timeout with `-k 0s 0s`; scripted samples update the selected
+command's progress file and clock after readiness.
+
 Completed and partial Ubuntu/third-party index markers and archive markers
 let the tests observe retention across attempts.
 

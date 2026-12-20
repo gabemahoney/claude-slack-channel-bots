@@ -120,6 +120,14 @@ continued stall enforcement and conditional index retention. These inert
 cases establish helper behavior; native apt reuse and slow-mirror throughput
 still need scheduler evidence.
 
+Separate `controlledProgressWindow` rows use scripted `controlledWindow`
+samples for burst/cache expiry and last-mirror update/install/setup ceilings.
+The growth-phase option writes the selected command's lists/archives progress
+file after readiness, and ceiling rows require exact budget exhaustion at two
+controlled seconds. These rows retain real groups, signals and traversal with
+GNU wall timers disabled; elapsed wall-time throughput and GNU timer
+enforcement remain outside this coverage.
+
 The same test file checks phase-completion and stderr contracts with inert
 apt/curl/dpkg boundaries and real process groups, waits and signals:
 
