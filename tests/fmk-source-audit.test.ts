@@ -7498,18 +7498,33 @@ test('native current custody registers the inherited display settings before pre
 })
 
 describe('stub covered FileChanged transport', () => {
-  // The longest path has nine 1.8 s waits. Bound the worker first, leaving
-  // five more seconds for termination, output and cleanup before Bun times out.
+  // Normally ~0.2 s; the 1.8 s readiness cap expired on an 8 GiB-capped host.
+  // Each barrier allows 10 s, but all workers (including a reconnect) share
+  // one case deadline: readiness through 17.9 s, then 1.1 s signal/settle,
+  // 5 s post-exit hook completion, 1 s assertions/termination, and 5 s cleanup
+  // before Bun's 30 s cap. Signal-controlled workers share the lifetime guard
+  // too; it cannot supply a death inside the earlier 1 s signal measurement.
   // These are hang backstops, not performance assertions.
+  const COVERED_STUB_READY_TIMEOUT_MS = 10_000
   const COVERED_STUB_WORKER_TIMEOUT_MS = 25_000
   const COVERED_STUB_TEST_TIMEOUT_MS = COVERED_STUB_WORKER_TIMEOUT_MS + 5_000
-  let running: { root: string; closing: boolean; body: Promise<void>;
+  const COVERED_STUB_SIGNAL_RESERVE_MS = 1_100
+  const COVERED_STUB_POST_EXIT_RESERVE_MS = 5_000
+  const COVERED_STUB_ASSERT_RESERVE_MS = 1_000
+  let running: { root: string; closing: boolean; body: Promise<void>; deadline: number;
+    lifetimeTimer?: ReturnType<typeof setTimeout>;
     workers: Array<{ child: ReturnType<typeof spawn>; ended: Promise<number | null> }> }
   function isolated<Args extends unknown[]>(body: (root: string, ...args: Args) => void | Promise<void>) {
     return (...args: Args) => {
       const root = mkdtempSync(join(tmpdir(), 'cscb-covered-stub-'))
-      const run: typeof running = { root, closing: false, body: Promise.resolve(), workers: [] }
+      const run: typeof running = { root, closing: false, body: Promise.resolve(), workers: [],
+        deadline: performance.now() + COVERED_STUB_WORKER_TIMEOUT_MS }
       running = run
+      // One guard for the entire case, not a fresh worker timeout on resume.
+      // SIGKILL also bounds deliberately TERM-resistant/signal-control workers.
+      run.lifetimeTimer = setTimeout(() => {
+        for (const f of run.workers) f.child.kill('SIGKILL')
+      }, Math.max(1, run.deadline - performance.now()))
       // Keep the actual body after Bun stops awaiting a timed-out test. Its
       // closures own this root, and afterEach drains it before removing files.
       run.body = Promise.resolve().then(() => body(root, ...args)).catch(error => {
@@ -7530,6 +7545,7 @@ describe('stub covered FileChanged transport', () => {
     await Promise.allSettled([run.body])
     cleanupBlockedWake(run.root)
     rmSync(run.root, { recursive: true, force: true })
+    clearTimeout(run.lifetimeTimer)
   }, COVERED_STUB_TEST_TIMEOUT_MS)
   async function fixture(root: string, covered = true, omit?: string, mode = 'at-once', resume?: string, fault?: string,
     signalControl?: 'idle' | 'hook', wakeGroups = 1, native?: { equal?: boolean; config?: boolean },
@@ -7595,7 +7611,7 @@ esac
       : ['--session-id', sid, '--debug-file', debug] : []
     const child = spawn('/bin/bash', [script, '--settings', JSON.stringify({ hooks }), ...(resume ? ['--resume', resume] : []), ...nativeArgs], {
       detached: !!signalControl, // Match the probes' separate session, still signal only this PID.
-      cwd: root, timeout: signalControl ? undefined : COVERED_STUB_WORKER_TIMEOUT_MS, env: hostSafeChildEnv(root, { tools: ['jq', 'cat', 'rm', 'mkdir', 'sed', 'sha256sum', 'date', 'stat', 'mv'],
+      cwd: root, env: hostSafeChildEnv(root, { tools: ['jq', 'cat', 'rm', 'mkdir', 'sed', 'sha256sum', 'date', 'stat', 'mv'],
         extras: native?.config ? { CLAUDE_CONFIG_DIR: join(root, 'native-config') } : {} }),
       stdio: ['pipe', 'ignore', 'pipe'],
     })
@@ -7607,13 +7623,19 @@ esac
     const submissions = () => readdirSync(root).filter(n => /^stub-claude-hooks\..*\.jsonl$/.test(n))
       .flatMap(n => readFileSync(join(root, n), 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)))
       .filter(r => r.command === 'submitted')
-    const wait = async (check: () => boolean) => {
-      const deadline = Date.now() + 1800
-      while (!run.closing && !check() && Date.now() < deadline && child.exitCode === null) await Bun.sleep(10)
+    const wait = async (check: () => boolean, afterExit = false) => {
+      // Post-exit work spends the reserved completion budget, never a fresh
+      // case budget. Unlike live readiness, it must allow an exited worker.
+      const caseDeadline = run.deadline - COVERED_STUB_ASSERT_RESERVE_MS - (afterExit ? 0
+        : COVERED_STUB_SIGNAL_RESERVE_MS + COVERED_STUB_POST_EXIT_RESERVE_MS)
+      const deadline = Math.min(performance.now() + COVERED_STUB_READY_TIMEOUT_MS, caseDeadline)
+      while (!run.closing && !check() && performance.now() < deadline &&
+        (afterExit || child.exitCode === null && child.signalCode === null)) await Bun.sleep(10)
       // Bun does not cancel a timed-out body. Stop it before another assertion
       // runs against the worker that afterEach has deliberately torn down.
       if (run.closing) throw new Error('covered stub test has ended')
-      expect({ ready: check(), error }).toEqual({ ready: true, error: '' })
+      expect(performance.now() < caseDeadline, 'covered stub readiness exceeded shared case budget').toBe(true)
+      expect({ ready: check(), error }, 'covered stub readiness condition was not met').toEqual({ ready: true, error: '' })
     }
     const send = async (texts: string[]) => {
       const body = texts.map((t, i) => `[agent-director: message ${i + 1} of ${texts.length}]\n${t}`).join('\n\n')
@@ -7677,10 +7699,14 @@ esac
     await Bun.sleep(30) // Past post-key work, inside the next read.
   }
   async function expectSingleSignalExit(f: Awaited<ReturnType<typeof fixture>>, signal: NodeJS.Signals = 'SIGTERM') {
+    // Fail before observation if the shared guard could enter its 1 s window;
+    // even the SIGKILL case must prove death from the explicit signal below.
+    expect(performance.now() + COVERED_STUB_SIGNAL_RESERVE_MS < running.deadline - COVERED_STUB_ASSERT_RESERVE_MS,
+      'covered stub readiness left no signal observation budget').toBe(true)
     const started = performance.now()
     let timer: number | undefined
-    // This timer only observes the deadline. Only finally may send a cleanup
-    // SIGKILL, after the assertions; no timeout can supply the asserted death.
+    // This timer only observes the deadline. The case guard is fenced out of
+    // this window above; no timeout can supply the asserted death.
     const deadline = new Promise<undefined>(resolve => { timer = setTimeout(resolve, 1000) })
     try {
       process.kill(f.child.pid!, signal) // One PID, never a process group.
@@ -8166,9 +8192,7 @@ printf 'tail\\n\\n' >&2
         // The hook may finish under its own budget; its output is never
         // dispatched from an EXIT trap or any other background process.
         writeFileSync(join(root, 'release-wake'), '')
-        const deadline = Date.now() + 1000
-        while (!existsSync(join(root, 'wake-finished')) && Date.now() < deadline) await Bun.sleep(10)
-        expect(existsSync(join(root, 'wake-finished'))).toBe(true)
+        await f.wait(() => existsSync(join(root, 'wake-finished')), true)
         expect(existsSync(join(root, 'body'))).toBe(false)
         expect(f.submissions()).toEqual([])
         expect(f.rows('UserPromptSubmit')).toEqual([])
