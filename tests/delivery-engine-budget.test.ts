@@ -2,6 +2,7 @@
  * spends its fresh reads only when the budget also covers its key, and typed
  * text keeps its lease through a budget wait until its Enter. Every timestamp
  * is the injected fake clock's; disk steps settle before virtual time moves. */
+import { expectRejection } from './test-helpers/promise-assertions.ts'
 import { afterEach, expect, test } from 'bun:test'
 import type { SendKeysParams } from 'agent-director'
 import { createDeliveryCallBudget, DELIVERY_MAX_AD_CALLS_PER_S, DELIVERY_ROW_POLL_MS, DeliveryBudgetWait, ENTER_DELAY_MS } from '../src/delivery-engine.ts'
@@ -483,7 +484,7 @@ test.each(['next_step', 'after_turn'] as const)('covered %s unknown recovery res
     // The old multipart traffic need only fill this persona's budget; it
     // contributes no custody, repeat counter or part retry state to this Pair.
     for (let n = 0; n < LIMIT - 4; n++) budget()
-    await expect(step()).rejects.toBeInstanceOf(Error)
+    expect(await expectRejection(step())).toBeInstanceOf(Error)
     const intent = h.intent()
     expect(h.calls.sendKeysCalls).toHaveLength(1)
     // Apply assignment 1's poll spacing even on the original code: this
@@ -525,7 +526,7 @@ test.each(['next_step', 'after_turn'] as const)('covered %s qualified-read budge
   h.script.getDeliveryResult = cannedDeliveryLookup(null, 'unknown')
   try {
     for (let i = 0; i < LIMIT - 6; i++) budget()
-    await expect(step()).rejects.toBeInstanceOf(Error)
+    expect(await expectRejection(step())).toBeInstanceOf(Error)
     const intent = h.intent()
     await h.advance(1000); await clock.advance(1000)
     h.read(async () => {
@@ -564,7 +565,7 @@ test.each(['next_step', 'after_turn'] as const)('covered %s genuine recovery row
   }
   h.script.getDeliveryResult = cannedDeliveryLookup(null, 'unknown')
   try {
-    await expect(step()).rejects.toBeInstanceOf(Error)
+    expect(await expectRejection(step())).toBeInstanceOf(Error)
     await h.advance(h.module.COVERED_DELIVERY_POLL_MS)
     h.read(async () => { throw errCallTimeout('get') })
     expect(await step()).toBe('waiting')

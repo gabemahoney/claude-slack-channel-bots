@@ -152,6 +152,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -509,13 +510,26 @@ describe('parseContainerStats (docker stats, for the memory watchdog)', () => {
 })
 
 describe('the Claude credentials', () => {
+  test.each([{}, { DISABLE_PROMPT_CACHING: '0' }])('bot Claudes always inherit disabled prompt caching through docker run (%#)', async host => {
+    const claude = claudeChildEnv(host)
+    expect(claude.childEnv.DISABLE_PROMPT_CACHING).toBe('1')
+    expect(claude.names.filter(name => name === 'DISABLE_PROMPT_CACHING')).toEqual(['DISABLE_PROMPT_CACHING'])
+    const args = buildRunArgs(runSpec({ secretEnvNames: claude.names }))
+    expect(args.slice(args.indexOf('DISABLE_PROMPT_CACHING') - 1, args.indexOf('DISABLE_PROMPT_CACHING') + 1))
+      .toEqual(['--env', 'DISABLE_PROMPT_CACHING'])
+    assertSafeRunArgs(args, HOME)
+    const { calls, spawn } = recordingSpawn()
+    await new DockerCli(spawn, minimalChildEnv({})).run(args, { timeoutMs: 1000, extraEnv: claude.childEnv })
+    expect(calls[0]!.options.env.DISABLE_PROMPT_CACHING).toBe('1')
+  })
+
   test("claudeChildEnv maps CI_ANTHROPIC_* to ANTHROPIC_* and never reads the host's own ANTHROPIC_*", () => {
     const env = hostEnv()
     expect(claudeChildEnv(env)).toEqual({
-      childEnv: { ANTHROPIC_API_KEY: GATEWAY_KEY, ANTHROPIC_BASE_URL: 'https://gateway.invalid', ANTHROPIC_MODEL: 'model-x' },
-      names: ['ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_MODEL'],
+      childEnv: { DISABLE_PROMPT_CACHING: '1', ANTHROPIC_API_KEY: GATEWAY_KEY, ANTHROPIC_BASE_URL: 'https://gateway.invalid', ANTHROPIC_MODEL: 'model-x' },
+      names: ['DISABLE_PROMPT_CACHING', 'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_MODEL'],
     })
-    expect(claudeChildEnv({ ANTHROPIC_API_KEY: env.ANTHROPIC_API_KEY, CI_ANTHROPIC_MODEL: '' })).toEqual({ childEnv: {}, names: [] })
+    expect(claudeChildEnv({ ANTHROPIC_API_KEY: env.ANTHROPIC_API_KEY, CI_ANTHROPIC_MODEL: '' })).toEqual({ childEnv: { DISABLE_PROMPT_CACHING: '1' }, names: ['DISABLE_PROMPT_CACHING'] })
   })
 
   test.each([
@@ -551,7 +565,7 @@ describe('minimalChildEnv', () => {
     await docker.run(['run', 'x'], { timeoutMs: 1000, extraEnv: claudeChildEnv(hostEnv()).childEnv })
     expect(calls.map((c) => c.argv)).toEqual([['docker', 'ps'], ['docker', 'run', 'x']])
     expect(Object.keys(calls[0]!.options.env).sort()).toEqual(['DOCKER_HOST', 'HOME', 'PATH', 'TMUX_TMPDIR', 'USER'])
-    expect(Object.keys(calls[1]!.options.env).sort()).toEqual(['ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_MODEL', 'DOCKER_HOST', 'HOME', 'PATH', 'TMUX_TMPDIR', 'USER'])
+    expect(Object.keys(calls[1]!.options.env).sort()).toEqual(['ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_MODEL', 'DISABLE_PROMPT_CACHING', 'DOCKER_HOST', 'HOME', 'PATH', 'TMUX_TMPDIR', 'USER'])
     expect(calls[1]!.options.env.ANTHROPIC_API_KEY).toBe(GATEWAY_KEY)
   })
 })
@@ -689,7 +703,7 @@ describe('TestContainer', () => {
 
   test('writeFile refuses a mode that is not three octal digits, and reports a failed write by path and exit code', async () => {
     const ok = recordingSpawn()
-    await expect(new TestContainer(new DockerCli(ok.spawn, {}), NAME).writeFile('/x', 'y', '6000')).rejects.toThrow('three octal digits')
+    await expectRejectionToThrow(new TestContainer(new DockerCli(ok.spawn, {}), NAME).writeFile('/x', 'y', '6000'), 'three octal digits')
     expect(ok.calls).toEqual([])
     const failing = recordingSpawn({ code: 1, stderr: LEAK_SENTINEL })
     let err: unknown

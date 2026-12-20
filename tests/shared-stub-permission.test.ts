@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test'
+import * as readRetry from './integration/fixtures/ad-read-retry.ts'
 import { readFileSync } from 'node:fs'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
@@ -315,6 +316,7 @@ async function startup(fault: StartupFault, command = 'notice-end', image = true
       resolve() { loads.push('resolve'); if (fault === 'resolve' || fault === 'any-package') throw Error(canary); return 'inert:ad' },
       async load(name: string) {
         loads.push(name)
+        if (name === './ad-read-retry.ts') return readRetry
         if (name.startsWith('./')) return {} // Local fixture functions are never called in these startup cases.
         if (fault === 'any-package') throw Error(canary)
         if (name === 'inert:ad') {

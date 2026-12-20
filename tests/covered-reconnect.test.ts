@@ -1,3 +1,4 @@
+import { expectRejection } from './test-helpers/promise-assertions.ts'
 import { describe, expect, test } from 'bun:test'
 import { createCoveredReconnect } from '../src/covered-delivery.ts'
 import { createDeliveryLifecycle } from '../src/delivery-lifecycle.ts'
@@ -48,7 +49,7 @@ describe('b.6hj conditional reconnect runtime guard', () => {
       },
     }
     try {
-      await expect(run(input)).rejects.toBeInstanceOf(errCallTimeout().constructor)
+      expect(await expectRejection(run(input))).toBeInstanceOf(errCallTimeout().constructor)
       expect(await run(input)).toBe('deferred')
       expect(await run(input)).toBe('deferred')
       expect(h.calls).toEqual(['pause', 'resume'])
@@ -64,7 +65,7 @@ describe('b.6hj conditional reconnect runtime guard', () => {
     const h = fixture()
     let attempts = 0
     h.input.resume = async () => { h.calls.push('resume'); if (++attempts === 1) throw errTmuxSessionCreate() }
-    await expect(h.run()).rejects.toBeInstanceOf(errTmuxSessionCreate().constructor)
+    expect(await expectRejection(h.run())).toBeInstanceOf(errTmuxSessionCreate().constructor)
     expect(await h.run()).toBe('ok')
     expect(h.calls.filter(call => call === 'pause')).toHaveLength(1)
     expect(h.calls).toEqual(['get', 'pause', 'get', 'resume', 'get', 'get', 'resume'])

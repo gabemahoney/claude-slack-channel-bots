@@ -2,6 +2,12 @@
 
 Run `/debug-slack-channel-bots` in Claude Code for guided diagnosis, or follow a symptom below to its full entry.
 
+**/interject returns an HTTP error** Correct the method, JSON fields, persona, origin or body size for the status; for a storage failure, repair storage before retrying. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-interject-returns-an-http-error).
+
+**A Slack tool refuses its target** Check the applied target scope and persona's Slack access. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-slack-tool-refuses-its-target).
+
+**Memory-read rules did not refresh** Check agent-director availability, then restart the server or confirm a later directory-set change. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-memory-read-rules-did-not-refresh).
+
 **A channel request or confirmation is refused** Check current intent and review the fresh preview before confirming again. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-channel-request-or-confirmation-is-refused).
 
 **A persona posts a *Configuration change not applied* notice** Fix storage, review the fresh preview and confirm afresh. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-configuration-change-not-applied-notice).
@@ -31,6 +37,8 @@ Run `/debug-slack-channel-bots` in Claude Code for guided diagnosis, or follow a
 **A launch fails with `ErrDeliveryUnsupported`** This non-transient launch failure has name-only diagnostics. Check version compatibility and report the unsupported launch delivery as a defect. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-launch-fails-with-errdeliveryunsupported).
 
 **A persona seems silent after its `model` was set or changed** Correct the name (or remove `model`) in `config.json`, confirm the change, then run `claude-slack-channel-bots clean_restart <bot>` to start the persona fresh. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-seems-silent-after-its-model-was-set-or-changed).
+
+**`/compact` or auto-compaction does nothing** For the cache TTL-order HTTP 400, set `"DISABLE_PROMPT_CACHING": "1"` in the persona's Claude settings `env` and restart the persona. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-compact-or-auto-compaction-does-nothing).
 
 **Acknowledgement reaction missing or stuck** Check the persona's own name or Off, otherwise its inherited default, enabled emoji availability, and whether the confirmed value reached its next Launch or server start. Use `message-delivered` to confirm delivery. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-acknowledgement-reaction-missing-or-stuck).
 
@@ -184,11 +192,7 @@ A required-transcript warning needs a valid read or full receipt to clear automa
 ---
 ## Server log rotation
 
-The server daemon writes runtime output to `~/.config/claude-slack-channel-bots/server.log` (and `clean_restart.log` for the `clean_restart` subcommand). Rotation is built into CSCB, so it applies on every machine with no per-host logrotate config: when the active file crosses `CSCB_LOG_MAX_BYTES` it is rolled to `server.log.1`, the previous `.1` → `.2`, and so on up to `CSCB_LOG_KEEP` generations; the oldest is discarded. The log and its uncompressed rotated generations hold message text regardless of `message_archive_db`; see [Message text and privacy](server-settings.md#message-text-and-privacy) and the [environment variables](server-settings.md#environment-variables) for size, retention and verbosity settings.
-
-`stop --stop-bots` and `clean_restart` append their bot-teardown report lines to `server.log`, while the server is stopped or, for `clean_restart <bot>…`, while it runs (see [What the command prints when a bot can't be stopped](cli.md#what-the-command-prints-when-a-bot-cant-be-stopped)); those lines take the same timestamped form and are rotated the same way.
-
-Note this covers only `server.log` / `clean_restart.log`. `startup-errors.log` and `permission-trail.jsonl` are separate append-only files with their own retention (see below). The cron log is never rotated; `cron_log_max_bytes` caps it instead (see [The cron log](scheduled-prompts.md#the-cron-log)).
+The server daemon writes runtime output to `~/.config/claude-slack-channel-bots/server.log` (and `clean_restart.log` for `clean_restart`); CSCB rotates both without per-host setup when the active file crosses `CSCB_LOG_MAX_BYTES`, moving it to `.1` and older generations onward up to `CSCB_LOG_KEEP`, then discarding the oldest. These uncompressed logs hold message text regardless of `message_archive_db` (see [Message text and privacy](server-settings.md#message-text-and-privacy) and the [size, retention and verbosity settings](server-settings.md#environment-variables)); `stop --stop-bots` and `clean_restart` append [timestamped bot-teardown reports](cli.md#what-the-command-prints-when-a-bot-cant-be-stopped) to `server.log` under the same rotation, while the server is stopped or, for `clean_restart <bot>…`, while it runs. `startup-errors.log` and `permission-trail.jsonl` are separate append-only files with their own retention (see below); the cron log is capped by `cron_log_max_bytes`, never rotated (see [The cron log](scheduled-prompts.md#the-cron-log)).
 
 ---
 ## Startup errors

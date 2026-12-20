@@ -134,6 +134,7 @@ import {
   _resetRestartState,
   _setCleanExitRelaunchDelay,
   _setRestartNow,
+  _setRestartTimerClock,
   cancelAllRestartTimers,
   cancelRestartTimer,
   CLEAN_EXIT_RELAUNCH_DELAY,
@@ -852,8 +853,8 @@ describe('cancelRestartTimer — per-persona clear', () => {
 })
 
 // ---------------------------------------------------------------------------
-// Restart timers follow the guide's short-real-timer exception. Only the
-// history clock is virtual; human-clamp arming is recorded synchronously.
+// Restart timers, clean-exit checks and history share virtual time: a real
+// pause between the two timer arms cannot reverse their virtual deadlines.
 describe('session-connected restart cancellation (b.a4b)', () => {
   const KEY = 'persona_connected'
   const OTHER = 'persona_other'
@@ -869,31 +870,43 @@ describe('session-connected restart cancellation (b.a4b)', () => {
       spyOn(console, 'error').mockImplementation((...args) => { lines.push(args.map(String).join(' ')) }),
     ]
     _setRestartNow(clock.now)
+    _setRestartTimerClock(clock)
     _setCleanExitRelaunchDelay(FAST_DELAY_S / 2)
   })
   afterEach(() => {
     try {
       _resetRestartState()
+      expect(clock.pendingCount()).toBe(0)
       assertNoLeak(lines)
     } finally { for (const spy of spies.reverse()) spy.mockRestore() }
   })
   const cancels = () => lines.filter(line => line.startsWith('[slack] Cancelled restart timer'))
 
-  test.each([false, true])('cancels a pending schedule (human-clamped=%s) and its check exactly once, leaving the other persona alone', async humanTrigger => {
+  test.each([
+    [false, 0],
+    [true, 0],
+    [false, 8], // A real pause between OTHER's restart arm and its check arm.
+  ] as const)('cancels a pending schedule (human-clamped=%s, arm-pause=%s ms) and its check exactly once, leaving the other persona alone', async (humanTrigger, pauseMs) => {
     const opts = { restartDelay: FAST_DELAY_S, isSessionAliveResult: LIVENESS_READING_LIVE, isSessionConnectedResult: true }
     const deps = makeDeps(opts)
     initRestart(deps)
-    scheduleRestart(OTHER, '/cwd/other')
+    let arms = 0
+    if (pauseMs > 0) _setRestartTimerClock({
+      setTimeout(callback, ms) {
+        const handle = clock.setTimeout(callback, ms)
+        if (++arms === 1) Bun.sleepSync(pauseMs)
+        return handle
+      },
+      clearTimeout: clock.clearTimeout,
+    })
+    try { scheduleRestart(OTHER, '/cwd/other') }
+    finally { _setRestartTimerClock(clock) }
+    if (pauseMs > 0) expect(arms).toBe(2)
     if (humanTrigger) {
       opts.restartDelay = BASE_S
-      const delays: number[] = []
-      const timer = spyOn(globalThis, 'setTimeout').mockImplementation(((_callback: unknown, delay: number) => {
-        delays.push(delay)
-        return 0
-      }) as unknown as typeof setTimeout)
-      try { scheduleRestart(KEY, '/cwd/connected', undefined, { humanTrigger: true }) }
-      finally { timer.mockRestore() }
-      expect(delays).toEqual([HUMAN_TRIGGER_DELAY_CEILING * 1000])
+      const before = new Set(clock.pending().map(timer => timer.id))
+      scheduleRestart(KEY, '/cwd/connected', undefined, { humanTrigger: true })
+      expect(clock.pending().filter(timer => !before.has(timer.id)).map(timer => timer.delayMs)).toEqual([HUMAN_TRIGGER_DELAY_CEILING * 1000])
     } else scheduleRestart(KEY, '/cwd/connected')
     expect(isRestartPendingOrActive(KEY)).toBe(true)
     expect(cancelRestartTimer(KEY, { reason: 'session-connected' })).toBe(true)
@@ -902,13 +915,16 @@ describe('session-connected restart cancellation (b.a4b)', () => {
     expect(cancelRestartTimer(KEY, { reason: 'session-connected' })).toBe(false)
     expect(cancelRestartTimer('never-scheduled', { reason: 'session-connected' })).toBe(false)
     expect(cancels()).toEqual([`[slack] Cancelled restart timer for persona=${KEY}`])
-    await Bun.sleep(WAIT_MS)
+    await clock.advance(FAST_DELAY_S * 1000 / 2)
+    expect(deps.isSessionAliveCalls).toEqual([OTHER])
+    await clock.advance(FAST_DELAY_S * 1000 / 2)
     expect(deps.isSessionAliveCalls).toEqual([OTHER, OTHER])
     expect(deps.reconnectSessionCalls).toEqual([])
     expect(deps.launchSessionCalls).toEqual([])
     expect(deps.killSessionCalls).toEqual([])
     expect(cancels()).toHaveLength(1)
     expect(isRestartPendingOrActive(OTHER)).toBe(false)
+    expect(clock.pendingCount()).toBe(0)
   })
 
   test('retains the failure count and cap-notified latch; teardown still forgets them through its separate accounting reset', () => {
@@ -917,6 +933,7 @@ describe('session-connected restart cancellation (b.a4b)', () => {
     expect(shouldNotifyCap(KEY, RESTART_FAILURE_CAP)).toBe(true)
     scheduleRestart(KEY, '/cwd/connected')
     expect(cancelRestartTimer(KEY, { reason: 'session-connected' })).toBe(true)
+    expect(clock.pendingCount()).toBe(0)
     expect(getFailureCount(KEY)).toBe(RESTART_FAILURE_CAP)
     expect(isAtCap(KEY, RESTART_FAILURE_CAP)).toBe(true)
     expect(shouldNotifyCap(KEY, RESTART_FAILURE_CAP)).toBe(false)
@@ -933,21 +950,23 @@ describe('session-connected restart cancellation (b.a4b)', () => {
     const deps = makeDeps({ restartDelay: BASE_S, isSessionAliveResult: LIVENESS_READING_DEAD_ENDED })
     initRestart(deps)
     scheduleRestart(KEY, '/cwd/connected')
-    await Bun.sleep(WAIT_MS)
+    await clock.advance(FAST_DELAY_S * 1000 / 2)
     expect(deps.launchSessionCalls.map(call => call.key)).toEqual([KEY])
     scheduleRestart(KEY, '/cwd/connected')
     expect(isRestartPendingOrActive(KEY)).toBe(true)
     expect(cancelRestartTimer(KEY, { reason: 'session-connected' })).toBe(true)
     scheduleRestart(KEY, '/cwd/connected')
     expect(lines.filter(line => line === cleanExitLoopGuardLine(KEY, 0, BASE_S, BASE_S))).toHaveLength(2)
-    await Bun.sleep(WAIT_MS)
+    await clock.advance(FAST_DELAY_S * 1000 / 2)
     expect(deps.isSessionAliveCalls).toEqual([KEY, KEY])
     expect(deps.launchSessionCalls.map(call => call.key)).toEqual([KEY])
     expect(cancelRestartTimer(KEY)).toBe(true)
+    expect(clock.pendingCount()).toBe(0)
     scheduleRestart(KEY, '/cwd/connected')
-    await Bun.sleep(WAIT_MS)
+    await clock.advance(FAST_DELAY_S * 1000 / 2)
     expect(deps.launchSessionCalls.map(call => call.key)).toEqual([KEY, KEY])
     expect(isRestartPendingOrActive(KEY)).toBe(false)
+    expect(clock.pendingCount()).toBe(0)
   })
 
   test('invalidates a clean-exit probe that was awaiting liveness when the session connected', async () => {
@@ -957,14 +976,16 @@ describe('session-connected restart cancellation (b.a4b)', () => {
     deps.isSessionAlive = async key => { deps.isSessionAliveCalls.push(key); entered.resolve(); return probe.promise }
     initRestart(deps)
     scheduleRestart(KEY, '/cwd/connected')
+    await clock.advance(FAST_DELAY_S * 1000 / 2)
     await entered.promise
     expect(cancelRestartTimer(KEY, { reason: 'session-connected' })).toBe(true)
     probe.resolve(LIVENESS_READING_DEAD_ENDED)
-    await Bun.sleep(WAIT_MS)
+    await clock.flush()
     expect(deps.isSessionAliveCalls).toEqual([KEY])
     expect(deps.launchSessionCalls).toEqual([])
     expect(deps.reconnectSessionCalls).toEqual([])
     expect(isRestartPendingOrActive(KEY)).toBe(false)
+    expect(clock.pendingCount()).toBe(0)
   })
 
   test.each(['active', 'serializer-queued'] as const)('leaves already-fired %s work active; its connected-session skip still prevents reconnect/launch', async mode => {
@@ -983,7 +1004,7 @@ describe('session-connected restart cancellation (b.a4b)', () => {
     }
     initRestart(deps)
     scheduleRestart(KEY, '/cwd/connected', undefined, { humanTrigger: true })
-    await Bun.sleep(WAIT_MS)
+    await clock.advance(FAST_DELAY_S * 1000)
     await entered.promise
     try {
       expect(isRestartPendingOrActive(KEY)).toBe(true)
@@ -997,6 +1018,7 @@ describe('session-connected restart cancellation (b.a4b)', () => {
     expect(deps.launchSessionCalls).toEqual([])
     expect(lines).toContain(`[slack] Session already reconnected — skipping restart for persona=${KEY}`)
     expect(isRestartPendingOrActive(KEY)).toBe(false)
+    expect(clock.pendingCount()).toBe(0)
   })
 })
 
@@ -7823,13 +7845,17 @@ describe('the restart path makes no attempt while P\'s live-row sequence runs', 
     ['a scheduled restart', undefined],
     ['a human-triggered restart request', { humanTrigger: true }],
   ])('%s for P whose timer fires while its sequence runs: the work answers sequence-waiting with no probe, reconnect, kill or launch, nothing recorded and nothing toward the cap; Q beside it restarts as before', async (_entry, opts) => {
+    const clock = createFakeClock()
+    _setRestartTimerClock(clock)
     recordFailure(P)
     const deps = sequenceDeps((key) => key === P)
     initRestart(deps)
 
     scheduleRestart(P, CWD[P]!, undefined, opts)
     scheduleRestart(Q, CWD[Q]!, undefined, opts)
-    await Bun.sleep(WAIT_MS)
+    await clock.advance(FAST_DELAY_S * 1000)
+    expect(outcomes).toEqual([{ key: Q, outcome: RESTART_OUTCOME_LAUNCHED }])
+    await clock.advance(FAST_DELAY_S * 1000)
 
     // Q, with no failure on record, fires first.
     expect(outcomes).toEqual([{ key: Q, outcome: RESTART_OUTCOME_LAUNCHED }, { key: P, outcome: RESTART_OUTCOME_SEQUENCE_WAITING }])
@@ -7837,6 +7863,7 @@ describe('the restart path makes no attempt while P\'s live-row sequence runs', 
     expect(deps.killSessionCalls).toEqual([])
     expect(deps.launchSessionCalls.map((call) => call.key)).toEqual([Q])
     expect(asked).toEqual([...Q_RUN_ASKS, P])
+    expect(clock.pendingCount()).toBe(0)
   })
 
   test.each<[string, boolean, RestartRetryOutcome]>([
@@ -8065,13 +8092,17 @@ describe('the restart path makes no attempt while an old life holds P\'s working
     ['a scheduled restart', undefined],
     ['a human-triggered restart request (the lost-message trigger\'s)', { humanTrigger: true }],
   ])('%s for a held P: the work answers sequence-waiting with no probe, reconnect, kill or launch, nothing recorded and nothing toward the cap, the hook asked once; Q beside it restarts as before', async (_entry, opts) => {
+    const clock = createFakeClock()
+    _setRestartTimerClock(clock)
     recordFailure(P)
     const deps = heldDeps((key) => key === P)
     initRestart(deps)
 
     scheduleRestart(P, CWD[P]!, undefined, opts)
     scheduleRestart(Q, CWD[Q]!, undefined, opts)
-    await Bun.sleep(WAIT_MS)
+    await clock.advance(FAST_DELAY_S * 1000)
+    expect(outcomes).toEqual([{ key: Q, outcome: RESTART_OUTCOME_LAUNCHED }])
+    await clock.advance(FAST_DELAY_S * 1000)
 
     // Q, with no failure on record, fires first.
     expect(outcomes).toEqual([{ key: Q, outcome: RESTART_OUTCOME_LAUNCHED }, { key: P, outcome: RESTART_OUTCOME_SEQUENCE_WAITING }])
@@ -8079,6 +8110,7 @@ describe('the restart path makes no attempt while an old life holds P\'s working
     expect(deps.killSessionCalls).toEqual([])
     expect(deps.launchSessionCalls.map((call) => call.key)).toEqual([Q])
     expect(asked).toEqual([...Q_RUN_ASKS, P])
+    expect(clock.pendingCount()).toBe(0)
   })
 
   test('the retry entry for a held P: sequence-waiting, with no agent-director call, nothing recorded and the hook asked once', async () => {

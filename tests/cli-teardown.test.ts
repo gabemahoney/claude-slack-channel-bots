@@ -243,6 +243,7 @@ import {
   cannedKillResult,
   cannedStatusResult,
   errCallTimeout,
+  errStoreBusy,
   errConfigMalformed,
   errCwdNotFound,
   errGeneric,
@@ -298,11 +299,12 @@ const failOf = (verdict: PrecheckVerdict): { errorClass: AdErrorClass; descripti
 
 /**
  * The classes CLI-precheck column and its notes fail on, common to
- * both calls: CONFLICT, ENVIRONMENT, UNUSABLE NAME and UNCLASSIFIED fail with
- * no retry; UNAVAILABLE is retried; CONFIG fails at once.
+ * both calls: CONFLICT, ENVIRONMENT, UNUSABLE NAME and other UNCLASSIFIED fail with
+ * no retry; UNAVAILABLE and the UNCLASSIFIED ErrStoreBusy exception are retried; CONFIG fails at once.
  */
 function failingRows(verb: PrecheckCall): ErrorRow[] {
   return [
+    ['ErrStoreBusy (UNCLASSIFIED, retried)', () => errStoreBusy(verb), PRECHECK_VERDICT_RETRY, AD_ERROR_CLASS_UNCLASSIFIED],
     ...UNAVAILABLE_FORMS.map(([label, make]): ErrorRow => [`${label} (UNAVAILABLE)`, () => make(verb), PRECHECK_VERDICT_RETRY, AD_ERROR_CLASS_UNAVAILABLE]),
     ['ErrConfigMalformed (CONFIG)', () => errConfigMalformed(), PRECHECK_VERDICT_FAIL_AT_ONCE, AD_ERROR_CLASS_CONFIG],
     ...CONFLICT_CASES.map((c): ErrorRow => [`ErrTmuxSessionConflict, ${c} (CONFLICT)`, () => errTmuxSessionConflict(verb, c), PRECHECK_VERDICT_FAIL, AD_ERROR_CLASS_CONFLICT]),

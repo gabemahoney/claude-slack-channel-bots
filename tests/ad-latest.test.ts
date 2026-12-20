@@ -1,4 +1,5 @@
 /** b.bvq: strict released-AD provenance. All I/O is injected, including time. */
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { describe, expect, spyOn, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -816,7 +817,7 @@ describe('released AD HTTP transport', () => {
   test.each(['https://example.invalid/release', 'http://registry.npmjs.org/package', 'https://user@api.github.com/release'])
   ('anonymous transport still refuses unsupported origin/userinfo: %s', async url => {
     await withCapturedFetch(async () => { throw new Error('unexpected send') }, async calls => {
-      await expect(fetchReleasedAd(url, { signal: new AbortController().signal, maxBytes: AD_METADATA_MAX_BYTES })).rejects.toThrow('Unsupported release origin')
+      await expectRejectionToThrow(fetchReleasedAd(url, { signal: new AbortController().signal, maxBytes: AD_METADATA_MAX_BYTES }), 'Unsupported release origin')
       expect(calls).toEqual([])
     })
   })

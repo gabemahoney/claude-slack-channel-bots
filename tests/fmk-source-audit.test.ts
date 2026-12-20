@@ -1,3 +1,4 @@
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { requireSupportedPersona } from './test-helpers/persona-config.ts'
 
 test('SR8 failure retention uses only bounded queue slots after both token gates', () => {
@@ -4584,7 +4585,7 @@ printf 'RESULT=%s' "$?"`, ['jq', 'grep'])
     expect(err).toBeInstanceOf(agentDirectorClient.ErrConfigMalformed)
     expect(classifyAdError(err)).toEqual({ errorClass: AD_ERROR_CLASS_CONFIG, reportedName: 'ErrConfigMalformed', message: 'invalid timer' })
     expect(adConfigMalformedOnset(err)).toContain('invalid timer')
-    await expect(decode('adConfigMalformedOnset', 'bad', { importAgentDirectorClient: async () => ({}) })).rejects.toThrow('native malformed-config')
+    await expectRejectionToThrow(decode('adConfigMalformedOnset', 'bad', { importAgentDirectorClient: async () => ({}) }), 'native malformed-config')
   })
   test.each([
     ['J', 't19_leg_removed_readded', 'the re-add'],
@@ -5782,7 +5783,7 @@ ${command}`], {
     { method: 'tools/list', tool: 'set_channel_delivery', arguments: {} },
     { method: 'unknown' },
   ])('the actual stub parser refuses an invalid method/tool envelope: %j', async fields => {
-    await expect(dispatcher({})(JSON.stringify({ id: 'fixture-invalid', ...fields }))).rejects.toThrow()
+    await expectRejectionToThrow(dispatcher({})(JSON.stringify({ id: 'fixture-invalid', ...fields })))
   })
 })
 
@@ -5835,7 +5836,7 @@ test('test29 restart authority assertion accepts fresh inventory but detects cha
       // it or replacing it on the next iteration.
       assertNoLeak(writtenFile(f.authority.path))
       if (mutation === 'invalid') writeFileSync(f.authority.path, '{')
-      await expect(printer.print(args, {})).rejects.toThrow()
+      await expectRejectionToThrow(printer.print(args, {}))
     }
     const scenario = readFileSync(join(import.meta.dir, 'integration/test-29-invited-channels.sh'), 'utf8')
     expect(scenario).toContain('sharedAuthorityPreserved "${CONFIG}" "${STORE_BEFORE_RESTART}" "${STORE_FILE}"')

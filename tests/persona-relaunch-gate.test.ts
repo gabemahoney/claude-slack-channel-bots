@@ -49,6 +49,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+import { expectRejection } from './test-helpers/promise-assertions.ts'
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -360,7 +361,7 @@ describe('composePersonaStatusListeners: every listener runs; the result rejects
     const result = run(composed, 'persona_a', CONNECTING)
 
     expect(second).toEqual([['persona_a', CONNECTING]])
-    await expect(result).rejects.toBe(first)
+    expect(await expectRejection(result)).toBe(first)
   })
 
   test('a first listener that throws synchronously: the composed call does not throw, the second is still called, the result rejects with that error', async () => {
@@ -379,7 +380,7 @@ describe('composePersonaStatusListeners: every listener runs; the result rejects
     }).not.toThrow()
 
     expect(second).toEqual([['persona_a', UP]])
-    await expect(result!).rejects.toBe(first)
+    expect(await expectRejection(result!)).toBe(first)
   })
 
   test('a listener rejects while an earlier one is still pending: the result does not settle until the pending one settles, then rejects with the rejecting listener\'s error', async () => {
@@ -403,7 +404,7 @@ describe('composePersonaStatusListeners: every listener runs; the result rejects
     await new Promise((r) => setTimeout(r, 5))
     expect(currentOutcome()).toBe('pending')
     release()
-    await expect(result).rejects.toBe(failure)
+    expect(await expectRejection(result)).toBe(failure)
     expect(currentOutcome()).toBe('rejected')
   })
 
@@ -430,7 +431,7 @@ describe('composePersonaStatusListeners: every listener runs; the result rejects
       result = run(composed, 'persona_a', UP)
     }).not.toThrow()
 
-    await expect(result!).rejects.toBe(first)
+    expect(await expectRejection(result!)).toBe(first)
     expect(order).toEqual(['second threw', 'first rejected'])
   })
 
@@ -449,7 +450,7 @@ describe('composePersonaStatusListeners: every listener runs; the result rejects
       result = run(composed, 'persona_a', UP)
     }).not.toThrow()
 
-    await expect(result!).rejects.toBe(first)
+    expect(await expectRejection(result!)).toBe(first)
   })
 })
 

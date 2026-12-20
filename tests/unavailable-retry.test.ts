@@ -1,3 +1,4 @@
+import { expectRejection, expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import * as sessionInUseRetry from '../src/unavailable-retry.ts'
 import { errSessionInUse } from './test-helpers/agent-director-stub.ts'
 import { readPersonaOwnRow, readPersonaOwnRowStatus } from '../src/session-manager.ts'
@@ -1901,7 +1902,7 @@ describe('unavailable retry: the retry action’s decisions over stand-ins', () 
       },
     }))
 
-    await expect(action(KEY, FULL_RETRY)).rejects.toBe(err)
+    expect(await expectRejection(action(KEY, FULL_RETRY) as Promise<unknown>)).toBe(err)
     expect(given).toBe(isInFlight)
   })
 
@@ -1924,7 +1925,7 @@ describe('unavailable retry: the retry action’s decisions over stand-ins', () 
     const err = errCallTimeout('status')
     const deps = fullModeDeps(RESTART_OUTCOME_LAUNCHED, {}, err)
 
-    await expect(createFullModeRetryAction(deps)(KEY, PENDING_ONLY_RETRY)).rejects.toBe(err)
+    expect(await expectRejection(createFullModeRetryAction(deps)(KEY, PENDING_ONLY_RETRY) as Promise<unknown>)).toBe(err)
     expect(deps.reads).toEqual([[KEY, true]])
     expect(deps.calls).toEqual([])
   })
@@ -4980,7 +4981,7 @@ describe('unavailable retry: ENVIRONMENT arms from any verb, is never counted, i
     ['a plain read-pane through the outage wrapper', async (h, key) => {
       const err = errTmuxNotAvailable(undefined, 'read-pane')
       h.script({ readPaneError: err })
-      await expect(readPaneSucceeds(h, key)).rejects.toBe(err)
+      expect(await expectRejection(readPaneSucceeds(h, key))).toBe(err)
     }, { readPaneCalls: 1 }],
     ['the permission poller’s get', async (h, key) => {
       h.script({
@@ -5070,9 +5071,7 @@ describe('unavailable retry: ENVIRONMENT arms from any verb, is never counted, i
     const err = errTmuxNotAvailable(undefined, 'read-pane')
     h.script({ readPaneError: err })
     expect(isInsideAttempt(key)).toBe(false)
-    await expect(
-      withOutageDetection(key, cwd, 'read-pane', (client) => client.readPane({ instance_id: personaInstanceId(key), n_lines: 1 })),
-    ).rejects.toBe(err)
+    expect(await expectRejection(withOutageDetection(key, cwd, 'read-pane', (client) => client.readPane({ instance_id: personaInstanceId(key), n_lines: 1 })))).toBe(err)
     expectArmedOnce(h, key, UNAVAILABLE_RETRY_CAUSE_ENVIRONMENT)
     const before = callCounts(h)
 
@@ -5387,7 +5386,7 @@ describe('unavailable retry: a re-bound tmux socket gives onset and no kill, del
     // A read-pane outside every attempt meets the re-bound socket: the
     // outage is raised with onset and P's timer armed.
     const armedAt = h.clock.now()
-    await expect(readPaneSucceeds(h, key)).rejects.toThrow()
+    await expectRejectionToThrow(readPaneSucceeds(h, key))
     expectArmedOnce(h, key, UNAVAILABLE_RETRY_CAUSE_ENVIRONMENT)
     expect(h.outageNotices).toEqual([reBoundOnset])
     expect([...getOutageFlags(key)]).toEqual(['tmux-unavailable'])
@@ -5805,7 +5804,7 @@ describe('unavailable retry: CONFIG arms from any verb in any context, takes no 
     }, { statusCalls: 1 }],
     ['a plain read-pane through the outage wrapper', async (h, key, err) => {
       h.script({ readPaneError: err })
-      await expect(readPaneSucceeds(h, key)).rejects.toBe(err)
+      expect(await expectRejection(readPaneSucceeds(h, key))).toBe(err)
     }, { readPaneCalls: 1 }],
   ])('ErrConfigMalformed from %s, made outside every attempt, raises the outage and arms that persona’s timer once at the base wait with the CONFIG cause; the other persona is untouched', async (_site, run, calls) => {
     const h = (harness = makeRecoveryHarness())
@@ -5831,7 +5830,7 @@ describe('unavailable retry: CONFIG arms from any verb in any context, takes no 
     const dueAt = (await configLaunch(h, key, err)) + waitMs(0)
 
     await h.advance(waitMs(0) / 2)
-    await expect(readPaneSucceeds(h, key)).rejects.toBe(err)
+    expect(await expectRejection(readPaneSucceeds(h, key))).toBe(err)
     expect(h.clock.pending().map((t) => t.dueAt)).toEqual([dueAt])
 
     await h.advance(dueAt - 1 - h.clock.now())
@@ -6624,7 +6623,7 @@ describe('unavailable retry: the unclassified-error episode’s ends and the sto
     // tick's healthy-branch clear then ends the condition and stops the timer.
     ['the tmux-unavailable condition clearing', async (h, key) => {
       h.script({ readPaneError: errTmuxNotAvailable(undefined, 'read-pane') })
-      await expect(readPaneSucceeds(h, key)).rejects.toThrow()
+      await expectRejectionToThrow(readPaneSucceeds(h, key))
       expect([...getOutageFlags(key)]).toEqual(['tmux-unavailable'])
       tickClear(key)
     }, UNAVAILABLE_RETRY_STOP_TMUX_UNAVAILABLE_CLEARED, false],
@@ -6678,7 +6677,7 @@ describe('unavailable retry: the unclassified-error episode’s ends and the sto
     }, { killCalls: 1 }],
     ['a plain read-pane through the outage wrapper', async (h, key, err) => {
       h.script({ readPaneError: err })
-      await expect(readPaneSucceeds(h, key)).rejects.toBe(err)
+      expect(await expectRejection(readPaneSucceeds(h, key))).toBe(err)
     }, { readPaneCalls: 1 }],
   ])('an UNCLASSIFIED answer to %s, made outside every attempt, arms nothing and opens no episode', async (_site, run, calls) => {
     const h = (harness = makeRecoveryHarness())
@@ -8758,10 +8757,10 @@ describe('unavailable retry: the latch re-check scope and its queries', () => {
     expect(marks.after).toEqual([outer.scope, true])
 
     const failure = new Error('the re-check failed')
-    await expect(runInLatchRecheck(outer.scope, async () => {
+    expect(await expectRejection(runInLatchRecheck(outer.scope, async () => {
       await Promise.resolve()
       throw failure
-    })).rejects.toBe(failure)
+    }))).toBe(failure)
     expect(latchRecheckScopeOf(KEY)).toBeUndefined()
   })
 

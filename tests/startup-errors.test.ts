@@ -1,5 +1,6 @@
 
 
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -295,12 +296,12 @@ test.each(['1.3.12', '1.4.0'])('CSCB Bun %s: real writer persists exactly one re
   const exits: number[] = []
   let constructions = 0
   try {
-    await expect(runAgentDirectorStartupGate(makePassingGateDeps({
+    await expectRejectionToThrow(runAgentDirectorStartupGate(makePassingGateDeps({
       bunVersion,
       createClient: async () => { constructions++; return makeStubClient({ binaryVersion: AGENT_DELIVERY_VERSION }) },
       recordStartupError: recorderInto(logDir),
       exit: code => { exits.push(code); throw new Error(`exit(${code})`) },
-    }))).rejects.toThrow('exit(1)')
+    })), 'exit(1)')
     expect(constructions).toBe(0)
     expect(exits).toEqual([1])
     expect(onlyEntry(logDir, CSCB_BUN_VERSION_TOO_OLD)).toBe(cscbBunTooOldMessage(bunVersion))
@@ -345,7 +346,7 @@ describe('(hatch A3): ad-below-phase1-floor and ad-system-install-too-old, from 
       exits.push(code)
       throw new Error(`exit(${code})`)
     }
-    await expect(runAgentDirectorStartupGate(makePassingGateDeps({ createClient, recordStartupError: recorderInto(logDir), exit }))).rejects.toThrow()
+    await expectRejectionToThrow(runAgentDirectorStartupGate(makePassingGateDeps({ createClient, recordStartupError: recorderInto(logDir), exit })))
     expect(exits).toHaveLength(1)
     expect(exits[0]).not.toBe(0)
   }

@@ -3169,6 +3169,12 @@ export async function main(): Promise<void> {
       for (const hold of deliveryQueue?.unresolvedHolds(key) ?? []) threadMemory?.advancePast(key, hold.arrived_at)
       recoverQueueKeyAtStart(key, true)
     },
+    threadJoinSavedCurrent: key => {
+      const memory = threadMemory, queue = deliveryQueue, version = queue?.memoryHoldStampsVersion?.(key)
+      // Only the held-stamp Set is a snapshot. Saved/held joins, readability,
+      // authority and Channel Stamps are read live by each predicate call.
+      return () => memory === threadMemory && queue === deliveryQueue && version !== undefined && version === queue?.memoryHoldStampsVersion?.(key)
+    },
     threadJoinSaved: key => {
       const memory = threadMemory, isSaved = memory?.threadJoinSavedForPass(key)
       return (channel, fact) => {

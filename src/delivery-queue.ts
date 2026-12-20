@@ -6,8 +6,8 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { durableWriteFileSync, DurableWriteUnsyncedError } from './atomic-write.ts'
 import { PERSONA_KEY_RE } from './persona-identity.ts'
-import { cloneJournalData, createDurableJournal, splitJournalLines, type AppendRollback } from './durable-journal.ts'
-import { THREAD_MEMORY_REWRITE_CHUNK_BYTES } from './delivery-constants.ts'
+import { cloneJournalData, createDurableJournal, splitJournalLines, yieldToEventLoop, type AppendRollback } from './durable-journal.ts'
+import { QUEUE_COMPACTION_WORK_SLICE, QUEUE_COMPACTION_ENCODE_CHARS, THREAD_MEMORY_REWRITE_CHUNK_BYTES } from './delivery-constants.ts'
 import type { ChannelStamp } from './shared-channels.ts'
 import type { ChannelMode } from './config.ts'
 
@@ -264,6 +264,8 @@ export interface DeliveryQueue {
   /** Retention only: includes decided holds not yet assigned a queue sequence.
    * Intake decisions must not read it. */
   memoryHoldStamps?(key: string): readonly { channel: string; stamp: ChannelStamp }[]
+  /** Retention-only revision: equal readings promise unchanged hold inputs. */
+  memoryHoldStampsVersion?(key: string): number
   /** Uses the same live eligibility as journal maintenance. */
   canPrepare?(key: string): boolean
   append(key: string, record: QueueRecord, current?: () => boolean): Promise<void>
@@ -337,9 +339,12 @@ export interface DeliveryQueueOptions {
   fs?: typeof nodeFs
   setInterval?: typeof globalThis.setInterval
   clearInterval?: typeof globalThis.clearInterval
-  /** One synchronous compaction pass's confirmation that its join copies may
-   * be discarded. Construct fresh after preparatory I/O; retention stays lazy. */
+  /** A compaction pass's confirmation that its join copies may be discarded.
+   * Construct fresh after preparatory I/O; reuse requires the proof below. */
   threadJoinSaved?(key: string): (channel: string, threadJoin: QueueThreadJoin) => boolean
+  /** Cheap proof that the corresponding predicate's cached retention inputs
+   * are unchanged. Without a proof, refresh after every preparation yield. */
+  threadJoinSavedCurrent?(key: string): () => boolean
   /** A journal start() didn't load (one unreadable then, or whose repair
    * rewrite failed) has loaded. Called once, inside the turn that loaded or
    * repaired it and before that turn's own work, so it must be synchronous
@@ -478,6 +483,8 @@ interface Journal extends AppendRollback {
   reminders: Map<number, ReplyReminderRecord>; items: Map<number, QueueItem>; slackKeys: Map<string, AcceptedRecord | QueueKeyRecord>
   reactionKeys: Map<string, AcceptedRecord | QueueReactionKeyRecord>; openCount: number
   holds: Map<number, UnresolvedHold>
+  holdVersion: number
+  holdReadWork: number
   itemChanges: ItemChange
   itemPublication: ItemPublication
 }
@@ -571,7 +578,7 @@ function acceptanceBlocked(dependencies: AcceptDependencies, member: AcceptMembe
     (member.reactionKey && dependencies.pendingReactions.has(reactionKeyString(member.reactionKey))) ||
     (member.decides && (member.thread ? dependencies.unknownThreads > 0 || dependencies.effectThreads.has(effectThreadKey(member.thread)) : dependencies.effects > 0)))
 }
-function emptyJournal(): Journal { return { records: [], submitted: [], nextSeq: 1, loaded: false, reminders: new Map(), items: new Map(), slackKeys: new Map(), reactionKeys: new Map(), holds: new Map(), openCount: 0, itemChanges: {}, itemPublication: { watchers: new Set(), pending: false } } }
+function emptyJournal(): Journal { return { records: [], submitted: [], nextSeq: 1, loaded: false, reminders: new Map(), items: new Map(), slackKeys: new Map(), reactionKeys: new Map(), holds: new Map(), holdVersion: 0, holdReadWork: 0, openCount: 0, itemChanges: {}, itemPublication: { watchers: new Set(), pending: false } } }
 /** Queue snapshots contain only journal data (objects, arrays and scalars).
  * Freeze before descending so shared nested references are visited once. */
 function freezeSnapshot<T>(value: T): T {
@@ -592,7 +599,7 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
   const monotonicNow = options.monotonicNow ?? (() => performance.now())
   let measureTimings = options.measureTimings === true
   const dir = join(options.stateDir, 'queue')
-  const { ensureDir, durableAppend, reconcileRollback, rewrite, read, opened } = createDurableJournal({ dir, parentDir: options.stateDir, directoryMode: QUEUE_DIRECTORY_MODE, fileMode: QUEUE_FILE_MODE, fs,
+  const { ensureDir, durableAppend, reconcileRollback, rewrite, rewriteChunks, read, opened } = createDurableJournal({ dir, parentDir: options.stateDir, directoryMode: QUEUE_DIRECTORY_MODE, fileMode: QUEUE_FILE_MODE, fs,
     rewriteChunkBytes: THREAD_MEMORY_REWRITE_CHUNK_BYTES, rewritePeriodicFsync: false })
   const journals = new Map<string, Journal>()
   // Items and hold entries are replaced on changes, including rebuilds. Weak
@@ -603,6 +610,7 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
   const storingHolds = new Map<string, Map<number, UnresolvedHold>>()
   const formingAccepts = new Map<string, AcceptGroup>()
   const preparingHolds = new Map<string, Set<AcceptedInput>>()
+  let holdVersion = 0
   const maintenanceQueued = new Set<string>()
   const acceptanceBacklog = new Map<string, number>()
   const backlogCleared = new Map<string, Set<() => void>>()
@@ -626,6 +634,7 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
     // Replay builds privately; subscribe only when its facts become readable.
     // Keep both listeners and a queued notification across either recovery path.
     j.itemPublication = journal(key).itemPublication
+    j.holdVersion = ++holdVersion
     journals.set(key, j)
     notifyItemWatchers(j)
   }
@@ -688,8 +697,10 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
     return item
   }
   function indexHold(j: Journal, item: QueueItem): void {
-    if (!isQueueItemClosed(item) && item.hold?.state === 'unresolved') j.holds.set(item.accepted.seq, unresolvedEntry(item.hold.field, item.hold.kind, item.accepted.seq, item.accepted.channel!))
-    else j.holds.delete(item.accepted.seq)
+    if (!isQueueItemClosed(item) && item.hold?.state === 'unresolved') {
+      j.holds.set(item.accepted.seq, unresolvedEntry(item.hold.field, item.hold.kind, item.accepted.seq, item.accepted.channel!))
+      j.holdVersion = ++holdVersion
+    } else if (j.holds.delete(item.accepted.seq)) j.holdVersion = ++holdVersion
   }
   function indexItem(j: Journal, item: QueueItem): void {
     j.items.set(item.accepted.seq, item)
@@ -723,6 +734,7 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
     j.openCount += Number(isOpenItem(item)) - Number(isOpenItem(previous))
   }
   function rebuild(j: Journal): void {
+    j.holdVersion = ++holdVersion
     j.items = new Map(); j.itemChanges = {}; j.slackKeys = new Map(); j.reactionKeys = new Map(); j.reminders = new Map(); j.holds = new Map(); j.openCount = 0
     j.submitted = j.records.filter((r): r is SubmittedRecord => r.kind === 'submitted')
     // Replay groups records once, rather than repeatedly copying a long
@@ -888,6 +900,189 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
   function canMaintain(key: string): boolean {
     try { return options.canMaintain?.(key) ?? true } catch { return false }
   }
+  function compactionBudget() {
+    let units = 0
+    return { due(work = 1) { units += work; if (units < QUEUE_COMPACTION_WORK_SLICE) return false; units = 0; return true } }
+  }
+  type CompactionBudget = ReturnType<typeof compactionBudget>
+  interface CompactionPairFacts { delivered: Set<number>; refused: Set<number> }
+  /** Stable ordering with two reference arrays; no whole-array native sort or
+   * growing array per merge. Equal positions keep their original order. */
+  function* orderCompaction<T>(values: T[], compare: (a: T, b: T) => number, budget: CompactionBudget): Generator<void, T[]> {
+    if (values.length < 2) return values
+    let source = values, target = new Array<T>(values.length)
+    for (let width = 1; width < source.length; width *= 2) {
+      for (let start = 0; start < source.length; start += 2 * width) {
+        const middle = Math.min(start + width, source.length), end = Math.min(start + 2 * width, source.length)
+        let a = start, b = middle
+        for (let out = start; out < end; out++) {
+          target[out] = b >= end || a < middle && compare(source[a]!, source[b]!) <= 0 ? source[a++]! : source[b++]!
+          if (budget.due()) yield
+        }
+      }
+      const previous = source; source = target; target = previous
+    }
+    return source
+  }
+  function* copyCompactionRecords(target: QueueRecord[], source: readonly QueueRecord[], budget: CompactionBudget): Generator<void> {
+    for (const record of source) { target.push(record); if (budget.due()) yield }
+  }
+  /** These facts replace repeated some/flatMap scans, including on one item
+   * with a long history. All records remain private to the serialized writer. */
+  function* compactionPairFacts(item: QueueItem, budget: CompactionBudget): Generator<void, CompactionPairFacts> {
+    const delivered = new Set<number>(), refused = new Set<number>()
+    for (const record of item.records) {
+      if (record.kind === 'delivered') delivered.add(record.part)
+      else if (record.kind === 'refused') refused.add(record.attempt)
+      if (budget.due()) yield
+    }
+    return { delivered, refused }
+  }
+  function* compactionRemovable(item: QueueItem, budget: CompactionBudget): Generator<void, Set<number>> {
+    const refused = new Set<number>(), removable = new Set<number>()
+    for (const record of item.records) {
+      if (record.kind === 'refused') refused.add(record.attempt)
+      if (budget.due()) yield
+    }
+    for (const record of item.records) {
+      if (record.kind === 'sent' && !('unknown_outcome' in record) && refused.has(record.attempt)) removable.add(record.attempt)
+      if (budget.due()) yield
+    }
+    return removable
+  }
+  function* compactionClosedAt(item: QueueItem, budget: CompactionBudget): Generator<void, number> {
+    let at = -Infinity
+    for (const record of item.records) {
+      if (record.kind === 'delivered') at = Math.max(at, record.at)
+      if (budget.due()) yield
+    }
+    return at
+  }
+  type CompactionLookup = () => ReturnType<NonNullable<DeliveryQueueOptions['threadJoinSaved']>> | undefined
+  interface CompactionSelection {
+    at: number; budget: CompactionBudget; lookup: CompactionLookup; retained: QueueRecord[]
+    retainedJoinItems: Set<number>; retainedPairItems: Set<number>
+    journal: Journal
+  }
+  function* retainCompactionItem(item: QueueItem, selection: CompactionSelection): Generator<void> {
+    const { at, budget, lookup, retained, retainedJoinItems, retainedPairItems, journal } = selection
+    const a = item.accepted
+    if (item.abandoned) {
+      yield* copyCompactionRecords(retained, item.records, budget)
+    } else if (item.hold?.state === 'withdrawn') {
+      if (a.key && at - a.received_at < QUEUE_KEY_KEEP_MS) retained.push({ v: 1, kind: 'accepted', seq: a.seq, compact: 'key', key: a.key, received_at: a.received_at, delivered_at: item.hold.at! })
+    } else if (isQueueItemClosed(item)) {
+      // Obtain any history facts before asking the current retention lookup:
+      // the walk itself can yield and replace that pass-local lookup.
+      const closedAt = item.withdrawn?.at ?? (yield* compactionClosedAt(item, budget))
+      let retainJoin = false
+      if (!retainedPairItems.has(a.seq) && a.thread_join !== undefined) {
+        const before = journal.holdReadWork
+        retainJoin = lookup()?.(a.channel!, a.thread_join) !== true
+        // This item's retention decision uses the live query above. A whole
+        // hold build is indivisible, but consumes the slice before further
+        // selection work. The next lookup uses the driver's refreshed pass.
+        if (budget.due(journal.holdReadWork - before)) yield
+      }
+      if (retainedPairItems.has(a.seq) || retainJoin) {
+        yield* copyCompactionRecords(retained, item.records, budget)
+        retainedJoinItems.add(a.seq)
+      } else if (at - a.received_at < QUEUE_KEY_KEEP_MS) {
+        if (a.key) retained.push({ v: 1, kind: 'accepted', seq: a.seq, compact: 'key', key: a.key, received_at: a.received_at, delivered_at: closedAt })
+        else if (a.reaction_key) retained.push({ v: 1, kind: 'accepted', seq: a.seq, compact: 'reaction-key', reaction_key: a.reaction_key, received_at: a.received_at, closed_at: closedAt })
+      }
+    } else {
+      const removable = yield* compactionRemovable(item, budget)
+      const accepted = { ...a, attempt_high_watermark: item.nextAttempt - 1 }
+      if (item.hold?.state === 'released') { delete accepted.hold; accepted.via = 'thread'; accepted.released_at = item.hold.at }
+      else if (item.hold?.kind === 'memory' && item.hold.field.on === 'post') accepted.hold = memoryForm(item.hold.field)
+      retained.push(accepted)
+      for (const record of item.records) {
+        if (record.kind !== 'accepted' && !isHoldResolution(record) && !((record.kind === 'sent' || record.kind === 'refused') && removable.has(record.attempt))) retained.push(record)
+        if (budget.due()) yield
+      }
+    }
+  }
+  function* orderCompactionRecords(j: Journal, retained: QueueRecord[], budget: CompactionBudget): Generator<void, QueueRecord[]> {
+    // Preserve physical submitted-Pair order, including replacement accepts.
+    const positions = new Map<QueueRecord, number>(), acceptPositions = new Map<number, number>()
+    let index = 0
+    for (const record of j.records) {
+      positions.set(record, index)
+      if (isAccepted(record)) acceptPositions.set(record.seq, index)
+      index++; if (budget.due()) yield
+    }
+    const position = (record: QueueRecord): number => positions.get(record) ??
+      (record.kind === 'accepted' && !('compact' in record && record.compact === 'allocation') ? acceptPositions.get(record.seq) : undefined) ?? j.records.length
+    return yield* orderCompaction(retained, (a, b) => position(a) - position(b), budget)
+  }
+  function* selectCompaction(j: Journal, at: number, lookup: CompactionLookup): Generator<void, QueueRecord[]> {
+    const budget = compactionBudget(), items: QueueItem[] = []
+    for (const item of j.items.values()) { items.push(item); if (budget.due()) yield }
+    const ordered = yield* orderCompaction(items, (a, b) => a.accepted.seq - b.accepted.seq, budget)
+    const retained: QueueRecord[] = [], retainedJoinItems = new Set<number>(), retainedPairItems = new Set<number>()
+    const pairFacts = new Map<number, CompactionPairFacts>()
+    let earlierUnfinishedPart = false
+    for (const intent of j.submitted) {
+      const item = j.items.get(intent.seq)
+      if (item && !item.abandoned && !item.withdrawn) {
+        let facts = pairFacts.get(intent.seq)
+        if (!facts) { facts = yield* compactionPairFacts(item, budget); pairFacts.set(intent.seq, facts) }
+        if (!facts.delivered.has(intent.part)) earlierUnfinishedPart = true
+        else if (earlierUnfinishedPart && !facts.refused.has(intent.attempt)) retainedPairItems.add(intent.seq)
+      }
+      if (budget.due()) yield
+    }
+    for (const seq of pairFacts.keys()) { pairFacts.delete(seq); if (budget.due()) yield }
+    const queuedReminders = new Set<number>()
+    for (const item of ordered) {
+      if (item.accepted.reminder_for !== undefined) queuedReminders.add(item.accepted.reminder_for)
+      if (budget.due()) yield
+    }
+    for (const record of j.records) {
+      if (record.kind === 'accepted' && 'compact' in record && (record.compact === 'key' || record.compact === 'reaction-key') && at - record.received_at < QUEUE_KEY_KEEP_MS) retained.push(record)
+      if (budget.due()) yield
+    }
+    const selection = { at, budget, lookup, retained, retainedJoinItems, retainedPairItems, journal: j }
+    for (const item of ordered) {
+      yield* retainCompactionItem(item, selection)
+      if (budget.due()) yield
+    }
+    for (const record of j.reminders.values()) {
+      if (retainedJoinItems.has(record.seq)) {
+        retained.push(queuedReminders.has(record.seq) && record.state === 'observed' ? { ...record, state: 'nudged' } : record)
+      } else if (!queuedReminders.has(record.seq) && ((record.state === 'observed' && !reminderExpired(record, at)) || (j.items.has(record.seq) && isOpenItem(j.items.get(record.seq)!)))) retained.push(record)
+      if (budget.due()) yield
+    }
+    retained.push({ v: 1, kind: 'accepted', seq: j.nextSeq - 1, compact: 'allocation', ...(j.lastInjected === undefined ? {} : { injected_ts: formatMicros(j.lastInjected) }) })
+    if (!j.submitted.length) return retained
+    return yield* orderCompactionRecords(j, retained, budget)
+  }
+  /** Encode one JSONL record at a time into bounded UTF-8 chunks. A native
+   * stringify is indivisible; no image-sized string, join or Buffer is built. */
+  function* encodeCompaction(records: readonly QueueRecord[]): Generator<void, readonly Buffer[]> {
+    const chunks: Buffer[] = [], encoder = new TextEncoder(), budget = compactionBudget()
+    let bytes: Buffer | undefined, used = 0
+    for (const record of records) {
+      const line = JSON.stringify(record) + '\n'
+      let offset = 0
+      while (offset < line.length) {
+        bytes ??= Buffer.allocUnsafeSlow(THREAD_MEMORY_REWRITE_CHUNK_BYTES)
+        let end = Math.min(offset + QUEUE_COMPACTION_ENCODE_CHARS, line.length)
+        const last = line.charCodeAt(end - 1), next = line.charCodeAt(end)
+        if (last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) end--
+        const encoded = encoder.encodeInto(line.slice(offset, end), bytes.subarray(used))
+        offset += encoded.read; used += encoded.written
+        if (THREAD_MEMORY_REWRITE_CHUNK_BYTES - used < 4) {
+          chunks.push(bytes.subarray(0, used)); bytes = undefined; used = 0
+          yield
+        } else if (offset < line.length) yield
+      }
+      if (budget.due()) yield
+    }
+    if (bytes && used) chunks.push(bytes.subarray(0, used))
+    return Object.freeze(chunks)
+  }
   async function compactOne(key: string, current: () => boolean = () => true, skipEmpty = false): Promise<void> {
     const callerCurrent = current
     current = () => callerCurrent() && canMaintain(key)
@@ -904,87 +1099,35 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
       // The caller's lifetime can end while the repair awaits the disk.
       if (!current()) return
       scope?.phase('queue-phase-selection')
-      const selectionStart = testSyncWorkStart()
-      const threadJoinSaved = options.threadJoinSaved?.(key)
-      const at = now(), retained: QueueRecord[] = []
-      const retainedJoinItems = new Set<number>()
-      // A later completed Pair can still witness an Order Break when an
-      // earlier blocked/uncertain/refused part is recovered and resent. Keep
-      // that durable evidence until the earlier part finishes or is abandoned.
-      const retainedPairItems = new Set<number>()
-      let earlierUnfinishedPart = false
-      for (const intent of j.submitted) {
-        const item = j.items.get(intent.seq)
-        if (!item || item.abandoned || item.withdrawn) continue
-        const completed = item.records.some(r => r.kind === 'delivered' && r.part === intent.part)
-        if (!completed) earlierUnfinishedPart = true
-        else if (earlierUnfinishedPart && !item.records.some(r => r.kind === 'refused' && r.attempt === intent.attempt)) retainedPairItems.add(intent.seq)
-      }
-      const queuedReminders = new Set(materialize(j).flatMap(item => item.accepted.reminder_for === undefined ? [] : [item.accepted.reminder_for]))
-      for (const r of j.records) if (r.kind === 'accepted' && 'compact' in r && (r.compact === 'key' || r.compact === 'reaction-key') && at - r.received_at < QUEUE_KEY_KEEP_MS) retained.push(r)
-      for (const item of materialize(j)) {
-        if (item.abandoned) {
-          // Operator resolution never discards text, attempts, receipts or dedupe.
-          retained.push(...item.records)
-        } else if (item.hold?.state === 'withdrawn') {
-          if (item.accepted.key && at - item.accepted.received_at < QUEUE_KEY_KEEP_MS) retained.push({ v: 1, kind: 'accepted', seq: item.accepted.seq, compact: 'key', key: item.accepted.key, received_at: item.accepted.received_at, delivered_at: item.hold.at! })
-        } else if (isQueueItemClosed(item)) {
-          // Closed content goes; only a fresh key fact stays, unless Thread Memory
-          // still needs the join copy. Open items keep their full record, key included.
-          const a = item.accepted
-          if (retainedPairItems.has(a.seq) || a.thread_join !== undefined && threadJoinSaved?.(a.channel!, a.thread_join) !== true) {
-            retained.push(...item.records)
-            retainedJoinItems.add(a.seq)
-          } else if (at - a.received_at < QUEUE_KEY_KEEP_MS) {
-            const closedAt = item.withdrawn?.at ?? Math.max(...item.records.flatMap(r => r.kind === 'delivered' ? [r.at] : []))
-            if (a.key) retained.push({ v: 1, kind: 'accepted', seq: a.seq, compact: 'key', key: a.key, received_at: a.received_at, delivered_at: closedAt })
-            else if (a.reaction_key) retained.push({ v: 1, kind: 'accepted', seq: a.seq, compact: 'reaction-key', reaction_key: a.reaction_key, received_at: a.received_at, closed_at: closedAt })
+      let threadJoinSaved = options.threadJoinSaved?.(key)
+      let retentionCurrent = options.threadJoinSavedCurrent?.(key)
+      async function prepare<T>(steps: Generator<void, T>, marker: string): Promise<T | undefined> {
+        try {
+          for (;;) {
+            const start = testSyncWorkStart()
+            let next: IteratorResult<void, T>
+            try { next = steps.next() } finally { testSyncWorkEnd(start, marker, key) }
+            if (next.done) return next.value
+            scope?.pause()
+            await yieldToEventLoop()
+            if (!current()) return undefined
+            // Only a proof covering every cached input permits pass reuse.
+            // Legacy adapters without a proof retain per-yield refresh.
+            if (retentionCurrent?.() !== true) {
+              threadJoinSaved = options.threadJoinSaved?.(key)
+              retentionCurrent = options.threadJoinSavedCurrent?.(key)
+            }
+            scope?.resume()
           }
-        } else {
-          const refused = new Set(item.records.flatMap(r => r.kind === 'refused' ? [r.attempt] : []))
-          const removable = new Set(item.records.flatMap(r => r.kind === 'sent' && !('unknown_outcome' in r) && refused.has(r.attempt) ? [r.attempt] : []))
-          const accepted = { ...item.accepted, attempt_high_watermark: item.nextAttempt - 1 }
-          if (item.hold?.state === 'released') { delete accepted.hold; accepted.via = 'thread'; accepted.released_at = item.hold.at }
-          // A parked Post Hold keeps only the Memory Hold form; its parked record goes below.
-          else if (item.hold?.kind === 'memory' && item.hold.field.on === 'post') accepted.hold = memoryForm(item.hold.field)
-          retained.push(accepted)
-          retained.push(...item.records.filter(r => r.kind !== 'accepted' && !isHoldResolution(r) && !((r.kind === 'sent' || r.kind === 'refused') && removable.has(r.attempt))))
-        }
+        } finally { steps.return(undefined as T) }
       }
-      // Pending reminder facts contain no delivered body, fixed text, or receipt
-      // path. Suppression must outlive every full item retained for its join:
-      // replay could otherwise derive a new candidate from its delivery facts.
-      // Unfinished items keep suppression until delivery; other completed and
-      // expired facts disappear without discarding accepted delivery work.
-      for (const record of j.reminders.values()) {
-        if (retainedJoinItems.has(record.seq)) {
-          // A torn append can keep the reminder's acceptance but lose its
-          // terminal fact. Preserve that evidence even if this compaction
-          // removes the delivered reminder itself.
-          retained.push(queuedReminders.has(record.seq) && record.state === 'observed' ? { ...record, state: 'nudged' } : record)
-          continue
-        }
-        if (queuedReminders.has(record.seq)) continue
-        if ((record.state === 'observed' && !reminderExpired(record, at)) || (j.items.has(record.seq) && isOpenItem(j.items.get(record.seq)!))) retained.push(record)
-      }
-      // Preserve both sequence allocation and the injected microsecond watermark forever.
-      retained.push({ v: 1, kind: 'accepted', seq: j.nextSeq - 1, compact: 'allocation', ...(j.lastInjected === undefined ? {} : { injected_ts: formatMicros(j.lastInjected) }) })
-      // Selection is per item, but rewriting must preserve physical intent
-      // order (a released Memory Hold can be submitted after later items).
-      const positions = new Map(j.records.map((record, index) => [record, index]))
-      const acceptPositions = new Map(j.records.flatMap((record, index) => isAccepted(record) ? [[record.seq, index] as const] : []))
-      const position = (record: QueueRecord): number => positions.get(record) ??
-        (record.kind === 'accepted' && !('compact' in record && record.compact === 'allocation') ? acceptPositions.get(record.seq) : undefined) ?? j.records.length
-      if (j.submitted.length) retained.sort((a, b) => position(a) - position(b))
-      testSyncWorkEnd(selectionStart, 'queue-compact-selection', key)
+      const retained = await prepare(selectCompaction(j, now(), () => threadJoinSaved), 'queue-compact-selection')
+      if (!current() || !retained) return
       scope?.phase('queue-phase-stringify')
-      const stringifyStart = testSyncWorkStart()
-      let bytes: Buffer
-      try { bytes = Buffer.from(retained.map(r => JSON.stringify(r) + '\n').join('')) }
-      finally { testSyncWorkEnd(stringifyStart, 'queue-compact-stringify', key) }
+      const chunks = await prepare(encodeCompaction(retained), 'queue-compact-stringify')
+      if (!current() || !chunks) return
       scope?.phase('queue-phase-write')
-      if (!current()) return
-      await rewrite(pathFor(key), bytes, scope)
+      await rewriteChunks(pathFor(key), chunks, scope)
       scope?.phase('queue-phase-rebuild')
       j.records = retained
       const rebuildStart = testSyncWorkStart()
@@ -1025,7 +1168,10 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
     void serial(key, async () => {
       // An unexpected throw still answers every caller that has no result.
       try { await storeGroup(key, group) } catch (error) { for (const m of group.members) m.settle({ error }) }
-      finally { if (formingAccepts.get(key) === group) formingAccepts.delete(key); preparingHolds.delete(key) }
+      finally {
+        if (formingAccepts.get(key) === group) formingAccepts.delete(key)
+        if (preparingHolds.delete(key)) journal(key).holdVersion = ++holdVersion
+      }
     })
     formingAccepts.set(key, group)
   }
@@ -1035,6 +1181,7 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
     let holds = preparingHolds.get(key)
     if (!holds) preparingHolds.set(key, holds = new Set())
     holds.add(input)
+    journal(key).holdVersion = ++holdVersion
   }
   /** Finish the transfer from prepared-input retention to a staged record. */
   function retainStoringHold(key: string, record: AcceptedRecord): void {
@@ -1042,6 +1189,7 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
     let storing = storingHolds.get(key)
     if (!storing) storingHolds.set(key, storing = new Map())
     storing.set(record.seq, unresolvedEntry(record.hold, record.hold.on, record.seq, record.channel!))
+    journal(key).holdVersion = ++holdVersion
   }
   async function prepareAcceptMember(key: string, member: AcceptMember, turnStarted: number | undefined): Promise<PreparedAccept> {
     try {
@@ -1062,7 +1210,7 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
     if (!entry.input) return { member: entry.member, outcome: entry.outcome }
     // Removal precedes record construction, including a construction failure;
     // successful construction installs staged retention synchronously.
-    preparingHolds.get(key)?.delete(entry.input)
+    if (preparingHolds.get(key)?.delete(entry.input)) journal(key).holdVersion = ++holdVersion
     try {
       const turnStarted = entry.turnStarted ?? turnStart()
       const record = stageRecord(entry.input, cursor, entry.receivedAt)
@@ -1145,7 +1293,7 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
     const j = records.length ? journal(key) : undefined
     if (j && !failure) for (const record of records) update(j, record)
     const storing = storingHolds.get(key)
-    for (const record of records) storing?.delete(record.seq)
+    for (const record of records) if (storing?.delete(record.seq)) journal(key).holdVersion = ++holdVersion
     if (storing?.size === 0) storingHolds.delete(key)
     for (const { member, staged, outcome } of entries) {
       if (!staged) { member.settle(outcome!); continue }
@@ -1209,10 +1357,16 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
       return j.recoveredThrough ?? (j.loaded ? 0 : undefined)
     },
     memoryHoldStamps(key) {
+      const j = journal(key)
+      // Count all visited inputs, including non-memory holds filtered below.
+      // Reading sizes adds no second walk; other callers keep the same value,
+      // ordering and synchronous snapshot behavior.
+      j.holdReadWork += j.holds.size + (storingHolds.get(key)?.size ?? 0) + (preparingHolds.get(key)?.size ?? 0)
       return [...api.unresolvedHolds(key).filter(hold => hold.memoryDependent).map(hold => ({ channel: hold.channel, stamp: hold.stamp })),
         ...[...preparingHolds.get(key) ?? []].filter(input => input.hold!.on === 'memory' || (input.hold!.on === 'post' && input.hold!.root_unknown))
           .map(input => ({ channel: input.channel!, stamp: structuredClone(input.hold!.stamp) }))]
     },
+    memoryHoldStampsVersion: key => journal(key).holdVersion,
     hasAcceptanceBacklog: key => acceptanceBacklog.has(key),
     onAcceptanceBacklogCleared(key, callback) {
       if (!acceptanceBacklog.has(key)) { callback(); return () => {} }

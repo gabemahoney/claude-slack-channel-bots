@@ -32,6 +32,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { describe, expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -394,7 +395,7 @@ describe('HumanSession', () => {
     const good = humanApi(() => ({ ok: true, channel: { id: 'D0DRYDM001' } }))
     expect(await new HumanSession(good.api, virtualClock()).openDm(BOT.userId)).toBe('D0DRYDM001')
     const bad = humanApi(() => ({ ok: true, channel: { id: 'C0DRYAHOME' } }))
-    await expect(new HumanSession(bad.api, virtualClock()).openDm(BOT.userId)).rejects.toThrow('conversations.open failed: no_dm_id')
+    await expectRejectionToThrow(new HumanSession(bad.api, virtualClock()).openDm(BOT.userId), 'conversations.open failed: no_dm_id')
   })
 
   test('existingDm: the listed DM with the user, empty or not, else null; it only lists (no DM opened, no history read)', async () => {
@@ -503,7 +504,7 @@ describe('HumanSession', () => {
     test('notYetOnTransient gives the value, null on a transient failure, and rethrows anything else', async () => {
       expect(await notYetOnTransient(async () => 'v')).toBe('v')
       expect(await notYetOnTransient(async () => Promise.reject(new HumanCallError('x.y', 'ratelimited')))).toBeNull()
-      await expect(notYetOnTransient(async () => Promise.reject(new HumanCallError('x.y', 'invalid_auth')))).rejects.toThrow('x.y failed: invalid_auth')
+      await expectRejectionToThrow(notYetOnTransient(async () => Promise.reject(new HumanCallError('x.y', 'invalid_auth'))), 'x.y failed: invalid_auth')
     })
 
     test('waitForBotMessage and waitForMessageState poll on through transient failures; a refusal ends the wait', async () => {

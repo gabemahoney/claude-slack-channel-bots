@@ -1,3 +1,4 @@
+import { expectRejection, expectRejectionToThrow, expectResolution } from './test-helpers/promise-assertions.ts'
 import { createHash } from 'node:crypto'
 import { _resetCscbServerLabelValue, setCscbServerLabelValue } from '../src/session-manager.ts'
 import * as deliveryInputNotices from '../src/ad-input-notices.ts'
@@ -3461,7 +3462,7 @@ describe('spawnForPersona: fixed instance ID and one launch in flight per person
     const persona = personaOf(cfg, 'c')
 
     if (settlement === 'a throw') {
-      await expect(spawnForPersona(persona, cfg)).rejects.toThrow()
+      await expectRejectionToThrow(spawnForPersona(persona, cfg))
     } else {
       expect((await spawnForPersona(persona, cfg)).action).toBe(settlement === 'success' ? 'spawned' : 'failed')
     }
@@ -11315,7 +11316,7 @@ describe('whenLaunchSettled: waits for the key\'s launch in flight, never reject
 
     await withCapturedErr(async () => {
       const rejected = spawnForPersona(personaOf(cfg, 'k'), broken).catch((err: unknown) => err)
-      await expect(whenLaunchSettled('k')).resolves.toBeUndefined()
+      expect(await expectResolution(whenLaunchSettled('k'))).toBeUndefined()
       expect(await rejected).toBeInstanceOf(Error)
 
       const failing = spawnForPersona(personaOf(cfg, 'k'), cfg)
@@ -11323,7 +11324,7 @@ describe('whenLaunchSettled: waits for the key\'s launch in flight, never reject
       const waitK = whenLaunchSettled('k')
       expect(await settledNow(waitK)).toBe(false)
       held.fail('cscb_k', errGeneric('spawn', 'ErrSpawnBroken'))
-      await expect(waitK).resolves.toBeUndefined()
+      expect(await expectResolution(waitK)).toBeUndefined()
       expect((await failing).action).toBe('failed')
       await settleNotices()
     })
@@ -25519,7 +25520,7 @@ describe('b.6ik reconnect call-budget refusals', () => {
 
   test.each([false, true].map(durable => ({ durable })))('text refusal, durable=$durable: retry types and submits the complete command', async ({ durable }) => {
     const f = await budgetCase('text', durable)
-    await expect(f.run()).rejects.toBe(f.budgetWait)
+    expect(await expectRejection(f.run())).toBe(f.budgetWait)
     expect(f.keys()).toHaveLength(0)
     expect(f.input()).toBe('')
     expect(f.submitted).toHaveLength(0)
@@ -25560,7 +25561,7 @@ describe('b.6ik reconnect call-budget refusals', () => {
   test.each([false, true].flatMap(durable => (['Enter', 'admission', 'before-text'] as const).map(boundary => ({ durable, boundary }))))(
     '$boundary refusal, durable=$durable: retry preserves only successfully typed input', async ({ durable, boundary }) => {
       const f = await budgetCase(boundary, durable), typed = boundary === 'Enter'
-      await expect(f.run()).rejects.toBe(f.budgetWait)
+      expect(await expectRejection(f.run())).toBe(f.budgetWait)
       expect(f.keys()).toHaveLength(typed ? 1 : 0)
       expect(f.keys()).toEqual(typed ? [RECONNECT_TEXT] : [])
       expect(f.submitted).toHaveLength(0)
@@ -26068,7 +26069,7 @@ describe('b.r6d covered reconnect factory E6 seam', () => {
   })
   test('E6 GONE-like pause refusal propagates without resume or fallback kill', async () => {
     const h = await fixture(true); h.error(errSpawnNotFound())
-    await expect(h.run()).rejects.toThrow()
+    await expectRejectionToThrow(h.run())
     expect(h.calls).toEqual(['get', 'pause']); expect(h.notices).toEqual([])
   })
 })

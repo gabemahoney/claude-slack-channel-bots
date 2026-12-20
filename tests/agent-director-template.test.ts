@@ -1,3 +1,4 @@
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { errDeliveryMissing, errDeliveryUnsupported } from './test-helpers/agent-director-stub.ts'
 /**
  * agent-director-template.test.ts — template install.
@@ -383,13 +384,11 @@ describe('installSlackChannelBotTemplate', () => {
     const recorded: { classLabel: string; message: string }[] = []
     let exited = false
     const cfg = makePersonaConfig({ system_prompt_mode: 'none' }, baseDir)
-    await expect(
-      installSlackChannelBotTemplate(cfg, {
+    await expectRejectionToThrow(installSlackChannelBotTemplate(cfg, {
         getClient: () => stub,
         recordStartupError: (classLabel, message) => recorded.push({ classLabel, message: String(message) }),
         exit: (() => { exited = true; throw new Error('__exit__') }) as never,
-      }),
-    ).rejects.toThrow('__exit__')
+      }), '__exit__')
     expect(exited).toBe(true)
     expect(recorded.length).toBe(1)
     expect(recorded[0].classLabel).toBe('ad-template-install')
@@ -400,13 +399,11 @@ describe('installSlackChannelBotTemplate', () => {
     const stub = makeStubClient({ makeTemplateError: errTemplateNameUnsafe() })
     const recorded: { classLabel: string; message: string }[] = []
     const cfg = makePersonaConfig({ system_prompt_mode: 'none' }, baseDir)
-    await expect(
-      installSlackChannelBotTemplate(cfg, {
+    await expectRejectionToThrow(installSlackChannelBotTemplate(cfg, {
         getClient: () => stub,
         recordStartupError: (classLabel, message) => recorded.push({ classLabel, message: String(message) }),
         exit: (() => { throw new Error('__exit__') }) as never,
-      }),
-    ).rejects.toThrow('__exit__')
+      }), '__exit__')
     expect(recorded[0].classLabel).toBe('ad-template-install')
     expect(recorded[0].message).toContain('ErrTemplateNameUnsafe')
   })
@@ -415,13 +412,11 @@ describe('installSlackChannelBotTemplate', () => {
     const stub = makeStubClient({ makeTemplateError: new Error('FFI handle invalid') })
     const recorded: { classLabel: string; message: string }[] = []
     const cfg = makePersonaConfig({ system_prompt_mode: 'none' }, baseDir)
-    await expect(
-      installSlackChannelBotTemplate(cfg, {
+    await expectRejectionToThrow(installSlackChannelBotTemplate(cfg, {
         getClient: () => stub,
         recordStartupError: (classLabel, message) => recorded.push({ classLabel, message: String(message) }),
         exit: (() => { throw new Error('__exit__') }) as never,
-      }),
-    ).rejects.toThrow('__exit__')
+      }), '__exit__')
     expect(recorded[0].classLabel).toBe('ad-template-install')
     expect(recorded[0].message).toContain('FFI handle invalid')
   })
@@ -708,10 +703,10 @@ describe('paired Template readiness and independent failures', () => {
       if (params.name === names[failed]) throw errTemplateMalformed()
       return cannedMakeTemplate(join(baseDir, params.name + '.toml'))
     } })
-    await expect(installSlackChannelBotTemplate(makePersonaConfig({}, baseDir), { getClient: () => client,
+    await expectRejectionToThrow(installSlackChannelBotTemplate(makePersonaConfig({}, baseDir), { getClient: () => client,
       recordStartupError: (label, message) => { entries.push({ label, message }) },
       exit: code => { exits.push(code); throw new Error('fatal template install') },
-    })).rejects.toThrow('fatal template install')
+    }), 'fatal template install')
     expect(exits).toEqual([1])
     expect(entries).toEqual([{ label: 'ad-template-install', message: expect.stringContaining(names[failed]) }])
     expect(calls.map(p => p.name)).toEqual(failed === 'busy_send' ? [names.busy_send] : [names.busy_send, names.typed])
@@ -740,7 +735,7 @@ describe('paired Template readiness and independent failures', () => {
     const error = build('make-template', `${rejected} ${sentinelInMessage('template-delivery')}`)
     for (const field of ['message', 'errDescription', 'details']) Object.defineProperty(error, field, { get() { throw new Error('must not inspect rejected payload') } })
     const client = makeStubClient({ makeTemplateError: error })
-    await expect(installSlackChannelBotTemplate(cfg, { getClient: () => client, recordStartupError: (label, message) => { entries.push({ label, message }) }, exit: () => { throw new Error('fatal') } })).rejects.toThrow('fatal')
+    await expectRejectionToThrow(installSlackChannelBotTemplate(cfg, { getClient: () => client, recordStartupError: (label, message) => { entries.push({ label, message }) }, exit: () => { throw new Error('fatal') } }), 'fatal')
     const result = await refreshSlackChannelBotTemplate(cfg, buildTemplatePairParams(cfg), { getClient: () => client, log: line => logs.push(line), home: baseDir })
     expect(result.kind).toBe('failed')
     expect(entries).toEqual([{ label: 'ad-template-install', message: expect.stringContaining(name) }])

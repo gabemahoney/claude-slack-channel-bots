@@ -1,3 +1,4 @@
+import { expectRejection, expectRejectionToThrow, expectResolution } from './test-helpers/promise-assertions.ts'
 import { makeEngineHarness } from './test-helpers/delivery-engine.ts'
 import { makeCoveredAdSim } from './test-helpers/covered-ad-sim.ts'
 /**
@@ -351,6 +352,7 @@ import {
   cannedListRow,
   cannedStatusResult,
   errCallTimeout,
+  errStoreBusy,
   errConfigMalformed,
   errCwdNotFound,
   errGeneric,
@@ -1224,7 +1226,7 @@ describe('start — pre-flight', () => {
     // marker itself and let a broken fixture setup pass on a normal child.
     expect(process.env['_CLI_DAEMON_CHILD']).toBeUndefined()
     const b = makeDeps()
-    await expect(createCli(b.deps).start()).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).start())).toBeInstanceOf(ExitError)
     expect(b.daemonSpawns).toHaveLength(1)
     expect(b.startServerCalled).toBe(false)
     expect(b.exitCodes).toEqual([0])
@@ -1240,7 +1242,7 @@ describe('start — pre-flight', () => {
     }
     const b = makeDeps()
 
-    await expect(createCli(b.deps).start()).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).start())).toBeInstanceOf(ExitError)
 
     // Reached the daemonize path and reported a started daemon: no exit(1).
     expect(b.daemonSpawns).toHaveLength(1)
@@ -1264,7 +1266,7 @@ describe('start — pre-flight', () => {
     }
     const b = makeDeps()
 
-    await expect(createCli(b.deps).start()).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).start())).toBeInstanceOf(ExitError)
 
     expect(b.daemonSpawns).toHaveLength(1)
     expect(b.exitCodes).toEqual([0])
@@ -1276,7 +1278,7 @@ describe('start — pre-flight', () => {
     rmSync(configPath)
     const b = makeDeps()
 
-    await expect(createCli(b.deps).start()).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).start())).toBeInstanceOf(ExitError)
 
     expect(b.exitCodes).toEqual([1])
     expect(stderr).toEqual([
@@ -1287,7 +1289,7 @@ describe('start — pre-flight', () => {
 
   test('does NOT probe tmux on PATH (: owns runtime checks)', async () => {
     const b = makeDeps()
-    await expect(createCli(b.deps).start()).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).start())).toBeInstanceOf(ExitError)
     expect(b.spawnCalls.filter((c) => c.cmd === 'tmux')).toHaveLength(0)
   })
 })
@@ -1323,14 +1325,14 @@ describe('shared config path', () => {
   test('stop (live server) loads exactly <stateDir>/config.json', async () => {
     let alive = true
     const b = makeDeps({ serverPid: 4242, isProcessRunning: () => { const was = alive; alive = false; return was } })
-    await expect(createCli(b.deps).stop()).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).stop())).toBeInstanceOf(ExitError)
     expect(b.loadPaths).toEqual([configPath])
     expect(b.exitCodes).toEqual([0])
   })
 
   test('stop --stop-bots (live server) loads <stateDir>/config.json for the precheck and teardown, and again for the stop', async () => {
     const b = makeLiveStopDeps()
-    await expect(createCli(b.deps).stop({ stopBots: true })).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).stop({ stopBots: true }))).toBeInstanceOf(ExitError)
     expect(b.loadPaths).toEqual([configPath, configPath])
     expect(b.getCalls).toEqual([opsId(), opsId()])
     expect(b.stateReadCalls).toEqual([opsId()])
@@ -1343,7 +1345,7 @@ describe('shared config path', () => {
       config: opsConfig({ stop_timeout: 0 }),
       isProcessRunning: () => !b.serverSignals.includes('SIGKILL'),
     })
-    await expect(createCli(b.deps).stop()).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).stop())).toBeInstanceOf(ExitError)
     expect(b.serverSignals).toEqual(['SIGTERM', 'SIGKILL'])
     expect(b.exitCodes).toEqual([0])
   })
@@ -1365,7 +1367,7 @@ describe('shared config path', () => {
     writePrePersonaFile()
     const b = makeDeps({ loadConfig: appliedLoader })
 
-    await expect(createCli(b.deps).clean_restart(['--server'])).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).clean_restart(['--server']))).toBeInstanceOf(ExitError)
 
     expect(b.exitCodes).toEqual([1])
     expect(stderr.join('\n')).toContain(prePersonaConversionMessage(PRE_PERSONA_KEY))
@@ -1382,7 +1384,7 @@ describe('shared config path', () => {
       loadConfig: appliedLoader,
     })
 
-    await expect(createCli(b.deps).stop({ stopBots: true })).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).stop({ stopBots: true }))).toBeInstanceOf(ExitError)
 
     expect(b.serverSignals).toEqual(['SIGTERM'])
     expect(b.exitCodes).toEqual([0])
@@ -1423,7 +1425,7 @@ describe('stop — waits on the injected clock', () => {
     })
     const t = timed(b)
 
-    await expect(createCli(b.deps).stop()).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).stop())).toBeInstanceOf(ExitError)
 
     expect(t.signalAt.map(([s]) => s)).toEqual(['SIGTERM', 'SIGKILL'])
     expect(t.signalAt[0]![1]).toBe(0)
@@ -1440,7 +1442,7 @@ describe('stop — waits on the injected clock', () => {
     const b = makeDeps({ serverPid: 4242, config: opsConfig({ stop_timeout: 5 }), isProcessRunning: () => true })
     const t = timed(b)
 
-    await expect(createCli(b.deps).stop()).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).stop())).toBeInstanceOf(ExitError)
 
     expect(t.signalAt.map(([s]) => s)).toEqual(['SIGTERM', 'SIGKILL'])
     const killAt = t.signalAt[1]![1]
@@ -1456,7 +1458,7 @@ describe('stop — waits on the injected clock', () => {
     const b = makeDeps({ serverPid: 4242, config: opsConfig({ stop_timeout: 5 }), isProcessRunning: () => { const was = alive; alive = false; return was } })
     const t = timed(b)
 
-    await expect(createCli(b.deps).stop()).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).stop())).toBeInstanceOf(ExitError)
 
     expect(t.signalAt).toEqual([['SIGTERM', 0]])
     expect(b.exitCodes).toEqual([0])
@@ -1487,7 +1489,7 @@ describe('stop — server.port is removed with the PID file', () => {
   ] as const)('%s: the PID file and server.port are removed, exit 0', async (label, alive, signals, line) => {
     const b = stopWith(alive)
 
-    await expect(createCli(b.deps).stop()).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).stop())).toBeInstanceOf(ExitError)
 
     expect([...b.unlinked].sort()).toEqual(bothFiles())
     expect(b.serverSignals).toEqual([...signals])
@@ -1503,7 +1505,7 @@ describe('stop — server.port is removed with the PID file', () => {
   ] as const)('%s: nothing is removed, exit %d', async (label, build, code, line) => {
     const b = build()
 
-    await expect(createCli(b.deps).stop()).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).stop())).toBeInstanceOf(ExitError)
 
     expect(b.unlinked).toEqual([])
     expect(b.exitCodes).toEqual([code])
@@ -1514,7 +1516,7 @@ describe('stop — server.port is removed with the PID file', () => {
   test('stop --stop-bots over a stale PID removes the PID file and server.port, and tears the persona down as before', async () => {
     const b = makeStopDeps({ teardownRead: async () => ({ state: 'ended' }) })
 
-    await expect(createCli(b.deps).stop({ stopBots: true })).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).stop({ stopBots: true }))).toBeInstanceOf(ExitError)
 
     expect([...b.unlinked].sort()).toEqual(bothFiles())
     expectOnePrecheckEach(b, [opsId()])
@@ -1652,7 +1654,7 @@ describe('last-applied record', () => {
     const refusal = appliedLoader(configPath).personas[0]!
     if (refusal.agentStatus !== 'refused') throw new Error('expected refused fixture')
     const b = makeDeps({ serverPid: 4242, isProcessRunning: () => true, loadConfig: appliedLoader, teardownRead: waitingThenEnded(), initClient: async () => {} })
-    await expect(createCli(b.deps).clean_restart(mixed ? [ALPHA.name, BETA.name, ALPHA.name] : [ALPHA.name])).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).clean_restart(mixed ? [ALPHA.name, BETA.name, ALPHA.name] : [ALPHA.name]))).toBeInstanceOf(ExitError)
     expect(b.exitCodes).toEqual([1])
     expect(stderr.join('\n')).toContain(refusal.refusal.message)
     expect(b.getCalls.every(id => id === betaId())).toBe(true)
@@ -1665,7 +1667,7 @@ describe('last-applied record', () => {
     writeSource(source)
     const b = makeDeps({ serverPid: 4242, isProcessRunning: goneAfterFirstCheck(), loadConfig: appliedLoader })
 
-    await expect(createCli(b.deps).stop()).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).stop())).toBeInstanceOf(ExitError)
 
     expect(b.serverSignals).toEqual(['SIGTERM', 'SIGKILL'])
     expect(b.exitCodes).toEqual([0])
@@ -1889,7 +1891,7 @@ describe('last-applied record', () => {
     writeMalformedRecord()
     const b = makeDeps({ loadConfig: appliedLoader, teardownRead: waitingThenEnded(), initClient: async () => { /* gate ok */ } })
 
-    await expect(createCli(b.deps).clean_restart(['--server'])).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).clean_restart(['--server']))).toBeInstanceOf(ExitError)
 
     expect(b.exitCodes).toEqual([1])
     expect(stderr).toHaveLength(1)
@@ -1911,7 +1913,7 @@ describe('last-applied record', () => {
       initClient: async () => { /* gate ok */ },
     })
 
-    await expect(createCli(b.deps).stop({ stopBots: true })).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).stop({ stopBots: true }))).toBeInstanceOf(ExitError)
 
     expect(b.exitCodes).toEqual([0])
     expect(b.serverSignals).toEqual(['SIGTERM'])
@@ -2003,7 +2005,7 @@ describe('last-applied record', () => {
       const f = makeNonRegular(source, kind, code)
       const b = makeDeps({ loadConfig: f.loader, teardownRead: waitingThenEnded() })
 
-      await expect(createCli(b.deps).clean_restart(['--server'])).rejects.toBeInstanceOf(ExitError)
+      expect(await expectRejection(createCli(b.deps).clean_restart(['--server']))).toBeInstanceOf(ExitError)
 
       expect(b.exitCodes).toEqual([1])
       expect(stderr).toHaveLength(1)
@@ -2029,7 +2031,7 @@ describe('last-applied record', () => {
         teardownRead: waitingThenEnded(),
       })
 
-      await expect(createCli(b.deps).stop({ stopBots: true })).rejects.toBeInstanceOf(ExitError)
+      expect(await expectRejection(createCli(b.deps).stop({ stopBots: true }))).toBeInstanceOf(ExitError)
 
       expect(b.exitCodes).toEqual([0])
       // The applied file's stop_timeout 0 would have sent SIGKILL; it was not read.
@@ -2058,7 +2060,7 @@ describe('last-applied record', () => {
         loadConfig: f.loader,
       })
 
-      await expect(createCli(b.deps).stop()).rejects.toBeInstanceOf(ExitError)
+      expect(await expectRejection(createCli(b.deps).stop())).toBeInstanceOf(ExitError)
 
       expect(b.serverSignals).toEqual(['SIGTERM', 'SIGKILL'])
       expect(b.exitCodes).toEqual([0])
@@ -2099,7 +2101,7 @@ describe('start — daemon startup wait', () => {
       }, 250),
     })
 
-    await expect(createCli(b.deps).start()).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).start())).toBeInstanceOf(ExitError)
 
     expect(b.exitCodes).toEqual([1])
     expect(stderr).toContain(`[slack] Server failed to start (${reason}). From ${logPath}:`)
@@ -2116,7 +2118,7 @@ describe('start — daemon startup wait', () => {
       }, 100),
     })
 
-    await expect(createCli(b.deps).start()).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).start())).toBeInstanceOf(ExitError)
 
     expect(reportedLogLines()).toEqual(lines.slice(-DAEMON_FAILURE_LOG_LINES))
   })
@@ -2130,7 +2132,7 @@ describe('start — daemon startup wait', () => {
       }, 100),
     })
 
-    await expect(createCli(b.deps).start()).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).start())).toBeInstanceOf(ExitError)
 
     expect(b.exitCodes).toEqual([1])
     expect(reportedLogLines()).toEqual(['[slack] Fatal: fresh'])
@@ -2140,7 +2142,7 @@ describe('start — daemon startup wait', () => {
     writeFileSync(logPath, '[slack] line from an earlier run\n')
     const b = makeDeps({ daemon: ({ child, clock }) => clock.setTimeout(() => child.emit('exit', 1, null), 100) })
 
-    await expect(createCli(b.deps).start()).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).start())).toBeInstanceOf(ExitError)
 
     expect(b.exitCodes).toEqual([1])
     expect(stderr).toContain(`[slack] Server failed to start (exit code 1); it wrote nothing to ${logPath}`)
@@ -2153,7 +2155,7 @@ describe('start — daemon startup wait', () => {
       daemon: ({ child, clock }) => clock.setTimeout(() => child.emit('error', new Error('spawn ENOENT')), 0),
     })
 
-    await expect(createCli(b.deps).start()).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).start())).toBeInstanceOf(ExitError)
 
     expect(b.exitCodes).toEqual([1])
     expect(stderr).toContain(`[slack] Server failed to start (could not be launched: spawn ENOENT); it wrote nothing to ${logPath}`)
@@ -2162,7 +2164,7 @@ describe('start — daemon startup wait', () => {
   test('daemon writes its PID to the PID file: exit 0 with the starting-in-background line, before the bound', async () => {
     const b = makeDeps() // readyDaemon: PID file at 200 ms
 
-    await expect(createCli(b.deps).start()).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).start())).toBeInstanceOf(ExitError)
 
     expect(b.exitCodes).toEqual([0])
     expect(stderr).toContain(`[slack] Server starting in background (PID ${DAEMON_PID})`)
@@ -2184,7 +2186,7 @@ describe('start — daemon startup wait', () => {
         daemon: ({ child, clock }) => { clock.setTimeout(() => writeFileSync(join(serverDir, 'server.pid'), `${child.pid}\n`), 200) },
       })
 
-      await expect(createCli(b.deps).start()).rejects.toBeInstanceOf(ExitError)
+      expect(await expectRejection(createCli(b.deps).start())).toBeInstanceOf(ExitError)
 
       expect(existsSync(pidPath)).toBe(false)
       expect(b.exitCodes).toEqual([0])
@@ -2201,7 +2203,7 @@ describe('start — daemon startup wait', () => {
     writeFileSync(pidPath, '4242\n')
     const b = makeDeps({ daemon: () => { /* stays silent */ } })
 
-    await expect(createCli(b.deps).start()).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).start())).toBeInstanceOf(ExitError)
 
     expect(b.exitCodes).toEqual([0])
     expect(b.exitTimes[0]).toBeGreaterThanOrEqual(DAEMON_STARTUP_WAIT_MS)
@@ -2222,7 +2224,7 @@ describe('start — server.log descriptor', () => {
   test('opens <stateDir>/server.log, gives that fd to the daemon as stdout and stderr, closes it once after the spawn and before the wait', async () => {
     const b = makeDeps()
 
-    await expect(createCli(b.deps).start()).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).start())).toBeInstanceOf(ExitError)
 
     expect(b.logOpens).toEqual([logPath])
     expect(b.daemonSpawns[0]!.opts.stdio).toEqual(['ignore', LOG_FD, LOG_FD])
@@ -2235,7 +2237,7 @@ describe('start — server.log descriptor', () => {
     const err = new Error('spawn EAGAIN')
     const b = makeDeps({ spawnDaemonError: err })
 
-    await expect(createCli(b.deps).start()).rejects.toBe(err)
+    expect(await expectRejection(createCli(b.deps).start())).toBe(err)
 
     expect(b.closedFds).toEqual([LOG_FD])
     expect(b.exitCodes).toEqual([])
@@ -2329,7 +2331,7 @@ describe('b.c13 CLI child environments', () => {
 
   test('daemon spawn removes Slack credentials and inherited caller ID, sets its own marker and keeps host GH_TOKEN', leakChecked(async () => {
     const b = makeDeps()
-    await expect(createCli(b.deps).start()).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).start())).toBeInstanceOf(ExitError)
     expect(b.exitCodes).toEqual([0])
     expect(b.daemonSpawns).toHaveLength(1)
     expectClean(b.daemonSpawns[0]!.opts.env, true)
@@ -2349,7 +2351,7 @@ describe('b.c13 CLI child environments', () => {
   test('credentials passes an explicit clean environment to the script runner', leakChecked(async () => {
     process.env._CLI_DAEMON_CHILD = 'leaked-marker'
     const b = makeDeps()
-    await expect(createCli(b.deps).credentials([OPS_NAME])).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).credentials([OPS_NAME]))).toBeInstanceOf(ExitError)
     expect(b.exitCodes).toEqual([0])
     expect(b.credentialsRuns).toHaveLength(1)
     expectClean(b.credentialsEnvs[0])
@@ -2460,7 +2462,7 @@ describe('start — daemonize session-leader guard', () => {
     const b = makeDeps()
     process.env['_CLI_DAEMON_CHILD'] = '1'
 
-    await expect(createCli(b.deps).start()).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).start())).toBeInstanceOf(ExitError)
 
     expectRealDetach(b)
     expect(b.exitCodes).toEqual([0])
@@ -2471,7 +2473,7 @@ describe('start — daemonize session-leader guard', () => {
   test('no marker at all: parent detaches and exits (baseline)', async () => {
     const b = makeDeps()
 
-    await expect(createCli(b.deps).start()).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).start())).toBeInstanceOf(ExitError)
 
     expectRealDetach(b)
     expect(b.exitCodes).toEqual([0])
@@ -2487,7 +2489,7 @@ describe('start — daemonize session-leader guard', () => {
     process.argv = [...savedArgv, '--reconcile-instance-ids']
     try {
       const b = makeDeps()
-      await expect(createCli(b.deps).start()).rejects.toBeInstanceOf(ExitError)
+      expect(await expectRejection(createCli(b.deps).start())).toBeInstanceOf(ExitError)
 
       expectRealDetach(b)
       expect('CSCB_RECONCILE_INSTANCE_IDS' in b.daemonSpawns[0]!.opts.env).toBe(false)
@@ -2554,7 +2556,7 @@ describe('persona-set teardown', () => {
 
   test('stop --stop-bots with an empty personas array: no director call, server stop exit 0', async () => {
     const b = makeStopDeps({ config: makeMultiPersonaConfig([], root), teardownRead: async () => ({ state: 'waiting' }) })
-    await expect(createCli(b.deps).stop({ stopBots: true })).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).stop({ stopBots: true }))).toBeInstanceOf(ExitError)
     expect(b.directorCallTimes).toEqual([]) // no get, read-pane, status, pause or kill
     expect(b.exitCodes).toEqual([0])
   })
@@ -2569,7 +2571,7 @@ describe('persona-set teardown', () => {
       },
       directorPause: async () => { throw errTmuxSendKeys() }, // GONE: one pause, then the kill
     })
-    await expect(createCli(b.deps).clean_restart(['--server'])).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).clean_restart(['--server']))).toBeInstanceOf(ExitError)
     expect(b.killCalls).toEqual([betaId()])
     expect(b.exitCodes).toEqual([1])
     expectReported(b, CLI_COMMAND_CLEAN_RESTART, [failedReport(CLI_COMMAND_CLEAN_RESTART, personaOf(ALPHA.name), alphaError, AD_ERROR_CLASS_UNAVAILABLE)])
@@ -2600,7 +2602,7 @@ describe('persona-set teardown', () => {
       directorKill: async () => { throw killError },
     })
 
-    await expect(createCli(b.deps).clean_restart(['--server'])).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).clean_restart(['--server']))).toBeInstanceOf(ExitError)
 
     const ref = renderPersonaRef(OPS_NAME, personaKey(OPS_NAME))
     const line = (fragment: string): string[] => stderr.filter((l) => l.includes(fragment))
@@ -2625,7 +2627,7 @@ describe('persona-set teardown', () => {
       directorKill: async () => { throw killError },
     })
 
-    await expect(createCli(b.deps).clean_restart(['--server'])).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).clean_restart(['--server']))).toBeInstanceOf(ExitError)
 
     const ref = renderPersonaRef(OPS_NAME, personaKey(OPS_NAME))
     const line = (fragment: string): string[] => stderr.filter((l) => l.includes(fragment))
@@ -4532,7 +4534,7 @@ describe('clean_restart — clean_restart.log and the terminal', () => {
     const log: string[] = []
     const b = makeDeps({ ...o, initLogging: redirectTo(log) })
 
-    await expect(createCli(b.deps).clean_restart(['--server'])).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).clean_restart(['--server']))).toBeInstanceOf(ExitError)
 
     expect(b.logInits).toEqual([join(stateDir, 'clean_restart.log')])
     const expected = lines()
@@ -4560,7 +4562,7 @@ describe('clean_restart — clean_restart.log and the terminal', () => {
   test('initLogging throwing: clean_restart still runs, its lines stay on the terminal and the fatal line appears once', async () => {
     const b = makeDeps({ spawnSyncStatus: 3, initLogging: () => { throw new Error('EACCES') } })
 
-    await expect(createCli(b.deps).clean_restart(['--server'])).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).clean_restart(['--server']))).toBeInstanceOf(ExitError)
 
     expect(b.exitCodes).toEqual([3])
     expect(stderr).toContain('[slack] clean_restart: stopping server')
@@ -4664,7 +4666,7 @@ describe('createDirectorOps', () => {
       const err = make()
       const call = callOp(createDirectorOps(() => fakeClient(err).client), op)
       if (missingRow && NO_ROW_OPS.has(op)) expect(await call).toBeNull()
-      else await expect(call).rejects.toBe(err)
+      else expect(await expectRejection(call)).toBe(err)
     },
   )
 
@@ -4691,7 +4693,7 @@ describe('createDirectorOps', () => {
 
   test.each(OPS)('%s rejects with getClient\'s own error when getClient throws (no Client installed)', async (op) => {
     const err = new Error('agent-director client not initialized')
-    await expect(callOp(createDirectorOps(() => { throw err }), op)).rejects.toBe(err)
+    expect(await expectRejection(callOp(createDirectorOps(() => { throw err }), op))).toBe(err)
   })
 
   test('getClient is called on every op; pause preserves the requested conditional or plain form and results reach the caller', async () => {
@@ -4702,7 +4704,7 @@ describe('createDirectorOps', () => {
       if (installed === null) throw new Error('agent-director client not initialized')
       return installed
     })
-    await expect(ops.directorStatus(opsId())).rejects.toThrow('agent-director client not initialized')
+    await expectRejectionToThrow(ops.directorStatus(opsId()), 'agent-director client not initialized')
     const { client, calls } = fakeClient()
     installed = client
 
@@ -4749,7 +4751,7 @@ describe('createDirectorOps', () => {
 describe('stop --stop-bots', () => {
   test('stopBots: a config load error does NOT block server stop and runs no director verb', async () => {
     const b = makeStopDeps({ loadConfig: () => { throw new Error('config boom') } })
-    await expect(createCli(b.deps).stop({ stopBots: true })).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).stop({ stopBots: true }))).toBeInstanceOf(ExitError)
     expect(b.exitCodes).toEqual([0])
     expect(b.directorCallTimes).toEqual([]) // no get, read-pane, status, pause or kill
   })
@@ -4763,7 +4765,7 @@ describe('stop --stop-bots', () => {
       config: opsConfig({ stop_timeout: 1, exit_timeout: 0 }),
       teardownRead: async () => ({ state: 'waiting' }),
     })
-    await expect(createCli(b.deps).stop({ stopBots: true })).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).stop({ stopBots: true }))).toBeInstanceOf(ExitError)
     const firstServer = b.events.indexOf('server:SIGTERM')
     const at = (verb: string): number[] => b.events.flatMap((e, i) => (e.startsWith(`${verb}:`) ? [i] : []))
     expect(firstServer).toBeGreaterThanOrEqual(0)
@@ -4783,7 +4785,7 @@ describe('stop --stop-bots', () => {
     'plain stop(%p) never touches director verbs (bots survive server restarts)',
     async (opts) => {
       const b = makeStopDeps({ teardownRead: async () => ({ state: 'waiting' }) })
-      await expect(createCli(b.deps).stop(opts)).rejects.toBeInstanceOf(ExitError)
+      expect(await expectRejection(createCli(b.deps).stop(opts))).toBeInstanceOf(ExitError)
       expect(b.directorCallTimes).toEqual([]) // no precheck and no teardown
     },
   )
@@ -4809,7 +4811,7 @@ describe('teardown fails loudly when agent-director is unreachable', () => {
     ['ErrCallTimeout', () => new ErrCallTimeout('status', 35000, 30000)],
   ])('clean_restart exits 1 with no start when directorStatus and the answer check\'s list throw %s — never "no spawn row"', async (_name, makeErr) => {
     const b = makeDeps({ teardownRead: async () => { throw makeErr() }, directorList: async () => { throw makeErr() } })
-    await expect(createCli(b.deps).clean_restart(['--server'])).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).clean_restart(['--server']))).toBeInstanceOf(ExitError)
     expect(b.exitCodes).toEqual([1])
     expect(listTimesOf(b)).toHaveLength(PRECHECK_TRIES)
     expect(startedServer(b)).toBe(false)
@@ -4820,7 +4822,7 @@ describe('teardown fails loudly when agent-director is unreachable', () => {
 
   test('stop --stop-bots exits 1 when directorStatus throws (AD unreachable)', async () => {
     const b = makeStopDeps({ teardownRead: async () => { throw new Error('AD connection refused') } })
-    await expect(createCli(b.deps).stop({ stopBots: true })).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).stop({ stopBots: true }))).toBeInstanceOf(ExitError)
     expect(b.exitCodes).toContain(1)
     expect(stderr.join('\n')).not.toContain('no spawn row')
   })
@@ -4858,7 +4860,7 @@ describe('initClient startup gate', () => {
       initClient: async () => { /* gate ok */ },
       teardownRead: async () => ({ state: 'waiting' }),
     })
-    await expect(createCli(b.deps).stop({ stopBots: true })).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).stop({ stopBots: true }))).toBeInstanceOf(ExitError)
     expect(b.initClientCalls).toEqual([DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS])
     expect(b.initClientGates).toEqual([FLOOR_EXEMPT_GATE])
     expect(b.events.filter((e) => e === 'loadConfig' || e === 'initClient')).toEqual(['loadConfig', 'initClient'])
@@ -4873,7 +4875,7 @@ describe('initClient startup gate', () => {
     ['credentials <persona>', (b) => createCli(b.deps).credentials([OPS_NAME])],
   ])('%s builds no agent-director client, even with initClient wired', async (_label, run) => {
     const b = makeLiveStopDeps({ initClient: async () => { /* gate ok */ } })
-    await expect(run(b)).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(run(b))).toBeInstanceOf(ExitError)
     expect(b.exitCodes).toEqual([0])
     expect(b.initClientCalls).toEqual([])
     expect(b.directorCallTimes).toEqual([])
@@ -5112,6 +5114,41 @@ describe('precheck before anything is stopped', () => {
     expectWentOn(b, command)
     expect(b.pauseCalls).toEqual([idOf(OPS_PERSONA)])
     assertNoLeak({ stderr, consoleErrorArgs: errorSpy.mock.calls })
+  })
+
+  test.each(forEachCommand<PrecheckCall>([
+    ['get', PRECHECK_CALL_GET], ['read-pane', PRECHECK_CALL_READ_PANE],
+  ]))('%s: %s ErrStoreBusy once recovers within the existing precheck tries', async (command, _label, call, [, make, run]) => {
+    let tries = 0
+    const flaky = <T>(answer: T) => async (): Promise<T> => {
+      if (++tries === 1) throw errStoreBusy(call)
+      return answer
+    }
+    let reads = 0
+    const b = make({
+      ...(call === PRECHECK_CALL_GET ? { directorGet: flaky(LIVE_ROW) } : { directorReadPane: flaky(undefined) }),
+      teardownRead: async () => (++reads === 1 ? { state: 'waiting' } : { state: 'ended' }),
+    })
+    await run(b)
+    assertNoLeak({ stderr, consoleErrorArgs: errorSpy.mock.calls, files: writtenTeardownLogs() })
+    expect(tries).toBe(2)
+    const times = b.directorCallTimes.filter(([c]) => c.startsWith(`${call}:`)).map(([, at]) => at)
+    expect(times.slice(0, 2)).toEqual([0, PRECHECK_TRY_SPACING_MS])
+    expectWentOn(b, command)
+  })
+
+  test.each(forEachCommand<PrecheckCall>([
+    ['get', PRECHECK_CALL_GET], ['read-pane', PRECHECK_CALL_READ_PANE],
+  ]))('%s: %s ErrStoreBusy exhausts exactly the existing tries with the original report', async (command, _label, call, [, make, run]) => {
+    const error = errStoreBusy(call)
+    const throwIt = async (): Promise<never> => { throw error }
+    const b = make(call === PRECHECK_CALL_GET ? { directorGet: throwIt } : { directorReadPane: throwIt })
+    await run(b)
+    const times = b.directorCallTimes.filter(([c]) => c.startsWith(`${call}:`)).map(([, at]) => at)
+    expect(times).toEqual(Array.from({ length: PRECHECK_TRIES }, (_, i) => i * PRECHECK_TRY_SPACING_MS))
+    expectPrecheckFailed(b, command, [[OPS_PERSONA, call, error, AD_ERROR_CLASS_UNCLASSIFIED]])
+    expect(stderr[0]).toContain('UNCLASSIFIED: ErrStoreBusy message="connection operation: context deadline exceeded"')
+    assertNoLeak({ stderr, consoleErrorArgs: errorSpy.mock.calls, files: writtenTeardownLogs() })
   })
 
   // -------------------------------------------------------------------------
@@ -5376,7 +5413,7 @@ describe('b.kik pause feature compatibility', () => {
     } })
     const ops = createDirectorOps(() => ({ ...client, binaryVersion: version }) as unknown as DirectorClient)
 
-    await expect(ops.directorPause(opsId())).resolves.toBeUndefined()
+    expect(await expectResolution(ops.directorPause(opsId()))).toBeUndefined()
 
     expect(pauses).toEqual([{ instance_id: opsId(), ...(conditional ? { only_if_waiting: true } : {}) }])
     assertNoLeak({ pauses, stderr, consoleErrorArgs: errorSpy.mock.calls })
@@ -7101,7 +7138,7 @@ describe('callWithCliTries', () => {
       (a) => a === AGAIN,
       async () => { throw failure },
     )
-    await expect(run).rejects.toBe(failure)
+    expect(await expectRejection(run)).toBe(failure)
     expect(calls).toBe(1)
   })
 
@@ -7156,7 +7193,7 @@ describe('stop --stop-bots failure lines', () => {
       const gateError = await wholeGateRefusal(kind)
       const b = makeLiveStopDeps({ initClient: async () => { throw gateError } })
 
-      await expect(createCli(b.deps).stop({ stopBots: true })).rejects.toBeInstanceOf(ExitError)
+      expect(await expectRejection(createCli(b.deps).stop({ stopBots: true }))).toBeInstanceOf(ExitError)
 
       expect(stderr).toEqual([stopBotsInitFailed(gateError.message), precheckNothingStoppedLine(CLI_COMMAND_STOP_BOTS)])
       expect(stderr[0]).toContain(`(${gateError.classLabel}): `)
@@ -7239,7 +7276,7 @@ describe('stop --stop-bots failure lines', () => {
     const statusError = Object.assign(new Error(`status refused (${sentinelInMessage('status')})`), { code: 'ECONNREFUSED', note: LEAK_SENTINEL })
     const b = makeStopDeps({ teardownRead: async () => { throw statusError } })
 
-    await expect(createCli(b.deps).stop({ stopBots: true })).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).stop({ stopBots: true }))).toBeInstanceOf(ExitError)
 
     const report = failedReport(CLI_COMMAND_STOP_BOTS, OPS_PERSONA, statusError, AD_ERROR_CLASS_UNAVAILABLE)
     expectReported(b, CLI_COMMAND_STOP_BOTS, [report])
@@ -7281,7 +7318,7 @@ describe('stop --stop-bots failure lines', () => {
       teardownRead: async () => ({ state: 'waiting' }),
     })
 
-    await expect(createCli(b.deps).stop({ stopBots: true })).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).stop({ stopBots: true }))).toBeInstanceOf(ExitError)
 
     expect(linesWith('initialization failed')).toEqual([stopBotsInitFailed(shown)])
     expect(stderr.at(-1)).toBe(precheckNothingStoppedLine(CLI_COMMAND_STOP_BOTS))
@@ -7420,7 +7457,7 @@ describe('stop --stop-bots on the development sentinel below Phase 1', () => {
     const client = makeStubClient({ ...log, binaryVersion: version })
     const b = productionWired(makeDeps, { client, calls: created })
 
-    await expect(createCli(b.deps).clean_restart(['--server'])).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).clean_restart(['--server']))).toBeInstanceOf(ExitError)
 
     expect(b.initClientGates).toEqual([undefined])
     expect(created.map((c) => c.callTimeoutMs)).toEqual([MAX_AGENT_DIRECTOR_CALL_TIMEOUT_MS])
@@ -7496,7 +7533,7 @@ describe('stop --stop-bots on the development sentinel below Phase 1', () => {
     const b = makeLiveStopDeps({ initClient: async () => { throw refusal } })
     b.deps.kill = () => { throw thrown }
 
-    await expect(createCli(b.deps).stop({ stopBots: true })).rejects.toBe(thrown)
+    expect(await expectRejection(createCli(b.deps).stop({ stopBots: true }))).toBe(thrown)
 
     expect(b.exitCodes).toEqual([])
     expect(b.directorCallTimes).toEqual([])
@@ -7551,7 +7588,7 @@ describe('stop --stop-bots on the development sentinel below Phase 1', () => {
       const refusal = await wholeGateRefusal(kind)
       const b = makeLiveStopDeps({ initClient: async () => { throw refusal } })
 
-      await expect(createCli(b.deps).clean_restart(['--server'])).rejects.toBeInstanceOf(ExitError)
+      expect(await expectRejection(createCli(b.deps).clean_restart(['--server']))).toBeInstanceOf(ExitError)
 
       expect(b.initClientGates).toEqual([undefined])
       expect(b.exitCodes).toEqual([1])
@@ -7663,7 +7700,7 @@ describe('credentials <persona>', () => {
   ])('found by %s in config.json: names the persona and its file, runs the script for that credentials_file and exits 0 with it', async (_label, target) => {
     const b = makeDeps()
 
-    await expect(createCli(b.deps).credentials([target()])).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).credentials([target()]))).toBeInstanceOf(ExitError)
 
     expect(b.configFileLoads).toEqual([configPath])
     expect(b.credentialsRuns).toEqual([opsCredentials()])
@@ -7677,7 +7714,7 @@ describe('credentials <persona>', () => {
   test.each([1, 2, 130])("the script's exit status %d is the command's", async (status) => {
     const b = makeDeps({ credentialsScriptStatus: status })
 
-    await expect(createCli(b.deps).credentials([OPS_NAME])).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).credentials([OPS_NAME]))).toBeInstanceOf(ExitError)
 
     expect(b.credentialsRuns).toEqual([opsCredentials()])
     expect(b.exitCodes).toEqual([status])
@@ -7687,7 +7724,7 @@ describe('credentials <persona>', () => {
     writeConfigFile(stateDir, makePersonaConfigInput({ personas: [makePersona({ name: OPS_NAME, credentials_file: '~/.config/claude-slack-channel-bots/ops.json' }, root)] }, root))
     const b = makeDeps()
 
-    await expect(createCli(b.deps).credentials([OPS_NAME])).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).credentials([OPS_NAME]))).toBeInstanceOf(ExitError)
 
     expect(b.credentialsRuns).toEqual([join(root, '.config', 'claude-slack-channel-bots', 'ops.json')])
     expect(b.exitCodes).toEqual([0])
@@ -7700,7 +7737,7 @@ describe('credentials <persona>', () => {
     writeConfigFile(stateDir, makePersonaConfigInput({ personas: [makePersona({ name: OPS_NAME }, root), newbie] }, root))
     const b = makeDeps()
 
-    await expect(createCli(b.deps).credentials(['newbie'])).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).credentials(['newbie']))).toBeInstanceOf(ExitError)
 
     expect(b.configFileLoads).toEqual([configPath])
     expect(b.credentialsRuns).toEqual([join(root, 'personas', 'newbie', 'credentials.json')])
@@ -7715,7 +7752,7 @@ describe('credentials <persona>', () => {
   ])('%s: exit 2 with the usage line; nothing loaded or run', async (_label, args) => {
     const b = makeDeps()
 
-    await expect(createCli(b.deps).credentials(args)).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).credentials(args))).toBeInstanceOf(ExitError)
 
     expect(stderr).toEqual([CREDENTIALS_USAGE])
     expect(b.exitCodes).toEqual([2])
@@ -7727,7 +7764,7 @@ describe('credentials <persona>', () => {
   test('no persona has that name or key: exit 1, the declared personas listed, the argument never repeated (a token typed there stays off the screen), nothing run', async () => {
     const b = makeDeps()
 
-    await expect(createCli(b.deps).credentials([fakeToken(BOT_TOKEN_PREFIX)])).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).credentials([fakeToken(BOT_TOKEN_PREFIX)]))).toBeInstanceOf(ExitError)
 
     expect(stderr).toEqual([
       `credentials: no persona in ${configPath} has that name or key; declare it there first (declared: ${renderPersonaRef(OPS_NAME)})`,
@@ -7741,7 +7778,7 @@ describe('credentials <persona>', () => {
     writeConfigFile(stateDir, { personas: [] })
     const b = makeDeps()
 
-    await expect(createCli(b.deps).credentials(['anyone'])).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).credentials(['anyone']))).toBeInstanceOf(ExitError)
 
     expect(stderr).toEqual([`credentials: no persona in ${configPath} has that name or key; declare it there first (declared: none)`])
     expect(b.exitCodes).toEqual([1])
@@ -7759,7 +7796,7 @@ describe('credentials <persona>', () => {
     prepare()
     const b = makeDeps()
 
-    await expect(createCli(b.deps).credentials([OPS_NAME])).rejects.toBeInstanceOf(ExitError)
+    expect(await expectRejection(createCli(b.deps).credentials([OPS_NAME]))).toBeInstanceOf(ExitError)
 
     expect(stderr).toHaveLength(1)
     expect(stderr[0]).toStartWith(`credentials: cannot read the personas in ${configPath}: loadPersonaConfig: `)

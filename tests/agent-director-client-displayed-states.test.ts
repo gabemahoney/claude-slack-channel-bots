@@ -58,6 +58,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+import { expectRejection } from './test-helpers/promise-assertions.ts'
 import { afterEach, describe, expect, test } from 'bun:test'
 import type { Client, GetParams, GetResult, ListParams, ListResult, StatusParams, StatusResult } from 'agent-director'
 import { getClient, resetClientForTests, setClient, setClientForTests } from '../src/agent-director-client.ts'
@@ -233,7 +234,7 @@ describe('a client installed with setClient', () => {
       const { client } = makeClient(rejecting(verb, failure))
       install(asClient(client))
 
-      await expect(installed()[verb]!({ instance_id: INSTANCE })).rejects.toBe(failure)
+      expect(await expectRejection(installed()[verb]!({ instance_id: INSTANCE }))).toBe(failure)
     })
   })
 
@@ -293,7 +294,7 @@ describe('a client installed with setClient', () => {
       const { client } = makeClient({ listError: failure })
       install(asClient(client))
 
-      await expect(installed().list!({ state: [CHECK_PERMISSION] })).rejects.toBe(failure)
+      expect(await expectRejection(installed().list!({ state: [CHECK_PERMISSION] }))).toBe(failure)
     })
   })
 

@@ -47,6 +47,7 @@
  *
  * SPDX-License-Identifier: MIT
  */
+import { expectRejection, expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { describe, expect, test } from 'bun:test'
 import { existsSync, readFileSync, writeFileSync, copyFileSync, mkdirSync, mkdtempSync, symlinkSync, unlinkSync, truncateSync, statSync, readdirSync, rmSync } from 'node:fs'
 import assert from 'node:assert/strict'
@@ -184,7 +185,7 @@ describe('Test 42 stuck class/title printer', () => {
   test.each(['DELIVERY_STUCK', 'deliveryStuckNoticeHead'])('%s rejects arguments before reading a package', async name => {
     let reads = 0
     const unread = { importPackageModule: async () => { reads++; return {} } }
-    await expect(entries[name].print(['unexpected'], unread)).rejects.toThrow('takes no argument')
+    await expectRejectionToThrow(entries[name].print(['unexpected'], unread), 'takes no argument')
     expect(reads).toBe(0)
   })
 
@@ -192,8 +193,7 @@ describe('Test 42 stuck class/title printer', () => {
     const malformed = { importPackageModule: async () => ({
       buildDeliveryStuckNotice: () => mode === 'constant' ? 'unchanging notice' : mode === 'empty' ? '' : null,
     }) }
-    await expect(entries.deliveryStuckNoticeHead.print([], malformed)).rejects.toThrow(
-      mode === 'non-string' ? 'not a string' : 'notice count span unavailable')
+    await expectRejectionToThrow(entries.deliveryStuckNoticeHead.print([], malformed), mode === 'non-string' ? 'not a string' : 'notice count span unavailable')
   })
 })
 
@@ -226,7 +226,7 @@ ${shell}`], { encoding: 'utf8', env: hostSafeChildEnv(home, { tools: ['bash'] })
       const result = await entry.print(call.slice(1), context)
       expect(typeof result).toBe('string'); expect(result.length).toBeGreaterThan(0)
       assertNoLeak(result)
-      await expect(entry.print(call.slice(1).map((v: string) => v === conflictLatch.LATCH_CASE_OWN_ID ? 'LATCH_CASE_OWN_ID' : v), context)).rejects.toThrow('not a latch case')
+      await expectRejectionToThrow(entry.print(call.slice(1).map((v: string) => v === conflictLatch.LATCH_CASE_OWN_ID ? 'LATCH_CASE_OWN_ID' : v), context), 'not a latch case')
     }
   } finally { rmSync(home, { recursive: true, force: true }) }
 })
@@ -303,7 +303,7 @@ describe('test-29 Channel Stamp printer', () => {
     expect(ok.removed).toEqual(ok.scratches)
     expect([...ok.files.keys()]).toEqual([recordPath])
     const failed = reader(Buffer.from('private-invalid-authority'))
-    await expect(failed.print()).rejects.toThrow()
+    await expectRejectionToThrow(failed.print())
     expect(failed.removed).toEqual(failed.scratches)
     expect([...failed.files.keys()]).toEqual([recordPath])
   })
@@ -311,13 +311,13 @@ describe('test-29 Channel Stamp printer', () => {
   test('a failed authority read names its stage and errno-style code, once, with no retry', async () => {
     const changed = Object.assign(new Error('changed while being read: /private/path'), { code: 'EAGAIN' })
     const r = reader(undefined, { read: changed })
-    await expect(r.print()).rejects.toThrow('shared configuration authority could not be read or validated (read EAGAIN)')
+    await expectRejectionToThrow(r.print(), 'shared configuration authority could not be read or validated (read EAGAIN)')
     expect(r.reads).toHaveLength(1)
     expect(r.copies).toHaveLength(1)
     const missing = reader(undefined, { copy: Object.assign(new Error('no such file /private/path'), { code: 'ENOENT' }) })
-    await expect(missing.print()).rejects.toThrow('shared configuration authority could not be read or validated (copy ENOENT)')
+    await expectRejectionToThrow(missing.print(), 'shared configuration authority could not be read or validated (copy ENOENT)')
     expect(missing.reads).toEqual([])
-    await expect(reader(Buffer.from('{')).print()).rejects.toThrow('shared configuration authority could not be read or validated (parse)')
+    await expectRejectionToThrow(reader(Buffer.from('{')).print(), 'shared configuration authority could not be read or validated (parse)')
     for (const code of ['not a regular file', 'Esecret', fakeToken(BOT_TOKEN_PREFIX, 'authority-code'), 7]) {
       const error = await reader(undefined, { read: Object.assign(new Error('x'), { code }) }).print().then(() => new Error('resolved'), (e: Error) => e)
       expect(error.message).toBe('shared configuration authority could not be read or validated (read)')
@@ -327,13 +327,12 @@ describe('test-29 Channel Stamp printer', () => {
   test('refuses absent, non-hybrid and inherited-property lookups', async () => {
     for (const [persona, channel] of [[key, 'COTHER'], [key, 'CMISSING'], ['missing', 'CHYBRID'],
       ['constructor', 'CHYBRID'], [key, 'constructor']]) {
-      await expect(reader().print(persona, channel)).rejects.toThrow('expected a current thread_hybrid Channel Stamp')
+      await expectRejectionToThrow(reader().print(persona, channel), 'expected a current thread_hybrid Channel Stamp')
     }
   })
 
   test('an invalid authority fails closed without echoing its bytes', async () => {
-    await expect(reader(Buffer.from('private-invalid-authority')).print()).rejects
-      .toThrow('shared configuration authority could not be read or validated')
+    await expectRejectionToThrow(reader(Buffer.from('private-invalid-authority')).print(), 'shared configuration authority could not be read or validated')
   })
 })
 
@@ -1016,7 +1015,7 @@ test('Test 72 HTTP facts use the installed route, feature comparator and refusal
     ['namedRestartRequest', ['handoff', key]], ['namedRestartAnswerPredicate', ['unknown']],
     ['namedRestartBindingPredicate', ['unknown']], ['namedRestartStoredFacts', []],
     ['agentDeliveryFreshArgvPredicate', ['unexpected']],
-  ] as Array<[string, string[]]>) await expect(print(entry, args)).rejects.toMatchObject({ exitCode: 64 })
+  ] as Array<[string, string[]]>) expect(await expectRejection(print(entry, args))).toMatchObject({ exitCode: 64 })
 }))
 
 test('Test 72 executes the actual jq answer/binding/Launch predicates, accepting exact facts and rejecting near misses', () => sharedPrinterControl(async ({ printer, scratch, evidence }) => {
@@ -1079,7 +1078,7 @@ test('Test 72 observes production-written binding/retirement facts without openi
     const invalid = JSON.parse(readFileSync(path, 'utf8'))
     invalid.version = -1
     writeFileSync(path, JSON.stringify(invalid))
-    await expect(read()).rejects.toMatchObject({ exitCode: 1, message: 'named restart record is invalid' })
+    expect(await expectRejection(read())).toMatchObject({ exitCode: 1, message: 'named restart record is invalid' })
     evidence.files(path)
   } finally { rmSync(state, { recursive: true, force: true }) }
 }))
@@ -1121,7 +1120,7 @@ test('Tests 29/50 print current open-channel and reaction contracts and reject o
 
   for (const obsolete of ['PERSONA_INVITED_CHANNEL', 'invitedChannelCause']) {
     expect(Object.hasOwn(ENTRIES, obsolete)).toBe(false)
-    await expect(print(obsolete, [])).rejects.toMatchObject({ exitCode: 64 })
+    expect(await expectRejection(print(obsolete, []))).toMatchObject({ exitCode: 64 })
   }
   const invalid: Array<[string, string[]]> = [
     ['openChannelCause', [channel, 'dm', 'mentions']],
@@ -1135,7 +1134,7 @@ test('Tests 29/50 print current open-channel and reaction contracts and reject o
     ['buildReactionWithdrawnLine', [name, key, channel, ts, 'fungible-refused', 'externally-shared']],
     ['buildReactionWithdrawnLine', [name, key, channel, ts, 'open-refused', 'invalid']],
   ]
-  for (const [entry, args] of invalid) await expect(print(entry, args)).rejects.toMatchObject({ exitCode: 64 })
+  for (const [entry, args] of invalid) expect(await expectRejection(print(entry, args))).toMatchObject({ exitCode: 64 })
 }))
 
 test('renamed printer entries retain argument and installed-export failure checks', () => sharedPrinterControl(async ({ printer }) => {
@@ -1149,21 +1148,21 @@ test('renamed printer entries retain argument and installed-export failure check
   ] as const
   for (const [entry, file, args, callable] of cases) {
     const missing = entry.startsWith('buildReaction') ? args.slice(0, 4) : args.slice(0, -1)
-    if (args.length > 0) await expect(print(entry, missing)).rejects.toMatchObject({ exitCode: 64 })
-    await expect(print(entry, [...args, 'extra'])).rejects.toMatchObject({ exitCode: 64 })
+    if (args.length > 0) expect(await expectRejection(print(entry, missing))).toMatchObject({ exitCode: 64 })
+    expect(await expectRejection(print(entry, [...args, 'extra']))).toMatchObject({ exitCode: 64 })
     for (let i = 0; i < args.length; i++) {
       const empty: string[] = [...args]; empty[i] = ''
-      await expect(print(entry, empty)).rejects.toMatchObject({ exitCode: 64 })
+      expect(await expectRejection(print(entry, empty))).toMatchObject({ exitCode: 64 })
     }
     for (const bad of [undefined, {}]) {
       const context = { importPackageModule: async (path: string) =>
         path === file ? { ...MODULES[file], [entry]: bad } : MODULES[path] }
-      await expect(ENTRIES[entry].print(args, context)).rejects.toMatchObject({ exitCode: 1 })
+      expect(await expectRejection(ENTRIES[entry].print(args, context))).toMatchObject({ exitCode: 1 })
     }
     if (callable) {
       const context = { importPackageModule: async (path: string) =>
         path === file ? { ...MODULES[file], [entry]: () => 7 } : MODULES[path] }
-      await expect(ENTRIES[entry].print(args, context)).rejects.toMatchObject({ exitCode: 1 })
+      expect(await expectRejection(ENTRIES[entry].print(args, context))).toMatchObject({ exitCode: 1 })
     }
   }
 }))
@@ -2974,6 +2973,6 @@ test.each(['valid', 'missing', 'expression', 'malformed', 'duplicate'])('histori
       const value = (name: string) => original.match(new RegExp(`^export const ${name} = '([^']+)'$`, 'm'))![1]
       expect(actual).toEqual({ version: value('PRE_AGENT_DELIVERY_AD_VERSION'), commit: value('PRE_AGENT_DELIVERY_AD_COMMIT'),
         binary_sha256: value('PRE_AGENT_DELIVERY_AD_BINARY_SHA256'), admin_sha256: value('PRE_AGENT_DELIVERY_AD_ADMIN_SHA256'), installer_sha256: value('PRE_AGENT_DELIVERY_AD_INSTALLER_SHA256') })
-    } else await expect(printer.entryValue('preAgentDeliveryRelease', [])).rejects.toThrow('historical release metadata PRE_AGENT_DELIVERY_AD_COMMIT')
+    } else await expectRejectionToThrow(printer.entryValue('preAgentDeliveryRelease', []), 'historical release metadata PRE_AGENT_DELIVERY_AD_COMMIT')
   } finally { rmSync(root, { recursive: true, force: true }) }
 })

@@ -6,6 +6,8 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ## Unreleased
 
+- Permission verdicts and notices now retain each message copy's original tool and input section, including its truncation or short payload-rejection summary, replacing only the buttons or previous status. Requests first seen after relay fallback or a recorded decision include their request section without buttons; rejected posts retry with the short section plus notice. Messages whose request text was already erased by an earlier version are not repaired (b.v34).
+
 - Resume now handles AD's `ErrSessionInUse` refusal with the uncounted `session-in-use` retry cause, preserving the persona's row, conversation and queue. It never kills or attaches to the holder or starts a replacement in response. Covered reconnect defers through its existing retry owner.
 
   This needs AD executing the session guard: older AD retains the duplicate-session defect; older CSCB paired with guarded AD remains non-destructive but covered reconnect can reach its deadline and report `automatic reconnect disabled`. This refusal handling needs no further client-pin or AD-floor change. See [compatibility](docs/agent-director.md#resume-of-a-session-another-row-records) and [recovery](skills/debug-slack-channel-bots/SKILL.md#resume-refused-because-another-row-records-the-session).
@@ -44,7 +46,7 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ### Fixed
 
-- Development only: Ubuntu apt builds rotate on failure or insufficient apt-file growth, so a slow download can continue within the 540 s invocation budget. Package downloads and local installation have separate bounds; the optional update/download/setup caps are unset by default.
+- Development only: Ubuntu apt builds rotate on failure, insufficient apt-file progress or a network phase's fair share of the remaining 540 s invocation budget. When reserves fit, network and local phases also preserve later mirrors' turns, including termination time; tiny override budgets retain total-budget precedence. Mirrors stopped only for their share or reserve are retried after the others. Progress sums positive byte deltas and recognizes completed-file changes, so apt's file cleanup does not erase active setup work (b.89g). Package downloads and local installation have separate bounds; the optional update/download/setup caps are unset by default.
 
   The CI base moves to `cscb-ci-base:v18`; rebuild it on each host through the [base build procedure](docker/README.md#how-the-base-gets-the-release). Runtime/client pins stay unchanged. See [the helper and bounds](docker/README.md#bounded-ubuntu-apt-builds) (b.2i5).
 

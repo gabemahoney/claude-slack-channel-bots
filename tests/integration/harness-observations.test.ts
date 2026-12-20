@@ -1,9 +1,11 @@
 /** Offline controls: extracted harness functions, inert replies, no AD/tmux/server. */
+import { expectRejectionToThrow } from '../test-helpers/promise-assertions.ts'
 import { expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { hostSafeChildEnv } from '../test-helpers/host-safe-env.ts'
+import { retryAdRead } from './fixtures/ad-read-retry.ts'
 import * as killResumeProof from './fixtures/busy-kill-resume-proof.ts'
 
 const scenario = readFileSync(join(import.meta.dir, 'lib/scenario.sh'), 'utf8')
@@ -93,7 +95,7 @@ function timedDriver(replyDelay: number, start = 0, lateFinal = false) {
     },
     async sleep(ms: number) { now += ms },
   }
-  const context = new Function('Bun', 'performance', 'record', 'proof', 'rows', 'takes', 'sleepUntil', `
+  const context = new Function('retryAdRead', 'Bun', 'performance', 'record', 'proof', 'rows', 'takes', 'sleepUntil', `
     const binary='inert', identity=[], caller='caller', request='request', initial={pid:1,path:'old'}, session='s', delay=0, statFile='stat', control='control', textHash='hash';
     let lastAnswer=null, newWatch, launch, receipted=false;
     const observer={exitCode:null};
@@ -102,7 +104,7 @@ function timedDriver(replyDelay: number, start = 0, lateFinal = false) {
     const resolve=x=>x, join=(...x)=>x.join('/'), basename=x=>x.split('/').at(-1), dirname=x=>x.slice(0,x.lastIndexOf('/'));
     const process={env:{HOME:'/scratch'}}, appendFileSync=()=>{};
     ${code}
-  `)(fakeBun, { now: () => now }, (event: string, fields: any) => events.push({ event, ...fields }),
+  `)(retryAdRead, fakeBun, { now: () => now }, (event: string, fields: any) => events.push({ event, ...fields }),
     killResumeProof,
     () => [], () => now >= start + 250 ? [take] : [], async (at: number) => { now = Math.max(now, at) })
   return { context, events, clock: () => now, advance: (ms: number) => { now += ms } }
@@ -137,7 +139,7 @@ test.each(['before-force', 'after-force'])('timed %s consumer keeps an establish
 
 test('until rejects a callback that crosses its deadline after its AD read', async () => {
   const f = timedDriver(1)
-  await expect(f.context.until('callback deadline', async () => { f.advance(30_001); return true })).rejects.toThrow('callback deadline')
+  await expectRejectionToThrow(f.context.until('callback deadline', async () => { f.advance(30_001); return true }), 'callback deadline')
 })
 
 test('shell retry scope includes dynamic argv and opts in only the untimed Test 19 row snapshot', () => {
@@ -161,7 +163,7 @@ test.each([1, 30_000])('until consumer enforces its own deadline after a %i ms r
   const f = timedDriver(delay)
   const callback = async (deadline: number) => (await f.context.ad('get', [], deadline)).answer?.state === 'waiting'
   if (delay === 1) expect(await f.context.until('deadline', callback)).toBe(true)
-  else await expect(f.context.until('deadline', callback)).rejects.toThrow('deadline')
+  else await expectRejectionToThrow(f.context.until('deadline', callback), 'deadline')
 })
 
 const fakeAd = `#!/bin/bash
@@ -238,9 +240,9 @@ test.each([
     },
     async sleep() { sleeps++ },
   }
-  const ad = new Function('Bun', 'binary', 'record', `${js}\nreturn ad`)(fakeBun, 'inert', (_: string, event: any) => events.push(event))
+  const ad = new Function('retryAdRead', 'Bun', 'binary', 'record', `${js}\nreturn ad`)(retryAdRead, fakeBun, 'inert', (_: string, event: any) => events.push(event))
   if (failures < expected) await ad(verb)
-  else await expect(ad(verb)).rejects.toThrow('failed')
+  else await expectRejectionToThrow(ad(verb), 'failed')
   expect(attempts).toBe(expected)
   expect(sleeps).toBe(expected - 1)
   expect(events).toHaveLength(attempts)

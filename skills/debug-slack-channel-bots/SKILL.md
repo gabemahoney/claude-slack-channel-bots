@@ -6887,10 +6887,11 @@ agent-director get --instance-id <id>
 | `[slack] Session connected with CWD "<path>" — no matching persona` | A Claude session connected from a directory that is no persona's `working_directory` (compared by real path, after `~` expansion with symlinks resolved, so a symlinked path to a persona's directory matches). It is not registered: the server disconnects it. A second session that connects from a persona's directory replaces the first. Start it from the persona's directory, or fix `working_directory`. |
 | `[slack] Session refused: its working directory "<path>" is held for an old life that may still be running (instanceId="<id>"[, instanceId="<id>" …]) — registered as no persona's session until the hold ends` | A Claude session connected from a directory where an old instance (each `<id>`) may still be running, so it is registered as no persona's and disconnected, whichever persona names the directory and whether or not that persona is up. It is checked before any persona is matched. With `(the held-directory query failed: <error> — taken as held)` in place of the ids, the server could not tell and refused it to be safe: report that as a bug. Nothing to do for the session itself: once agent-director reads the old instance finished, a session from the directory is decided as usual. Check the old instance read-only with `agent-director get --instance-id <id>`, and see [A persona waiting on an old instance](#a-persona-waiting-on-an-old-instance). |
 | `[slack] persona-destination: <ref> has permission_prompts set to "dm" but dm.enabled is not true — no DM opened and nothing posted` (or `… dm.contact is not set …`; prompts use `[slack] permission-poller: <ref>`) | A DM destination requires enabled DMs and a contact in both modes. The loader rejects this state; report an unexpected runtime occurrence with the persona’s lines. |
-| `[slack] permission-poller: chat.postMessage failed for <instance> token=<token> (the prompt's message was rejected; a short prompt naming the tool is posted instead) (reason=<code>): …` | Slack refused the prompt's message itself (`<code>` is `invalid_blocks`, `msg_too_long` or the like), not its destination, so nothing is held. That message is not posted again: at the next poll a short prompt goes to the destination in its place, naming the tool and reading `The tool input is not shown: Slack rejected the full prompt (<code>).`, with the usual Allow and Deny buttons, which work as on any prompt. Report it as a bug, with the line. |
+| `[slack] permission-poller: chat.postMessage failed for <instance> token=<token> (the prompt's message was rejected; a short prompt naming the tool is posted instead) (reason=<code>): …` | Slack refused the prompt's message itself (`<code>` is `invalid_blocks`, `msg_too_long` or the like), not its destination, so nothing is held. That message is not posted again: at the next poll a short prompt goes to the destination in its place, naming the tool and reading `The tool input is not shown: Slack rejected the full prompt (<code>).`, with Allow and Deny buttons for an actionable request, or the current fallback or recorded-decision notice without buttons. Report it as a bug, with the line. |
 | `[slack] permission-poller: chat.postMessage failed for <instance> token=<token> (the short prompt's message was rejected too; nothing more is posted for this request) (reason=<code>): …` | Slack refused the short prompt too. Nothing more is posted for the request. A human checks it through agent-director; if it falls back, follow [permission recovery](#agent-director-permission-recovery) to inspect and answer it or record its outside answer. Report the Slack rejection as a bug, with both lines. |
 | `[slack] permission-poller: prompt for <instance> (request_token=<token>) failed — the tick goes on; a later tick tries it again unless it was posted: <description>`, `[slack] permission-poller: spawn <instance> failed — the tick goes on, its tracked prompts and stuck-prompt state kept as if not read this tick: <description>`, `[slack] permission-poller: closing prompt for <instance> token=<token> failed — kept for the next tick, the tick goes on: <description>`, `[slack] permission-poller: tick failed — the rest of it skipped: <description>` | An internal error in the permission poller, caught: on one request's prompt, on one instance's row, on one prompt's closing update, or (`tick failed`) elsewhere in one poll, whose rest was skipped. Everything else goes on (after `tick failed`, from the next poll), and later polls try again; each line is written once while the failure repeats, not at every poll. For an unposted request, a human checks agent-director and follows [permission recovery](#agent-director-permission-recovery) if it falls back. Report the poller failure as a bug, with the line. |
 | `[slack] permission-poller: list failed: <description>`, `[slack] permission-poller: list recovered` | The poller could not list the personas' instances through agent-director. The failure is logged once while it repeats; polls keep trying, and the first successful list logs `list recovered` once. Permission prompts wait for a successful poll. If it stays failed, check agent-director using the failure's description. |
+| `[slack] permission: request section unavailable; rendering verdict or notice only` | CSCB has no usable request section for this message copy, so it shows only the current verdict or notice. Logged once per tracked copy; missing request text is not reconstructed. |
 | `[slack] Tool "<tool>" failed for persona "<name>" (key=<key>) on channel "<channel>": <error>` (open mode) | In open mode a persona's tools may target any channel ID and Slack decides, so a call on a channel can fail at Slack. The agent gets `Tool "<tool>" failed for persona "<name>" (key=<key>) on channel "<channel>": Slack refused the call (<code>).`, or `…: the tool call failed.` when the failure has no Slack error code (a network or local failure). `not_in_channel`, or `channel_not_found` for a private channel, means the persona's app isn't in that channel: invite the app to it, or have the persona use a channel its app is in. A target that is neither a channel ID nor an allowed DM target is refused before any Slack call, with the tool error `Persona "<name>" (key=<key>) may not target "<target>": it is neither a channel ID nor an allowed DM target.` In strict mode an absent channel or a listed channel whose delivery choice is `off` is refused before any Slack call, with `Persona "<name>" (key=<key>) may not target "<target>": it is not one of the persona's channels with a non-off delivery choice in strict mode.` |
 | `[slack] persona-destination-hold: more than 20 notices held for "<name>" (key=<key>) while its destination fails — oldest held notice dropped, not posted: <first line>` | The persona's destination has been failing for a while (see [`persona-destination-failed`](#persona-destination-failed)) and more than 20 notices are waiting. The oldest is dropped; the line shows its first line. Fix the destination. |
 | `[slack] persona-destination-hold: persona=<key> is no longer applied — <n> held notice(s) dropped, not posted` | The persona was removed from the configuration while notices waited for its failing destination. They are dropped. Nothing to do. |
@@ -6977,7 +6978,7 @@ keeps the original lookup for its later checks. When the check fails, the comman
   before. The check latches nothing, posts no notice and writes no record.
   A conflicting-labels note on an instance fails nothing on its own. Every
   selected persona is checked, even after one fails. Each of its two calls per
-  persona is tried up to 3 times, 2 s apart, each call bounded by
+  persona retries `UNAVAILABLE` or `ErrStoreBusy` up to 3 times, 2 s apart, each call bounded by
   `agent_director_call_timeout_ms`.
 - **Fix:** fix the cause the class names, below, then, with the operator's
   say-so, run the command again.
@@ -6989,7 +6990,7 @@ keeps the original lookup for its later checks. When the check fails, the comman
 | `CONFIG` | agent-director refuses its config file. The description starts `agent-director refuses its config file ~/.config/agent-director/config.toml:`. Not retried. | `~/.config/agent-director/config.toml` is malformed. | As under **agent-director refuses its config file** in [agent-director refuses a persona](#agent-director-refuses-a-persona-it-is-retried-on-its-own). |
 | `ENVIRONMENT` | tmux can't be used for the persona. | tmux is missing or not usable on the host. | As under **tmux isn't available** in [agent-director refuses a persona](#agent-director-refuses-a-persona-it-is-retried-on-its-own). |
 | `UNAVAILABLE` | agent-director didn't answer after 3 tries, 2 s apart. | It is unreachable, it timed out, or it gave an error name this agent-director client doesn't recognise. | As under [agent-director can't report a persona's state](#agent-director-cant-report-a-personas-state); a call that keeps timing out may need a longer call timeout ([The call timeout](#the-call-timeout)). |
-| `UNCLASSIFIED` | An answer the check doesn't handle. | An `ErrInternal` that isn't an unusable session name; a store agent-director can't open (`ErrSchemaMismatch`, `ErrSchemaMigrationRequired`, `ErrStoreOpen`); `ErrSystemInstallDisappeared`; any other error name agent-director reports; or an answer the check gives no meaning: a STATE name other than `ErrSpawnNotFound`, a LAUNCH FAILURE or a DIRECTORY answer, from either call, or a GONE answer to the `get`. A GONE answer to the `read-pane` passes the persona. | Report the line to the operator as written; take no action on it. |
+| `UNCLASSIFIED` | `ErrStoreBusy` after 3 tries, 2 s apart, or an answer the check doesn't handle. | Store-lock contention (`ErrStoreBusy`); an `ErrInternal` that isn't an unusable session name; a store agent-director can't open (`ErrSchemaMismatch`, `ErrSchemaMigrationRequired`, `ErrStoreOpen`); `ErrSystemInstallDisappeared`; any other error name agent-director reports; or an answer the check gives no meaning: a STATE name other than `ErrSpawnNotFound`, a LAUNCH FAILURE or a DIRECTORY answer, from either call, or a GONE answer to the `get`. A GONE answer to the `read-pane` passes the persona. | Report the line to the operator as written; take no action on it. |
 
 A passed check doesn't prove that the session running under a persona's
 name is that persona's own: the teardown that follows acts only on the
@@ -8529,6 +8530,7 @@ with their own Template. Each successful write logs
 `[slack] template refresh: rewrote the agent-director template '<name>' with the memory-read rules of the applied config directories (<n> rule(s)); its other arguments are the start's`.
 A failed write logs
 `[slack] template refresh: refreshing the agent-director template '<name>' failed (<detail>); its memory-read rules stay as last installed until the config directories change again or the server restarts`.
+
 Both refreshes are attempted even if one fails; either failure is non-fatal.
 The lines name the affected Template, and one success does not mean the pair
 succeeded.
@@ -8537,7 +8539,9 @@ The change is still applied and later apply steps run; no persona
 is disturbed. Fresh or reuse launches still save their own persona's
 memory-read allowance in their launch arguments. If a Template's write fails,
 reads of other personas' memory in newly added config directories may need
-permission because that Template keeps its previous shared rules.
+permission because that Template keeps its previous shared rules; independently
+configured permission rules still apply, and deny rules and managed restrictions
+still take priority.
 
 There is no pair rollback. Nothing retries the rewrite: a later confirmed change that alters the
 set of directories again, or a server restart, rewrites the rules. If the
@@ -9495,6 +9499,12 @@ CSCB accepts any `model` name it can pass. If Claude Code does not know the name
 2. [Confirm the change](../../docs/reload.md#reload) and wait for `reload-applied`.
 3. With the operator's say-so, run `claude-slack-channel-bots clean_restart <bot>` to relaunch the persona on a fresh conversation; run it from a terminal or another bot's session.
 
+### Symptom: `/compact` or auto-compaction does nothing
+
+- **Symptom:** `/compact` or auto-compaction does nothing. Claude's debug log shows HTTP 400 saying a `ttl='1h'` `cache_control` block must not come after a `ttl='5m'` block, followed by `Reactive compact: summarization returned API error`.
+- **Possible cause:** An API gateway in front of the model may add its own 1h prompt caching after Claude's cache markers. This cause is not proven.
+- **Workaround:** Tell the operator to set `"DISABLE_PROMPT_CACHING": "1"` in the `env` object of the Claude `settings.json` the persona runs with, preserving other settings, so Claude stops adding its own cache markers. With the operator's say-so, restart that persona to use the setting.
+
 ### Symptom: Acknowledgement reaction missing or stuck
 
 **Custom emoji must exist in the Slack workspace before you configure them.**
@@ -9594,6 +9604,33 @@ consider smaller files or splitting a large attachment.
 
 The initial check runs before any Slack call and nothing is sent if any file is refused. Every file is checked again before upload; if reply text was already posted, the error says `The reply text was already posted (…)` and `none of the <n> file(s) were uploaded.` Check that text before retrying to avoid posting it twice; without posted text the suffix is `None of the <n> file(s) were uploaded.`
 
+### Symptom: A Slack tool refuses its target
+
+See [Tools](../../docs/bots.md#tools) for allowed channel, DM-conversation and reply-only user-ID targets; DM targets require `dm.enabled: true`.
+
+In strict mode, a tool call with any other target, a channel the persona isn't configured into included, is refused with a tool error naming the persona and the target, and nothing is sent to Slack. Configured channel scope means a current non-off shared entry; off, removed and unresolved targets are refused before Slack. Check the persona's applied channel choice and membership before trying again.
+
+In open mode, a target that is neither a channel ID nor an allowed DM target is refused before any Slack call, with a tool error naming the persona and the target. Any other channel target goes to Slack, which decides: Slack's refusal, for example `not_in_channel` for a channel the persona's app is not in, reaches the persona as a tool error naming the persona, the channel and Slack's error code. Use an allowed target or restore the app's access; see [the tool failure reference](#other-lines-you-may-see) for the error text and Slack remedies.
+
+### Symptom: /interject returns an HTTP error
+
+Use the status to correct the request before retrying:
+
+| Status | Meaning and action |
+|---|---|
+| 400 | Invalid JSON, or a missing, empty or non-string `persona` or `message`. Send valid JSON with nonempty strings for both fields. |
+| 403 | Request did not originate from localhost. Call from `127.0.0.1` or `::1` on the CSCB host. |
+| 404 | No persona in the applied configuration has that name or key. Use an applied persona's name or key. |
+| 405 | Must use POST method. |
+| 413 | Request body exceeds 32KB. Reduce the body size. |
+| 500 | The message could not be stored (`Message not stored`). Repair the state directory's storage or permissions before retrying. |
+
+HTTP 200 acknowledges durable storage, even while the persona is down; it does not prove delivery. See [Interject](../../docs/bots.md#interject) for the request format.
+
+### Symptom: Memory-read rules did not refresh
+
+A `template refresh: … failed` line identifies a failed memory-read rule rewrite. Follow [Memory-note reads](#next-launch-and-server-wide-settings) for its consequences and recovery.
+
 ### Symptom: Messages in a channel no persona is configured into are not delivered
 
 See [`unclaimed-channel`](#unclaimed-channel).
@@ -9608,7 +9645,7 @@ See [`persona-destination-failed`](#persona-destination-failed).
 
 ### Symptom: A permission click shows *click not applied*
 
-agent-director refused the click with `ErrNoOpenPermissionRequest` and took no verdict. See [agent-director permission recovery](#agent-director-permission-recovery).
+agent-director refused the click with `ErrNoOpenPermissionRequest` and took no verdict. The buttons are replaced with "*Permission* — click not applied: agent-director refused it (no open request it will answer); watch this prompt for its verdict or a pane notice". Do not answer that request at the pane on the click's account; wait for its verdict or pane fallback notice, then follow [agent-director permission recovery](#agent-director-permission-recovery).
 
 ### Symptom: Bot appears dead / posts a "blocked on a native Claude Code permission prompt" warning
 

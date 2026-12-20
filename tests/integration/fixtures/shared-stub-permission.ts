@@ -36,6 +36,7 @@ if (!existsSync('/etc/cscb-ci-image')) {
   console.error('FAIL: shared-stub-permission: refused outside the CI image')
   process.exit(2)
 }
+const { readReceiptRow, isStoreBusyEnvelope } = await import('./ad-read-retry.ts')
 const { captureLiveLife, waitForLifeExit, pidAlive } = await import('./ended-life.ts')
 const { pairReceipt, auditSubmissions, formatSubmissionIssues, readStubHooks, textHash } = await import('./stub-submission-audit.ts')
 const { waitForCoveredReconnect, oldWorkerWakeAfterReceipt, installLifecycleTrace, reconnectLogProjection, reconnectWindowSummary } = await import('./shared-stub-lifecycle.ts')
@@ -676,7 +677,9 @@ async function run() {
       while (!(submission = await held())) {
         failureFacts.elapsed_ms = Date.now() - waitStarted
         requireFact(Date.now() < deadline, "receipt-submission-timeout")
-        bind(await client.get({ instance_id: id }))
+        bind(await readReceiptRow(() => client.get({ instance_id: id }), deadline,
+          error => isStoreBusyEnvelope(error, AgentDirectorError!),
+          { now: () => Date.now(), sleep: ms => Bun.sleep(ms) }))
         failureFacts.ad_read_at = Date.now()
         await Bun.sleep(100)
       }
@@ -711,7 +714,7 @@ async function run() {
     failureStep = 'registered hook evidence'
     // The appended control's evidence has its own bound, not what the
     // submission wait left. One last pass after it expires reads the records
-    // again, so one written during the final AD read or sleep is not missed.
+    // again for diagnostics; no AD read starts once that bound has expired.
     const started = Date.now(), observeBy = started + 20000
     Object.assign(failureFacts, { bound: 'observation', elapsed_ms: 0 })
     let last: boolean
@@ -719,7 +722,10 @@ async function run() {
       last = Date.now() >= observeBy
       const events = observe().filter(r => command === 'receipt' ? released(r) : r.command === command)
       requireFact(events.length <= prior + 1, "control-event-count")
-      const row = bind(await client.get({ instance_id: id }))
+      if (last) break
+      const row = bind(await readReceiptRow(() => client.get({ instance_id: id }), observeBy,
+        error => isStoreBusyEnvelope(error, AgentDirectorError!),
+          { now: () => Date.now(), sleep: ms => Bun.sleep(ms) }))
       Object.assign(failureFacts, { ad_read_at: Date.now(), elapsed_ms: Date.now() - started })
       if (events.length === prior + 1) {
         requireFact(events.at(-1).instance_id === id && events.at(-1).session_id === session, "control-event-binding")

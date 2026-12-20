@@ -142,6 +142,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import assert from 'node:assert/strict'
@@ -4662,6 +4663,7 @@ test('shared registered-hook controls bind the actual row and fail closed withou
     + 'export function auditMetadata() { return failureMetadata() }\n'
   const path = join(scratch, 'controls.ts'); writeFileSync(path, declarations)
   copyFileSync(join(INTEGRATION_DIR, 'fixtures/stub-claude.sh'), join(scratch, 'stub-claude.sh'))
+  copyFileSync(join(INTEGRATION_DIR, 'fixtures/ad-read-retry.ts'), join(scratch, 'ad-read-retry.ts'))
   copyFileSync(join(INTEGRATION_DIR, 'fixtures/stub-submission-audit.ts'), join(scratch, 'stub-submission-audit.ts'))
   copyFileSync(join(INTEGRATION_DIR, 'fixtures/shared-stub-lifecycle.ts'), join(scratch, 'shared-stub-lifecycle.ts'))
   const sentinel = /^SENTINEL="([^"\r\n]+)"$/m.exec(readFileSync(join(scratch, 'stub-claude.sh'), 'utf8'))![1]
@@ -4908,7 +4910,7 @@ test('shared registered-hook controls bind the actual row and fail closed withou
         await run()
         expect(readFileSync(control + '.observed', 'utf8')).toContain(`observed-${command}\n`)
         const before = readFileSync(control)
-        await expect(run()).rejects.toThrow()
+        await expectRejectionToThrow(run())
         expect(readFileSync(control)).toEqual(before)
       }
       change = undefined
@@ -4919,7 +4921,7 @@ test('shared registered-hook controls bind the actual row and fail closed withou
       context.argv = ['bun', 'declarations', bin, 'outcome', work, key, 'observed-permission-1']
       await run()
       context.argv[6] = 'not-observed'
-      await expect(run()).rejects.toThrow()
+      await expectRejectionToThrow(run())
       unlinkSync(control); unlinkSync(record); unlinkSync(control + '.observed')
     })
     await check('completion needs an observed allow/delivered request, then AD itself reads waiting after its registered Stop', async () => {
@@ -4972,7 +4974,7 @@ test('shared registered-hook controls bind the actual row and fail closed withou
       expect(row.state).toBe('waiting')
       for (const requestedAt of ['not a time', undefined]) {
         arm(); permission.requested_at = requestedAt
-        await expect(complete()).rejects.toThrow()
+        await expectRejectionToThrow(complete())
         expect(readFileSync(control, 'utf8')).toBe('permission-1\n')
       }
       // Each case leaves every other completion guard satisfied, so it fails
@@ -4991,27 +4993,27 @@ test('shared registered-hook controls bind the actual row and fail closed withou
       for (const [, mutate, command] of refusals) {
         arm(); mutate()
         const before = readFileSync(control, 'utf8')
-        await expect(complete(command)).rejects.toThrow()
+        await expectRejectionToThrow(complete(command))
         expect(readFileSync(control, 'utf8')).toBe(before)
       }
       arm()
       context.argv = ['bun', 'declarations', bin, 'complete-1', work, key]
-      await expect(run()).rejects.toThrow()
+      await expectRejectionToThrow(run())
       expect(readFileSync(control, 'utf8')).toBe('permission-1\n')
       // A recorded non-Stop event never counts as the turn's end.
       arm(); stopEvent = 'PermissionRequest'
-      await expect(complete()).rejects.toThrow()
+      await expectRejectionToThrow(complete())
       // AD never reading waiting expires at the unchanged 20 s bound, with
       // the one control appended and never retried.
       arm(); reaches = false
       const started = clock.now()
-      await expect(complete()).rejects.toThrow()
+      await expectRejectionToThrow(complete())
       expect(clock.now() - started).toBe(20000)
       expect(readFileSync(control, 'utf8')).toBe('permission-1\ncomplete-1\n')
       expect(row.state).toBe('check_permission')
       // Once per session: a timed-out completion, row still check_permission,
       // is never appended again.
-      await expect(complete()).rejects.toThrow()
+      await expectRejectionToThrow(complete())
       expect(readFileSync(control, 'utf8')).toBe('permission-1\ncomplete-1\n')
       unlinkSync(control); unlinkSync(record); unlinkSync(observed)
     })
@@ -5028,11 +5030,11 @@ test('shared registered-hook controls bind the actual row and fail closed withou
       expect(readFileSync(control, 'utf8')).toBe(`receipt:${receiptHash}\n`)
       change = undefined
       writeFileSync(record, JSON.stringify({ command: 'submitted', text_hash: receiptHash, instance_id: id, session_id: session }) + '\n')
-      await expect(run()).rejects.toThrow()
+      await expectRejectionToThrow(run())
       expect(readFileSync(control, 'utf8')).toBe(`receipt:${receiptHash}\n`)
       unlinkSync(control); writeFileSync(record, '')
       const started = clock.now()
-      await expect(run()).rejects.toThrow()
+      await expectRejectionToThrow(run())
       expect(clock.now() - started).toBe(20000)
       expect(existsSync(control)).toBe(false)
     })
@@ -5097,11 +5099,11 @@ test('shared registered-hook controls bind the actual row and fail closed withou
       context.argv = ['bun', 'declarations', bin, 'setup', work]
       const previous = context.env.TMPDIR
       context.env.TMPDIR = scratch
-      await expect(run()).rejects.toThrow()
+      await expectRejectionToThrow(run())
       context.env.TMPDIR = previous
       const modes = join(bin, 'stub-claude-modes'), bytes = readFileSync(modes)
       unlinkSync(modes); symlinkSync(transcript, modes)
-      await expect(run()).rejects.toThrow()
+      await expectRejectionToThrow(run())
       unlinkSync(modes); writeFileSync(modes, bytes)
     })
     // Test 29's receipt evidence: hook records only, with a planted record
@@ -5116,16 +5118,25 @@ test('shared registered-hook controls bind the actual row and fail closed withou
       return { control, write, started: clock.now(), done() { unlinkSync(control); writeFileSync(record, '') } }
     }
     const submitted = hookRecord('submitted', '1794059070.251198'), receipt = hookRecord('receipt', '1794059070.396240')
-    await check('receipt evidence written during the final AD read is read once more before failing', async () => {
+    await check('receipt evidence written during the final in-window AD read is retained diagnostically without a deadline read', async () => {
       const r = receiptFixture()
       r.write(submitted)
-      change = () => { if (existsSync(r.control) && clock.now() - r.started === 19900) r.write(submitted, receipt) }
+      const readAt: number[] = []
+      change = () => { if (existsSync(r.control)) {
+        readAt.push(clock.now() - r.started)
+        if (clock.now() - r.started === 19900) r.write(submitted, receipt)
+      } }
       const logged = captured.length
-      await run()
+      await assert.rejects(run(), /registered hook not observed/)
       expect(clock.now() - r.started).toBe(20000)
       expect(readFileSync(r.control, 'utf8')).toBe(`receipt:${receiptHash}\n`)
-      expect(captured.slice(logged).map(args => JSON.parse(String(args[0])))).toEqual([{
-        instance_id: id, session_id: session, command: 'receipt', state: 'waiting', wake_ended: true, covered: false }])
+      expect(captured.slice(logged)).toEqual([])
+      expect(auditMetadata()).toContain('receipt=1 wake_stops=1')
+      expect(auditMetadata()).toContain(`ad_read_at=${r.started + 19900}`)
+      expect(auditMetadata()).toContain(`records_read_at=${r.started + 20000}`)
+      expect(readAt).toHaveLength(200)
+      expect(readAt.at(-1)).toBe(19900)
+      expect(readAt.every(at => at < 20000)).toBe(true)
       r.done()
     })
     await check('a late submission leaves the receipt observation its own unchanged bound, with one release', async () => {
@@ -5154,7 +5165,7 @@ test('shared registered-hook controls bind the actual row and fail closed withou
       expect(auditFailure()).toEqual({ step: 'registered hook evidence', state: 'waiting' })
       expect(auditMetadata()).toBe('shared-stub-permission: failure metadata command=receipt prior=0 bound=observation ' +
         `deadline_ms=20000 held_read=pair read_instability=0 submitted=1 receipt=0 wake_stops=0 records_read_at=${end} last_record_at=1794059070.251198 ` +
-        `elapsed_ms=20000 ad_read_at=${end} ad_state=waiting`)
+        `elapsed_ms=19900 ad_read_at=${end - 100} ad_state=waiting`)
       r.done()
       const late = receiptFixture()
       late.write({ ...submitted, at: 'PRIVATE RECORD TIME' })
