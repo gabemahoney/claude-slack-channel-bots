@@ -731,16 +731,19 @@ fi
   async function observedPhase(scenario: WaitScenario) {
     const env = observeWaits(scenario)
     let finished = false
+    // timed() requires a backstop covering the effective total; the fast-cap
+    // row runs at the 540 s production total.
+    const backstopMs = scenario.fastCap ? TIMED_PRODUCTION_CHILD_BACKSTOP_MS : GROUP_CHILD_BACKSTOP_MS
     const work = timed({ update: [{ durationMs: 0, gate: 'wait-phase', code: scenario.code ?? 0,
       stdout: 'phase stdout sentinel\n', stderr: 'phase stderr sentinel\n', stubbornGrandchild: scenario.residual }] }, {
       env: { ...env, CSCB_APT_TOTAL_SECONDS: scenario.fastCap ? '540' : '60', CSCB_APT_STALL_SECONDS: '30',
         ...(scenario.order === 'stop' ? { CSCB_APT_UPDATE_SECONDS: scenario.fastCap ? '10' : '1' } : {}) },
-      backstopMs: GROUP_CHILD_BACKSTOP_MS,
+      backstopMs,
     }).finally(() => { finished = true })
     const drive = (async () => {
       // Share the child's allowance, leaving 1 s for an abort before its
       // backstop and the existing case margin for output/finally cleanup.
-      const until = performance.now() + GROUP_CHILD_BACKSTOP_MS - 1_000
+      const until = performance.now() + backstopMs - 1_000
       const ready = scenario.boundary === 'cancel-tick' ? 'wait-cancel-ready' : 'wait-event-ready'
       let eventReleased = false
       let unmet = 'event wait record'
@@ -877,7 +880,7 @@ fi
       expect(result.output).not.toMatch(/result=(?:success|exhausted)|result=failed exit=127|CSCB-APT switch /)
       expect(result.stderr).toBe('CSCB-APT result=invalid reason=phase-wait-failed\n')
       expect(result.code, result.output).toBe(2)
-    })
+    }, TIMED_CASE_BACKSTOP_MS)
 
   test.each([
     ['event', 'phase-first'], ['pid', 'before-registration'], ['stop', 'stop'],
@@ -928,7 +931,7 @@ fi
   test('b.zj9 a real KILL status at a hard cap is reported as timeout 124 and rotates normally', async () => {
     // Advance virtual time past a ten-second cap plus its grace while both
     // children are gated. The real timeout's ten-second timer remains intact;
-    // our four-second readiness backstop keeps its independent expiry later.
+    // the production child backstop keeps its independent expiry later.
     const result = await observedPhase({ order: 'stop', fastCap: true })
     expect(result.liveAtExit, result.output).toEqual([])
     expect(result.code, result.output).toBe(0)
@@ -938,7 +941,7 @@ fi
     expect(result.stdout).not.toContain('result=failed exit=137')
     expect(aptCalls().filter(call => call.phase === 'update').map(call => mirrorOrder(call)[0])).toEqual(mirrors.slice(0, 2))
     expectNoRewait()
-  }, GROUP_CASE_BACKSTOP_MS)
+  }, TIMED_PRODUCTION_CASE_BACKSTOP_MS)
 
   test.each((['TERM', 'INT'] as const).flatMap(signal =>
     (['event-publication', 'pid-publication', 'blocked-event', 'cancel-tick', 'tick-publication'] as const).map(boundary => [signal, boundary] as const)))(
