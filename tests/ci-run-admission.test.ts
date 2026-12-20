@@ -3877,6 +3877,7 @@ describe('admission: admission readings, /ci-live, commitments, fits and refusal
 })
 
 // the shared admission contract used by /ci and the heavy leg.
+import { CODEX_RELEASE, codexProbeArgs, parseCodexProbe } from '../scripts/ci-run.ts'
 import { acquireCodexLogin, readCodexLogin, CODEX_LOGIN_LOCK_WAIT_MS } from '../scripts/codex-login.ts'
 import { makeFakeCodexHome, makeFakeCodexLogin } from './test-helpers/ci-run.ts'
 import { decodeCodexHostConfigKeys } from '../src/codex-config-keys.ts'
@@ -3887,6 +3888,54 @@ describe('the memory guard: Codex login admission', () => {
   beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'ci-codex-admission-')) })
   afterEach(() => { rmSync(root, { recursive: true, force: true }) })
   const acquire = (fake: ReturnType<typeof makeFakeCodexLogin>, extra = {}) => acquireCodexLogin({ env: { HOME: root }, uid: 1000, deps: fake.deps, ...extra })
+
+  const imageId = 'sha256:' + 'a'.repeat(64)
+  const release = JSON.stringify(CODEX_RELEASE)
+  test.each(['current', 'stale', 'linked', 'missing'] as const)(
+    'login-free image probe checks the %s verifier before invoking it', kind => {
+      mkdirSync(join(root, 'docker'))
+      const source = join(root, 'docker/install-real-codex.sh')
+      const checker = join(root, 'image-checker')
+      // A different banner on a good image, or an expected banner on a bad
+      // one, must never decide admission. Trap any lookup by name.
+      const banner = kind === 'current' ? 'unrelated banner' : `codex-cli ${CODEX_RELEASE.version}`
+      writeFileSync(join(root, 'codex'), `#!/bin/bash\nprintf ran > "$HOME/banner-called"\nprintf '%s\\n' '${banner}'\n`, { mode: 0o700 })
+      // An inert verifier prints the current identity, even in a stale image.
+      // Only remap the image's filesystem path in the real bash probe.
+      writeFileSync(source, `printf 'ran' > "$HOME/called"
+[[ "$1" == --verify && "$2" == /opt/codex/${CODEX_RELEASE.version}/codex ]] || exit 2
+printf '%s\\n' '${release}'\n`)
+      if (kind === 'linked') symlinkSync(source, checker)
+      else if (kind !== 'missing') writeFileSync(checker, readFileSync(source, 'utf8') + (kind === 'stale' ? '# stale\n' : ''))
+      const args = codexProbeArgs(root, imageId)
+      const at = args.indexOf('-euc')
+      expect(args.slice(0, at)).toEqual(['--network=none', '--pull=never', '--read-only', '--user', 'testuser', '--entrypoint', '/bin/bash', imageId])
+      const command = args[at + 1]!.replace('/opt/cscb-ci/install-real-codex.sh', '"$HOME/image-checker"')
+      const child = spawnSync('/bin/bash', ['-euc', command, ...args.slice(at + 2)], {
+        env: hostSafeChildEnv(root, { tools: ['sha256sum', 'id'], pathDirs: [root] }), encoding: 'utf8', timeout: 5000,
+      })
+      assertNoLeak({ args, stdout: child.stdout, stderr: child.stderr })
+      expect(child.error).toBeUndefined()
+      expect(child.signal).toBeNull()
+      expect(existsSync(join(root, 'banner-called'))).toBe(false)
+      expect(existsSync(join(root, 'called'))).toBe(kind === 'current')
+      if (kind === 'current') {
+        expect(parseCodexProbe(imageId, process.getuid!(), child.status, child.stdout)).toEqual({ imageId, install: CODEX_RELEASE })
+      } else {
+        expect(child.status).not.toBe(0)
+        expect(child.stdout).toBe('')
+      }
+    })
+
+  test('probe parser requires a single complete proof from the expected user and immutable image', () => {
+    const uid = 1000, valid = `${uid}\n${release}\n`
+    const invalid = [`${uid}\n`, valid.trimEnd(), valid + release + '\n', `${uid + 1}\n${release}\n`,
+      valid.replace(CODEX_RELEASE.target, 'other'), valid.replace('}', ',"extra":true}'), valid + 'trailing']
+    for (const text of invalid) expect(() => parseCodexProbe(imageId, uid, 0, text)).toThrow('verification failed')
+    expect(() => parseCodexProbe('mutable:latest', uid, 0, valid)).toThrow('verification failed')
+    expect(() => parseCodexProbe(imageId, uid, null, valid)).toThrow('verification failed')
+    expect(() => parseCodexProbe(imageId, uid, 1, valid)).toThrow('verification failed')
+  })
 
   test('lease projects every host namespace and key without carrying their values', async () => {
     const fake = makeFakeCodexLogin(createFakeClock())

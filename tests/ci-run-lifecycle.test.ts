@@ -46,6 +46,7 @@ import {
   buildRefusedStatus,
   buildStatus,
   checkDockerAnswers,
+  CODEX_LOGIN_LOCK_WAIT_MS,
   containerCopyOutArgs,
   containerCreateArgs,
   containerInspectionArgs,
@@ -141,7 +142,6 @@ import {
   createSignalSource,
   createSpawnRecorder,
   makeRunDir,
-  realScriptFileNames,
   makeStatus,
   runDirIn,
   signalExitStatus,
@@ -444,7 +444,7 @@ describe('shared runner helpers: ci-run lifecycle', () => {
         env: { TMPDIR: tempDir, ANTHROPIC_API_KEY: fakeToken(RAW_KEY_PREFIX, 'raw'), GH_TOKEN: fakeToken('', 'gh') },
         pid: RUNNER_PID,
         uid: 1000,
-        worktreeRoot: buildWorktree(root, { scripts: realScriptFileNames().filter(file => !file.includes('-fmk-real-codex')) }).root,
+        worktreeRoot: buildWorktree(root).root,
         lockDir,
         readPasswordFile: forbidden('readPasswordFile'),
         readCgroupFile: forbidden('readCgroupFile'),
@@ -657,7 +657,7 @@ describe('shared runner helpers: ci-run lifecycle', () => {
       rig.docker.fail('version', { stderr: DOCKER_DOWN_ERROR })
       expect(await main([RUN_ID, ...args], rig.deps)).toBe(REFUSAL_EXIT_STATUS)
       const runDir = runDirPath(rig.deps.env, RUN_ID)
-      const basis = { runId: RUN_ID, pid: RUNNER_PID, startMs: START_MS, deadline: statusDeadline(START_MS, BUILD_ALLOWANCE_MINUTES) }
+      const basis = { runId: RUN_ID, pid: RUNNER_PID, startMs: START_MS, deadline: statusDeadline(START_MS, BUILD_ALLOWANCE_MINUTES + CODEX_LOGIN_LOCK_WAIT_MS / MS_PER_MINUTE) }
       const refusal = dockerDownRefusal(DOCKER_DOWN_ERROR)
       expect(logLines(runDir)).toEqual([formatRunnerLogFirstLine(RUN_ID, RUNNER_PID, args), refusalLine(refusal)])
       expect(readdirSync(runDir).sort()).toEqual([RUNNER_LOG_FILE_NAME, STATUS_FILE_NAME].sort())
@@ -5606,8 +5606,11 @@ describe('the run lifecycle: the composed run (to)', () => {
   const FINGERPRINT = lifecycleHelper.hexValue('e13-fingerprint', e13.SHA256_HEX_LENGTH)
   /** Test data: a script's seconds in a result line. */
   const SCRIPT_SECONDS = 12.5
-  /** The default worktree: the repository's scripts 1 to 7 by their real names, each estimated at 60 s, so each shard's limit is the floor. */
-  const SCRIPT_NUMBERS = [1, 2, 3, 4, 5, 6, 7]
+  /** The ordinary scripts and the dedicated full-gate script, each estimated at 60 s. */
+  const ORDINARY_NUMBERS = [1, 2, 3, 4, 5, 6, 7]
+  const SCRIPT_NUMBERS = [...ORDINARY_NUMBERS, 41]
+  const LOGIN_MINUTES = e13.CODEX_LOGIN_LOCK_WAIT_MS / MS_PER_MINUTE
+  const FULL_BUILD_MINUTES = e13.BUILD_ALLOWANCE_MINUTES + LOGIN_MINUTES
   const LIFECYCLE_MAX_STEPS = 20_000
 
   // --- .S1: the composed-run factory ---
@@ -5750,6 +5753,7 @@ describe('the run lifecycle: the composed run (to)', () => {
     readonly readings: lifecycleHelper.BuiltAdmissionReadings
     readonly lockBuild: lifecycleHelper.BuiltLockDir
     readonly timeline: LifecycleEvent[]
+    readonly codexLoginValues: Set<string>
     run(options?: LifecycleRunOptions): LifecycleRun
   }
 
@@ -5767,7 +5771,17 @@ describe('the run lifecycle: the composed run (to)', () => {
     lifecycleHosts = []
     try {
       for (const host of hosts) host.lockBuild.release()
-      for (const host of hosts) host.recorder.assertNoFailures()
+      for (const host of hosts) {
+        host.recorder.assertNoFailures()
+        // Include probes that refused before a shard started. Keep legitimate
+        // CI credentials out of assertion diagnostics on credentialed runs.
+        const secrets = [...host.codexLoginValues]
+        if (secrets.length) {
+          const leaked = host.recorder.spawns().some(({ env }) =>
+            Object.values(env).some(value => secrets.some(token => value.includes(token))))
+          expect(leaked).toBe(false)
+        }
+      }
     } finally {
       for (const root of lifecycleRoots) lifecycleFs.rmSync(root, { recursive: true, force: true })
       lifecycleRoots = []
@@ -5802,6 +5816,26 @@ describe('the run lifecycle: the composed run (to)', () => {
       ]),
       { kind: e13.RESULT_WORD_DONE },
     ]
+  }
+
+  const codexScript = lifecycleHelper.realScriptFileName(41)
+  const install = JSON.stringify(e13.CODEX_RELEASE)
+
+  function gateLog(file: string) {
+    if (file === codexScript) return `recorded: codex-native ${install}\nrecorded: codex-model test/model:1\n`
+    if (file === 'test-78-fmk-real-codex-bot.sh') return `recorded: codex-bot native=${install} model=test/model:1\n`
+    return ''
+  }
+
+  function codexFixtures(host: LifecycleHost) {
+    const login = lifecycleHelper.makeFakeCodexLogin(host.clock, UID)
+    for (const token of Object.values(login.tokens)) host.codexLoginValues.add(token)
+    const probe = { uid: UID, output: install + '\n', exitCode: 0 }
+    host.recorder.answerWhen(request => request.argv.includes('codex-probe') && request.argv.includes('testuser'), request => ({
+      stdout: `${probe.uid}\n${probe.output}`, exitCode: probe.exitCode,
+      sideEffect: () => { host.docker.addContainer({ name: request.argv[request.argv.indexOf('--name') + 1]!, running: false }) },
+    }))
+    return { login, probe }
   }
 
   /** Builds a host (see `LifecycleHost`). */
@@ -5847,6 +5881,7 @@ describe('the run lifecycle: the composed run (to)', () => {
       readings,
       lockBuild,
       timeline,
+      codexLoginValues: new Set(),
       run(runOptions = {}) {
         const run = lifecycleNewRun(host, runOptions, (runId, answer) => shardAnswers.set(runId, answer))
         runs.push(run)
@@ -5880,6 +5915,11 @@ describe('the run lifecycle: the composed run (to)', () => {
     const owner: e13.Owner = { runId, pid }
     const args = options.args ?? []
     const worktree = lifecycleHelper.buildWorktree(host.root, options.worktree ?? { scripts: SCRIPT_NUMBERS.map((n) => lifecycleHelper.realScriptFileName(n)), durationTable: lifecycleDurationTable(SCRIPT_NUMBERS) })
+    const invocation = e13.parseCiArguments(args)
+    const codexLogin = options.deps?.codexLogin ?? (invocation.ok && !e13.isSelectiveRun(invocation.invocation) && worktree.scriptFileNames.includes(codexScript)
+      ? codexFixtures(host).login.deps : undefined)
+    if (codexLogin) lifecycleFs.copyFileSync(lifecyclePath.join(import.meta.dir, '../docker/install-real-codex.sh'),
+      lifecyclePath.join(worktree.root, 'docker/install-real-codex.sh'))
     const runDir = e13.runDirPath({ TMPDIR: host.tempDir }, runId)
     const packageDir = lifecyclePath.join(runDir, e13.PACKAGE_DIR_NAME)
     const tarballPath = lifecyclePath.join(packageDir, TARBALL_NAME)
@@ -5947,7 +5987,6 @@ describe('the run lifecycle: the composed run (to)', () => {
     }
 
     // Each shard's container: its plan, from the runner arguments its `docker run` carries.
-    const invocation = e13.parseCiArguments(args)
     const runFaults = invocation.ok ? invocation.invocation.faults : []
     const runnerArgumentsOf = (runArguments: readonly string[]): readonly string[] => runArguments.slice(runArguments.findIndex((arg) => e13.IMAGE_ID_PATTERN.test(arg)) + 1)
     const assignedIn = (runnerArguments: readonly string[]): string[] => {
@@ -5976,7 +6015,7 @@ describe('the run lifecycle: the composed run (to)', () => {
           write(e13.CANARY_FILE_NAME, lifecycleHelper.hexRecordText(canary, e13.CANARY_LENGTH))
           write(e13.PACKAGE_SHA256_FILE_NAME, lifecycleHelper.hexRecordText(TARBALL_SHA256, e13.SHA256_HEX_LENGTH))
           write(e13.DEPENDENCY_FINGERPRINT_FILE_NAME, lifecycleHelper.hexRecordText(FINGERPRINT, e13.SHA256_HEX_LENGTH))
-          for (const fileName of assigned) write(`${fileName}${e13.SCRIPT_LOG_SUFFIX}`, plan.scriptLog?.(fileName) ?? `${fileName}: the script's output\n`)
+          for (const fileName of assigned) write(`${fileName}${e13.SCRIPT_LOG_SUFFIX}`, plan.scriptLog?.(fileName) ?? gateLog(fileName) + `${fileName}: the script's output\n`)
           write(e13.RESULT_FILE_NAME, lifecycleHelper.resultFileText({ events: plan.finished?.(assigned) ?? lifecyclePassEvents(assigned) }))
           host.docker.exitContainer(name, { exitCode: 0 })
         }, endsAfterMs)
@@ -5987,6 +6026,7 @@ describe('the run lifecycle: the composed run (to)', () => {
       return {
         kind: 'start',
         container: {
+          id: lifecycleHelper.hexValue(name, e13.SHA256_HEX_LENGTH),
           process: { cgroup: lifecycleHelper.cgroupMembershipLine(cgroupPath) },
           logs: { stdout: `${e13.SHARD_DIR_PREFIX}${k}: the container's output\n` },
           inspection: { mounts, pidsLimit: e13.SHARD_PIDS_LIMIT, nanoCpus: e13.CPUS_PER_SHARD * 1e9 },
@@ -6050,7 +6090,7 @@ describe('the run lifecycle: the composed run (to)', () => {
       fetchAd: options.deps?.fetchAd ?? ad.fetchAd,
       readAdBaseRecord: options.deps?.readAdBaseRecord ?? (async (imageId: string) => { adRecordReads.push(imageId); return { ok: true, bytes: ad.recordBytes } }),
       spawn,
-      codexLogin: options.deps?.codexLogin,
+      codexLogin,
       env,
       pid,
       uid: UID,
@@ -6707,26 +6747,19 @@ describe('the run lifecycle: the composed run (to)', () => {
     return e13.runDeadlineOffset({ baseMissing, largestLimitMs }).minutes
   }
 
-  /**
-   * The events whose argument lists name shard k's container: by name, or by
-   * the ID its start's inspection read named. That inspection is the first
-   * after its `docker run` and before the next shard's; a shard that failed to
-   * start has none, so it is found by name only.
-   */
+  /** Concurrent starts can interleave. Match each operation by the fake container's name or ID. */
   function lifecycleShardEvents(host: LifecycleHost, run: LifecycleRun, k: number): LifecycleEvent[] {
-    const events = lifecycleEventsOf(host, run)
     const name = e13.shardContainerName(run.owner, k)
-    const runAt = events.findIndex((event) => event.what === 'container-run' && event.argv?.includes(name) === true)
-    const startRead = runAt < 0 ? undefined : events.slice(runAt + 1).find((event) => event.what === 'container-inspection' || event.what === 'container-run')
-    const id = startRead?.what === 'container-inspection' ? (startRead.argv?.at(-1) ?? null) : null
-    return events.filter((event) => event.argv !== null && (event.argv.includes(name) || (id !== null && event.argv.includes(id))))
+    const id = lifecycleHelper.hexValue(name, e13.SHA256_HEX_LENGTH)
+    return lifecycleEventsOf(host, run).filter(event => event.argv?.includes(name) || event.argv?.includes(id))
   }
 
-  /** The docker operations a sample makes: the container list (two commands), then one state inspect per running shard. */
+  /** The watchdog lists all containers. The login track makes separate filtered listings. */
   function lifecycleSampleTimes(host: LifecycleHost, run: LifecycleRun): number[] {
     const events = lifecycleEventsOf(host, run)
-    const firstRun = lifecycleIndexOf(events, 'container-run')
-    return lifecycleCollapsed(events.filter((event, i) => i > firstRun && event.what === 'container-list').map((event) => event.atMs))
+    const readings = lifecycleIndexOf(events, 'container-list', lifecycleIndexOf(events, 'container-list') + 1)
+    const listing = e13.containerListArgs().join('\0')
+    return lifecycleCollapsed(events.filter((event, i) => i > readings && event.argv?.join('\0') === listing).map(event => event.atMs))
   }
 
   // -------------------------------------------------------------------------
@@ -6734,24 +6767,39 @@ describe('the run lifecycle: the composed run (to)', () => {
   // -------------------------------------------------------------------------
 
   describe('the memory guard: Codex composed safety lifecycle', () => {
-    const codexScript = 'test-999-fmk-real-codex.sh'
-    function codexRun(host: LifecycleHost, extra: LifecycleRunOptions = {}) {
-      const login = lifecycleHelper.makeFakeCodexLogin(host.clock, UID)
-      const probe = { uid: UID }
-      host.recorder.answerWhen(request => request.argv.includes('id') && request.argv.includes('testuser'), request => ({ stdout: `${probe.uid}\n`, sideEffect: () => { host.docker.addContainer({ name: request.argv[request.argv.indexOf('--name') + 1]!, running: false }) } }))
+    function codexRun(host: LifecycleHost, extra: LifecycleRunOptions = {}, driverLog = gateLog) {
+      const { login, probe } = codexFixtures(host)
       const run = host.run({
         worktree: { scripts: [lifecycleHelper.realScriptFileName(1), lifecycleHelper.realScriptFileName(2), codexScript] },
         args: ['--shards', '2'], env: { CODEX_TEST_MODEL: 'inherited-model' }, ...extra,
         deps: { codexLogin: login.deps, ...extra.deps },
+        shard: k => {
+          const shard = extra.shard?.(k)
+          return { ...shard, scriptLog: file => driverLog(file) + (shard?.scriptLog?.(file) ?? `${file}: synthetic output\n`) }
+        },
       })
       return { run, login, probe }
     }
+
+    test('a full inventory missing Test 41 stops before Docker, builds and login', async () => {
+      const host = lifecycleHost()
+      const login = lifecycleHelper.makeFakeCodexLogin(host.clock, UID)
+      const run = host.run({ worktree: { scripts: [1, 2, 78].map(lifecycleHelper.realScriptFileName) }, deps: { codexLogin: login.deps } })
+      expect(await lifecycleRunToEnd(host, run)).toBe(e13.REFUSAL_EXIT_STATUS)
+      expect(run.status()?.refusal?.summary).toBe(`A full gate requires ${codexScript}`)
+      expect(host.recorder.spawns()).toEqual([])
+      expect(login.reads()).toBe(0)
+      expect(run.verdict()).toBeNull()
+      expect(lifecycleLeftovers(host, run)).toEqual({ containers: [], images: [], reservations: [] })
+      lifecycleCredentials.assertNoLeak(lifecycleOutputs(host, run))
+    })
 
     test('ordinary selected scripts require no Codex dependencies and record a null model', async () => {
       const host = lifecycleHost(), run = host.run({ args: ['test-2'] })
       await lifecycleRunToEnd(host, run)
       expect(run.verdict()).toMatch(/: PASS$/)
       expect(run.results()?.codexModel).toBeNull()
+      expect(run.results()?.codexNative).toBeNull()
       expect(run.deps.codexLogin).toBeUndefined()
       lifecycleCredentials.assertNoLeak(lifecycleOutputs(host, run))
     })
@@ -6983,6 +7031,7 @@ describe('the run lifecycle: the composed run (to)', () => {
             scriptLog: () => k === 1 ? token : 'safe output' }),
           onEvent: event => {
             if (kind === 'rotated' && event.what === 'container-run' && event.argv?.includes(codexScript)) {
+              host.codexLoginValues.add(token)
               login.setLogin({ ...login.login(), json: { access_token: token } })
             }
           },
@@ -7018,7 +7067,7 @@ describe('the run lifecycle: the composed run (to)', () => {
 
       test('final cleanup uncertainty cannot pass even when every script END record passed', async () => {
         const host = lifecycleHost(), run = host.run({
-          args: ['--shards', '1', '--keep-going'],
+          args: ['--shards', '1', '--keep-going', ...ORDINARY_NUMBERS.slice(1).map(e13.numberFormOf)],
           shard: () => ({
             inProgress: assigned => lifecyclePassEvents(assigned).slice(0, -1),
             endsAfterMs: null,
@@ -7027,7 +7076,7 @@ describe('the run lifecycle: the composed run (to)', () => {
         await lifecycleRunToEnd(host, run)
         expect(run.results()!.scripts.every(script => script.result === 'pass')).toBe(true)
         expect(run.results()!.shards.every(shard => !shard.endedNormally)).toBe(true)
-        expect(run.verdict()).toMatch(/^FAIL:/)
+        expect(run.verdict()).toMatch(/^SELECTIVE \(.+\): FAIL:/)
         expect(lifecycleLeftovers(host, run)).toEqual({ containers: [], images: [], reservations: [] })
         lifecycleCredentials.assertNoLeak(lifecycleOutputs(host, run))
       })
@@ -7035,7 +7084,7 @@ describe('the run lifecycle: the composed run (to)', () => {
       test('all independent failures and all notrun reasons survive results, summary and the reader codec', async () => {
         const host = lifecycleHost()
         const reasons = ['fail-fast', 'unsafe-cleanup', `dependency:${lifecycleHelper.realScriptFileName(2)}`]
-        const run = host.run({ args: ['--shards', '1', '--keep-going'], shard: () => ({
+        const run = host.run({ args: ['--shards', '1', '--keep-going', ...ORDINARY_NUMBERS.slice(1).map(e13.numberFormOf)], shard: () => ({
           finished: assigned => [
             ...lifecyclePassEvents(assigned.slice(0, 1)).slice(0, -1),
             ...assigned.slice(1, 3).flatMap(fileName => [
@@ -7047,7 +7096,7 @@ describe('the run lifecycle: the composed run (to)', () => {
           ],
         }) })
         await lifecycleRunToEnd(host, run)
-        expect(run.verdict()).toMatch(/^FAIL:/)
+        expect(run.verdict()).toMatch(/^SELECTIVE \(.+\): FAIL:/)
         const results = run.results()!
         const scripts = results.scripts
         expect(scripts.filter(script => script.result === 'fail').map(script => script.script)).toEqual([2, 3].map(lifecycleHelper.realScriptFileName))
@@ -7094,11 +7143,20 @@ describe('the run lifecycle: the composed run (to)', () => {
       await lifecycleRunToEnd(host, run)
       expect(run.verdict()).toBe(e13.PASS_VERDICT)
       expect(run.results()?.codexModel).toBe('test/model:1')
+      const proof = { imageId: run.results()!.images.pinned!, install: e13.CODEX_RELEASE }
+      expect(run.results()?.codexNative).toEqual(proof)
+      expect(run.logLines().filter(line => line.includes('recorded: codex-image '))).toEqual([`recorded: codex-image ${JSON.stringify(proof)}`])
+      const probes = host.recorder.spawns().filter(spawn => spawn.argv.includes('codex-probe'))
+      expect(probes.length).toBe(1)
+      expect(probes[0]!.argv).toContain(proof.imageId)
+      expect(probes[0]!.argv).not.toContain('--mount')
+      expect(probes[0]!.argv).not.toContain('--env')
       expect(run.assigned.get(2)).toEqual([lifecycleHelper.realScriptFileName(1), codexScript])
       const spawns = host.recorder.spawns().filter(spawn => spawn.argv.includes('--detach'))
-      expect(spawns).toHaveLength(2)
-      expect(spawns.filter(spawn => spawn.argv.some(arg => arg.includes('/run/codex-login/auth.json')))).toHaveLength(1)
+      expect(spawns.length).toBe(2)
+      expect(spawns.filter(spawn => spawn.argv.some(arg => arg.includes('/run/codex-login/auth.json'))).length).toBe(1)
       const codex = spawns.find(spawn => spawn.argv.includes(codexScript))!
+      expect(codex.argv).toContain(proof.imageId)
       expect(codex.env.CODEX_TEST_MODEL).toBe('test/model:1')
       expect(JSON.parse(codex.env.CODEX_HOST_CONFIG_KEYS!)).toEqual({ version: 1, keys: [['model']] })
       expect(codex.argv.filter((arg, i) => codex.argv[i - 1] === '--env')).toContain('CODEX_HOST_CONFIG_KEYS')
@@ -7125,7 +7183,10 @@ describe('the run lifecycle: the composed run (to)', () => {
       await lifecycleRunToEnd(host, run)
       expect(run.verdict()).toBe('SELECTIVE (test-1 test-41 test-78): PASS')
       expect([...run.assigned.values()]).toEqual(scripts.map(script => [lifecycleHelper.realScriptFileName(1), script]))
-      const spawns = host.recorder.spawns().filter(spawn => spawn.argv.includes('--detach'))
+      const calls = host.recorder.spawns()
+      lifecycleCredentials.assertNoLeak(calls)
+      expect(calls.filter(spawn => spawn.argv.includes('codex-probe'))).toHaveLength(1)
+      const spawns = calls.filter(spawn => spawn.argv.includes('--detach'))
       expect(spawns).toHaveLength(2)
       for (const [index, spawn] of spawns.entries()) {
         expect(spawn.argv).toContain(scripts[index]!)
@@ -7147,11 +7208,43 @@ describe('the run lifecycle: the composed run (to)', () => {
       if (kind === 'wrong-owner') login.setLogin({ ...login.login(), identity: { ...login.login().identity, uid: UID + 1 } })
       if (kind === 'uid-mismatch') probe.uid = UID + 1
       await lifecycleRunToEnd(host, run)
+      expect(host.recorder.spawns().some(spawn => spawn.argv.includes('codex-probe'))).toBe(kind === 'uid-mismatch')
       expect(run.verdict()).not.toBe(e13.PASS_VERDICT)
-      expect(host.recorder.spawns().filter(spawn => spawn.argv.includes('--detach') && spawn.argv.includes(codexScript))).toHaveLength(0)
+      expect(host.recorder.spawns().some(spawn => spawn.argv.includes('--detach') && spawn.argv.includes(codexScript))).toBe(false)
       expect(lifecycleLeftovers(host, run)).toEqual({ containers: [], images: [], reservations: [] })
       expect(login.held()).toBe(false)
       expect(login.releases()).toBe(kind === 'missing-config' ? 0 : 1)
+      lifecycleCredentials.assertNoLeak(lifecycleOutputs(host, run))
+    })
+
+    test.each(['failed', 'absent', 'stale', 'duplicate'] as const)('Codex %s verification blocks only the mounted track and releases its lease', async kind => {
+      const host = lifecycleHost(), { run, login, probe } = codexRun(host)
+      if (kind === 'failed') probe.exitCode = 1
+      if (kind === 'absent') probe.output = ''
+      if (kind === 'stale') probe.output = probe.output.replace(e13.CODEX_RELEASE.version, '0.0.1')
+      if (kind === 'duplicate') probe.output += probe.output
+      await lifecycleRunToEnd(host, run)
+      expect(host.recorder.spawns().filter(spawn => spawn.argv.includes('codex-probe')).length).toBe(1)
+      expect(run.verdict()).toContain('native install verification failed')
+      expect(run.assigned.get(1)).toContain(lifecycleHelper.realScriptFileName(2))
+      expect(run.assigned.has(2)).toBe(false)
+      expect(host.recorder.spawns().some(spawn => spawn.argv.includes('--detach') && spawn.argv.includes(codexScript))).toBe(false)
+      expect(run.results()?.codexNative).toBeNull()
+      expect(login.releases()).toBe(1)
+      expect(lifecycleLeftovers(host, run)).toEqual({ containers: [], images: [], reservations: [] })
+      lifecycleCredentials.assertNoLeak(lifecycleOutputs(host, run))
+    })
+
+    test.each(['absent', 'stale', 'foreign-model'] as const)('full CI rejects a passing Test 41 with %s proof', async kind => {
+      const gate = gateLog(codexScript)
+      const text = kind === 'absent' ? `codex-cli ${e13.CODEX_RELEASE.version}\n`
+        : kind === 'stale' ? gate.replace(e13.CODEX_RELEASE.version, '0.0.1') : gate.replace('test/model:1', 'another-model')
+      const host = lifecycleHost(), { run, login } = codexRun(host, {}, file => file === codexScript ? text : gateLog(file))
+      await lifecycleRunToEnd(host, run)
+      expect(run.results()?.scripts.find(row => row.script === codexScript)?.result).toBe('pass')
+      expect(run.verdict()).toContain('lacks matching Codex install and model evidence')
+      expect(login.releases()).toBe(1)
+      expect(lifecycleLeftovers(host, run)).toEqual({ containers: [], images: [], reservations: [] })
       lifecycleCredentials.assertNoLeak(lifecycleOutputs(host, run))
     })
 
@@ -7217,6 +7310,7 @@ describe('the run lifecycle: the composed run (to)', () => {
       const host = lifecycleHost(), { run, login } = codexRun(host)
       host.docker.fail('container-remove', { when: argv => argv.some(arg => arg.endsWith('-uid')) })
       await lifecycleRunToEnd(host, run)
+      expect(host.recorder.spawns().filter(spawn => spawn.argv.includes('codex-probe')).length).toBe(1)
       expect(run.verdict()).not.toBe(e13.PASS_VERDICT)
       expect(run.assigned.has(1)).toBe(true)
       expect(run.assigned.has(2)).toBe(false)
@@ -7246,7 +7340,11 @@ describe('the run lifecycle: the composed run (to)', () => {
           if (event.what === 'container-run' && event.argv?.includes(codexScript)) {
             if (kind === 'interrupt') host.clock.setTimeout(() => built.run.source.deliver('SIGTERM'), 1)
             if (kind === 'login-postcheck') login.setLogin({ ...login.login(), identity: { ...login.login().identity, ino: 11 } })
-            if (kind === 'rotated-secret') login.setLogin({ ...login.login(), json: { access_token: lifecycleCredentials.fakeToken('', 'rotated-login') } })
+            if (kind === 'rotated-secret') {
+              const token = lifecycleCredentials.fakeToken('', 'rotated-login')
+              host.codexLoginValues.add(token)
+              login.setLogin({ ...login.login(), json: { access_token: token } })
+            }
           }
         },
       })
@@ -7275,7 +7373,7 @@ describe('the run lifecycle: the composed run (to)', () => {
     test('default local full selection is admitted within the 12-CPU budget', async () => {
       const host = lifecycleHost()
       const run = host.run({
-        // All discovered scripts, including burst drivers and both Codex gates.
+        // Discover all scripts, including burst drivers and the canonical Test 41 gate.
         worktree: {},
         // Stop after the real admission/reservation path, before image work or
         // login acquisition. This proves admission, not integration execution.
@@ -7304,7 +7402,9 @@ describe('the run lifecycle: the composed run (to)', () => {
       ['image-build'], // step 12: the test build
       ['container-create', 'container-copy', 'container-remove', 'container-remove'], // the read-back, then the read container's removal
     ]
-    const SHARD_STARTS = Array.from({ length: e13.MAX_SHARDS }, () => ['container-run', 'container-inspection']).flat()
+
+    // Verify the login container is gone and no other holder survived before merge.
+    const LOGIN_RETIREMENT_CHECKS = ['container-state', 'container-list']
 
     test('a passing default full run takes steps 3–13 in the contract order: the lock held from the sweep through the readings, the reservation from step 10, the lock free at the build; exit 0', async () => {
       const host = lifecycleHost()
@@ -7313,7 +7413,15 @@ describe('the run lifecycle: the composed run (to)', () => {
 
       const events = lifecycleEventsOf(host, run)
       const before = STEPS_3_TO_12.flat()
-      expect(events.slice(0, before.length + SHARD_STARTS.length).map((event) => event.what)).toEqual([...before, ...SHARD_STARTS])
+      expect(events.slice(0, before.length).map(event => event.what)).toEqual(before)
+      expect(events[before.length]?.what).toBe('container-run')
+      expect(run.shardStarts.size).toBe(e13.MAX_SHARDS)
+      for (const k of run.shardStarts.keys()) {
+        expect(lifecycleShardEvents(host, run, k).slice(0, 2).map(event => event.what)).toEqual(['container-run', 'container-inspection'])
+      }
+      expect(run.results()?.scripts.filter(row => row.script === codexScript)).toEqual([
+        { script: codexScript, shard: e13.MAX_SHARDS, result: e13.RESULT_WORD_PASS, seconds: SCRIPT_SECONDS, failLine: null },
+      ])
       const at = (what: string, from = 0): LifecycleEvent => events[lifecycleIndexOf(events, what, from)]!
       const sweep = lifecycleIndexOf(events, 'container-list')
       const readings = lifecycleIndexOf(events, 'container-list', sweep + 1)
@@ -7327,7 +7435,7 @@ describe('the run lifecycle: the composed run (to)', () => {
       expect(lifecycleSampleTimes(host, run)[0]).toBe(events[readings]!.atMs + e13.SAMPLE_INTERVAL_MS)
       // The follow loop, then the end of run: every shard retired, the read container removed, the reservation gone by the image cleanup.
       const lastRetirement = lifecycleLastIndexOf(events, 'container-logs')
-      expect(events.slice(lastRetirement + 1).map((event) => event.what)).toEqual([...Array<string>(e13.MAX_SHARDS).fill('container-remove'), 'container-remove', 'image-remove', 'image-list'])
+      expect(events.slice(lastRetirement + 1).map((event) => event.what)).toEqual([...Array<string>(e13.MAX_SHARDS).fill('container-remove'), ...LOGIN_RETIREMENT_CHECKS, 'container-remove', 'image-remove', 'image-list'])
       expect(at('image-remove').reservations).toEqual([])
       expect(run.verdict()).toBe(e13.PASS_VERDICT)
       lifecycleCredentials.assertNoLeak(lifecycleOutputs(host, run))
@@ -7353,7 +7461,10 @@ describe('the run lifecycle: the composed run (to)', () => {
           const checkedBuild = ['image-inspect', 'image-build', 'image-inspect']
           expect(events.slice(readBackEnd + 1, firstStart).map((event) => event.what)).toEqual([...checkedBuild, ...checkedBuild])
           const lastStart = lifecycleLastIndexOf(events, 'container-run')
-          expect(events.slice(lastStart + 1, lastStart + 3).map((event) => event.what)).toEqual(['container-inspection', 'image-tag'])
+          const moved = lifecycleIndexOf(events, 'image-tag')
+          expect(events[lastStart + 1]?.what).toBe('container-inspection')
+          expect(moved).toBeGreaterThan(lastStart + 1)
+          expect(events.slice(moved - LOGIN_RETIREMENT_CHECKS.length, moved).map(event => event.what)).toEqual(LOGIN_RETIREMENT_CHECKS)
         },
       ],
     ] satisfies [string, LifecycleRunOptions, (events: readonly LifecycleEvent[]) => void][])('%s', async (_what, options, expectOrder) => {
@@ -7370,12 +7481,12 @@ describe('the run lifecycle: the composed run (to)', () => {
       await lifecycleRunToEnd(host, run)
       const results = run.results()!
       const scheduled = lifecycleDeadlineMinutes(false, lifecycleLargestLimitMs(results))
-      expect(lifecycleStatusesOf(run)).toEqual([lifecycleStatus(run, 'build', e13.BUILD_ALLOWANCE_MINUTES), lifecycleStatus(run, 'shards', scheduled), lifecycleStatus(run, 'merge', scheduled)])
+      expect(lifecycleStatusesOf(run)).toEqual([lifecycleStatus(run, 'build', FULL_BUILD_MINUTES), lifecycleStatus(run, 'shards', scheduled + LOGIN_MINUTES), lifecycleStatus(run, 'merge', scheduled)])
       const events = lifecycleEventsOf(host, run)
       expect(lifecycleCollapsed(events.map((event) => event.phase))).toEqual(['build', 'shards', 'merge'])
       // The first event in phase shards is the first shard start; merge begins after the follow loop's last retirement.
       expect(events.find((event) => event.phase === 'shards')?.what).toBe('container-run')
-      expect(events.findIndex((event) => event.phase === 'merge')).toBe(lifecycleLastIndexOf(events, 'container-logs') + e13.MAX_SHARDS + 1)
+      expect(events.findIndex((event) => event.phase === 'merge')).toBe(lifecycleLastIndexOf(events, 'container-logs') + e13.MAX_SHARDS + LOGIN_RETIREMENT_CHECKS.length + 1)
       lifecycleCredentials.assertNoLeak(lifecycleOutputs(host, run))
     })
 
@@ -7383,7 +7494,7 @@ describe('the run lifecycle: the composed run (to)', () => {
       const host = lifecycleHost()
       const run = host.run({ testBuild: { kind: 'failed', durationMs: BUILD_MS } })
       expect(await lifecycleRunToEnd(host, run)).toBe(e13.VERDICT_WRITTEN_EXIT_STATUS)
-      expect(lifecycleStatusesOf(run)).toEqual([lifecycleStatus(run, 'build', e13.BUILD_ALLOWANCE_MINUTES), lifecycleStatus(run, 'merge', e13.BUILD_ALLOWANCE_MINUTES)])
+      expect(lifecycleStatusesOf(run)).toEqual([lifecycleStatus(run, 'build', FULL_BUILD_MINUTES), lifecycleStatus(run, 'merge', FULL_BUILD_MINUTES)])
       const events = lifecycleEventsOf(host, run)
       const build = lifecycleIndexOf(events, 'image-build')
       expect(events.slice(build + 1).length).toBeGreaterThan(0)
@@ -7459,13 +7570,6 @@ describe('the run lifecycle: the composed run (to)', () => {
   // -------------------------------------------------------------------------
 
   describe('the follow loop\'s wiring: samples, end markers, limit timers and faults', () => {
-    /** The times of the watchdog's samples: each container listing after the readings'. */
-    function sampleTimes(host: LifecycleHost, run: LifecycleRun): number[] {
-      const events = lifecycleEventsOf(host, run)
-      const readings = lifecycleIndexOf(events, 'container-list', lifecycleIndexOf(events, 'container-list') + 1)
-      return lifecycleCollapsed(events.filter((event, i) => i > readings && event.what === 'container-list').map((event) => event.atMs))
-    }
-
     /** When shard k's final reading was taken: its retirement's log save, at the same moment. */
     function finalReadingAt(host: LifecycleHost, run: LifecycleRun, k: number): number {
       return lifecycleShardEvents(host, run, k).find((event) => event.what === 'container-logs')!.atMs
@@ -7478,7 +7582,7 @@ describe('the run lifecycle: the composed run (to)', () => {
       await lifecycleRunToEnd(host, run)
       const events = lifecycleEventsOf(host, run)
       const reservedAt = events[lifecycleIndexOf(events, 'image-build')]!.atMs
-      const times = sampleTimes(host, run)
+      const times = lifecycleSampleTimes(host, run)
       expect(times).toEqual(times.map((_, i) => reservedAt + (i + 1) * e13.SAMPLE_INTERVAL_MS))
       // The samples during the build list the containers and read no shard.
       const buildEnd = reservedAt + longBuildMs
@@ -7497,7 +7601,7 @@ describe('the run lifecycle: the composed run (to)', () => {
       const run = host.run({ args: ['--inject', e13.faultText({ kind: 'timeout', script: timeoutScript })] })
       await lifecycleRunToEnd(host, run)
       const polled = [...run.assigned].find(([, assigned]) => assigned.includes(lifecycleHelper.realScriptFileName(2)))![0]
-      const times = sampleTimes(host, run)
+      const times = lifecycleSampleTimes(host, run)
       for (const k of run.shardStarts.keys()) {
         const endedAt = run.shardStarts.get(k)! + SHARD_RUN_MS
         if (k === polled) {
@@ -7515,6 +7619,7 @@ describe('the run lifecycle: the composed run (to)', () => {
       // Two units: test-1 with test-2 (limit at the floor) and test-1 with test-3, whose estimate gives it the longer limit.
       const seconds: Readonly<Record<number, number>> = { 1: 60, 2: 60, 3: 1200 }
       const run = host.run({
+        args: ['test-2', 'test-3'],
         worktree: {
           scripts: [1, 2, 3].map((n) => lifecycleHelper.realScriptFileName(n)),
           durationTable: { kind: 'rows', header: e13.DURATION_TABLE_HEADER, rows: [1, 2, 3].map((n) => ({ script: n, seconds: seconds[n]! })) },
@@ -7537,7 +7642,7 @@ describe('the run lifecycle: the composed run (to)', () => {
       const killedAt = run.shardStarts.get(1)! + limitMs(1)
       const shard1 = lifecycleShardEvents(host, run, 1)
       expect(shard1.find((event) => event.what === 'container-kill')?.atMs).toBe(killedAt)
-      expect(sampleTimes(host, run)).not.toContain(killedAt)
+      expect(lifecycleSampleTimes(host, run)).not.toContain(killedAt)
       expect(results.shards[0]!.end).toContain(e13.shardCauseText(e13.wallTimeLimitCause(results.shards[0]!.limitMinutes)))
       expect(results.shards[1]!.end).toBe(e13.NORMAL_SHARD_END)
       // The end of run began at the last shard's retirement, the merge switch being its first act.
@@ -7807,15 +7912,15 @@ describe('the run lifecycle: the composed run (to)', () => {
     }
 
     test.each([
-      ['a test build still running at start + B: the `build` form at the 30 min deadline', {}, 'image-build', false],
-      ['a missing base\'s build-base step still running at start + B + 60 min: B became 90 min, written in phase build at once', { baseMissing: true, baseBuildStep: { untilSignalled: true } }, 'bash', true],
+      ['a test build still running at the build deadline including the provisional login wait', {}, 'image-build', false],
+      ['a missing base\'s build-base step still running at start + B + 60 min: the extended deadline includes the provisional login wait', { baseMissing: true, baseBuildStep: { untilSignalled: true } }, 'bash', true],
     ] satisfies [string, LifecycleRunOptions, string, boolean][])('%s; the build\'s group gets SIGKILL at that exact moment', async (_what, options, build, baseMissing) => {
       const host = lifecycleHost()
       const run = host.run({ ...options, testBuild: { kind: 'hangs' } })
       await lifecycleRunToEnd(host, run)
-      const minutes = lifecycleDeadlineMinutes(baseMissing, null)
-      expect(minutes).toBe(e13.BUILD_ALLOWANCE_MINUTES + (baseMissing ? e13.BASE_BUILD_ALLOWANCE_MINUTES : 0))
-      const statuses = [lifecycleStatus(run, 'build', e13.BUILD_ALLOWANCE_MINUTES), ...(baseMissing ? [lifecycleStatus(run, 'build', minutes)] : []), lifecycleStatus(run, 'merge', minutes)]
+      const minutes = lifecycleDeadlineMinutes(baseMissing, null) + LOGIN_MINUTES
+      expect(minutes).toBe(FULL_BUILD_MINUTES + (baseMissing ? e13.BASE_BUILD_ALLOWANCE_MINUTES : 0))
+      const statuses = [lifecycleStatus(run, 'build', FULL_BUILD_MINUTES), ...(baseMissing ? [lifecycleStatus(run, 'build', minutes)] : []), lifecycleStatus(run, 'merge', minutes)]
       expect(lifecycleStatusesOf(run)).toEqual(statuses)
       expect(run.verdict()).toBe(e13.runDeadlineLine('build', minutes))
       expect(run.verdict()).toBe(e13.runLevelStopLine(e13.runDeadlineStop('build', minutes)))
@@ -7831,6 +7936,7 @@ describe('the run lifecycle: the composed run (to)', () => {
       const seconds: Readonly<Record<number, number>> = { 1: 52, 2: 2300, 3: 60 }
       const late = lifecycleHelper.realScriptFileName(2)
       const run = host.run({
+        args: ['test-2', 'test-3'],
         worktree: { scripts: [1, 2, 3].map((n) => lifecycleHelper.realScriptFileName(n)), durationTable: { kind: 'rows', header: e13.DURATION_TABLE_HEADER, rows: [1, 2, 3].map((n) => ({ script: n, seconds: seconds[n]! })) } },
         // Its `docker run` answers 50 min in, after B + 15, so its limit comes after the deadline.
         dockerRunDelayMs: (assigned) => (assigned.includes(late) ? 50 * MS_PER_MINUTE : 0),
@@ -7841,8 +7947,9 @@ describe('the run lifecycle: the composed run (to)', () => {
       expect(lifecycleLargestLimitMs(results)).toBe(93.4 * MS_PER_MINUTE)
       const minutes = lifecycleDeadlineMinutes(false, lifecycleLargestLimitMs(results))
       expect(minutes).toBeCloseTo(138.4, 10)
-      expect(run.verdict()).toBe('FAIL: run deadline: shards still running at the 138 min deadline')
-      expect(run.verdict()).toBe(e13.runDeadlineLine('shards', minutes))
+      const prefix = e13.selectiveVerdictPrefix([1, 2, 3].map(lifecycleHelper.realScriptFileName))
+      expect(run.verdict()).toBe(prefix + 'FAIL: run deadline: shards still running at the 138 min deadline')
+      expect(run.verdict()).toBe(prefix + e13.runDeadlineLine('shards', minutes))
       expect(lifecycleStatusesOf(run)).toEqual([lifecycleStatus(run, 'build', e13.BUILD_ALLOWANCE_MINUTES), lifecycleStatus(run, 'shards', minutes), lifecycleStatus(run, 'merge', minutes)])
       expect(lifecycleStatusesOf(run)[1]!.deadline.minutes).toBe(138)
       const deadlineAt = START_MS + e13.runDeadlineOffset({ baseMissing: false, largestLimitMs: lifecycleLargestLimitMs(results) }).ms
@@ -7850,15 +7957,15 @@ describe('the run lifecycle: the composed run (to)', () => {
       lifecycleCredentials.assertNoLeak(lifecycleOutputs(host, run))
     })
 
-    test('a run whose end of run started before its shards were scheduled keeps start + B: the deadline passing during its image cleanup gives the `merge` form', async () => {
+    test('a run whose end of run started before its shards were scheduled keeps the provisional build deadline: the deadline passing during its image cleanup gives the `merge` form', async () => {
       const host = lifecycleHost()
-      host.docker.setPruneDuration(40 * MS_PER_MINUTE)
+      host.docker.setPruneDuration((FULL_BUILD_MINUTES + 10) * MS_PER_MINUTE)
       const run = host.run({ testBuild: { kind: 'failed', durationMs: BUILD_MS } })
       await lifecycleRunToEnd(host, run)
-      expect(lifecycleStatusesOf(run)).toEqual([lifecycleStatus(run, 'build', e13.BUILD_ALLOWANCE_MINUTES), lifecycleStatus(run, 'merge', e13.BUILD_ALLOWANCE_MINUTES)])
-      expect(run.verdict()).toBe(e13.runDeadlineLine('merge', e13.BUILD_ALLOWANCE_MINUTES))
+      expect(lifecycleStatusesOf(run)).toEqual([lifecycleStatus(run, 'build', FULL_BUILD_MINUTES), lifecycleStatus(run, 'merge', FULL_BUILD_MINUTES)])
+      expect(run.verdict()).toBe(e13.runDeadlineLine('merge', FULL_BUILD_MINUTES))
       const prune = lifecycleEventsOf(host, run).find((event) => event.what === 'image-prune')!
-      expect(prune.atMs).toBeLessThan(START_MS + e13.BUILD_ALLOWANCE_MINUTES * MS_PER_MINUTE)
+      expect(prune.atMs).toBeLessThan(START_MS + FULL_BUILD_MINUTES * MS_PER_MINUTE)
       expect(run.results()?.failures.map((failure) => failure.line)).toContain(e13.testImageBuildFailedLine(1))
       lifecycleCredentials.assertNoLeak(lifecycleOutputs(host, run))
     })
@@ -8007,7 +8114,7 @@ describe('the run lifecycle: the composed run (to)', () => {
     /** One first stop and how it is made, then a second stop delivered during the end of run's image cleanup. */
     const FIRST_STOPS: readonly (readonly [string, LifecycleRunOptions, (host: LifecycleHost, run: LifecycleRun) => void, () => string])[] = [
       ['an interrupt', { shard: () => ({ endsAfterMs: null }) }, (_host, run) => run.source.deliverAt('SIGINT', START_MS + 40_000), () => e13.runLevelStopLine(interrupt('SIGINT'))],
-      ['the run deadline', { testBuild: { kind: 'hangs' } }, () => undefined, () => e13.runDeadlineLine('build', e13.BUILD_ALLOWANCE_MINUTES)],
+      ['the run deadline', { testBuild: { kind: 'hangs' } }, () => undefined, () => e13.runDeadlineLine('build', FULL_BUILD_MINUTES)],
       ['the memory watchdog', { testBuild: { kind: 'hangs' } }, (host) => podAt(host, HIGH_POD, START_MS + 10_000), watchdogLineWithNoShards],
     ]
 
@@ -8088,13 +8195,13 @@ describe('the run lifecycle: the composed run (to)', () => {
 
     test('a stop during the shard starts: the running shards read before SIGKILL, a shard not yet created takes the stop\'s cause too', async () => {
       const host = lifecycleHost()
-      // Shard 5's `docker run` answers a minute late; the interrupt comes meanwhile, so shard 6 is never created.
-      const delayed = lifecycleHelper.realScriptFileName(6)
+      // Delay ordinary shard 4 so the stop precedes shard 5. The login shard starts independently.
+      const delayed = lifecycleHelper.realScriptFileName(5)
       const run = host.run({ shard: () => ({ endsAfterMs: null }), dockerRunDelayMs: (assigned) => (assigned.includes(delayed) ? MS_PER_MINUTE : 0) })
       run.source.deliverAt('SIGINT', START_MS + 40_000)
       await lifecycleRunToEnd(host, run)
       const notCreated = [1, 2, 3, 4, 5, 6].filter((k) => !run.shardStarts.has(k))
-      expect(notCreated).toHaveLength(1)
+      expect(notCreated).toEqual([5])
       expect(run.results()!.shards[notCreated[0]! - 1]!.seconds).toBeNull()
       expectShardsStopped(host, run, interrupt('SIGINT'), [1, 2, 3, 4, 5, 6])
       expect(host.docker.containers().filter((container) => container.labels[e13.OWNER_LABEL] === e13.formatOwner(run.owner))).toEqual([])
@@ -8133,11 +8240,12 @@ describe('the run lifecycle: the composed run (to)', () => {
       lifecycleCredentials.assertNoLeak(lifecycleOutputs(host, run))
     })
 
-    test('SIGINT with test-23 in progress: FAIL: interrupted: SIGINT, test-23 stopped by interrupt in its shard, and no container-exited cause from the stop\'s SIGKILL', async () => {
+    test('SIGINT with selected test-23 in progress: FAIL: interrupted: SIGINT, test-23 stopped by interrupt in its shard, and no container-exited cause from the stop\'s SIGKILL', async () => {
       const host = lifecycleHost()
       const testOne = lifecycleHelper.realScriptFileName(1)
       const test23 = lifecycleHelper.realScriptFileName(23)
       const run = host.run({
+        args: [test23],
         worktree: { scripts: [testOne, test23], durationTable: lifecycleDurationTable([1, 23]) },
         shard: () => ({
           inProgress: () => [
@@ -8150,7 +8258,7 @@ describe('the run lifecycle: the composed run (to)', () => {
       })
       run.source.deliverAt('SIGINT', START_MS + 60_000)
       await lifecycleRunToEnd(host, run)
-      expect(run.verdict()).toBe(e13.runLevelStopLine(interrupt('SIGINT')))
+      expect(run.verdict()).toBe(e13.selectiveVerdictPrefix([testOne, test23]) + e13.runLevelStopLine(interrupt('SIGINT')))
       const stopped = e13.scriptEndLine(test23, 1, e13.stoppedCauseOf(interrupt('SIGINT')))
       const results = run.results()!
       expect(results.shards[0]!.end).toBe(stopped)
@@ -8412,12 +8520,12 @@ describe('the run lifecycle: the composed run (to)', () => {
       lifecycleCredentials.assertNoLeak(lifecycleOutputs(host, run))
     })
 
-    test('a throw after the reservation with a shard running (its limit timer failing to arm) goes through the end of run: that shard read, then killed; no later shard started; the reservation released, the watchdog stopped, the internal-error verdict, exit 0', async () => {
+    test('a throw after the reservation with a shard running (its limit timer failing to arm) goes through the end of run: that shard read, then killed; no later ordinary shard started; the reservation released, the watchdog stopped, the internal-error verdict, exit 0', async () => {
       const host = lifecycleHost()
       const failure = 'e13 timer failure'
       let firstRun: LifecycleEvent | null = null
       const run = host.run({
-        shard: () => ({ endsAfterMs: null }),
+        shard: k => k === 1 ? { endsAfterMs: null } : {},
         onEvent: (event, self) => {
           if (event.what !== 'container-run' || firstRun !== null) return
           firstRun = event
@@ -8432,10 +8540,11 @@ describe('the run lifecycle: the composed run (to)', () => {
         },
       })
       expect(await lifecycleRunToEnd(host, run)).toBe(e13.VERDICT_WRITTEN_EXIT_STATUS)
-      // The reservation was written and shard 1 the only one started when the throw came.
+      // Only the first ordinary start and the independent login track can proceed.
       const started = firstRun as LifecycleEvent | null
       expect(started?.reservations).toEqual([e13.reservationFileName(run.owner)])
-      expect([...run.shardStarts.keys()]).toEqual([1])
+      expect([...run.shardStarts.keys()]).toEqual([1, e13.MAX_SHARDS])
+      expect(run.assigned.get(e13.MAX_SHARDS)).toEqual([lifecycleHelper.realScriptFileName(1), codexScript])
       expect(lifecycleStatusesOf(run).map((status) => status.phase)).toEqual(['build', 'shards', 'merge'])
       expect(run.verdict()).toBe(internalErrorVerdict(run, failure))
       expect(run.logLines().some((line) => line.includes(failure))).toBe(true)
@@ -8449,7 +8558,7 @@ describe('the run lifecycle: the composed run (to)', () => {
       expect(run.logLines().filter((line) => line.endsWith(killRetirement))).toHaveLength(1)
       const results = run.results()!
       expect(results.shardCount.admitted).toBe(e13.MAX_SHARDS)
-      expect(results.shardCount.started).toBe(1)
+      expect(results.shardCount.started).toBe(2)
       expect(lifecycleLeftovers(host, run)).toEqual(NO_LEFTOVERS)
       expect(lifecycleLockState(host).lockHeld).toBe(false)
       // The watchdog stopped: no runner timer pending.

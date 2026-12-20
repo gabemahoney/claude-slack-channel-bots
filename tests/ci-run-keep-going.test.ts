@@ -64,7 +64,7 @@ describe('CI-prefixed credentials are direct runner inputs', () => {
   test('the real validation pipeline accepts CI input and keep-going together', () => {
     const root = mkdtempSync(join(tmpdir(), 'ci-pb8-'))
     roots.push(root)
-    const worktree = buildWorktree(root, { scripts: [realScriptFileName(1), realScriptFileName(2)] })
+    const worktree = buildWorktree(root, { scripts: [1, 2, 41].map(realScriptFileName) })
     const validated = runner.validateRun(['--keep-going'], worktree.root, {
       CI_ANTHROPIC_API_KEY: fakeToken(runner.RAW_KEY_PREFIX, 'pb8-validation'),
     })

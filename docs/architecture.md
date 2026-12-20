@@ -217,7 +217,9 @@ Withdrawn holds restore acceptance and resolution for history and `reportUsage`,
 
 Test 101 polls its native busy-turn evidence predicate within the existing 180 s bound for its independent output assertion; operational readiness still comes only from AD. Timeout diagnostics retain the exact assertion snapshot through the shared failure projector. Test 104 injects one uncertain AD text outcome (`unknown-untyped`), queues three messages, and requires their exact receipts in order. It tests durable recovery without native idle/compaction capability detection or capability skips.
 
-The heavy coordinator `scripts/real-agent-matrix.ts` stages the package/tests/docker context and runs three sequential local Docker version jobs. Each includes Test 104, moved native Tests 105/106, idle-wake Test 108 and burst Tests 109/110; Test 107 runs on 2.1.296 and runtime latest but is excluded on 2.1.280, where its legacy AD 0.17.0 typed input is not qualified. Invocation counts derive from the commit's matrix inventory and qualifications; seven AI criteria still run three times and the 100-DM step runs once on 2.1.296. See `tests/README.md` for inventory, mandatory final-build/release heavy gates, evidence limits and reporting contracts; these interfaces do not establish a paid CI or heavy acceptance result.
+The heavy coordinator `scripts/real-agent-matrix.ts` stages the package/tests/docker context and runs three sequential local Docker version jobs for Claude. Each includes Test 104, moved native Tests 105/106, idle-wake Test 108 and burst Tests 109/110; Test 107 runs on 2.1.296 and runtime latest but is excluded on 2.1.280, where its legacy AD 0.17.0 typed input is not qualified. Invocation counts derive from the commit's matrix inventory and qualifications; seven AI criteria still run three times and the 100-DM step runs once on 2.1.296.
+
+The separate [local Codex job](#isolated-codex-delivery-harness) uses a verified build ID. See `tests/README.md` for inventory, mandatory final-build/release heavy gates, evidence limits and reporting contracts; these interfaces do not establish a paid CI or heavy acceptance result.
 
 Diagnostic `--keep-going` continues remaining Claude invocations and version jobs
 after scenario failures, then reaches the existing local Codex leg. It retains
@@ -1255,7 +1257,21 @@ Once `submitted` and `submission-blocked` records have been used, downgrading to
 
 The exact gate and five heavy entrypoints close with `assert_codex_d1_safety`: no CSCB server or process record, positive harness spawn/send and agent-director tmux evidence, and no tmux outside that chain, finished-row kills or deletes. The scenario EXIT trap requires the assertion in the script's own shell and rechecks the original logs after cleanup; other fmk scripts retain their three server-backed closing assertions.
 
-The native `/opt/codex/0.166.0/codex` row uses published AD runtime/client 0.21.1, `agent: codex`, relay on, `tag_prompt=1`, the admitted `CODEX_TEST_MODEL`, approval `never` and sandbox `workspace-write`. The tag description and scenario instructions live in `AGENTS.md`; launch argv contains no positional/bootstrap prompt.
+The harness selects `/opt/codex/0.179.0/codex`. The row uses `agent: codex`,
+relay on, `tag_prompt=1`, the admitted `CODEX_TEST_MODEL`, approval `never`
+and sandbox `workspace-write`. `AGENTS.md` supplies the tag description
+and scenario instructions without a positional or bootstrap prompt.
+
+The shared `verifyCodexInstall` guard accepts only the exact successful
+[native release proof](../docker/README.md#what-the-base-holds). D1
+configures the verified target directly. Test 78 configures a private
+selector that checks the wrapper, Code Mode host and target again before
+each probe, spawn or resume.
+
+Only a lone `--version` probe bypasses launch recording. Agent-director
+owns readiness, and install verification alone cannot prove readiness
+or delivery. [Native qualification](../tests/README.md#pinned-ad-release-and-uncertain-input-coverage)
+remains pending.
 
 D1 appends exactly: “In this test there is no reply tool; answer only as the test's instructions say.” The harness launches no production Codex persona and changes no shipped notice wording.
 
@@ -1267,7 +1283,9 @@ After genuine input, `rollout()` requires the authoritative nonempty session and
 
 `codex-gate.ts` binds an empty or different send-time path only through an independent engine `transcript-reference` event matching the persona key, recorded event instance, AD instance, session and exact full path. Receipt qualification, duplicate counting and every-send validation use this binding; known paths retain their own pre-send EOF, while a late path uses zero plus acceptance/send/receipt time ordering. The original EOF must remain a nonnegative safe integer; delivered paths alone cannot establish ownership, and exact receipts, FIFO and shim evidence remain required.
 
-`codex-evidence.ts` exports bounded, schema-preserving projections of actual synthetic-test records with stable identity placeholders and provenance. The [0.166.0 fixtures and qualification limits](../tests/README.md#codex-gate-and-heavy-ai) distinguish captured positives from synthetic derivatives and preliminary evidence from final qualification. The profile-owned receipt parser is unchanged: exact text/windows and durable credits remain required, and lifecycle, goal or control events never prove delivery. Native answer/completion assertions are evidence checks and grant no authority to send keys.
+`codex-evidence.ts` exports bounded, schema-preserving projections of actual synthetic-test records with stable identity placeholders and provenance. The [0.166.0 fixtures and qualification limits](../tests/README.md#codex-gate-and-heavy-ai) distinguish captured positives from synthetic derivatives and preliminary evidence from final qualification. These records cannot qualify 0.179.0.
+
+The profile-owned receipt parser still requires exact text, matching windows and durable credits. Lifecycle, goal or control events never prove delivery. Native answer/completion assertions are evidence checks and grant no authority to send keys.
 
 Before the gate spawns in the observation's workdir, the harness stops its engine, preparation, lifecycle and queue owners, then retires the observation through AD kill/find-missing and verifies its row is finished. A retirement failure prevents the gate spawn.
 
@@ -1276,6 +1294,13 @@ Before the gate spawns in the observation's workdir, the harness stops its engin
 The dedicated shard has test-1 plus test 41 and one read-write login-file mount; the private scratch home represents the login only by an auth symlink to it. See [Codex admission, login and scratch lifecycle](../docker/README.md#codex-admission-login-and-scratch-lifecycle) for ownership, lock, retirement, token-scan and resource checks, and [Codex gate and heavy AI](../tests/README.md#codex-gate-and-heavy-ai) for the separate receipt-only gate and completed-answer criteria.
 
 The local heavy coordinator's explicit `--codex-only` selection runs just the 15 Codex trials through the same guarded lifecycle, with distinct `REAL-AGENT-CODEX-VERDICT` output. Its default full selection uses the commit-derived invocation count and retains `REAL-AGENT-VERDICT`; focused results cannot certify the Claude matrix. The explicit `--heavy-scripts` Claude selector likewise has its own selected-heavy verdict and cannot certify the full matrix; see [heavy inventory and invocation](../tests/README.md#heavy-inventory-and-invocation).
+
+For Codex, the coordinator probes the build's immutable `--iidfile` ID and
+uses it for the job and final inspection. `docker/real-agent-codex-job.sh`
+verifies the installed release against the host probe before running the
+drivers. The coordinator requires one matching native record per trial
+and binds every result and `job-codex.json` to the same `codexNative`
+image and release.
 
 ### Operator abandonment
 
@@ -6517,13 +6542,28 @@ access. GitHub/npm exception text is not attached to base-read diagnostics.
 otherwise its exported manifest-list digest, falling back to an ordinary
 manifest digest. Config and attestation export lines are ignored. Test and derived
 drift/retag builds share this selection for streamed and buffered progress.
+
 The runner prepares one pinned image and reserves the entire selected
 workload before starting two independent tracks. Track A starts ordinary
-shards without a Codex lease; Track B acquires the existing login lease,
-checks the login/model, survivors and image UID, then starts dedicated
-test-1/login-script shards. A Track B error fails the combined run even if
-ordinary work has already completed. `scripts/ci-verdict.ts` owns the report
-and exit mapping; selective and injected work never becomes a full gate.
+shards without a Codex lease. Track B acquires the existing login lease,
+checks the login/model and survivors, then probes the pinned image as
+`testuser` without a login mount.
+
+The probe checks the checkout verifier's digest before execution and
+returns the UID and verified release. Track B requires that proof before
+starting dedicated test-1/login-script shards. A Track B error fails the
+combined run even if ordinary work has finished.
+
+`results.json` carries `codexNative` (image ID and install proof, or null
+until verified). Coverage checks the driver logs against the release,
+model and inspected image. A full gate requires the canonical Test 41 at
+admission and exactly one matching pass on its normally ended dedicated
+shard.
+
+`scripts/ci-verdict.ts` [checks retained results and run identity](../docker/README.md#codex-admission-login-and-scratch-lifecycle)
+before accepting a bare `PASS`. It reports a failure and keeps the run
+directory if verification fails. Selective and injected work never becomes
+a full gate.
 
 `finishCodexTrack` verifies retirement and runs the login postcheck and
 retired-evidence/log scans before early lease release. Unverified retirement
@@ -6578,6 +6618,10 @@ Selection keeps the full inventory and stores one `selectedBurstJob` with
 key `sel-bursts`, only requested timing workloads and a recomputed estimate.
 
 `context.ts` packs the archive and hashes generated image contexts.
+Both it and `collab1.ts` stage the archived `docker/install-real-codex.sh`
+with its embedded pins. The remote helper checks its bytes against the
+uploaded tree before using the kit.
+
 `scheduler.ts` owns durable submit intents and returned IDs in `jobs.json`,
 with package identity and a canary per batch key. A lost submit reply retains
 an uncertain intent; resume never submits it again.
@@ -6622,7 +6666,7 @@ review before adding its hash; matching source snippets is insufficient.
 `PLANNING_REFUSALS` in `plan.ts`, returning the stored kit literal. The
 driver's preparation/resume, outer failure and merge-dispatch catches,
 collab1 operator/evidence catches and coverage/selection verdict wrapper
-share this list, including the six fixed proof-path mismatch messages.
+share this list, including the eight fixed proof-path mismatch messages.
 
 `COLLAB_RECOVERY_REFUSALS` contributes four complete literals to that list:
 unlaunched rerun/resume, orphan upload, missing-state resume and never-started
@@ -6724,18 +6768,24 @@ See the [Test 78 serving reference](../tests/README.md#serving-codex-bot-test-78
 for its packed-server scenario and private evidence helpers.
 
 The remote helper enforces the [keyless operator environment contract](../docker/README.md#commands-and-evidence),
-including Claude/OpenAI-family and exact `GH_TOKEN` refusals; no login leaves
-the VM. `collab1.ts` validates the copied manifest, results and scans.
+including Claude/OpenAI-family and exact `GH_TOKEN` refusals, so no login
+leaves the VM.
+
+`collab1.ts` validates the copied manifest, results and scans.
+It checks the lane's image proof and both gate logs, then the heavy
+build ID, final inspection, logs and 15 trial rows. The merged verdict
+keeps the two image proofs separately under `collab1.native`.
 
 `merge --collab1-dir` reads a separate attempt's `collab1/` only, records that
 path and preserves the scheduler directory's original collab1 evidence.
 The main driver only reads that evidence and never performs SSH.
 
 Without script selection, normal merge requires all three parts at one commit. The explicit
-`--collab1-commit` proof option compares the executed test-input Git objects
-and records both commits and hashes with `proofOnly: true`; it establishes
-no release gate. Commands and operational limits live in the
-[scheduler lanes procedure](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run).
+`--collab1-commit` proof option compares the executed test-input Git objects,
+including the Codex installer and heavy entrypoint, and records both
+commits and hashes with `proofOnly: true`. This exception
+cannot satisfy a release gate (see the
+[scheduler lanes procedure](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run)).
 
 ### Host resource admission
 

@@ -1,7 +1,11 @@
 /** Guided Setup evidence. Raw conversations are assessed inside containment,
  * before a bounded projection can leave it. No agent state comes from text. */
+import { createHash } from 'node:crypto'
+import { dirname, join } from 'node:path'
+import type { GuidedRow } from './guided-agent.ts'
 import { rawViolations } from './guided-files.ts'
 import { SWITCH_KEY } from './live-config.ts'
+import { CODEX_NATIVE, CODEX_RELEASE, CODEX_VERIFIER } from './codex-scratch.ts'
 
 export type SetupAgent = 'claude' | 'codex'
 export const GUIDED_TIMEOUT_MS = 15 * 60_000
@@ -26,15 +30,136 @@ export interface GuidedSpec {
   botId: string
 }
 
+function guidedRoot(run: string, agent: SetupAgent, nonce: string) {
+  return `${GUIDED_NATIVE_ROOT}/${run}-${agent}-${nonce}`
+}
+
 export function guidedSpec(run: string, agent: SetupAgent, nonce: string, model: string,
   channels: string[], botUser: string, botId: string): GuidedSpec {
   if (!['claude', 'codex'].includes(agent) || !/^[a-z0-9]{1,32}$/.test(run) || !/^[a-f0-9]{24}$/.test(nonce) || !/^[A-Za-z0-9._:/-]+$/.test(model)
     || channels.length !== 2 || new Set(channels).size !== 2 || !channels.every(c => /^C[A-Z0-9]+$/.test(c))
     || !/^U[A-Z0-9]+$/.test(botUser) || !/^B[A-Z0-9]+$/.test(botId)) throw new Error('Guided Setup identity is invalid')
-  const root = `${GUIDED_NATIVE_ROOT}/${run}-${agent}-${nonce}`
+  const root = guidedRoot(run, agent, nonce)
   const home = `${root}/home`, state = `${home}/.config/claude-slack-channel-bots`
   return { run, agent, nonce, name: `guided_${agent}_${nonce}`, home, state, directory: `${root}/work`, folder: `${root}/bot-home`,
     credentials: `${root}/credentials.json`, instructions: `${state}/guided-instructions.md`, model, channels, botUser, botId }
+}
+
+// --- Codex selection and per-launch proof
+
+function selectorPath(s: GuidedSpec) {
+  return `${guidedRoot(s.run, s.agent, s.nonce)}/codex-native`
+}
+
+export function guidedCodexSelector(s: GuidedSpec) {
+  const root = guidedRoot(s.run, s.agent, s.nonce)
+  const path = selectorPath(s)
+  const config = `[launch]\ncodex_path = ${JSON.stringify(path)}\n`
+  // AD execs this selector for both roles. Only the selected Agent Folder
+  // can supply that role's proof. Never overwrite an earlier launch's file.
+  const script = `#!/bin/bash
+set -euo pipefail
+[[ -f /etc/cscb-ci-image ]] || exit 70
+case "$CODEX_HOME" in
+  '${s.folder}') proof='${root}/guard-bot/codex-release.json' ;;
+  ${s.agent === 'codex' ? `'${root}/wizard-home') proof='${root}/guard-wizard/codex-release.json' ;;` : ''}
+  *) exit 70 ;;
+esac
+verify() {
+  /usr/bin/env -i PATH=/usr/bin:/bin /bin/bash ${CODEX_VERIFIER} --verify ${CODEX_NATIVE}
+}
+expected() { printf '%s\\n' '${JSON.stringify(CODEX_RELEASE)}'; }
+# AD probes this same selector before launch. Keep the launch file untouched.
+if [[ $# == 1 && $1 == --version ]]; then
+  verify 2>/dev/null | /usr/bin/cmp -s - <(expected)
+  exec ${CODEX_NATIVE} "$@"
+fi
+[[ ! -e "$proof" && ! -L "$proof" ]] || exit 70
+(
+  umask 077
+  set -C
+  verify > "$proof"
+  /usr/bin/cmp -s "$proof" <(expected)
+)
+exec ${CODEX_NATIVE} -c 'cli_auth_credentials_store="file"' -c 'tui.show_tooltips=false' -c 'approval_policy="on-request"' -c 'sandbox_mode="workspace-write"' "$@"
+`
+  return { path, config, script }
+}
+
+export interface GuidedCodexLaunch {
+  instance: string
+  selector: string
+  selected: string
+  release: typeof CODEX_RELEASE
+}
+
+/** One compact line from --verify, including the final newline. A second
+ * record or duplicate JSON key must not disappear in JSON.parse. */
+export function guidedCodexLaunch(s: GuidedSpec, instance: string, output: string): GuidedCodexLaunch {
+  if (output !== JSON.stringify(CODEX_RELEASE) + '\n') throw new Error('Guided Setup Codex verification failed')
+  return { instance, selector: selectorPath(s), selected: CODEX_NATIVE, release: JSON.parse(output) }
+}
+
+export function validGuidedCodex(s: GuidedSpec, value: unknown): value is GuidedCodexLaunch[] {
+  const instances = s.agent === 'codex' ? [s.name, `cscb_${s.name}`] : [`cscb_${s.name}`]
+  return Array.isArray(value) && value.length === instances.length && instances.every((instance, i) => {
+    const launch = value[i]
+    return launch?.instance === instance && launch.selector === selectorPath(s)
+      && launch.selected === CODEX_NATIVE && Object.keys(launch).length === 4
+      && JSON.stringify(launch.release) === JSON.stringify(CODEX_RELEASE)
+  })
+}
+
+export interface GuidedCodexIO {
+  readVerifier(path: string): Uint8Array | string
+  which(s: GuidedSpec, name: string): string | null
+  realpath(path: string): string
+  privateText(root: string, path: string, limit: number): string
+  mode(path: string): number
+  /** Return stdout on success and throw on a nonzero exit. */
+  command(s: GuidedSpec, argv: string[]): Promise<string>
+}
+
+/** Keep path selection and proof checks here. Only the contained driver
+ * reads the install, resolves the launch environment and runs the verifier. */
+export function guidedCodexChecks(io: GuidedCodexIO) {
+  const refused = () => new Error('Guided Setup Codex verification failed')
+  function checkVerifier(expected: string | undefined) {
+    if (createHash('sha256').update(io.readVerifier(CODEX_VERIFIER)).digest('hex') !== expected) throw refused()
+  }
+
+  function checkSelector(s: GuidedSpec) {
+    const root = dirname(s.home), selector = guidedCodexSelector(s)
+    const selected = io.which(s, 'codex')
+    if (selected !== '/usr/local/bin/codex' || io.realpath(selected) !== CODEX_RELEASE.executable
+      || io.privateText(root, join(s.home, '.config/agent-director/config.toml'), 4096) !== selector.config
+      || io.privateText(root, selector.path, 4096) !== selector.script
+      || (io.mode(selector.path) & 0o777) !== 0o700) throw refused()
+    return selected
+  }
+
+  async function verifyGuidedInstall(s: GuidedSpec, verifierSha256: string | undefined) {
+    checkVerifier(verifierSha256)
+    const selected = checkSelector(s)
+    const proof = await io.command(s, ['/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', '/bin/bash', CODEX_VERIFIER, '--verify', selected])
+    if (proof !== JSON.stringify(CODEX_RELEASE) + '\n') throw refused()
+  }
+
+  function codexLaunches(s: GuidedSpec, rows: { wizard?: GuidedRow; bot?: GuidedRow }, secrets: readonly string[]) {
+    checkSelector(s)
+    const root = dirname(s.home)
+    const launch = (role: 'wizard' | 'bot') => {
+      const row = rows[role]
+      if (row?.agent !== 'codex') throw refused()
+      const output = io.privateText(root, join(root, `guard-${role}/codex-release.json`), 1024)
+      return guidedCodexLaunch(s, row.instance_id, output)
+    }
+    const launches = s.agent === 'codex' ? [launch('wizard'), launch('bot')] : [launch('bot')]
+    if (!validGuidedCodex(s, launches) || rawViolations(JSON.stringify(launches), secrets)) throw refused()
+    return launches
+  }
+
+  return { checkVerifier, checkSelector, verifyGuidedInstall, codexLaunches }
 }
 
 /** Only nonsecret answers. The signature is a requested rule; the wizard,
@@ -430,6 +555,7 @@ export interface GuidedProjection {
   run: string
   agent: SetupAgent
   nonce: string
+  codex?: GuidedCodexLaunch[]
   wizard: { instance: string; session: string; skillTargetCorrect: boolean; facts: ConversationFacts }
   bot: { instance: string; session: string; agent: string; fresh: boolean }
   generated: GeneratedFacts
@@ -444,6 +570,7 @@ export function guidedProblems(s: GuidedSpec, p: GuidedProjection): string[] {
   const problems: string[] = []
   const session = (v: unknown): boolean => typeof v === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(v)
   if (p.run !== s.run || p.agent !== s.agent || p.nonce !== s.nonce) problems.push('setup identity mismatch')
+  if (!validGuidedCodex(s, p.codex)) problems.push('Guided Setup Codex launch verification missing or mismatched')
   if (p.wizard.instance !== `guided_${s.agent}_${s.nonce}` || !session(p.wizard.session) || p.wizard.skillTargetCorrect !== true || p.wizard.facts.skillUsed !== true) problems.push('installed user skill discovery/invocation unavailable (Epic 5 design risk)')
   const f = p.wizard.facts
   if (!f.records || !f.assistants || !f.tools || !f.credentialHandoff || !f.loginHandoff || !f.recommendedPolicy) problems.push('wizard conversation or terminal handoff incomplete')

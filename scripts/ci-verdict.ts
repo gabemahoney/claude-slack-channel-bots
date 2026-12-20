@@ -82,7 +82,7 @@
  */
 
 import { lstatSync, rmSync, writeSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { basename, join, resolve } from 'node:path'
 
 import {
   classifyScriptName,
@@ -108,6 +108,7 @@ import {
   refusalLine,
   RESULTS_FILE_NAME,
   RESULTS_FORMAT_VERSION,
+  RUN_DIR_PREFIX,
   RUNNER_LOG_FILE_NAME,
   runDirPath,
   runIdTimeMs,
@@ -116,6 +117,7 @@ import {
   USAGE_EXIT_STATUS,
   USAGE_PREFIX,
   VERDICT_FILE_NAME,
+  verifiedFullPassIdentity,
 } from './ci-run.ts'
 import type { FileTextRead, Invocation, OwnerLivenessProbe, Refusal, RunnerDeps, RunStatus, SentSignal, StatusPhase, WriteResult } from './ci-run.ts'
 
@@ -338,6 +340,8 @@ export const SCRIPT_LIST_SEPARATOR = ' '
 export const RUNNER_DIED_TEXT = `test runner did not write a valid ${VERDICT_FILE_NAME}`
 /** A full, uninjected PASS's report line. */
 export const FULL_PASS_TEXT = '✓ Integration tests passed.'
+/** A bare PASS without matching proof never authorizes removal. */
+export const UNVERIFIED_FULL_PASS_TEXT = 'FAIL: full PASS lacks matching verified Test 41 results'
 /** An injected run's report prefix, before its verdict line. */
 export const INJECTED_REPORT_PREFIX = 'INJECTED (not a gate result): '
 /** A selective run's report prefix, before `PASS: <scripts>` or its FAIL line. */
@@ -560,8 +564,8 @@ export function parseReaderArguments(argv: readonly string[]): ReaderArgumentPar
 //
 // Every read goes through the injected `readRunFile` and `runPathKind`. The
 // status file is parsed by the runner's strict parser, so one it rejects
-// counts exactly as a missing one. `results.json` is read
-// narrowly: only `version` and `timingSummary`.
+// counts exactly as a missing one. A bare PASS needs the runner's proof
+// from the same results snapshot that supplies the display lines.
 
 /** `verdict.txt` as `report` reads it: absent, present but unreadable, or its first line. */
 export type VerdictFirstLine =
@@ -589,6 +593,8 @@ export interface ReportFiles {
   readonly status: RunStatus | null
   /** `results.json`'s timing summary, one string per line; null when it cannot be read. */
   readonly timingSummary: readonly string[] | null
+  /** Present only after checking a bare PASS against the run directory, status and arguments. */
+  readonly verifiedFullPassPid?: number
   /** The runner log's last lines, at most `RUNNER_LOG_TAIL_LINES`, in file order; null when there is no readable log. */
   readonly logTail: readonly string[] | null
 }
@@ -637,12 +643,18 @@ function isJsonObject(value: unknown): value is Record<string, unknown> {
  * its `timingSummary` is not an array of strings. No other key is checked.
  */
 export function parseTimingSummary(text: string): readonly string[] | null {
-  let value: unknown
+  return timingSummaryOf(resultsValue(text))
+}
+
+function resultsValue(text: string): unknown {
   try {
-    value = JSON.parse(text) as unknown
+    return JSON.parse(text)
   } catch {
     return null
   }
+}
+
+function timingSummaryOf(value: unknown): readonly string[] | null {
   if (!isJsonObject(value) || value.version !== RESULTS_FORMAT_VERSION) return null
   const summary = value.timingSummary
   return Array.isArray(summary) && summary.every((line) => typeof line === 'string') ? (summary as string[]) : null
@@ -669,18 +681,24 @@ export function readRunnerLogTail(reads: Pick<ReaderDeps, 'readRunFile'>, runDir
 }
 
 /** Everything `report` reads. When no directory lies at the run directory's path, nothing in it is read: no verdict, no status, no timing summary, no log. */
-export function readReportFiles(reads: RunFileReads, runDir: string): ReportFiles {
+export function readReportFiles(reads: RunFileReads, runDir: string, ciArgs: readonly string[] = []): ReportFiles {
   if (!hasRunDirectory(reads, runDir)) {
     return { runDir, runDirExists: false, verdict: { kind: 'absent' }, status: null, timingSummary: null, logTail: null }
   }
-  return {
-    runDir,
-    runDirExists: true,
-    verdict: readVerdictFirstLine(reads, runDir),
-    status: readRunStatus(reads, runDir),
-    timingSummary: readTimingSummary(reads, runDir),
-    logTail: readRunnerLogTail(reads, runDir),
+  const verdict = readVerdictFirstLine(reads, runDir)
+  const status = readRunStatus(reads, runDir)
+  const files = { runDir, runDirExists: true, verdict, status, logTail: readRunnerLogTail(reads, runDir) }
+  if (verdict.kind !== 'line' || verdict.line !== PASS_VERDICT) {
+    return { ...files, timingSummary: readTimingSummary(reads, runDir) }
   }
+  const read = reads.readRunFile(join(runDir, RESULTS_FILE_NAME))
+  const value = read.kind === 'text' ? resultsValue(read.text) : null
+  const timingSummary = timingSummaryOf(value)
+  const proof = verifiedFullPassIdentity(value)
+  if (!proof || basename(runDir) !== RUN_DIR_PREFIX + proof.runId ||
+      (status && (status.runId !== proof.runId || status.pid !== proof.pid)) ||
+      JSON.stringify(proof.invocation.args) !== JSON.stringify(ciArgs)) return { ...files, timingSummary }
+  return { ...files, timingSummary, verifiedFullPassPid: proof.pid }
 }
 
 /** The status file's refusal, or null when there is no status file or it records none. */
@@ -931,7 +949,7 @@ function runnerDiedReport(input: ReportInput, mask: RunFileMask): ReportDecision
  * 3. injected, exit 4;
  * 4. selective PASS, exit 3;
  * 5. selective FAIL, exit 1;
- * 6. full PASS, exit 0, only for a full uninjected invocation and exactly `PASS`;
+ * 6. full PASS, exit 0, only for a full uninjected invocation with a verified `PASS`;
  * 7. full FAIL, exit 1.
  * Pure. `mask` is applied to every printed text taken from a run file (the
  * verdict line and what is derived from it, the refusal's summary and details,
@@ -958,7 +976,12 @@ export function decideReport(input: ReportInput, mask: RunFileMask): ReportDecis
     if (judgement.pass) return passReport('selective-pass', selectivePassLine(mask(judgement.scripts ?? '')), files, mask, REPORT_EXIT_SELECTIVE_PASS)
     return { outcome: 'selective-fail', lines: [selectiveFailLine(mask(judgement.failLine ?? '')), resultsLine(files.runDir)], exitCode: REPORT_EXIT_FAIL, removeRunDir: false }
   }
-  if (judgement.pass) return passReport('full-pass', FULL_PASS_TEXT, files, mask, REPORT_EXIT_FULL_PASS)
+  if (judgement.pass) {
+    if (files.verifiedFullPassPid === undefined || (input.runnerPid !== null && files.verifiedFullPassPid !== input.runnerPid)) {
+      return { outcome: 'full-fail', lines: [UNVERIFIED_FULL_PASS_TEXT, resultsLine(files.runDir)], exitCode: REPORT_EXIT_FAIL, removeRunDir: false }
+    }
+    return passReport('full-pass', FULL_PASS_TEXT, files, mask, REPORT_EXIT_FULL_PASS)
+  }
   return { outcome: 'full-fail', lines: [mask(verdictLine), resultsLine(files.runDir)], exitCode: REPORT_EXIT_FAIL, removeRunDir: false }
 }
 
@@ -1023,7 +1046,7 @@ function stderrLine(deps: Pick<ReaderDeps, 'writeStderr'>, line: string): void {
  */
 export async function runReport(invocation: ReportInvocation, deps: ReaderDeps): Promise<number> {
   const runDir = runDirPath(deps.env, invocation.runId)
-  const files = readReportFiles(deps, runDir)
+  const files = readReportFiles(deps, runDir, invocation.ciArgs)
   const decision = decideReport(
     {
       files,

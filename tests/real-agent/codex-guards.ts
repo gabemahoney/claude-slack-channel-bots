@@ -3,9 +3,30 @@ import { isAbsolute, relative, resolve } from 'node:path'
 import { constants, closeSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, readSync, readlinkSync, realpathSync, writeSync, ftruncateSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
-export const CODEX_NATIVE = '/opt/codex/0.166.0/codex'
+const CODEX_VERSION = '0.179.0'
+export const CODEX_NATIVE = `/opt/codex/${CODEX_VERSION}/codex`
 export const CODEX_AUTH_MOUNT = '/run/codex-login/auth.json'
 export const CODEX_NO_REPLY = "In this test there is no reply tool; answer only as the test's instructions say."
+
+/** The runner authenticates the image's verifier. It checks the selected
+ * executable and the complete release tree, including the companion binaries.
+ * Only its exact, successful one-line response may leave this boundary. */
+export function verifyCodexInstall(run: (argv: string[]) => {
+  success: boolean; exitCode: number; stdout: Uint8Array
+}) {
+  const expected = {
+    version: CODEX_VERSION,
+    target: 'x86_64-unknown-linux-musl',
+    archiveSha256: '415bdd1152999b6d54c36986fb8f0b6fcf0ed6dfd1fdeab6f3137273cf1eb3cf',
+    executable: `/opt/codex/${CODEX_VERSION}/bin/codex`,
+  }
+  try {
+    const selected = CODEX_NATIVE
+    const { success, exitCode, stdout } = run(['/bin/bash', '/opt/cscb-ci/install-real-codex.sh', '--verify', selected])
+    if (success !== true || exitCode !== 0 || !Buffer.from(JSON.stringify(expected) + '\n').equals(stdout)) return
+    return { selected, release: JSON.parse(Buffer.from(stdout).toString('utf8')) as typeof expected }
+  } catch { return } // Never expose a raw verifier error, path or output.
+}
 
 export function under(root: string, path: string): boolean {
   const part = relative(root, path)
@@ -62,7 +83,8 @@ export function codexArguments(model: string): string[] {
 }
 
 /** Only the scenario AD config is written by the harness. */
-export function configureScratchCodex(root: string, home: string) {
+export function configureScratchCodex(root: string, home: string, selected: string) {
+  if (selected !== CODEX_NATIVE && selected !== join(root, 'bin/codex-bot-native')) throw new Error('invalid Codex selector')
   const config = join(home, '.config/agent-director/config.toml')
   if (!under(root, realpathSync(dirname(config)))) throw new Error('agent-director config parent escapes scratch')
   let absent = false
@@ -78,7 +100,7 @@ export function configureScratchCodex(root: string, home: string) {
     const stat = fstatSync(fd)
     if (!stat.isFile() || stat.nlink !== 1) throw new Error('agent-director config is not private')
     const previous = readFileSync(fd, 'utf8').replace(/^\[launch\][\s\S]*?(?=^\[|$(?![\s\S]))/gm, '')
-    const bytes = Buffer.from(`${previous}\n[launch]\ncodex_path = ${JSON.stringify(CODEX_NATIVE)}\n`)
+    const bytes = Buffer.from(`${previous}\n[launch]\ncodex_path = ${JSON.stringify(selected)}\n`)
     // Reading advanced the fd offset: write explicitly from byte zero.
     writeSync(fd, bytes, 0, bytes.length, 0)
     ftruncateSync(fd, bytes.length)

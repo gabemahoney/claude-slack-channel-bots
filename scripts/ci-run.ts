@@ -49,7 +49,7 @@ export { SECRET_MIN_LENGTH } from './lib/ad-latest.ts'
  * SPDX-License-Identifier: MIT
  */
 
-import { acquireCodexLogin, realCodexLoginDeps, isCodexScript, assertNoCodexLoginContainers, codexLoginContainerListArgs, CODEX_LOGIN_CONTAINER_LABEL, CODEX_LOGIN_LOCK_WAIT_MS, CODEX_LOGIN_TARGET, CODEX_EXTRA_MEMORY_BYTES, CODEX_HOST_CONFIG_KEYS_ENV, decodeCodexHostConfigKeys, type CodexLoginDeps, type CodexLoginLease } from './codex-login.ts'
+import { CODEX_VERSION, acquireCodexLogin, realCodexLoginDeps, isCodexScript, assertNoCodexLoginContainers, codexLoginContainerListArgs, CODEX_LOGIN_CONTAINER_LABEL, CODEX_LOGIN_LOCK_WAIT_MS, CODEX_LOGIN_TARGET, CODEX_EXTRA_MEMORY_BYTES, CODEX_HOST_CONFIG_KEYS_ENV, decodeCodexHostConfigKeys, type CodexLoginDeps, type CodexLoginLease } from './codex-login.ts'
 export { CODEX_LOGIN_SCRIPTS, CODEX_LOGIN_LOCK_WAIT_MS } from './codex-login.ts'
 import { isDockerInspectCommand, safeDockerInspect } from './safe-docker-inspect.ts'
 import { nonReclaimableMemoryBytes, type NonReclaimableMemoryReading } from './non-reclaimable-memory.ts'
@@ -1665,6 +1665,7 @@ export interface ResultsTiming {
 
 /** `results.json`, exactly keys and nesting. */
 export interface Results {
+  readonly codexNative: CodexImageProof | null
   readonly codexModel: string | null
   readonly version: typeof RESULTS_FORMAT_VERSION
   readonly runId: string
@@ -3122,7 +3123,39 @@ function workingSetReadingShape(): JsonShape {
   })
 }
 
-/** `results.json`'s shape: exactly keys and nesting, in its order. Counts and bytes are whole numbers; seconds are numbers. */
+const FULL_CODEX_SCRIPT = 'test-41-fmk-real-codex.sh'
+const CODEX_MODEL_PATTERN = /^[A-Za-z0-9._:/-]+$/
+
+// The host checks the artifact identity independently of the selected image.
+export const CODEX_RELEASE = {
+  version: CODEX_VERSION,
+  target: 'x86_64-unknown-linux-musl',
+  archiveSha256: '415bdd1152999b6d54c36986fb8f0b6fcf0ed6dfd1fdeab6f3137273cf1eb3cf',
+  executable: `/opt/codex/${CODEX_VERSION}/bin/codex`,
+} as const
+
+export interface CodexImageProof {
+  readonly imageId: string
+  readonly install: typeof CODEX_RELEASE
+}
+
+function codexNativeShape(): JsonShape {
+  return objectShape({
+    imageId: stringShape('a pinned image ID', value => IMAGE_ID_PATTERN.test(value)),
+    install: objectShape({
+      version: literalShape(CODEX_RELEASE.version),
+      target: literalShape(CODEX_RELEASE.target),
+      archiveSha256: literalShape(CODEX_RELEASE.archiveSha256),
+      executable: literalShape(CODEX_RELEASE.executable),
+    }),
+  })
+}
+
+export function isCodexImageProof(value: unknown): value is CodexImageProof {
+  return checkedShape<CodexImageProof>(value, codexNativeShape()).ok
+}
+
+/** Strict results.json keys and nesting. Counts and bytes are whole numbers. */
 function resultsShape(): JsonShape {
   const scriptResults: readonly ResultsScript['result'][] = ['pass', 'fail', 'notrun']
   const scriptFields = {
@@ -3133,7 +3166,8 @@ function resultsShape(): JsonShape {
   const mode = stringShape('a four-digit octal mode', (value) => /^[0-7]{4}$/.test(value))
   const sha256 = hexShape(SHA256_HEX_LENGTH)
   return objectShape({
-    codexModel: nullableShape(stringShape('a Codex model', value => /^[A-Za-z0-9._:/-]+$/.test(value))),
+    codexNative: nullableShape(codexNativeShape()),
+    codexModel: nullableShape(stringShape('a Codex model', value => CODEX_MODEL_PATTERN.test(value))),
     version: literalShape(RESULTS_FORMAT_VERSION),
     runId: runIdShape(),
     pid: wholeShape(1),
@@ -3227,10 +3261,66 @@ export function serializeResults(results: Results): string {
   return serializeShaped('serializeResults', results, resultsShape())
 }
 
-/** `results.json`'s text, parsed strictly: the exact keys and nesting of the contract, `version` 1. The reader's narrow read of `version` and `timingSummary` is its own (the verdict reader). */
+type CodexGateEvidence = Pick<Results, 'codexNative' | 'codexModel' | 'scripts' | 'shards'> & {
+  readonly images: Pick<ResultsImages, 'pinned'>
+}
+
+/** The runner and the results reader must agree before either can certify a full gate.
+ * Result coverage checks the driver's model and native records against this same run identity. */
+function codexEvidenceError(evidence: CodexGateEvidence, fullPass: boolean): string | null {
+  const { codexNative, codexModel, scripts, shards, images } = evidence
+  if ((fullPass || codexNative) && (!isCodexImageProof(codexNative) || codexNative.imageId !== images.pinned ||
+      !codexModel || !CODEX_MODEL_PATTERN.test(codexModel))) return 'Codex proof differs from run identity'
+  for (const row of scripts) {
+    if (row.result !== 'pass' || !isCodexScript(row.script)) continue
+    const shard = shards.find(s => s.shard === row.shard)
+    if (!codexNative || !shard?.assigned.includes(row.script) || shard.imageId !== codexNative.imageId ||
+        shard.inspection?.imageId !== codexNative.imageId) return 'Codex pass lacks matching image verification'
+  }
+  if (!fullPass) return null
+  if (scripts.some(row => row.result !== 'pass' || row.failLine !== null || row.notrunReason !== undefined)) {
+    return 'Full PASS contradicts the recorded script outcomes'
+  }
+  const rows = scripts.filter(row => row.script === FULL_CODEX_SCRIPT)
+  const assigned = shards.filter(shard => shard.assigned.includes(FULL_CODEX_SCRIPT))
+  const shard = assigned[0]
+  if (rows.length !== 1 || assigned.length !== 1 || !shard || shard.shard !== rows[0]!.shard ||
+      shards.filter(s => s.shard === shard.shard).length !== 1 || !shard.endedNormally || shard.end !== NORMAL_SHARD_END ||
+      shard.inspectionError !== null || shard.assigned.length !== 2 || !isTestOneName(shard.assigned[0]!)) {
+    return 'Full PASS requires a verified Test 41 on its dedicated shard'
+  }
+  return null
+}
+
+function checkedResults(value: unknown): ParseResult<Results> {
+  const parsed = checkedShape<Results>(value, resultsShape())
+  if (!parsed.ok) return parsed
+  const results = parsed.value
+  const fullPass = results.verdict === PASS_VERDICT
+  if (fullPass) {
+    const args = parseCiArguments(results.invocation.args)
+    if (!args.ok || !isGateEligible(args.invocation) || results.invocation.selective || results.invocation.faults.length ||
+        results.failures.length || results.skippedChecks.length) {
+      return { ok: false, error: 'Full PASS contradicts the invocation or recorded outcomes' }
+    }
+  }
+  const error = codexEvidenceError(results, fullPass)
+  return error === null ? parsed : { ok: false, error }
+}
+
+/** Parse the complete version-1 contract, including the display lines. */
 export function parseResults(text: string): ParseResult<Results> {
   const json = parseJsonText(text)
-  return json.ok ? checkedShape<Results>(json.value, resultsShape()) : json
+  return json.ok ? checkedResults(json.value) : json
+}
+
+/** Only the report can tolerate unreadable display lines. Never relax the proof or return unchecked timings. */
+export function verifiedFullPassIdentity(value: unknown): Pick<Results, 'runId' | 'pid' | 'invocation'> | null {
+  if (!isJsonObject(value) || value.verdict !== PASS_VERDICT) return null
+  const parsed = checkedResults({ ...value, timingSummary: [] })
+  if (!parsed.ok) return null
+  const { runId, pid, invocation } = parsed.value
+  return { runId, pid, invocation }
 }
 
 // Result files and the in-shard records.
@@ -5588,6 +5678,9 @@ export function validateRun(args: readonly string[], worktreeRoot: string, env: 
   if (!headers.ok) return refused(stageRefusal(headers.failures))
 
   const runScripts = runScriptsOf(selected.selection, scripts, headers.prerequisites)
+  if (isGateEligible(invocation) && !runScripts.some(script => script.fileName === FULL_CODEX_SCRIPT)) {
+    return refused(stageRefusal([{ reason: `A full gate requires ${FULL_CODEX_SCRIPT}` }]))
+  }
   const units = schedulingUnits(runScripts, headers.prerequisites)
   const codexUnits = units.filter(unit => unit.scripts.some(script => isCodexScript(script.fileName)))
   if (codexUnits.some(unit => unit.scripts.length !== 1)) return refused(buildRefusal(null, 'Codex login scripts must have no prerequisites beyond test-1'))
@@ -12126,6 +12219,7 @@ export interface ShardStartInput {
   readonly performanceLockSource?: string
   readonly codexLoginSource?: string
   readonly codexModel?: string
+  readonly codexNative?: CodexImageProof | null
   readonly codexHostConfigKeys?: string
   readonly owner: Owner
   readonly runDir: string
@@ -12245,6 +12339,9 @@ export async function startShard(deps: ShardStartDeps, input: ShardStartInput): 
   if (codex) {
     try { decodeCodexHostConfigKeys(input.codexHostConfigKeys) }
     catch { return failed(canary.value, plannedMounts, 'Codex host config key projection is missing or invalid') }
+    if (!isCodexImageProof(input.codexNative) || input.codexNative.imageId !== plan.imageId || plan.imageId !== input.pinnedImageId) {
+      return failed(canary.value, plannedMounts, 'Codex shard image has no matching install verification')
+    }
   }
   const outcome = await runContainer(docker, plan.runArguments, shardRunListCheck(input.secretValues), input.log)
   if (outcome.kind === 'started') {
@@ -13267,11 +13364,11 @@ export interface VerdictInputs {
   readonly invocation: Invocation
   /**
    * The run's resolved, de-duplicated expected scripts, file names or number
-   * forms: the selection, every prerequisite and test-1. Used
-   * only for a selective run, whose `SELECTIVE` list it is; it must hold
-   * test-1 and every script the invocation selects.
+   * forms for a selective run. A full gate must include the canonical Test 41 file.
    */
   readonly scripts: readonly string[]
+  /** Required only for a bare PASS. */
+  readonly gateEvidence?: CodexGateEvidence
   /** The pass condition, `runPasses`. */
   readonly passed: boolean
   /** Every failure, ranked, `rankFailures`. */
@@ -13290,7 +13387,7 @@ export interface VerdictInputs {
  * that throws, never a verdict. A passing run with a failure line, a failing
  * run with no failure line, a top line that does not begin `FAIL:` or holds a
  * line feed, a selective run whose scripts lack test-1 or a selected script,
- * and a result of exactly `PASS` for a run that may not gate all throw.
+ * and a bare `PASS` without a gate-eligible invocation and verified Test 41 all throw.
  */
 export function buildVerdictLine(inputs: VerdictInputs): string {
   const { invocation, ranked } = inputs
@@ -13311,7 +13408,12 @@ export function buildVerdictLine(inputs: VerdictInputs): string {
     line = `${prefix}${line}`
   }
   if (isInjectedRun(invocation)) line = `${injectedVerdictPrefix(invocation.faults)}${line}`
-  if (line === PASS_VERDICT && !isGateEligible(invocation)) throw new Error('buildVerdictLine: exactly PASS for a run that may not gate')
+  if (line === PASS_VERDICT) {
+    if (!isGateEligible(invocation)) throw new Error('buildVerdictLine: exactly PASS for a run that may not gate')
+    if (!inputs.scripts.includes(FULL_CODEX_SCRIPT) || !inputs.gateEvidence) throw new Error('buildVerdictLine: missing Test 41 gate evidence')
+    const error = codexEvidenceError(inputs.gateEvidence, true)
+    if (error) throw new Error(`buildVerdictLine: ${error}`)
+  }
   return line
 }
 
@@ -13432,6 +13534,7 @@ export interface RunModes {
 
 /** Everything `results.json` is assembled from, each value from the component that owns it. */
 export interface ResultsInputs {
+  readonly codexNative?: CodexImageProof | null
   readonly codexModel?: string | null
   readonly runId: string
   /** The runner's PID. */
@@ -13580,6 +13683,7 @@ export function assembleResults(inputs: ResultsInputs): Results {
     runId: inputs.runId,
     pid: inputs.pid,
     packageSha256: inputs.packageSha256,
+    codexNative: inputs.codexNative ?? null,
     codexModel: inputs.codexModel ?? null,
     images: { pinned: inputs.images.pinnedId, drift: inputs.images.driftId, retag: inputs.images.retagId, retagMoved: inputs.images.retagMoved },
     verdict: inputs.verdict,
@@ -13753,6 +13857,7 @@ function summaryRunFigureLines(results: Results): string[] {
 export function renderSummary(results: Results): string {
   const lines = [
     ...summaryHeadLines(results),
+    ...(results.codexNative ? [`recorded: codex-image ${JSON.stringify(results.codexNative)}`] : []),
     ...(results.codexModel ? [`recorded: codex-model ${results.codexModel}`] : []),
     ...summaryProblemLines(results),
     `shard records: ${results.shards.length}`,
@@ -13922,6 +14027,8 @@ export type IntegrityShard = Pick<ShardEvidence, 'shard' | 'endedNormally' | 'st
 
 /** Everything checks 1–11 judge besides the run directory's files. */
 export interface IntegrityInputs {
+  readonly codexNative?: CodexImageProof | null
+  readonly codexModel?: string
   readonly performanceLockSource?: string | null
   readonly codexLoginSource?: string | null
   /** The run directory: the only place the evidence reader reads. */
@@ -14108,6 +14215,8 @@ export interface ShardFilesEvidence {
   readonly resultCounts: ReadonlyMap<string, number>
   /** Whether the result file holds `end <test-1> pass`. */
   readonly testOnePassed: boolean
+  /** Successful Codex scripts with matching native and model evidence. */
+  readonly codexGates?: ReadonlySet<string>
 }
 
 /** The run directory as checks 5, 6 and 9–11 judge it. */
@@ -14225,9 +14334,48 @@ function evidenceResultFile(dir: EvidenceListing): ResultFileRead {
   return parseResultFileText(entry.text)
 }
 
+/** Read only complete, unique driver records. Discard unrelated log lines,
+ * including arbitrarily long ones, without following a link or echoing text. */
+export function hasCodexGateEvidence(dir: string, script: string, model: string): boolean {
+  if (!isScriptFileName(script) || !isCodexScript(script) || !CODEX_MODEL_PATTERN.test(model)) return false
+  const install = JSON.stringify(CODEX_RELEASE)
+  const expected = new Set(script.endsWith('-codex-bot.sh')
+    ? [`recorded: codex-bot native=${install} model=${model}`]
+    : [`recorded: codex-native ${install}`, `recorded: codex-model ${model}`])
+  const limit = Math.max(...[...expected].map(line => line.length)) + 1
+  const record = /^recorded: (?:codex-bot native|codex-native|codex-model)/
+  let fd: number | undefined
+  try {
+    if (!lstatEvidenceEntry(dir).isDirectory()) return false
+    fd = openScannedFile(shardScriptLogPath(dir, script), scanFsConstants.O_RDONLY | scanFsConstants.O_NOFOLLOW | scanFsConstants.O_NONBLOCK)
+    if (!statScannedFile(fd).isFile()) return false
+    const chunk = Buffer.alloc(FILE_SEARCH_CHUNK_BYTES)
+    let line = ''
+    for (;;) {
+      const count = readScannedFile(fd, chunk, 0, chunk.length, null)
+      if (!count) return !record.test(line) && expected.size === 0
+      const pieces = chunk.toString('latin1', 0, count).split('\n')
+      for (const [index, piece] of pieces.entries()) {
+        line = (line + piece).slice(0, limit)
+        if (index === pieces.length - 1) break
+        if (record.test(line) && !expected.delete(line)) return false
+        line = ''
+      }
+    }
+  } catch {
+    return false
+  } finally {
+    if (fd !== undefined) {
+      try { closeScannedFile(fd) } catch { /* the read outcome is already decided */ }
+    }
+  }
+}
+
 /** One shard's files read. */
-function readShardFilesEvidence(runDir: string, shard: number, search: EvidenceSearch): ShardFilesEvidence {
-  const dir = readEvidenceListing(join(runDir, integrityShardName(shard)), search)
+function readShardFilesEvidence(runDir: string, shard: number, search: EvidenceSearch, codexModel?: string): ShardFilesEvidence {
+  const path = join(runDir, integrityShardName(shard))
+  const dir = readEvidenceListing(path, search)
+  const codexGates = new Set<string>()
   const resultFile = evidenceResultFile(dir)
   const resultCounts = new Map<string, number>()
   let testOnePassed = false
@@ -14235,7 +14383,9 @@ function readShardFilesEvidence(runDir: string, shard: number, search: EvidenceS
     for (const event of resultFile.events) {
       if (event.kind !== 'end' && event.kind !== 'notrun') continue
       resultCounts.set(event.fileName, (resultCounts.get(event.fileName) ?? 0) + 1)
-      if (event.kind === 'end' && event.result === 'pass' && isTestOneName(event.fileName)) testOnePassed = true
+      if (event.kind !== 'end' || event.result !== 'pass') continue
+      if (isTestOneName(event.fileName)) testOnePassed = true
+      if (codexModel && isCodexScript(event.fileName) && hasCodexGateEvidence(path, event.fileName, codexModel)) codexGates.add(event.fileName)
     }
   }
   return {
@@ -14246,6 +14396,7 @@ function readShardFilesEvidence(runDir: string, shard: number, search: EvidenceS
     dependencyFingerprint: evidenceHexRecord(dir, DEPENDENCY_FINGERPRINT_FILE_NAME, SHA256_HEX_LENGTH),
     resultFile,
     resultCounts,
+    codexGates,
     testOnePassed,
   }
 }
@@ -14260,12 +14411,12 @@ function readShardFilesEvidence(runDir: string, shard: number, search: EvidenceS
  * rules, the only texts kept. Empty canaries are ignored; with none,
  * every file is still read through, so an unreadable one shows. Never throws.
  */
-export function readIntegrityEvidence(runDir: string, shardNumbers: readonly number[], canaries: readonly string[] = []): IntegrityEvidence {
+export function readIntegrityEvidence(runDir: string, shardNumbers: readonly number[], canaries: readonly string[] = [], codexModel?: string): IntegrityEvidence {
   const distinct = [...new Set(canaries)].filter((canary) => canary !== '')
   const search: EvidenceSearch = { canaries: distinct, needles: distinct.map((canary) => Buffer.from(canary, 'utf8')) }
   return {
     runDir: readEvidenceListing(runDir, null),
-    shards: shardNumbers.map((shard) => readShardFilesEvidence(runDir, shard, search)),
+    shards: shardNumbers.map((shard) => readShardFilesEvidence(runDir, shard, search, codexModel)),
   }
 }
 
@@ -14648,6 +14799,13 @@ export function checkResultCoverage(inputs: IntegrityInputs, evidence: Integrity
       continue
     }
     const assigned = [...new Set(integrityAssigned(inputs, shard.shard))]
+    for (const event of files.resultFile.events) {
+      if (event.kind !== 'end' || event.result !== 'pass' || !isCodexScript(event.fileName)) continue
+      if (!isCodexImageProof(inputs.codexNative) || inputs.codexNative.imageId !== inputs.pinnedImageId ||
+          shard.inspection?.imageId !== inputs.codexNative.imageId || !files.codexGates?.has(event.fileName)) {
+        fail(`${name} lacks matching Codex install and model evidence for ${shownArgument(event.fileName)}`)
+      }
+    }
     for (const script of assigned) {
       const count = files.resultCounts.get(script) ?? 0
       if (count === 0) fail(`${shownArgument(script)} has no result in ${name}`)
@@ -14790,7 +14948,7 @@ function withoutCanaries(failure: Failure, canaries: readonly string[]): Failure
 export function runIntegrityChecks1To11(inputs: IntegrityInputs): IntegrityChecksResult {
   const skippedChecks = integritySkippedChecks(inputs.runState)
   const canaries = inputs.shards.map((s) => s.canary).filter((canary) => INTEGRITY_CANARY_PATTERN.test(canary))
-  const evidence = readIntegrityEvidence(inputs.runDir, integrityShardNumbers(inputs), canaries)
+  const evidence = readIntegrityEvidence(inputs.runDir, integrityShardNumbers(inputs), canaries, inputs.codexModel)
   const failures: Failure[] = []
   for (const check of INTEGRITY_CHECK_ORDER) {
     if (skippedChecks.includes(check)) continue
@@ -15803,6 +15961,7 @@ export interface RunSequenceHooks {
 /** The run's state after validation, the one record every step and 's stops read. */
 export interface RunSequence {
   codexLogin: CodexLoginLease | null
+  codexNative: CodexImageProof | null
   codexLoginReleased: boolean
   readonly codexSecrets: Set<string>
   codexRetired: boolean
@@ -16040,6 +16199,7 @@ function createRunSequence(deps: RunnerDeps, run: RunContext, validated: Validat
     canaries: createShardCanaryDrawer(deps.randomBytes),
     retirer: createShardRetirer({ deps, runDir: run.runDir, log: say, state }),
     codexLogin: null,
+    codexNative: null,
     codexLoginReleased: false,
     codexSecrets: new Set(),
     codexRetired: true,
@@ -16454,6 +16614,29 @@ async function finishCodexTrack(seq: RunSequence): Promise<void> {
   }
 }
 
+/** Verify this checkout's checker before running it, with no network or login.
+ * The probe and the later credentialed run must name the same immutable image. */
+export function codexProbeArgs(root: string, imageId: string): string[] {
+  const source = join(root, 'docker/install-real-codex.sh')
+  if (!lstatEvidenceEntry(source).isFile()) throw new Error('Codex installer is not a regular file')
+  const digest = createPackageHash('sha256').update(readFileSync(source)).digest('hex')
+  return ['--network=none', '--pull=never', '--read-only', '--user', 'testuser', '--entrypoint', '/bin/bash',
+    imageIdOperand(imageId), '-euc', [
+      'checker=/opt/cscb-ci/install-real-codex.sh',
+      '[[ -f "$checker" && ! -L "$checker" ]]',
+      'printf "%s  %s\\n" "$1" "$checker" | sha256sum --check --status',
+      'id -u',
+      'exec /bin/bash "$checker" --verify "$2"',
+    ].join('\n'), 'codex-probe', digest, `/opt/codex/${CODEX_VERSION}/codex`]
+}
+
+export function parseCodexProbe(imageId: string, uid: number, exitCode: number | null, stdout: string): CodexImageProof {
+  if (exitCode !== 0 || !IMAGE_ID_PATTERN.test(imageId) || stdout !== `${uid}\n${JSON.stringify(CODEX_RELEASE)}\n`) {
+    throw new Error('Codex image testuser UID or native install verification failed')
+  }
+  return { imageId, install: JSON.parse(stdout.slice(stdout.indexOf('\n') + 1)) }
+}
+
 async function runCodexTrack(seq: RunSequence, pinnedId: string, tarballPath: string, secrets: ReadonlySet<string>): Promise<void> {
   const shards = seq.shards.filter(shard => shard.assignment.assigned.some(isCodexScript))
   if (!shards.length || runStopRecorded(seq)) return
@@ -16469,9 +16652,11 @@ async function runCodexTrack(seq: RunSequence, pinnedId: string, tarballPath: st
     assertNoCodexLoginContainers(survivors.exitCode, dockerText(survivors.stdout))
     if (runStopRecorded(seq)) return
     const probe = `${shardContainerName(seq.owner, 1)}-uid`
+    const probeArgs = codexProbeArgs(deps.worktreeRoot, pinnedId)
     try {
-      const uid = await runDocker(seq.docker, ['docker', 'run', '--name', probe, ...dockerLabelArguments(shardContainerLabels(seq.owner)), '--memory', String(SHARD_MEMORY_CAP_BYTES), '--memory-swap', String(SHARD_MEMORY_CAP_BYTES), '--cpus', String(CPUS_PER_SHARD), '--pids-limit', String(SHARD_PIDS_LIMIT), '--entrypoint', 'id', pinnedId, '-u', 'testuser'])
-      if (uid.exitCode !== 0 || dockerText(uid.stdout).trim() !== String(deps.uid)) throw new Error('Codex image testuser UID does not match the runner UID')
+      const uid = await runDocker(seq.docker, ['docker', 'run', '--name', probe, ...dockerLabelArguments(shardContainerLabels(seq.owner)), '--memory', String(SHARD_MEMORY_CAP_BYTES), '--memory-swap', String(SHARD_MEMORY_CAP_BYTES), '--cpus', String(CPUS_PER_SHARD), '--pids-limit', String(SHARD_PIDS_LIMIT), ...probeArgs])
+      seq.codexNative = parseCodexProbe(pinnedId, deps.uid, uid.exitCode, dockerText(uid.stdout))
+      seq.say(`recorded: codex-image ${JSON.stringify(seq.codexNative)}`)
     } finally {
       const removed = await removeContainer(seq.docker, probe)
       if (!removed.ok) throw new Error('Codex UID probe cleanup failed')
@@ -16632,6 +16817,7 @@ async function startOneShard(seq: RunSequence, shard: ShardRun, pinnedId: string
     secretValues: [...secretValues, ...seq.codexSecrets, ...(seq.codexLoginReleased ? [] : seq.codexLogin?.secretValues() ?? [])],
     canaries: seq.canaries,
     codexLoginSource: shard.assignment.assigned.some(isCodexScript) ? seq.codexLogin?.source : undefined,
+    codexNative: seq.codexNative,
     codexModel: shard.assignment.assigned.some(isCodexScript) ? seq.codexLogin?.model : undefined,
     codexHostConfigKeys: shard.assignment.assigned.some(isCodexScript) ? seq.codexLogin?.hostConfigKeys : undefined,
     // The run log itself, whose sink throws when it cannot append, so no unlogged list is spawned.
@@ -17069,7 +17255,16 @@ function composeEndFiles(seq: RunSequence, integrity: IntegrityChecksResult, rep
   let verdict: string
   try {
     ranked = rankFailures(sources)
-    verdict = buildVerdictLine({ invocation, scripts: expectedScripts, passed, ranked })
+    verdict = buildVerdictLine({
+      invocation, scripts: expectedScripts, passed, ranked,
+      gateEvidence: {
+        codexNative: seq.codexNative,
+        codexModel: seq.codexLogin?.model ?? null,
+        images: { pinned: state.images.pinnedId },
+        scripts: outcomes.flatMap(outcome => outcome.scripts),
+        shards: ends.map(end => end.evidence),
+      },
+    })
   } catch (err) {
     sayError(seq, err, 'the verdict line')
     ranked = [...otherFailuresOf(sources), ...outcomes.flatMap((outcome) => outcome.failures)]
@@ -17085,6 +17280,7 @@ function composeEndFiles(seq: RunSequence, integrity: IntegrityChecksResult, rep
       pid: deps.pid,
       invocation,
       packageSha256: state.packageSha256,
+      codexNative: seq.codexNative,
       codexModel: seq.codexLogin?.model ?? null,
       images: state.images,
       verdict: line,
@@ -17286,6 +17482,8 @@ function runEndOfRunIntegrity(seq: RunSequence, firingRecords: readonly FiringRe
       expectedScripts: seq.runScripts.map((script) => script.fileName),
       assignment: seq.schedule?.assignment ?? null,
       codexLoginSource: seq.codexLogin?.source,
+      codexNative: seq.codexNative,
+      codexModel: seq.codexLogin?.model,
       performanceLockSource: seq.performanceLockSource,
       shards,
       pinnedImageId: state.images.pinnedId,

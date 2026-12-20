@@ -639,7 +639,8 @@ describe('the assignment', () => {
       prerequisites: { 3: [{ names: [2] }] },
       durationTable: { kind: 'rows', header: DURATION_TABLE_HEADER, rows: rowsOf(INITIAL_DURATION_TABLE) },
     })
-    const run = validated(built.root)
+    const run = validated(built.root, built.scriptFileNames)
+    expect(isGateEligible(run.invocation)).toBe(false)
     expect(run.units.length).toBe(27)
     expect(run.effectiveShards).toBe(6)
 
@@ -1291,7 +1292,7 @@ describe('current integration entrypoints: split discovery and scheduling', () =
 // scheduling must never share the file with an ordinary test.
 describe('the memory guard: dedicated Codex shards', () => {
   let root: string
-  const codex = 'test-999-fmk-real-codex.sh', second = 'test-998-fmk-real-codex-other.sh'
+  const codex = realScriptFileName(41), second = 'test-998-fmk-real-codex-other.sh'
   beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'ci-codex-schedule-')) })
   afterEach(() => { rmSync(root, { recursive: true, force: true }) })
 

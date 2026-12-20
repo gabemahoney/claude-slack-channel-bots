@@ -7,7 +7,7 @@ export { CODEX_HOST_CONFIG_KEYS_ENV, decodeCodexHostConfigKeys } from '../src/co
 export const CODEX_LOGIN_TARGET = '/run/codex-login/auth.json'
 export const CODEX_LOGIN_LOCK_WAIT_MS = 30 * 60 * 1000
 export const CODEX_EXTRA_MEMORY_BYTES = 2 * 1024 ** 3
-export const CODEX_VERSION = '0.166.0'
+export const CODEX_VERSION = '0.179.0'
 // Survives a runner's death, unlike its process-owned flock. Both runners
 // refuse admission while any earlier login-mounted container still exists.
 export const CODEX_LOGIN_CONTAINER_LABEL = 'cscb.codex-login=true'

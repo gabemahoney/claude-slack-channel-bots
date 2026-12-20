@@ -187,6 +187,24 @@ export function treeDigest(root: string): string {
   visit(root); return hash.digest('hex')
 }
 
+// The native package pins and verifier live together in the archived installer.
+const CODEX_INSTALLER = 'docker/install-real-codex.sh'
+function codexInstallerBytes(root: string): Buffer {
+  const path = join(root, CODEX_INSTALLER)
+  if (!lstatSync(path).isFile()) throw new Error('Invalid Codex installer')
+  const bytes = readFileSync(path)
+  if (!bytes.length) throw new Error('Invalid Codex installer')
+  return bytes
+}
+export function stageCodexInstaller(tree: string, context: string): void {
+  const target = join(context, CODEX_INSTALLER)
+  writeFileSync(target, codexInstallerBytes(tree), { flag: 'wx' })
+  chmodSync(target, 0o644)
+}
+export function checkCodexInstaller(tree: string, context: string): void {
+  if (!codexInstallerBytes(tree).equals(codexInstallerBytes(context))) throw new Error('Codex installer differs from archive')
+}
+
 /** Stage only inputs requested by this commit's recipe; old archives stay old. */
 export function stageUbuntuAptHelper(tree: string, context: string, base: string): void {
   const helper = 'docker/ubuntu-apt-install.sh'
@@ -211,7 +229,8 @@ export function prepareContexts(tree: string, output: string, plan: Plan): Recor
     for (const path of ['tests', 'testplans']) cpSync(join(tree, path), join(ctx, path), { recursive: true })
     mkdirSync(join(ctx, 'docker'))
     stageUbuntuAptHelper(tree, ctx, base)
-    for (const file of ['ad-client-check.sh', 'install-real-agents.sh', 'install-real-codex.sh', 'real-agent-job.sh', 'real-agent-codex-job.sh']) copyFileSync(join(tree, 'docker', file), join(ctx, 'docker', file))
+    stageCodexInstaller(tree, ctx)
+    for (const file of ['ad-client-check.sh', 'install-real-agents.sh', 'real-agent-job.sh', 'real-agent-codex-job.sh']) copyFileSync(join(tree, 'docker', file), join(ctx, 'docker', file))
     writeFileSync(join(ctx, 'docker/entrypoint.sh'), pidBoundEntrypoint(readFileSync(join(tree, 'docker/entrypoint.sh'), 'utf8')))
     copyFileSync(join(pack, packed[0]!.filename), join(ctx, 'package.tgz'))
     for (const file of ['common.sh', 'entry-lane.sh', 'lane-report.sh', 'entry-heavy.sh']) {

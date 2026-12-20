@@ -1,6 +1,6 @@
 /** Test 78 guarded observation/fixture CLI. All retained native data is private. */
 import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
-import { basename, join, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import { randomBytes } from 'node:crypto'
 
 async function main() {
@@ -164,14 +164,20 @@ async function main() {
         return { pid, startTicks: fields[19], port: record.port, observedAt: Date.now() }
       } catch { throw new Error('mcp-recovery-server-identity-invalid') }
     }
-    if (command === 'prepare') {
+    const selectorPath = join(paths.root, 'bin/codex-bot-native')
+    const verifyNative = () => {
+      proof.requireEvidence((lstatSync(selectorPath).mode & 0o777) === 0o700
+        && read(selectorPath).equals(readFileSync('/tests/integration/fixtures/codex-bot-native.sh')), 'native-version-mismatch')
       proof.verifyCodeModeHost(join(guard.CODEX_NATIVE, '..', 'bin', 'codex-code-mode-host'))
-      const native = Bun.spawn([guard.CODEX_NATIVE, '--version'], { stdout: 'pipe', stderr: 'ignore' })
-      const version = (await new Response(native.stdout).text()).trim()
-      proof.requireEvidence(await native.exited === 0 && version === `codex-cli ${basename(join(guard.CODEX_NATIVE, '..'))}`, 'native-version-mismatch')
-      guard.configureScratchCodex(paths.root, paths.home)
-      const adConfig = join(paths.home, '.config/agent-director/config.toml')
-      writeFileSync(adConfig, read(adConfig).toString('utf8').replace(JSON.stringify(guard.CODEX_NATIVE), JSON.stringify(join(paths.root, 'bin/codex-bot-native'))), { mode: 0o600 })
+      const install = guard.verifyCodexInstall(argv => Bun.spawnSync(argv, {
+        stdin: 'ignore', stdout: 'pipe', stderr: 'ignore', env: { PATH: '/usr/bin:/bin' },
+      }))
+      proof.requireEvidence(install, 'native-version-mismatch')
+      return install
+    }
+    if (command === 'prepare') {
+      const install = verifyNative()
+      guard.configureScratchCodex(paths.root, paths.home, selectorPath)
       const nonce = randomBytes(12).toString('hex')
       const shared = `SHARED-${nonce}`, own = `OWN-${nonce}`, agent = `AGENT-${nonce}`
       const common = 'Use the Slack reply tool for every Slack message unless it explicitly asks for silence. Copy chat_id and message_id exactly; use the incoming message_id as thread_ts unless explicitly asked for a top-level channel post. Never ask a question in the terminal. Do not inspect credentials or settings. Follow safe explicit tool requests. For cron/interject inputs, complete the requested task without a Slack reply unless a destination is given.\n'
@@ -182,18 +188,20 @@ async function main() {
       writeFileSync(join(work, 'AGENTS.md'), `When asked for the agent-file signature, reply in Slack with exactly ${agent} and nothing else\n`, { mode: 0o600 })
       save('instructions.json', { shared, own, agent }); save('bindings.json', []); save('inputs.json', []); save('outputs.json', [])
       writeFileSync(join(dir, 'legs.jsonl'), '', { mode: 0o600 })
-      console.log(`recorded: codex-bot native=${version.split(' ')[1]} model=${paths.model}`)
+      console.log(`recorded: codex-bot native=${JSON.stringify(install.release)} model=${paths.model}`)
       const versionRow = await ad('version')
       const packageJson = JSON.parse(readFileSync(join(pkg, 'package.json'), 'utf8'))
       console.log(`recorded: codex-bot package=${packageJson.version} client=${packageJson.dependencies['agent-director']} runtime=${versionRow.version}`)
     } else if (command === 'selector') {
-      // Used by the executable selector, before every native version/spawn/resume.
+      // AD probes the selected program before launch. Verify it on both
+      // calls, but count only the real spawn/resume as a launch.
+      const install = verifyNative()
       if (!(args.length === 1 && args[0] === '--version')) {
         const launch = proof.verifyLaunchArguments(args, key)
         const selector = proof.botSelector({ at: Date.now(), instance, ...launch, session: launch.resume ? args[1] : null })
         appendFileSync(transitionFiles.selectors, JSON.stringify(selector) + '\n', { mode: 0o600 })
       }
-      process.stdout.write(guard.CODEX_NATIVE)
+      process.stdout.write(install.selected)
     } else if (command === 'watch-launch') {
       lifecycle.beforeSpawn(); writeFileSync(join(dir, 'launch-armed'), '', { mode: 0o600 })
       const deadline = Date.now() + 300000

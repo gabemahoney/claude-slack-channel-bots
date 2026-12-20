@@ -12,6 +12,13 @@ export async function commitModules(tree: string): Promise<Modules> {
   const [ci, matrix, codex] = await Promise.all([load('ci-run.ts'), load('real-agent-matrix.ts'), load('codex-login.ts')])
   return { ci, matrix, codex }
 }
+/** This kit must refuse historical runners before they can admit a login.
+ * Archived contexts still use their own sources, including on candidate builds. */
+export function requireCollabCodex({ ci, matrix, codex }: Modules): void {
+  if (codex.CODEX_VERSION !== '0.179.0' || ci.CODEX_RELEASE?.version !== codex.CODEX_VERSION ||
+      typeof ci.parseCodexProbe !== 'function' || typeof ci.hasCodexGateEvidence !== 'function' ||
+      typeof matrix.assertCodexJobLog !== 'function') throw new Error('collab1 requires verified Codex 0.179.0')
+}
 export interface Job {
   key: string; part: Part; executor: 'scheduler' | 'collab1'; scripts: string[]; expectedSeconds: number
   memory: number; cpus: number; cgroups: 'readonly' | 'writable'; network: 'on' | 'off'
@@ -158,12 +165,14 @@ const PLANNING_REFUSALS = [
   'Existing collab1 evidence differs; never overlay it', 'collab1 SCP evidence failed', 'Incomplete collab1 evidence transfer',
   'Unsafe collab1 evidence entry', 'collab1 proof scheduler commit differs', 'collab1 identity/model differs', 'collab1 times invalid',
   'collab1 evidence missing or changed', 'collab1 lane results malformed', 'collab1 test-1/test-41/test-78 incomplete',
-  'collab1 test-78 native identity differs',
+  'collab1 requires verified Codex 0.179.0', 'collab1 gate native identity differs', 'collab1 heavy native identity differs',
+  'Invalid Codex installer', 'Codex installer differs from archive',
   'collab1 lane verdict failed', 'collab1 heavy metadata differs', 'collab1 heavy log/results differ', 'collab1 heavy verdict missing or failed',
   // The complete finite COLLAB_PROOF_PATHS inventory, not an arbitrary path suffix.
   'collab1 proof tests differ: tests/integration', 'collab1 proof tests differ: tests/real-agent',
   'collab1 proof tests differ: tests/fixtures', 'collab1 proof tests differ: tests/test-helpers',
   'collab1 proof tests differ: tests/runner.sh', 'collab1 proof tests differ: tests/ci-durations.tsv',
+  'collab1 proof tests differ: docker/install-real-codex.sh', 'collab1 proof tests differ: docker/real-agent-codex-job.sh',
 ]
 
 /** Return our literal, never a commit exception's message or a matching prefix. */

@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { archiveCommit, preparationEnv, treeDigest } from './context.ts'
-import { COLLAB_RECOVERY_REFUSALS, commitModules, fullCommit, makePlan, planningRefusalReason } from './plan.ts'
+import { COLLAB_RECOVERY_REFUSALS, commitModules, fullCommit, makePlan, planningRefusalReason, requireCollabCodex } from './plan.ts'
 import { collectCollab, readCollabEvidence, remoteDirectory, stageCollabKit, startCollab, type Transfer } from './collab1.ts'
 import { saveJson } from './scheduler.ts'
 
@@ -37,6 +37,7 @@ export async function runCollabPart(argv: string[], transfer: Transfer = operato
       if (existsSync(path) || existsSync(join(output, 'collab1'))) throw new Error('collab1 already started; use --resume, never rerun')
       mkdirSync(stage)
       const tree = archiveCommit(_sourceRepo, commit, stage)
+      requireCollabCodex(await commitModules(tree))
       const kit = join(stage, 'kit'); stageCollabKit(tree, kit)
       record = { commit, remote: remoteDirectory(commit, randomBytes(8).toString('hex')), phase: 'unlaunched', treeHash: treeDigest(tree) }
       saveJson(path, record)

@@ -1,6 +1,6 @@
 /** Synthetic refusal controls, never native acceptance or native execution. */
 import { expectRejection, expectRejectionToThrow, expectResolution } from './test-helpers/promise-assertions.ts'
-import { describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -24,6 +24,8 @@ import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
 import * as botProof from './integration/fixtures/codex-bot-records.ts'
 import * as receipts from './integration/fixtures/transcript-receipts.ts'
+import { CODEX_NATIVE, verifyCodexInstall } from './real-agent/codex-guards.ts'
+import { CODEX_RELEASE, hasCodexGateEvidence, shardScriptLogPath } from '../scripts/ci-run.ts'
 
 const instance = 'cscb_codex78', session = 'synthetic-session', path = '/private/rollout.jsonl', model = 'gpt-6.1-sol'
 const parse = CODEX_PROFILE.deliveryTranscript.parseRecord
@@ -1121,10 +1123,120 @@ test('leg runner preserves failure and continues independent legs', () => {
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
+const launchArgs = ['--config=mcp_servers.slack.tools.reply.approval_mode="approve"',
+  '--config=mcp_servers.slack.http_headers={"X-CSCB-Persona"="codex78"}', '--disable=goals', '--model=gpt-6.1-sol',
+  '--no-alt-screen', '--no-daemon', '-c', 'hooks.SessionStart=[]', '--enable', 'write_stdin_approval']
+
+describe('Test 78 verified preparation and native selector (inert boundaries)', () => {
+  const roots: string[] = []
+  afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
+  const source = readFileSync(join(import.meta.dir, 'integration/fixtures/codex-bot-assertions.ts'), 'utf8')
+  const body = source.match(/^    const selectorPath = [\s\S]*?^    \}(?= else if \(command === 'watch-launch'\))/m)![0]
+  const run = new Function('deps', `with (deps) { return (async () => { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(body)} })() }`)
+  const token = fakeToken(BOT_TOKEN_PREFIX, 'native-proof')
+  const wrapper = '/scratch/bin/codex-bot-native'
+  const expected = JSON.stringify(CODEX_RELEASE)
+  const old = JSON.parse(readFileSync(join(import.meta.dir, 'fixtures/codex-0.166.0/provenance.json'), 'utf8')).native
+  const verifyCall = { argv: ['/bin/bash', '/opt/cscb-ci/install-real-codex.sh', '--verify', CODEX_NATIVE],
+    options: { stdin: 'ignore', stdout: 'pipe', stderr: 'ignore', env: { PATH: '/usr/bin:/bin' } } }
+  const host = join(CODEX_RELEASE.executable, '..', 'codex-code-mode-host')
+  const badOutput: Record<string, string> = {
+    'missing proof': '', truncated: expected, malformed: token, duplicate: (expected + '\n').repeat(2),
+    old: JSON.stringify(old) + '\n', 'foreign target': expected.replace(CODEX_RELEASE.executable, old.executable) + '\n',
+    'wrong digest': expected.replace(CODEX_RELEASE.archiveSha256, token) + '\n',
+    'banner only': `codex-cli ${CODEX_RELEASE.version}\n`,
+  }
+  function fixture(fault = '') {
+    const calls: unknown[] = [], launches: unknown[] = [], selected: string[] = [], log: string[] = []
+    const invoke = (command: 'prepare' | 'selector', args: string[] = []) => run({
+      command, args, instance, key: 'codex78', join, paths: { root: '/scratch', home: '/scratch/home', model },
+      pkg: '/packed', dir: '/scratch/bot', work: '/scratch/work', transitionFiles: { selectors: '/scratch/launches' },
+      Date: { now: () => 123 }, randomBytes: () => Buffer.alloc(12), writeFileSync: () => {}, save: () => {},
+      lstatSync: () => ({ mode: fault === 'public selector' ? 0o755 : 0o700 }),
+      read: (path: string) => Buffer.from(path === wrapper && fault !== 'changed selector' ? 'reviewed' : token),
+      readFileSync: (path: string) => path === '/tests/integration/fixtures/codex-bot-native.sh'
+        ? Buffer.from('reviewed') : '{"version":"synthetic","dependencies":{"agent-director":"synthetic"}}',
+      guard: { CODEX_NATIVE, verifyCodexInstall, configureScratchCodex: (...args: string[]) => calls.push(args) },
+      proof: { ...botProof, verifyCodeModeHost: (path: string) => {
+        calls.push(path)
+        if (fault === 'missing host') throw new Error('code-mode-host-unavailable')
+      } },
+      Bun: { spawnSync: (argv: string[], options: unknown) => {
+        calls.push({ argv, options })
+        if (fault === 'missing verifier') throw new Error(token)
+        return { success: fault !== 'substitution', exitCode: fault === 'substitution' ? 1 : 0,
+          stdout: Buffer.from(badOutput[fault] ?? expected + '\n'), stderr: Buffer.from(token) }
+      } },
+      ad: async (verb: string) => { calls.push(verb); return { version: 'synthetic' } },
+      console: { log: (line: string) => log.push(line) }, process: { env: { PRIVATE: token }, stdout: { write: (s: string) => selected.push(s) } },
+      appendFileSync: (file: string, line: string) => launches.push([file, JSON.parse(line)]),
+    })
+    return { invoke, captured: { calls, launches, selected, log } }
+  }
+  test('preparation configures the guarded wrapper and emits one runner-readable native record', async () => {
+    const { invoke, captured } = fixture()
+    await expectResolution(invoke('prepare'))
+    assertNoLeak(captured)
+    expect(captured.calls).toEqual([host, verifyCall, ['/scratch', '/scratch/home', wrapper], 'version'])
+    expect(captured.log[0]).toBe(`recorded: codex-bot native=${expected} model=${model}`)
+    expect(captured.selected).toEqual([]); expect(captured.launches).toEqual([])
+    const dir = mkdtempSync(join(tmpdir(), 'codex-bot-verified-'))
+    roots.push(dir)
+    const script = 'test-78-fmk-real-codex-bot.sh'
+    writeFileSync(shardScriptLogPath(dir, script), captured.log.join('\n') + '\n')
+    assertNoLeak(writtenFile(dir))
+    expect(hasCodexGateEvidence(dir, script, model)).toBe(true)
+  })
+  test('each AD probe, spawn and resume rechecks the selected binary and only launches are counted', async () => {
+    const { invoke, captured } = fixture()
+    for (const args of [['--version'], launchArgs, ['--version'], ['resume', session, ...launchArgs]]) {
+      await expectResolution(invoke('selector', args))
+    }
+    assertNoLeak(captured)
+    expect(captured.calls).toEqual(Array(4).fill([host, verifyCall]).flat())
+    expect(captured.selected).toEqual(Array(4).fill(CODEX_NATIVE))
+    expect(captured.log).toEqual([])
+    expect(captured.launches).toEqual([
+      ['/scratch/launches', { at: 123, instance, resume: false, session: null }],
+      ['/scratch/launches', { at: 123, instance, resume: true, session }],
+    ])
+    const error = await expectRejection(invoke('selector', ['--version', ...launchArgs]))
+    assertNoLeak({ error, captured })
+    expect(botEvidenceFailureReason(error)).toBe('unexpected-native-launch-argument')
+    expect(captured.selected).toHaveLength(4); expect(captured.launches).toHaveLength(2)
+  })
+  test.each(['missing verifier', ...Object.keys(badOutput), 'substitution', 'missing host', 'changed selector', 'public selector'])(
+    '%s blocks preparation, probe, spawn and resume before any passing record or exec path', async fault => {
+      for (const args of [undefined, ['--version'], launchArgs, ['resume', session, ...launchArgs]]) {
+        const { invoke, captured } = fixture(fault)
+        const error = await expectRejection(invoke(args ? 'selector' : 'prepare', args))
+        assertNoLeak({ error, captured })
+        expect(botEvidenceFailureReason(error)).toBe(fault === 'missing host' ? 'code-mode-host-unavailable' : 'native-version-mismatch')
+        expect(captured.calls).toEqual(fault.endsWith('selector') ? [] : fault === 'missing host' ? [host] : [host, verifyCall])
+        expect(captured.selected).toEqual([]); expect(captured.launches).toEqual([]); expect(captured.log).toEqual([])
+      }
+    })
+  test.each(['probe', 'spawn', 'resume'])('actual selector preserves the %s argv and places policy only on launches', kind => {
+    const root = mkdtempSync(join(tmpdir(), 'cscb-bot-policy-'))
+    roots.push(root)
+    const fake = join(root, 'synthetic-native'), script = readFileSync(join(import.meta.dir, 'integration/fixtures/codex-bot-native.sh'), 'utf8')
+    writeFileSync(fake, '#!/bin/bash\nif [[ $# == 1 && "$1" == --version ]]; then echo "changed banner"; else printf "%s\\n" "$@"; fi\n', { mode: 0o700 })
+    const policy = script.slice(script.indexOf('if [[ $# == 1'))
+    const tail = ['--model=gpt-6.1-sol', '--config=developer_instructions="synthetic tail"']
+    const original = kind === 'probe' ? ['--version'] : kind === 'resume' ? ['resume', session, ...tail] : tail
+    const child = spawnSync('bash', ['-c', `native="$1"; shift\n${policy}`, 'test', fake, ...original], {
+      env: hostSafeChildEnv(root, { tools: ['bash'] }), encoding: 'utf8', timeout: 3000,
+    })
+    assertNoLeak({ stdout: child.stdout, stderr: child.stderr })
+    expect(child.status).toBe(0)
+    const prefix = ['-c', 'cli_auth_credentials_store="file"', '-c', 'tui.show_tooltips=false', '-a', 'on-request', '-s', 'workspace-write']
+    expect(child.stdout.trim().split('\n')).toEqual(kind === 'probe' ? ['changed banner']
+      : kind === 'resume' ? ['resume', session, ...prefix, ...tail] : [...prefix, ...tail])
+  })
+})
+
 test('native argv accepts AD settings but refuses any initial prompt, including after resume', () => {
-  const args = ['--config=mcp_servers.slack.tools.reply.approval_mode="approve"',
-    '--config=mcp_servers.slack.http_headers={"X-CSCB-Persona"="codex78"}', '--disable=goals', '--model=gpt-6.1-sol',
-    '--no-alt-screen', '--no-daemon', '-c', 'hooks.SessionStart=[]', '--enable', 'write_stdin_approval']
+  const args = launchArgs
   expect(verifyLaunchArguments(args, 'codex78')).toEqual({ resume: false })
   expect(verifyLaunchArguments(['resume', session, ...args], 'codex78')).toEqual({ resume: true })
   for (const prefix of [[], ['resume', session]]) {
@@ -1135,23 +1247,6 @@ test('native argv accepts AD settings but refuses any initial prompt, including 
   refusedArg(args.filter(arg => !arg.includes('http_headers')))
   refusedArg(args.map(arg => arg.replace('codex78', 'peer78')))
   function refusedArg(values: string[]) { refuse(() => verifyLaunchArguments(values, 'codex78')) }
-})
-
-test.each([false, true])('actual selector policy lands after the resume selector and preserves CSCB argv, resume=%s', resume => {
-  const root = mkdtempSync(join(tmpdir(), 'cscb-bot-policy-'))
-  try {
-    const fake = join(root, 'synthetic-native'), script = readFileSync(join(import.meta.dir, 'integration/fixtures/codex-bot-native.sh'), 'utf8')
-    writeFileSync(fake, '#!/bin/bash\nprintf "%s\\n" "$@"\n', { mode: 0o700 })
-    const policy = script.slice(script.indexOf('policy=('))
-    const tail = ['--model=gpt-6.1-sol', '--config=developer_instructions="synthetic tail"'], original = resume ? ['resume', session, ...tail] : tail
-    const child = spawnSync('bash', ['-c', `native="$1"; shift\n${policy}`, 'test', fake, ...original], {
-      env: hostSafeChildEnv(root, { tools: ['bash'] }), encoding: 'utf8', timeout: 3000,
-    })
-    assertNoLeak({ stdout: child.stdout, stderr: child.stderr })
-    expect(child.status).toBe(0)
-    const prefix = ['-c', 'cli_auth_credentials_store="file"', '-c', 'tui.show_tooltips=false', '-a', 'on-request', '-s', 'workspace-write']
-    expect(child.stdout.trim().split('\n')).toEqual(resume ? ['resume', session, ...prefix, ...tail] : [...prefix, ...tail])
-  } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
 function scenarioFunction(name: string) {

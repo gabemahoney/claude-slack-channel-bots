@@ -10,7 +10,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { createHash } from 'node:crypto'
 import { CPUS_PER_SHARD, SHARD_MEMORY_CAP_BYTES, SHARD_PIDS_LIMIT, checkShardRunList, maskScannedValues, scannedSecretValues } from './ci-run.ts'
 import { acquireCodexLogin, realCodexLoginDeps, assertCodexMounts, assertNoCodexLoginContainers, codexLoginContainerListArgs, isCodexScript, CODEX_LOGIN_CONTAINER_LABEL, CODEX_LOGIN_TARGET, CODEX_EXTRA_MEMORY_BYTES, CODEX_VERSION, CODEX_HOST_CONFIG_KEYS_ENV, type CodexLoginLease } from './codex-login.ts'
-import { openLockFile, secretScan, createRunnerLog } from './ci-run.ts'
+import { openLockFile, secretScan, createRunnerLog, CODEX_RELEASE, IMAGE_ID_PATTERN, codexProbeArgs, parseCodexProbe, isCodexImageProof, type CodexImageProof } from './ci-run.ts'
 import { isDockerInspectCommand, safeDockerInspect } from './safe-docker-inspect.ts'
 import { retainFailureLine } from '../tests/real-agent/ai-failure-diagnostics.ts'
 import { debugEvidenceIncomplete } from '../tests/real-agent/real-debug-log.ts'
@@ -38,21 +38,43 @@ export function localCodexExtension(names: readonly string[]): LocalAgentExtensi
   return { agent: 'codex', localOnly: true, invocations }
 }
 export function codexMatrixDockerArgs(name: string, image: string, extension: LocalAgentExtension, source: string): string[] {
-  if (extension.agent !== 'codex' || extension.localOnly !== true || /[,"\u0000-\u001f\u007f]/.test(source) || !source.startsWith('/')) throw new Error('Invalid local Codex job')
+  if (!IMAGE_ID_PATTERN.test(image) || extension.agent !== 'codex' || extension.localOnly !== true || /[,"\u0000-\u001f\u007f]/.test(source) || !source.startsWith('/')) throw new Error('Invalid local Codex job')
   return ['run', '--init', '--log-driver', 'none', '--name', name, '--label', CODEX_LOGIN_CONTAINER_LABEL, '--ulimit', 'core=0',
     '--memory', String(Number(MATRIX_MEMORY) + CODEX_EXTRA_MEMORY_BYTES), '--memory-swap', String(Number(MATRIX_MEMORY) + CODEX_EXTRA_MEMORY_BYTES),
     '--cpus', String(MATRIX_CPUS), '--pids-limit', String(SHARD_PIDS_LIMIT), '--mount', `type=bind,source=${source},target=${CODEX_LOGIN_TARGET}`,
-    '--env', 'CODEX_TEST_MODEL', '--env', CODEX_HOST_CONFIG_KEYS_ENV, '--entrypoint', 'bash', image, '/opt/cscb-ci/real-agent-codex-job.sh',
+    '--env', 'CODEX_TEST_MODEL', '--env', CODEX_HOST_CONFIG_KEYS_ENV, '--pull=never', '--entrypoint', 'bash', image, '/opt/cscb-ci/real-agent-codex-job.sh', image, JSON.stringify(CODEX_RELEASE),
     ...extension.invocations.map(item => `${item.script}:${item.trial}`)]
 }
-export function assertCodexJobComplete(extension: LocalAgentExtension, results: readonly MatrixResult[], model: string): void {
+export function assertCodexJobComplete(extension: LocalAgentExtension, results: readonly MatrixResult[], model: string, imageId = results[0]?.codexNative?.imageId): void {
   if (extension.agent !== 'codex' || extension.invocations.length !== 15 || results.length !== 15) throw new Error('Codex job omitted required scenarios/trials')
   const expected = new Set(CODEX_AI_CRITERIA.flatMap(ac => [1, 2, 3].map(trial => `real-agent/test-${100 + ac}-fmk-real-codex-ai-ac${ac}.sh:${trial}`)))
   for (const result of results) {
     const key = `${result.script}:${result.trial}`
-    if (!expected.delete(key) || result.version !== CODEX_VERSION || result.model !== model || result.exit !== 0 || !result.reported || result.agent !== 'codex' || result.completed !== true || typeof result.duplicates !== 'number' || !Number.isSafeInteger(result.duplicates) || result.duplicates < 0 || !result.tokens || result.tokens.input + result.tokens.output <= 0) throw new Error('Codex scenario/trial did not pass its required contract')
+    if (!expected.delete(key) || !isCodexImageProof(result.codexNative) || result.codexNative.imageId !== imageId
+      || result.version !== result.codexNative.install.version || result.model !== model || result.exit !== 0 || !result.reported || result.agent !== 'codex' || result.completed !== true || typeof result.duplicates !== 'number' || !Number.isSafeInteger(result.duplicates) || result.duplicates < 0 || !result.tokens || result.tokens.input + result.tokens.output <= 0) throw new Error('Codex scenario/trial did not pass its required contract')
   }
   if (expected.size) throw new Error('Codex job omitted required scenarios/trials')
+}
+/** The entrypoint verifies once, then each of the 15 trials verifies its selection. */
+export function assertCodexJobLog(log: string, proof: CodexImageProof): void {
+  const invalid = 'Codex job or trial install evidence differs'
+  if (!isCodexImageProof(proof)) throw new Error(invalid)
+  const install = JSON.stringify(proof.install)
+  let job = false, trial = false, count = 0
+  for (const line of log.split('\n')) {
+    if (line.startsWith('recorded: native Codex')) {
+      if (job || line !== `recorded: native Codex ${install}`) throw new Error(invalid)
+      job = true
+    } else if (line.startsWith('recorded: codex-native')) {
+      if (!job || trial || line !== `recorded: codex-native ${install}`) throw new Error(invalid)
+      trial = true
+    } else if (line.startsWith('real-agent-result')) {
+      if (!trial) throw new Error(invalid)
+      trial = false
+      count++
+    }
+  }
+  if (trial || count !== 15) throw new Error(invalid)
 }
 // Local and scheduler jobs obey the committed /ci shard CPU/memory caps.
 export const MATRIX_MEMORY = String(SHARD_MEMORY_CAP_BYTES)
@@ -72,7 +94,7 @@ export interface MatrixJob { version: string; runtimeLatest: boolean; invocation
 export interface LocalAgentExtension { agent: string; localOnly: true; invocations: readonly MatrixInvocation[] }
 export interface MatrixResult {
   script: string; trial: number; version: string; model: string; exit: number; reported: boolean
-  agent?: 'codex'; completed?: boolean
+  agent?: 'codex'; completed?: boolean; codexNative?: CodexImageProof
   duplicates: number | null; tokens: { input: number; output: number; cache_read: number; cache_creation: number } | null
 }
 function exactVersion(value: string): boolean { return /^[0-9]+\.[0-9]+\.[0-9]+$/.test(value) && !/[\r\n]/.test(value) }
@@ -118,8 +140,8 @@ export function parseResultLine(line: string, secrets: readonly string[] = []): 
   try { value = JSON.parse(line.slice('real-agent-result: '.length)) as MatrixResult }
   catch { throw new Error('Malformed real-agent-result record') }
   const codex = typeof value?.script === 'string' && /-fmk-real-codex-/.test(value.script)
-  if (!value || Object.keys(value).sort().join(',') !== (codex ? 'agent,completed,duplicates,exit,model,reported,script,tokens,trial,version' : 'duplicates,exit,model,reported,script,tokens,trial,version')
-    || (codex && (value.agent !== 'codex' || typeof value.completed !== 'boolean'))
+  if (!value || Object.keys(value).sort().join(',') !== (codex ? 'agent,codexNative,completed,duplicates,exit,model,reported,script,tokens,trial,version' : 'duplicates,exit,model,reported,script,tokens,trial,version')
+    || (codex && (value.agent !== 'codex' || typeof value.completed !== 'boolean' || !isCodexImageProof(value.codexNative) || value.version !== CODEX_VERSION))
     || typeof value.script !== 'string' || (!gateScript(value.script) && !heavyScript(value.script))
     || ![1, 2, 3].includes(value.trial) || typeof value.version !== 'string' || !exactVersion(value.version)
     || typeof value.model !== 'string' || !safeModel(value.model)
@@ -128,7 +150,7 @@ export function parseResultLine(line: string, secrets: readonly string[] = []): 
     || (value.tokens === null ? value.reported : !value.tokens || Object.keys(value.tokens).sort().join(',') !== 'cache_creation,cache_read,input,output'
       || Object.values(value.tokens).some(v => !Number.isSafeInteger(v) || v < 0))
     || secrets.some(secret => secret && [value.script, value.version, value.model].some(field => field.includes(secret)))) throw new Error('Malformed real-agent-result record')
-  return { ...(codex ? { agent: 'codex' as const, completed: value.completed } : {}), script: value.script, trial: value.trial, version: value.version, model: value.model, exit: value.exit,
+  return { ...(codex ? { agent: 'codex' as const, completed: value.completed, codexNative: value.codexNative } : {}), script: value.script, trial: value.trial, version: value.version, model: value.model, exit: value.exit,
     reported: value.reported, duplicates: value.duplicates, tokens: value.tokens === null ? null : { input: value.tokens.input, output: value.tokens.output,
       cache_read: value.tokens.cache_read, cache_creation: value.tokens.cache_creation } }
 }
@@ -407,7 +429,7 @@ export async function runMatrix(options: MatrixOptions): Promise<boolean> {
       const survivors = await run(codexLoginContainerListArgs(), 30_000, true, false, true)
       assertNoCodexLoginContainers(survivors.code, survivors.text)
     }
-    if ((await run(['docker', 'image', 'inspect', 'cscb-ci-base:v19', '--format', '{{.Id}}'], 30_000)).code !== 0) {
+    if ((await run(['docker', 'image', 'inspect', 'cscb-ci-base:v20', '--format', '{{.Id}}'], 30_000)).code !== 0) {
       if ((await run(['bash', 'scripts/ci-base-build.sh'], 30 * 60_000)).code !== 0) throw new Error('Heavy base build failed')
     }
     if ((await run(['bun', 'pm', 'pack', '--ignore-scripts', '--filename', join(stage, 'package.tgz'), '--quiet'], 120_000)).code !== 0) throw new Error('Packing production failed')
@@ -416,8 +438,14 @@ export async function runMatrix(options: MatrixOptions): Promise<boolean> {
     cpSync(join(options.repo, 'tests'), join(stage, 'tests'), { recursive: true })
     cpSync(join(options.repo, 'docker'), join(stage, 'docker'), { recursive: true })
     const image = `cscb-real-agent:${runId}`
+    const imageFile = join(output, 'codex-image.id')
     try {
-      if ((await run(['docker', 'build', '-f', join(stage, 'docker/Dockerfile.real-agent'), '-t', image, stage], 15 * 60_000)).code !== 0) throw new Error('Heavy image build failed')
+      if ((await run(['docker', 'build', '-f', join(stage, 'docker/Dockerfile.real-agent'), '-t', image,
+        ...(claudeOnly ? [] : ['--iidfile', imageFile]), stage], 15 * 60_000)).code !== 0) throw new Error('Heavy image build failed')
+      // Pin the build output before either leg can run. A later tag change
+      // cannot select a different image for the probe or the login mount.
+      const imageId = claudeOnly ? '' : readFileSync(imageFile, 'utf8').trim()
+      if (!claudeOnly && !IMAGE_ID_PATTERN.test(imageId)) throw new Error('Heavy image ID missing or invalid')
       for (let index = 0; index < jobs.length; index++) {
         if (stopped) throw new Error('Matrix interrupted')
         const job = jobs[index]!, name = `${runId}-${index + 1}`
@@ -469,12 +497,14 @@ export async function runMatrix(options: MatrixOptions): Promise<boolean> {
       if (claudeOnly) { passed = !jobFailed; return passed }
       if (!codexLogin) throw new Error('Local Codex login was not admitted')
       const name = `${runId}-codex`, extension = localAgents[0]!
-      evidenceContext = { job: 'codex', version: CODEX_VERSION }
-      // Verify the image UID without the login mounted, before its first use.
+      const probeArgs = codexProbeArgs(options.repo, imageId)
       const uidProbe = `${name}-uid`
+      let codexNative: CodexImageProof
       try {
-        const uid = await run(['docker', 'run', '--name', uidProbe, '--entrypoint', 'id', image, '-u', 'testuser'], 30_000, true)
-        if (uid.code !== 0 || uid.text.trim() !== String(process.getuid!())) throw new Error('Codex image testuser UID does not match runner UID')
+        const uid = await run(['docker', 'run', '--name', uidProbe, ...probeArgs], 30_000, true, false, true)
+        codexNative = parseCodexProbe(imageId, process.getuid!(), uid.code, uid.text)
+        evidenceContext = { job: 'codex', version: codexNative.install.version }
+        say(`recorded: codex-image ${JSON.stringify(codexNative)}`)
       } finally {
         if ((await run(['docker', 'rm', '-f', uidProbe], 30_000, false, true)).code !== 0) throw new Error('Codex UID probe cleanup failed')
       }
@@ -490,15 +520,16 @@ export async function runMatrix(options: MatrixOptions): Promise<boolean> {
       codexRetired = false
       codexContainer = name
       try {
-        answer = await run(['docker', ...codexMatrixDockerArgs(name, image, extension, codexLogin.source)], MATRIX_TIMEOUT_MS, true, false, true)
+        answer = await run(['docker', ...codexMatrixDockerArgs(name, imageId, extension, codexLogin.source)], MATRIX_TIMEOUT_MS, true, false, true)
       } finally {
         try {
           const inspected = await safeDockerInspect(['docker', 'container', 'inspect', name], { cwd: options.repo, env: childEnv })
           if (inspected.code !== 0) throw new Error('Codex container inspection refused')
-          const rows = JSON.parse(inspected.text) as { Mounts: { Source: string; Destination: string; RW: boolean }[]; State: { Running: boolean; OOMKilled: boolean; ExitCode: number }; HostConfig: { Memory: number } }[]
+          const rows = JSON.parse(inspected.text) as { Image: string; Mounts: { Source: string; Destination: string; RW: boolean }[]; State: { Running: boolean; OOMKilled: boolean; ExitCode: number }; HostConfig: { Memory: number } }[]
           const row = rows[0]!
           assertCodexMounts(row.Mounts.map(mount => ({ source: mount.Source, target: mount.Destination, readOnly: !mount.RW })), codexLogin.source)
-          const final = { running: row.State.Running, oomKilled: row.State.OOMKilled, exitCode: row.State.ExitCode, memoryCapBytes: row.HostConfig.Memory }
+          if (rows.length !== 1 || row.Image !== imageId) throw new Error('Codex job image differs from verified image')
+          const final = { imageId: row.Image, running: row.State.Running, oomKilled: row.State.OOMKilled, exitCode: row.State.ExitCode, memoryCapBytes: row.HostConfig.Memory }
           if (final.running && (await run(['docker', 'kill', '--signal', 'KILL', name], 30_000, false, true)).code !== 0) throw new Error('Codex container kill failed')
           harvest()
           // Save only masked output; both token generations are now known.
@@ -531,8 +562,9 @@ export async function runMatrix(options: MatrixOptions): Promise<boolean> {
         if (result.tokens) for (const field of ['input', 'output', 'cache_read', 'cache_creation'] as const) totals[field] += result.tokens[field]
       }
       if (retirementFailed || answer.code !== 0 || stopped) throw new Error(`Codex job failed (exit ${answer.code})`)
-      assertCodexJobComplete(extension, results, codexLogin.model)
-      writePrivate(join(output, 'job-codex.json'), JSON.stringify({ selection, version: CODEX_VERSION, codexModel: codexLogin.model, packageSha256, results }, null, 2) + '\n', secrets)
+      assertCodexJobComplete(extension, results, codexLogin.model, imageId)
+      assertCodexJobLog(answer.text, codexNative)
+      writePrivate(join(output, 'job-codex.json'), JSON.stringify({ selection, version: codexNative.install.version, codexNative, codexModel: codexLogin.model, packageSha256, results }, null, 2) + '\n', secrets)
       passed = !jobFailed
     } finally {
       if ((await run(['docker', 'image', 'rm', image], 30_000, false, true)).code !== 0) throw new Error('Matrix image cleanup failed')

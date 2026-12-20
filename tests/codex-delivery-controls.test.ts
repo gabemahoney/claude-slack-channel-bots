@@ -1,16 +1,19 @@
 /** D1 refusal and evidence controls only. Every rollout below is synthetic;
  * these controls perform no login access, model call or native launch. */
 import { expectRejection, expectRejectionToThrow, expectResolution } from './test-helpers/promise-assertions.ts'
-import { describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, test } from 'bun:test'
+import { AD_SETTINGS_RELATIVE_PATH } from '../src/ad-settings.ts'
 import { isAdErrorInstance } from '../src/ad-error-class.ts'
 import { ErrDialogMaybeOpen, ErrInvalidFlags, ErrSendKeysWhileRelayed, ErrRelayFallenBack, ErrSubmissionUnconfirmed } from 'agent-director'
 import { constants, mkdtempSync, mkdirSync, rmSync, symlinkSync, realpathSync, readFileSync, writeFileSync, lstatSync, linkSync, chmodSync, renameSync, existsSync, unlinkSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { spawnSync } from 'node:child_process'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
+import { writeAgentDirectorConfig } from './test-helpers/ad-settings.ts'
 import { cannedGetResult, makeStubClient } from './test-helpers/agent-director-stub.ts'
-import { codexContainment, codexArguments, configureScratchCodex, createScratchCodexLifecycle, scratchCodexContract, codexRetirementCheckpoint, readCodexCapture, under, CODEX_NATIVE, CODEX_AUTH_MOUNT, CODEX_NO_REPLY } from './real-agent/codex-guards.ts'
+import { codexContainment, codexArguments, configureScratchCodex, createScratchCodexLifecycle, scratchCodexContract, codexRetirementCheckpoint, readCodexCapture, under, verifyCodexInstall, CODEX_NATIVE, CODEX_AUTH_MOUNT, CODEX_NO_REPLY } from './real-agent/codex-guards.ts'
+import { CODEX_RELEASE, hasCodexGateEvidence, shardScriptLogPath } from '../scripts/ci-run.ts'
 import { checkCodexScratchConfigKeys, encodeCodexHostConfigKeys } from '../src/codex-config-keys.ts'
 import { completedCodexTurn, projectCodexRollout, safeCodexEvents, bindCodexConversation, projectCodexReceiptCapture, CODEX_CAPTURE_MAX_BYTES } from './real-agent/codex-evidence.ts'
 import { assertNoLeak, fakeToken, BOT_TOKEN_PREFIX, writtenFile } from './test-helpers/credentials.ts'
@@ -26,6 +29,91 @@ const failureURL = new URL('./real-agent/codex-failure.ts', import.meta.url)
 const failureModule: any = existsSync(failureURL) ? await import(failureURL.href) : {}
 const snapshotURL = new URL('./real-agent/codex-failure-snapshot.ts', import.meta.url)
 const failureSnapshot: any = existsSync(snapshotURL) ? await import(snapshotURL.href) : {}
+
+const releaseLine = JSON.stringify(CODEX_RELEASE) + '\n'
+const verifiedInstall = verifyCodexInstall(() => ({ success: true, exitCode: 0, stdout: Buffer.from(releaseLine) }))
+
+function suiteScratch(prefix: string) {
+  const roots: string[] = []
+  afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
+  return () => {
+    const root = mkdtempSync(join(tmpdir(), prefix))
+    roots.push(root)
+    return root
+  }
+}
+
+describe('Test 41 and heavy Codex preparation (synthetic verifier only)', () => {
+  const makeLogDir = suiteScratch('codex-verified-')
+  const source = readFileSync(join(import.meta.dir, 'real-agent/codex-delivery.ts'), 'utf8')
+  // Exercise the guarded tail and real summary with no access to the entrypoint,
+  // package, login or native processes. The caller supplies only the checker reply.
+  const tail = source.match(/^  authContract\('prepare'\)[\s\S]*?(?=^\})/m)![0]
+  const summary = source.match(/^async function summary\([\s\S]*?^\}/m)![0]
+  const run = new Function('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(`
+    let verifiedInstall
+    ${summary}
+    return async () => {
+      ${tail}
+      await summary(0, true)
+      return verifiedInstall
+    }`)} }`)
+  const selected = `/opt/codex/${CODEX_RELEASE.version}/codex`
+  const token = fakeToken(BOT_TOKEN_PREFIX, 'verifier')
+  function prepare(output: string | Error, exitCode = 0, success = exitCode === 0) {
+    const log: string[] = [], calls: unknown[] = []
+    const prepare = run({
+      verifyCodexInstall, failure: failureModule, process: { env: { PRIVATE: token } },
+      paths: { root: '/scratch', home: '/scratch/home', model }, codexHome: '/scratch/home/.codex',
+      authContract: (step: string) => calls.push(step),
+      configureScratchCodex: (...args: string[]) => calls.push(args),
+      rollout: async () => {}, nativeTotals: () => ({ input: 1, output: 1 }),
+      console: { log: (line: string) => log.push(line) },
+      Bun: { spawnSync: (argv: string[], options: unknown) => {
+        calls.push({ argv, options })
+        // A substituted binary would advertise the expected banner. An intact
+        // install may change its banner. Neither executable should be queried.
+        if (argv[0] === selected) return { success: true, exitCode: 0,
+          stdout: Buffer.from(success ? 'changed banner\n' : `codex-cli ${CODEX_RELEASE.version}\n`) }
+        if (output instanceof Error) throw output
+        return { success, exitCode, stdout: Buffer.from(output), stderr: Buffer.from(token) }
+      } },
+    })
+    return { result: prepare(), log, calls }
+  }
+  const check = { argv: ['/bin/bash', '/opt/cscb-ci/install-real-codex.sh', '--verify', selected],
+    options: { stdin: 'ignore', stdout: 'pipe', stderr: 'ignore', env: { PATH: '/usr/bin:/bin' } } }
+  test('the selected install and its exact release reach the runner even with a changed banner', async () => {
+    const h = prepare(releaseLine)
+    const result = await expectResolution(h.result)
+    assertNoLeak({ result, calls: h.calls, log: h.log })
+    expect(result).toEqual({ selected, release: CODEX_RELEASE })
+    expect(h.calls).toEqual(['prepare', check, 'prepare', ['/scratch', '/scratch/home', selected], 'final'])
+    expect(h.log[0]).toBe(`recorded: codex-native ${JSON.stringify(CODEX_RELEASE)}`)
+    const dir = makeLogDir(), script = 'test-41-fmk-real-codex.sh'
+    writeFileSync(shardScriptLogPath(dir, script), h.log.join('\n') + '\n')
+    assertNoLeak(writtenFile(dir))
+    expect(hasCodexGateEvidence(dir, script, model)).toBe(true)
+  })
+  test.each([
+    ['missing verifier', new Error(token)], ['missing output', ''], ['malformed', token],
+    ['correct banner alone', `codex-cli ${CODEX_RELEASE.version}\n`],
+    ['substituted executable', releaseLine, 1], ['interrupted verifier', releaseLine, 0, false],
+    ['nonzero exit', releaseLine, 1, true], ['no final LF', releaseLine.trimEnd()],
+    ['duplicate', releaseLine.repeat(2)], ['trailing private data', releaseLine + token],
+    ['extra field', JSON.stringify({ ...CODEX_RELEASE, detail: token }) + '\n'],
+    ...Object.keys(CODEX_RELEASE).map(key => [`wrong ${key}`, JSON.stringify({ ...CODEX_RELEASE, [key]: token }) + '\n']),
+  ] as [string, string | Error, number?, boolean?][])('refuses %s before configuration or evidence', async (_, output, code, success) => {
+    const h = prepare(output, code, success)
+    const error = await expectRejection(h.result)
+    assertNoLeak({ error, log: h.log, calls: h.calls })
+    expect(failureModule.createCodexFailureContext({}, () => false).map(error)).toEqual({
+      errorClass: 'other', reason: 'native-codex-version-mismatch', detail: {},
+    })
+    expect(h.calls).toEqual(['prepare', check])
+    expect(h.log).toEqual([])
+  })
+})
 
 describe('round 3 Codex cleanup after a fatal scenario (synthetic; no native process)', () => {
   test.each(['ended', 'missing', 'sweep-failure', 'still-live'])('%s retirement verifies independently and retains the first scenario error', async outcome => {
@@ -97,7 +185,7 @@ describe('Codex driver late AD readiness (synthetic; no native process)', () => 
         cwd: '/synthetic/work', state: 'waiting', session_id: session, ...observation })
     }, sendKeysFn: params => { sends.push({ ...params }); if (rejection) throw rejection; return {} } })
     const program = `
-      const { client, join, codexArguments, CODEX_NATIVE, Date, Bun, record, authContract, buildEngine } = deps;
+      const { client, join, codexArguments, verifiedInstall, Date, Bun, record, authContract, buildEngine } = deps;
       let instance, stage, lastKey, engines, aiCase, fatalOracle;
       let lastRow = null, lastRollout = null, retainedFailure = false;
       const failureContext = failure.createCodexFailureContext(deps.transport, deps.isAdErrorInstance);
@@ -113,7 +201,7 @@ describe('Codex driver late AD readiness (synthetic; no native process)', () => 
     `
     const actual = new Function('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(program)} }`)({
       failure: failureModule, failureSnapshot, ...failureModule, ...failureSnapshot, transport: pinnedTransport, isAdErrorInstance,
-      client, join, codexArguments, CODEX_NATIVE, ErrSubmissionUnconfirmed, Date: { now: () => at }, Bun: { sleep: async (ms: number) => { at += ms } },
+      client, join, codexArguments, verifiedInstall, ErrSubmissionUnconfirmed, Date: { now: () => at }, Bun: { sleep: async (ms: number) => { at += ms } },
       record: (label: string, value: any) => records.push({ label, value, reads }),
       authContract: (checkpoint: string) => checkpoints.push(checkpoint), buildEngine: async () => { builds++ },
     }) as { begin(label: string, instructions: string): Promise<number>; sessions: Set<string>; sendWaiting(params: Record<string, unknown>): Promise<unknown> }
@@ -125,7 +213,10 @@ describe('Codex driver late AD readiness (synthetic; no native process)', () => 
     expect(await d.begin('case-one', 'synthetic instructions')).toBe(7)
     expect([...d.sessions]).toEqual([]); expect(d.reads()).toBe(1); expect(d.builds()).toBe(1)
     expect(d.checkpoints).toEqual(['postidle'])
-    expect(d.records.filter(r => r.label === 'launch')).toHaveLength(1)
+    expect(d.records.filter(r => r.label === 'launch').map(r => r.value)).toEqual([{
+      label: 'case-one', instance: 'cscb_codex_case_one', agent: 'codex', version: CODEX_RELEASE.version,
+      relay: 'on', tagPrompt: true, nativePath: CODEX_NATIVE, model,
+    }])
     expect(d.sends).toEqual([])
     assertNoLeak(d.records)
   })
@@ -517,6 +608,7 @@ function sample(values = rows()) {
 function result(values: any[]) { const { data, window } = sample(values); return completedCodexTurn(data, window) }
 
 describe('Native receipt projections (synthetic controls; not native provenance)', () => {
+  const makeCaptureDir = suiteScratch('codex-capture-driver-')
   const project = (values: any[], input = [{ text, sentAt }]) => projectCodexReceiptCapture(bytes(values), session, input, sentAt + 100)
   function captured<T>(action: () => T): { output?: T; error?: unknown } {
     try { return { output: action() } } catch (error) { return { error } }
@@ -647,7 +739,7 @@ describe('Native receipt projections (synthetic controls; not native provenance)
     refused(captured(() => project(values)))
   })
   test.each(['valid', 'wrong-row', 'live-row', 'missing-session', 'missing-path', 'foreign-owner', 'wrong-case', 'no-send', 'unrelated-text', 'damaged'])('actual driver capture branch with %s data', async kind => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), 'codex-capture-driver-'))), codexHome = join(root, 'home/.codex')
+    const root = realpathSync(makeCaptureDir()), codexHome = join(root, 'home/.codex')
     const path = join(codexHome, 'sessions', 'rollout.jsonl'), shimLog = join(root, 'shim.log')
     mkdirSync(join(codexHome, 'sessions'), { recursive: true })
     const source = readFileSync(join(import.meta.dir, 'real-agent/codex-delivery.ts'), 'utf8')
@@ -667,29 +759,28 @@ describe('Native receipt projections (synthetic controls; not native provenance)
     writeFileSync(shimLog, kind === 'no-send' ? '' : ['call', sentAt / 1000, 20, 10, 'bun',
       `send-keys --instance-id ${kind === 'wrong-case' ? 'cscb_codex_foreign' : own} --text ${quote(text)} --no-enter`].join('\t') + '\n')
     writeFileSync(path, kind === 'damaged' ? token + '\n' : bytes(values))
+    const program = `let lastRow = null, lastRollout = null;
+      ${extract('row')}\n${extract('captureNativeRecords')}\nreturn captureNativeRecords();`
+    let error: unknown
     try {
-      const program = `let lastRow = null, lastRollout = null;
-        ${extract('row')}\n${extract('captureNativeRecords')}\nreturn captureNativeRecords();`
-      let error: unknown
-      try {
-        await new Function('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(program)} }`)({
-          queue: {}, instance: own, work, codexHome, shimLog, CODEX_NATIVE,
-          failure: failureModule, failureSnapshot, failureContext: failureModule.createCodexFailureContext({}, () => false),
-          client: makeStubClient({ getFn: () => cannedGetResult(value) }),
-          journal: () => [{ kind: 'fixed', parts: [text] }], receipts: { shimSends, readShimLog }, readCodexCapture,
-          evidence: { projectCodexReceiptCapture, bindCodexConversation }, nativeRollouts: new Map(),
-          Date: { now: () => sentAt + 100 }, process: { argv: ['bun', 'driver', 'gate'], env: {} }, paths: { model },
-          observation: { redactRealObservation }, record: (label: string, projection: unknown) => records.push({ label, projection }),
-        })
-      } catch (caught) { error = caught }
-      if (kind === 'valid') {
-        expect(error).toBeUndefined(); expect(records).toHaveLength(1)
-        expect(records[0]).toMatchObject({ label: 'receipt-projection', projection: { instance: own, version: 1, nativeVersion: '0.166.0',
-          records: [{ input: null }, { input: 0, record: { type: 'event_msg', payload: { type: 'user_message', message: text } } }] } })
-      } else { expect(error).toBeInstanceOf(Error); expect(records).toEqual([]) }
-      expect(error).not.toBeInstanceOf(ReferenceError)
-      assertNoLeak({ records, error })
-    } finally { rmSync(root, { recursive: true, force: true }) }
+      await new Function('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(program)} }`)({
+        queue: {}, instance: own, work, codexHome, shimLog, verifiedInstall,
+        failure: failureModule, failureSnapshot, failureContext: failureModule.createCodexFailureContext({}, () => false),
+        client: makeStubClient({ getFn: () => cannedGetResult(value) }),
+        journal: () => [{ kind: 'fixed', parts: [text] }], receipts: { shimSends, readShimLog }, readCodexCapture,
+        evidence: { projectCodexReceiptCapture, bindCodexConversation }, nativeRollouts: new Map(),
+        Date: { now: () => sentAt + 100 }, process: { argv: ['bun', 'driver', 'gate'], env: {} }, paths: { model },
+        observation: { redactRealObservation }, record: (label: string, projection: unknown) => records.push({ label, projection }),
+      })
+    } catch (caught) { error = caught }
+    if (kind === 'valid') {
+      expect(error).toBeUndefined(); expect(records).toHaveLength(1)
+      expect(records[0]).toMatchObject({ label: 'receipt-projection', projection: { instance: own, version: 1,
+        native: CODEX_NATIVE, nativeVersion: CODEX_RELEASE.version, model,
+        records: [{ input: null }, { input: 0, record: { type: 'event_msg', payload: { type: 'user_message', message: text } } }] } })
+    } else { expect(error).toBeInstanceOf(Error); expect(records).toEqual([]) }
+    expect(error).not.toBeInstanceOf(ReferenceError)
+    assertNoLeak({ records, error })
   })
   test('file boundary refuses symlinks, directories, foreign files and hardlinks', () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'codex-capture-file-'))), home = join(root, 'home')
@@ -813,6 +904,7 @@ describe('D1 scratch and model refusal contract', () => {
 })
 
 describe('D1 scratch preparation and disposable observation cleanup', () => {
+  const makeConfigDir = suiteScratch('codex-config-')
   test.each(['ended', 'missing', 'still live', 'kill failure', 'sweep failure'] as const)('gate retires the observation before spawning: %s', async outcome => {
     const source = readFileSync(join(import.meta.dir, 'real-agent/codex-delivery.ts'), 'utf8')
     const extract = (name: string) => source.match(new RegExp(`^(?:async )?function ${name}[\\s\\S]*?^\\}`, 'm'))![0]
@@ -891,29 +983,32 @@ describe('D1 scratch preparation and disposable observation cleanup', () => {
     assertNoLeak({ events, records, error })
   })
   test.each(['absent', 'existing', 'escaped-parent', 'symlink', 'hardlink'])('%s AD config stays inside scratch', kind => {
-    const root = mkdtempSync(join(tmpdir(), 'codex-config-'))
-    try {
-      const scratch = join(root, 'scratch'), home = join(scratch, 'home'), parent = join(home, '.config/agent-director')
-      const outside = join(root, 'outside'), target = join(outside, 'config.toml'), config = join(parent, 'config.toml')
-      mkdirSync(parent, { recursive: true }); mkdirSync(outside)
-      const original = '[other]\nkeep = true\n[launch]\ncodex_path = "old"\n'
-      writeFileSync(target, original)
-      if (kind === 'existing') writeFileSync(config, original)
-      if (kind === 'escaped-parent') { rmSync(parent, { recursive: true }); symlinkSync(outside, parent) }
-      if (kind === 'symlink') symlinkSync(target, config)
-      if (kind === 'hardlink') linkSync(target, config)
-      if (['absent', 'existing'].includes(kind)) {
-        configureScratchCodex(scratch, home)
-        const content = readFileSync(config, 'utf8')
-        expect(content).toContain(`[launch]\ncodex_path = "${CODEX_NATIVE}"`)
-        expect(content.match(/\[launch\]/g)).toHaveLength(1)
-        if (kind === 'existing') expect(content).toContain('[other]\nkeep = true')
-        else expect(lstatSync(config).mode & 0o777).toBe(0o600)
-        assertNoLeak(content)
-      } else expect(() => configureScratchCodex(scratch, home)).toThrow()
-      expect(readFileSync(target, 'utf8')).toBe(original)
-      assertNoLeak(readFileSync(target, 'utf8'))
-    } finally { rmSync(root, { recursive: true, force: true }) }
+    const root = makeConfigDir(), scratch = join(root, 'scratch'), home = join(scratch, 'home')
+    const config = join(home, AD_SETTINGS_RELATIVE_PATH), parent = dirname(config)
+    const seed = { extra: { other: { keep: true }, launch: { codex_path: 'old' } } }
+    const target = writeAgentDirectorConfig(join(root, 'outside'), seed)
+    const original = readFileSync(target)
+    if (kind === 'existing') writeAgentDirectorConfig(home, seed)
+    else mkdirSync(parent, { recursive: true })
+    if (kind === 'escaped-parent') { rmSync(parent, { recursive: true }); symlinkSync(dirname(target), parent) }
+    if (kind === 'symlink') symlinkSync(target, config)
+    if (kind === 'hardlink') linkSync(target, config)
+    if (['absent', 'existing'].includes(kind)) {
+      configureScratchCodex(scratch, home, CODEX_NATIVE)
+      assertNoLeak(writtenFile(config))
+      const content = readFileSync(config, 'utf8')
+      expect(content).toContain(`[launch]\ncodex_path = "${CODEX_NATIVE}"`)
+      expect(content.match(/\[launch\]/g)).toHaveLength(1)
+      if (kind === 'existing') expect(content).toContain('[other]\nkeep = true')
+      else expect(lstatSync(config).mode & 0o777).toBe(0o600)
+      expect(() => configureScratchCodex(scratch, home, target)).toThrow('invalid Codex selector')
+      const wrapper = join(scratch, 'bin/codex-bot-native')
+      configureScratchCodex(scratch, home, wrapper)
+      assertNoLeak(writtenFile(config))
+      expect(Bun.TOML.parse(readFileSync(config, 'utf8'))).toEqual({ ...Bun.TOML.parse(content), launch: { codex_path: wrapper } })
+    } else expect(() => configureScratchCodex(scratch, home, CODEX_NATIVE)).toThrow()
+    assertNoLeak(writtenFile(target))
+    expect(readFileSync(target)).toEqual(original)
   })
   test.each(['valid', 'regular-auth', 'foreign-target', 'config', 'public-home'])('%s auth contract projects only independent metadata booleans', kind => {
     const root = mkdtempSync(join(tmpdir(), 'codex-contract-')), home = join(root, '.codex')

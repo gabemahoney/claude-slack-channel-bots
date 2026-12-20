@@ -28,31 +28,37 @@ exception is `hgx`, which takes a value only as an argument (see
     forwarded mail (see [The test mailbox](#the-test-mailbox)). It was
     created on the current VM through mail.tm's API, and its address is also
     in `/tmp/cscb-test-mailbox-address.txt`.
-- On the VM: docker, the `/ci` base image (check with
-  `bun scripts/safe-docker-inspect.ts docker image inspect cscb-ci-base:v19`;
-  if confirmed missing, run `/ci` once with `CSCB_AD_SRC_DIR` set: see
-  `docker/README.md`; an inspection error stops the check, with no raw fallback), Google Chrome
-  (`google-chrome --version`), Bun >=1.4.1 (tested on 1.4.4), and `CSCB_AD_SRC_DIR` set to a checkout
-  of agent-director's source tree holding the tag of the release the base
-  pins (`ARG AD_VERSION` in `docker/Dockerfile.test.base`, `v0.21.1`). A run
-  takes its agent-director binary explicitly: the release's
-  `agent-director-linux-amd64`, downloaded from agent-director's GitHub
-  release into a scratch directory and checked against the base's pinned
-  SHA-256 (see [Stage the release binary](#stage-the-release-binary)).
-  Steps 5 and 6 pass it with `--agent-director-binary`, and the runner
-  stages that file in the live image without running it on the host. The
-  image build checks its version, commit and SHA-256 against the runtime
+- On the VM, install Docker, Google Chrome (`google-chrome --version`) and
+  Bun >=1.4.1 (tested on 1.4.4). Set `CSCB_AD_SRC_DIR` to an agent-director
+  checkout holding the base's release tag (`ARG AD_VERSION` in
+  `docker/Dockerfile.test.base`, `v0.21.1`).
+
+  Check the base with
+  `bun scripts/safe-docker-inspect.ts docker image inspect cscb-ci-base:v20`.
+  If confirmed missing, run `/ci` once with `CSCB_AD_SRC_DIR` set (see
+  [the base build procedure](../docker/README.md#how-the-base-gets-the-release)).
+  Stop on an inspection error without falling back to raw inspection.
+
+  [Stage the release binary](#stage-the-release-binary) from agent-director's
+  GitHub release in a scratch directory and check `agent-director-linux-amd64`
+  against the base's pinned SHA-256. Steps 5 and 6 pass it with
+  `--agent-director-binary`. The runner stages it in the live image without
+  running it on the host.
+
+  The build checks the version, commit and SHA-256 against the runtime
   record and proves the independently pinned `0.21.1` client accepts it.
-  Without the option the runner stages the host's own agent-director
-  binary, which the build refuses unless it is that release's (see "The
-  live image's agent-director" in `docker/README.md`).
-- For a full run or either Guided Setup check: the host's own existing Codex
-  login and a top-level model in its selected `config.toml`. Complete sign-in
-  in your terminal before running; never transfer a login from another host.
-  The runner rebuilds `cscb-ci-live:v2` from `cscb-ci-base:v19` and checks
-  that `codex-code-mode-host` is executable. As `testuser`, the build verifies
-  that `/usr/local/bin/codex` resolves to `/opt/codex/0.166.0/bin/codex`
-  and reports `codex-cli 0.166.0`.
+  Without the option the runner stages the host's own agent-director binary,
+  which the build refuses unless it matches [that release](../docker/README.md#the-live-images-agent-director).
+
+- For a full run or either Guided Setup check, use the host's own existing
+  Codex login and a top-level model in its selected `config.toml`. Complete
+  sign-in in your terminal before running. Never transfer a login from
+  another host.
+
+  The runner rebuilds `cscb-ci-live:v2` from `cscb-ci-base:v20`. As `testuser`,
+  the build requires the launch PATH to select `/usr/local/bin/codex` and
+  [verifies the native 0.179.0 package](../docker/README.md#what-the-base-holds),
+  including the resolved `/opt/codex/0.179.0/bin/codex` and its companions.
   See [Guided Setup prerequisites](#guided-setup-prerequisites).
 
 Not there yet: the refresh token (step 1), the Claude credentials if your
@@ -378,20 +384,31 @@ and a transcript whose last tool call has no result mean a prompt nobody
 answered; with no prompt on the pane, the call was let through and never
 finished.
 
-The new `GS-claude`, `GS-codex` and `GS-complete` results appear in the
-per-check table in `results.md` and in `results.json`; they add no column to
-the testplan's Results row. Retain their wizard/Bot identities, run nonce,
-generated-instructions rule, channel/input/reply timestamps and complete
-raw-scan counts with the package commit/version and image qualification.
+The `GS-claude`, `GS-codex` and `GS-complete` results appear in the
+per-check table in `results.md` and in `results.json`. They add no column
+to the testplan's Results row. Retain their wizard/Bot identities, run
+nonce, generated-instructions rule, channel/input/reply timestamps and
+complete raw-scan counts with the package commit/version and image
+qualification.
+
+Check for three `recorded: codex-native <launch JSON>` records across a
+passing pair. Each names the AD instance, private selector, selected native
+path and verified release. `GS-claude` records its Codex Bot, and `GS-codex`
+records the Codex wizard first, then its Bot.
+
 The GS rows list advisory review items and both complete redacted files,
 `RESULTS_DIR/guided-claude-<nonce>-instructions.md` and
-`RESULTS_DIR/guided-codex-<nonce>-instructions.md`; retain them for MI review.
+`RESULTS_DIR/guided-codex-<nonce>-instructions.md`. Retain them for MI review.
+
 Success and failure paths also attempt to retain the mode-600, at-most-8-KiB
 `RESULTS_DIR/guided-<agent>-<nonce>-state.json`. GS evidence or failure run
-notes name the file or explain withholding. It contains only validated
-progress, readiness, identities, AD states and timestamps; see
-[failure diagnostics and state retention](../docker/README.md#guided-setup-native-pair)
-for the fields and scan/retention rules.
+notes name the file or explain withholding. See [failure diagnostics and
+state retention](../docker/README.md#guided-setup-native-pair) for the
+fields and scan rules.
+
+A snapshot after the wizard can contain the verified `codex` launch array
+even if a later step fails. Successful finish requires that ordered array,
+but its presence alone cannot prove completion.
 
 Keep only the runner's safe projections and sanitized diagnostics, never
 Agent Folders, raw native transcripts or credentials. Redacted output alone
@@ -514,6 +531,11 @@ from Codex. Codex must discover and invoke the postinstall
 `~/.agents/skills/` symlink. Missing discovery fails with the Epic 5 design-risk
 reason; never copy the skill into the prompt or substitute another root.
 
+Before launch the driver checks the image verifier against the checkout
+digest, the PATH selection and the private selector. Each Codex launch
+verifies its actual executable. The selector verifies AD's lone `--version`
+probe too, leaving the launch record available for the real invocation.
+
 The wizard writes the new Codex Bot's configuration and
 instructions. A separate terminal process runs the installed credentials
 command; neither chat receives tokens or performs sign-in.
@@ -523,17 +545,22 @@ reply in each of D's two channels, in the input's thread, following the
 wizard-written signature rule. The runner checks its own session/input
 evidence and preserves the baseline configuration and instructions.
 
-Require PASS for both paths, `GS-complete`, Teardown, HOST and the closing
-scan, with exit 0. The instruction checks reject Recall and missing or changed
+Both paths must pass in the same run. Missing, stale or misattributed
+0.179.0 proof in the wizard response, finish projection or retained state
+fails that path and `GS-complete`. Require PASS for `GS-complete`, Teardown,
+HOST and the closing scan, with exit 0.
+
+The instruction checks reject Recall and missing or changed
 required template sections; single-Agent sentences are advisory review items under
 [the pair contract](../docker/README.md#guided-setup-native-pair).
 
 Then have the MI review both complete retained instructions files for Agent
-neutrality, even when no advisory items are listed, and record
-SR-17.4 sign-off alongside this run's native evidence. `GS-complete` explicitly
-requires instruction review; automated PASS alone does not establish SR-17.4.
-The native pair and MI review remain operator acceptance steps; no native
-PASS is recorded here.
+neutrality, even when no advisory items are listed, and record SR-17.4
+sign-off alongside this run's native evidence. `GS-complete` explicitly
+requires instruction review. Automated PASS alone does not establish SR-17.4.
+
+Native qualification requires the [native gate prerequisites](../tests/README.md#pinned-ad-release-and-uncertain-input-coverage)
+and the pair and MI review above. No native PASS is recorded here.
 
 For a path diagnostic, select `--only GS-claude` or `--only GS-codex` with
 the same binary option. Even if that path passes, `GS-complete` fails because

@@ -19,7 +19,7 @@ export const guidedCompleteCheck: CheckDef<CheckContext> = {
   async run(ctx) {
     if (!ctx.guided) return skipped('Guided Setup was not selected; SR-17.4 not established')
     const f = new Findings()
-    f.expect(ctx.guided.complete(), 'SR-17.4 incomplete: both Guided Setup paths must pass in this run')
+    f.expect(ctx.guided.complete(ctx.runId), 'SR-17.4 incomplete: both Guided Setup paths must pass in this run')
     f.add('instructionsReviewRequired=true; MI must review both retained instructions files and advisory items before SR-17.4 sign-off')
     return f.result()
   },

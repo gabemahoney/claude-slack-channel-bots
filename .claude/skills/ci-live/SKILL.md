@@ -7,13 +7,12 @@ allowed-tools: [Bash]
 
 # /ci-live
 
-The live, pre-deploy acceptance run of CSCB: the automated checks from the
-checked-in scenario `testplans/live-acceptance.md` (a local scenario document), against the **test workspace** only (never a production workspace),
-in a fresh container built from the `/ci` base (`cscb-ci-base:v19`), with the
-package under test installed the way a customer installs it. The production
-bots on this host are never touched: the container has its own HOME, config,
-tmux, agent-director store and port, runs on the default docker network (no
-`--network=host`, no published port), and never mounts the host's `~/.claude`.
+Use this skill for the live pre-deploy checks in `testplans/live-acceptance.md`
+against the **test workspace** only. A fresh container installs the package
+as a customer would. It uses the `/ci` base `cscb-ci-base:v20` with the new
+native Codex install. To isolate production bots, the container has its own
+HOME, config, tmux, agent-director store and port. It uses the default Docker
+network without `--network=host`, published ports or a host `~/.claude` mount.
 
 ## Never
 
@@ -57,11 +56,24 @@ and what it checks is in `docker/README.md` under "/ci-live".
 A full run or either `GS-claude`/`GS-codex` selection also needs the host's
 own existing Codex login and selected top-level model, matching runner and
 image `testuser` UIDs, and no surviving `cscb.codex-login=true` container.
-The live image verifies native Codex `0.166.0` on PATH as `testuser`.
 Follow [Guided Setup prerequisites](../../../ci-live/README.md#guided-setup-prerequisites)
-and the linked shared login contract; new-VM secret replication does not
-apply to Codex. App D must be usable in both test channels and unused by
-other sessions. The two paths run sequentially and restore D's credentials.
+and the shared login contract because Codex sign-in stays on its host.
+Exclude Codex from new-VM secret replication. App D must be usable in
+both test channels and unused by other sessions. The two paths run
+sequentially and restore D's credentials.
+
+CI and real-agent tests require Codex CLI `0.179.0` exactly. CSCB supports
+`0.179.0` or later at runtime without checking the Codex version.
+Before extraction, `docker/install-real-codex.sh` checks the published native
+release archive `codex-package-x86_64-unknown-linux-musl.tar.gz` against
+the repository's pinned SHA-256.
+The live image checks that `testuser` finds `/usr/local/bin/codex` on `PATH`
+and that it resolves to `/opt/codex/0.179.0/bin/codex`. Before either wizard
+starts, Guided Setup checks the image verifier against the checkout and
+verifies that selection. Each Codex launch repeats `--verify` on its target
+because a banner cannot identify the executable. Report stale images,
+missing companions or a different PATH selection as failures. Have the
+operator fix the image before retrying.
 
 The Slack files below live under `~/.config/cscb-test/` (dir mode 700, files mode 600;
 `CSCB_LIVE_CONFIG_DIR` overrides the dir). The run refuses (exit 2) when a
@@ -94,7 +106,7 @@ installed Google Chrome, headless; no browser download):
 ## Procedure
 
 1. Check docker (`docker info`) and the `/ci` base image with
-   `bun scripts/safe-docker-inspect.ts docker image inspect cscb-ci-base:v19`.
+   `bun scripts/safe-docker-inspect.ts docker image inspect cscb-ci-base:v20`.
    If inspection fails, stop and relay the failure; never fall back to
    raw Docker inspection. If the base is confirmed missing, `/ci` builds
    it when its prerequisites pass; inspect it again through the wrapper
@@ -373,10 +385,13 @@ code), and prints its own lines only, with no results dir:
 
 `GS-claude`, `GS-codex` and `GS-complete` are runner-only rows in
 `results.json` and the per-check table in `results.md`, with no new testplan
-Results columns. Report their safe identities, nonce/signature-rule evidence,
-channel/input/reply timestamps and complete raw-scan counts, along with
-Teardown, HOST, closing scan and package/image identity. Omit `--clean` for
-acceptance runs.
+Results columns. For a passing pair, expect three `recorded: codex-native`
+entries, one for the Bot in `GS-claude` and two for the wizard and Bot in
+`GS-codex`. Each ties an instance and selector to the selected executable
+and verified release. Missing or mismatched proof fails the check.
+Report the safe identities, nonce/signature-rule evidence,
+channel/input/reply timestamps, complete raw-scan counts, Teardown, HOST,
+closing scan and package/image identity. Omit `--clean` to retain the evidence.
 
 No native PASS is established by a dry run or injected test.
 Retain `RESULTS_DIR/guided-claude-<nonce>-instructions.md` and

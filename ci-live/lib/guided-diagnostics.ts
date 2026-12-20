@@ -1,6 +1,6 @@
 /** The only native failure/state fields allowed across the container boundary.
  * Both sides validate this vocabulary; no error, pane or transcript is input. */
-import { GUIDED_TURN_LIMIT } from './guided-setup.ts'
+import { GUIDED_TURN_LIMIT, validGuidedCodex, type GuidedSpec, type GuidedProjection } from './guided-setup.ts'
 import { rawViolations } from './guided-files.ts'
 import { Redactor } from './redact.ts'
 
@@ -51,14 +51,16 @@ export function guidedFailureReason(phase: GuidedPhase, value: unknown, secrets:
 
 /** Whitelist first, then scan before AND after redaction. A finding withholds
  * the artifact, even when redaction could hide it. No raw state file is copied. */
-export function safeGuidedState(value: unknown, secrets: readonly string[]): string | undefined {
+export function safeGuidedState(value: unknown, secrets: readonly string[], spec?: GuidedSpec): string | undefined {
   const v = object(value)
+  if (v.codex !== undefined && (!spec || !validGuidedCodex(spec, v.codex))) return undefined
   const row = (value: unknown) => {
     const r = object(value)
     return { instance_id: identifier(r.instance_id), session_id: identifier(r.session_id),
       state: member(r.state, GUIDED_AD_STATES), launch_started_at: timestamp(r.launch_started_at), state_changed_at: timestamp(r.state_changed_at) }
   }
   const projected = { ...guidedFailureMetadata(v), wizard: row(v.wizard), bot: row(v.bot),
+    codex: v.codex,
     startedAt: timestamp(v.startedAt), updatedAt: timestamp(v.updatedAt) }
   const text = JSON.stringify(projected, null, 2) + '\n'
   if (Buffer.byteLength(text) > GUIDED_STATE_MAX_BYTES || rawViolations(text, secrets)) return undefined
@@ -70,16 +72,21 @@ export function safeGuidedState(value: unknown, secrets: readonly string[]): str
 }
 
 /** The host accepts only the bounded JSON text exported by the driver. */
-export function readGuidedState(value: unknown, secrets: readonly string[]): string | undefined {
+export function readGuidedState(value: unknown, secrets: readonly string[], spec?: GuidedSpec, finish?: GuidedProjection): string | undefined {
   if (typeof value !== 'string' || Buffer.byteLength(value) > GUIDED_STATE_MAX_BYTES || rawViolations(value, secrets)) return undefined
   try {
     const parsed = JSON.parse(value)
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
-    return safeGuidedState(parsed, secrets)
+    const text = safeGuidedState(parsed, secrets, spec)
+    if (finish && (!spec || !validGuidedCodex(spec, finish.codex) || !validGuidedCodex(spec, parsed.codex) || text !== value
+      || parsed.phase !== 'finish' || parsed.wizard?.instance_id !== finish.wizard.instance
+      || parsed.wizard?.session_id !== finish.wizard.session || parsed.bot?.instance_id !== finish.bot.instance
+      || parsed.bot?.session_id !== finish.bot.session)) return undefined
+    return text
   } catch { return undefined }
 }
 
 export function guidedDiagnosticExport(state: unknown, secrets: readonly string[]) {
   const s = object(state), value = { ...s, wizardState: object(s.wizard).state }
-  return { diagnostics: guidedFailureMetadata(value, secrets), stateProjection: safeGuidedState(value, secrets) }
+  return { diagnostics: guidedFailureMetadata(value, secrets), stateProjection: safeGuidedState(value, secrets, s.spec as GuidedSpec | undefined) }
 }

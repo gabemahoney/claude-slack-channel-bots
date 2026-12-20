@@ -1,12 +1,16 @@
-import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
+import { expectRejection, expectRejectionToThrow, expectResolution } from './test-helpers/promise-assertions.ts'
 import { afterEach, describe, expect, test } from 'bun:test'
+import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, chmodSync, rmSync, readFileSync, statSync, readdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { guidedSpec, guidedPrompt, guidedProblems, guidedInputReceived, inspectGeneratedSetup, generatedSetupReady, safeInstructionsReview, GUIDED_INSTRUCTIONS_MAX_BYTES, GUIDED_TURN_LIMIT, inspectGuidedConversation, type GuidedProjection } from '../ci-live/lib/guided-setup.ts'
+import { dirname, join } from 'node:path'
+import { guidedSpec, guidedPrompt, guidedProblems, guidedInputReceived, inspectGeneratedSetup, generatedSetupReady, safeInstructionsReview,
+  guidedCodexChecks, guidedCodexLaunch, guidedCodexSelector, GUIDED_INSTRUCTIONS_MAX_BYTES, GUIDED_TURN_LIMIT, inspectGuidedConversation,
+  type GuidedProjection, type GuidedCodexLaunch, type GuidedCodexIO } from '../ci-live/lib/guided-setup.ts'
 import { guidedAgent, spawnGuidedWizard, GuidedWaitingDeadline } from '../ci-live/lib/guided-agent.ts'
 import { privateText, scanGuidedFiles } from '../ci-live/lib/guided-files.ts'
-import { createScratchCodexLifecycle, CODEX_AUTH_MOUNT } from '../ci-live/lib/codex-scratch.ts'
+import { createScratchCodexLifecycle, CODEX_AUTH_MOUNT, CODEX_NATIVE, CODEX_RELEASE, CODEX_VERIFIER } from '../ci-live/lib/codex-scratch.ts'
 import { checkCodexScratchConfigKeys, encodeCodexHostConfigKeys } from '../ci-live/lib/codex-config-keys.ts'
 import { createGuidedService, guidedStateSink, GUIDED_DRIVER_FILES } from '../ci-live/lib/guided-run.ts'
 import { guidedDiagnosticExport, GUIDED_STEPS, GUIDED_AD_STATES, GUIDED_READINESS, GUIDED_STATE_MAX_BYTES } from '../ci-live/lib/guided-diagnostics.ts'
@@ -16,6 +20,7 @@ import { DRY_RUN_IDS, type CheckContext } from '../ci-live/checks/context.ts'
 import { Redactor } from '../ci-live/lib/redact.ts'
 import { assertNoLeak, fakeToken, BOT_TOKEN_PREFIX, LEAK_SENTINEL, writtenFile } from './test-helpers/credentials.ts'
 import { virtualClock } from './test-helpers/ci-live.ts'
+import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { requiredSection } from './test-helpers/markdown.ts'
 
 const spec = (agent: 'claude' | 'codex' = 'codex') => guidedSpec('1700000000', agent, 'ab'.repeat(12), 'model-under-test', ['C0DHOME', 'C0COORD'], 'U0BOTD', 'B0BOTD')
@@ -44,9 +49,20 @@ function refusal(call: () => unknown): unknown {
   try { call() } catch (error) { return error }
   throw new Error('expected a refusal')
 }
-function proof(s = spec()): GuidedProjection {
+// Synthetic verifier output only. The historical receipt capture has its own provenance.
+const releaseLine = () => JSON.stringify(CODEX_RELEASE) + '\n'
+const checkoutVerifier = () => readFileSync(join(import.meta.dir, '../docker/install-real-codex.sh'), 'utf8')
+const RECEIPT_DIR = join(import.meta.dir, 'fixtures/codex-0.166.0')
+function historicalCodex(): { version: string; executable: string } {
+  return JSON.parse(readFileSync(join(RECEIPT_DIR, 'provenance.json'), 'utf8')).native
+}
+function launches(s: ReturnType<typeof spec>) {
+  const instances = s.agent === 'codex' ? [s.name, 'cscb_' + s.name] : ['cscb_' + s.name]
+  return instances.map(id => guidedCodexLaunch(s, id, releaseLine()))
+}
+function proof(s = spec(), codex = launches(s)): GuidedProjection {
   return {
-    run: s.run, agent: s.agent, nonce: s.nonce,
+    run: s.run, agent: s.agent, nonce: s.nonce, codex,
     wizard: { instance: `guided_${s.agent}_${s.nonce}`, session: 'wizard-session', skillTargetCorrect: true,
       facts: { records: 8, assistants: 3, tools: 2, skillUsed: true, credentialHandoff: true, loginHandoff: true, recommendedPolicy: true, violations: 0 } },
     bot: { instance: `cscb_${s.name}`, session: 'bot-session', agent: 'codex', fresh: true },
@@ -58,6 +74,41 @@ function proof(s = spec()): GuidedProjection {
     scans: { sources: 9, complete: true, violations: 0 }, restored: true,
   }
 }
+
+describe('Guided Setup synthetic Codex verification', () => {
+  const badOutput: [string, () => string][] = [
+    ['missing', () => ''],
+    ['version only', () => CODEX_RELEASE.version],
+    ['truncated', () => releaseLine().trimEnd()],
+    ['malformed', () => '{\n'],
+    ['duplicate record', () => releaseLine().repeat(2)],
+    ['shadowed key', () => releaseLine().replace('{', '{"version":"stale",')],
+    ['wrong platform', () => releaseLine().replace(CODEX_RELEASE.target, 'other-platform')],
+    ['wrong artifact', () => releaseLine().replace(CODEX_RELEASE.archiveSha256, '0'.repeat(64))],
+    ['wrong executable', () => releaseLine().replace(CODEX_RELEASE.executable, CODEX_NATIVE)],
+    ['contaminated', () => releaseLine() + fakeToken(BOT_TOKEN_PREFIX, 'verifier')],
+  ]
+  test.each(badOutput)('rejects %s verifier output without echoing it', (_fault, output) => {
+    const s = spec(), error = refusal(() => guidedCodexLaunch(s, s.name, output()))
+    assertNoLeak(error)
+    expect(String(error)).toContain('Codex verification failed')
+  })
+
+  test.each(['claude', 'codex'] as const)('the %s state exporter withholds bad Bot proof even with valid AD rows', agent => {
+    const s = spec(agent), state = { ...diagnosticState(s, 'finish', 'finish'), spec: s, codex: launches(s) }
+    const clean = guidedDiagnosticExport(state, [])
+    expect(JSON.parse(clean.stateProjection!).codex).toEqual(state.codex)
+    const bot = state.codex.at(-1)!
+    bot.selected = '/other/codex'
+    const mismatch = guidedDiagnosticExport(state, [])
+    bot.selected = CODEX_NATIVE
+    Object.assign(bot, { raw: fakeToken(BOT_TOKEN_PREFIX, 'untrusted-field') })
+    const contaminated = guidedDiagnosticExport(state, [])
+    assertNoLeak({ clean, mismatch, contaminated })
+    expect(mismatch.stateProjection).toBeUndefined()
+    expect(contaminated.stateProjection).toBeUndefined()
+  })
+})
 
 function conversation(text: string, tool = 'Read', input: unknown = { file_path: '/fixture/skill/SKILL.md' }) {
   return [
@@ -607,11 +658,49 @@ function diagnosticState(s = spec(), step = 'wizard-turn', phase = 'wizard') {
     startedAt: stamp, updatedAt: stamp }
 }
 
+const codexRoles = [['claude', 'bot'], ['codex', 'wizard'], ['codex', 'bot']] as const
+const verifierDigest = (text: string) => createHash('sha256').update(text).digest('hex')
+
+// Only the image I/O is synthetic. Production chooses which files to read,
+// when to invoke the verifier and which observed row owns each launch.
+function codexImage(s: ReturnType<typeof spec>) {
+  const root = dirname(s.home), selector = guidedCodexSelector(s), state = diagnosticState(s)
+  const rows = { wizard: { ...state.wizard, agent: s.agent }, bot: { ...state.bot, agent: 'codex' } }
+  const config = join(s.home, '.config/agent-director/config.toml')
+  const paths = { wizard: join(root, 'guard-wizard/codex-release.json'), bot: join(root, 'guard-bot/codex-release.json') }
+  const files = new Map([[config, selector.config], [selector.path, selector.script], [paths.bot, releaseLine()]])
+  if (s.agent === 'codex') files.set(paths.wizard, releaseLine())
+  const commands: string[][] = [], reads: string[] = []
+  const io: GuidedCodexIO = {
+    readVerifier(path) {
+      if (path !== CODEX_VERIFIER) throw new Error('unknown verifier')
+      return checkoutVerifier()
+    },
+    which: (scenario, name) => scenario.home === s.home && name === 'codex' ? '/usr/local/bin/codex' : null,
+    realpath: path => path === '/usr/local/bin/codex' ? CODEX_RELEASE.executable : '/unknown',
+    privateText(base, path, limit) {
+      reads.push(path)
+      const text = files.get(path)
+      if (base !== root || text === undefined || Buffer.byteLength(text) > limit) throw new Error('private file unavailable')
+      return text
+    },
+    mode: path => path === selector.path ? 0o700 : 0,
+    command: async (_scenario, argv) => { commands.push(argv); return releaseLine() },
+  }
+  const checks = guidedCodexChecks(io)
+  return { checks, io, rows, files, paths, config, selector, commands, reads }
+}
+
 function harness(fault?: 'wizard' | 'foreign' | 'raw' | 'skill', instructionsAddition = '', stateDir?: string) {
   const clock = virtualClock(), calls: string[] = [], output: string[] = [], written: string[] = []
   const retained: { name: string; text: string }[] = [], states: { name: string; text: string }[] = [], secrets: string[] = []
+  const verifierDigests: string[] = [], verifierErrors: unknown[] = []
+  const images = { claude: codexImage(spec('claude')), codex: codexImage(spec()) }
+  let savedLaunches: GuidedCodexLaunch[] | undefined
   let current = spec(), posts = 0
-  const service = createGuidedService({ model: current.model, nonce: () => current.nonce, secrets: () => secrets, source: () => '// inert injected fixture', restoreCredentials: () => calls.push('restore'), retainInstructions: (name, text) => { retained.push({ name, text }) },
+  const service = createGuidedService({ model: current.model, nonce: () => current.nonce, secrets: () => secrets,
+    source: file => file === 'install-real-codex.sh' ? checkoutVerifier() : '// inert injected fixture',
+    restoreCredentials: () => calls.push('restore'), retainInstructions: (name, text) => { retained.push({ name, text }) },
     retainState: (name, text) => { if (stateDir) guidedStateSink(stateDir)(name, text); states.push({ name, text }); calls.push('retain-state') } })
   const ctx = {
     mode: 'real', runId: current.run, clock, runNotes: [], ids: { ...DRY_RUN_IDS, dHome: 'C0DHOME', coordination: 'C0COORD',
@@ -621,25 +710,43 @@ function harness(fault?: 'wizard' | 'foreign' | 'raw' | 'skill', instructionsAdd
       name: 'cscb-live-1700000000', writeFile: async (_p: string, bytes: string) => { written.push(bytes) },
       exec: async (argv: string[], options?: { stdin?: string }) => {
         const phase = argv[2] ?? 'mkdir'
-        if (options?.stdin) current = JSON.parse(options.stdin).spec
+        const input = options?.stdin && JSON.parse(options.stdin)
+        if (input) {
+          current = input.spec
+          if (phase === 'prepare' || phase === 'wizard') verifierDigests.push(input.verifierSha256)
+        }
         calls.push(phase)
+        const image = images[current.agent]
         let value: unknown = { prepared: true }
+        if (phase === 'prepare') {
+          savedLaunches = undefined
+          try { await image.checks.verifyGuidedInstall(current, input.verifierSha256) }
+          catch (error) {
+            verifierErrors.push(error)
+            // Even nominal success metadata must not override a nonzero exit.
+            return { code: 1, stdout: JSON.stringify(value), stderr: fakeToken(BOT_TOKEN_PREFIX, 'old-image'), timedOut: false }
+          }
+        }
         if (fault === 'skill' && phase === 'prepare') value = { error_code: 'skill_unavailable' }
         if (phase === 'cleanup') value = { complete: true, sources: 9, violations: fault === 'raw' ? 1 : 0 }
         if (phase === 'wizard') {
+          image.checks.checkVerifier(input.verifierSha256)
           await spawnGuidedWizard({ ad: wizardAd }, current)
-          value = { instance: `cscb_${current.name}`, session: 'bot-session' }
+          savedLaunches = image.checks.codexLaunches(current, image.rows, secrets)
+          value = { instance: `cscb_${current.name}`, session: 'bot-session', codex: savedLaunches }
         }
         if (phase === 'finish') {
-          const p = proof(current)
+          const p = proof(current, image.checks.codexLaunches(current, image.rows, secrets))
           p.instructionsReview = { text: withSignature(`${shippedTemplate()}\n${instructionsAddition}`, current), items: [] }
-          p.replies = JSON.parse(options!.stdin!).replies.map((r: any) => ({ ...r, receivedInput: true }))
+          p.replies = input.replies.map((r: any) => ({ ...r, receivedInput: true }))
           if (fault === 'foreign') p.replies[0]!.user = 'U0OTHER'
           if (fault === 'raw') p.scans.violations++
           value = p
         }
-        if (phase !== 'cleanup') value = { ...value as object, ...guidedDiagnosticExport(diagnosticState(current,
-          phase === 'wizard' ? 'wizard-turn' : phase, phase), secrets) }
+        if (phase !== 'cleanup') value = { ...value as object, ...guidedDiagnosticExport({
+          ...diagnosticState(current, phase === 'wizard' ? 'wizard-turn' : phase, phase), spec: current,
+          codex: phase === 'finish' || (phase === 'wizard' && fault !== 'wizard') ? savedLaunches : undefined,
+        }, secrets) }
         return { code: phase === fault || fault === 'skill' && phase === 'prepare' ? 1 : 0, stdout: JSON.stringify(value), stderr: '', timedOut: false }
       },
     },
@@ -650,8 +757,86 @@ function harness(fault?: 'wizard' | 'foreign' | 'raw' | 'skill', instructionsAdd
   const run = (only: string[] = []) => runChecks([...GUIDED_CHECKS, guidedCompleteCheck], ctx, {
     only, available: new Set(['workspace']), now: clock.now, log: { info: s => output.push(s) },
   })
-  return { ctx, run, calls, output, written, retained, states, secrets }
+  return { ctx, run, calls, output, written, retained, states, secrets, verifierDigests, verifierErrors, images, posts: () => posts }
 }
+
+describe('Guided Setup production Codex checks', () => {
+  test.each(['missing', 'shadowed PATH', 'wrong target', 'altered config', 'altered selector', 'wrong mode'] as const)(
+    'rejects %s before running the image verifier', async fault => {
+      const s = spec(), image = codexImage(s), digest = verifierDigest(checkoutVerifier())
+      expect(image.checks.checkSelector(s)).toBe('/usr/local/bin/codex')
+      if (fault === 'missing') image.io.which = () => null
+      // The shadow still resolves to the right native file. Check PATH independently.
+      if (fault === 'shadowed PATH') {
+        image.io.which = () => join(s.home, '.bun/bin/codex')
+        image.io.realpath = () => CODEX_RELEASE.executable
+      }
+      if (fault === 'wrong target') image.io.realpath = () => '/other/bin/codex'
+      if (fault === 'altered config') image.files.set(image.config, image.selector.config.replace('codex_path', 'wrong_key'))
+      if (fault === 'altered selector') image.files.set(image.selector.path, image.selector.script + '# changed\n')
+      if (fault === 'wrong mode') image.io.mode = () => 0o755
+      const error = await expectRejection(image.checks.verifyGuidedInstall(s, digest))
+      const launchError = refusal(() => image.checks.codexLaunches(s, image.rows, []))
+      assertNoLeak({ error, launchError, commands: image.commands })
+      expect(image.commands).toEqual([])
+      for (const e of [error, launchError]) expect(String(e)).toContain('Codex verification failed')
+    },
+  )
+
+  test.each(['nonzero', 'duplicate', 'substituted'] as const)('preflight rejects %s verifier output', async fault => {
+    const s = spec(), image = codexImage(s), command = image.io.command
+    image.io.command = async (...args) => {
+      const line = await command(...args)
+      if (fault === 'nonzero') throw new Error('verifier refused')
+      return fault === 'duplicate' ? line.repeat(2) : line.replace(CODEX_RELEASE.executable, CODEX_NATIVE)
+    }
+    const error = await expectRejection(image.checks.verifyGuidedInstall(s, verifierDigest(checkoutVerifier())))
+    assertNoLeak({ error, commands: image.commands })
+    expect(image.commands).toHaveLength(1)
+  })
+
+  test.each(codexRoles)('GS-%s binds the %s proof to its observed Codex row and scans before export', (agent, role) => {
+    const s = spec(agent), { checks, rows } = codexImage(s)
+    const foreign = (patch: object) => ({ ...rows, [role]: { ...rows[role], ...patch } })
+    const errors = [
+      refusal(() => checks.codexLaunches(s, foreign({ agent: 'claude' }), [])),
+      refusal(() => checks.codexLaunches(s, foreign({ instance_id: 'another-instance' }), [])),
+      refusal(() => checks.codexLaunches(s, rows, [CODEX_RELEASE.archiveSha256])),
+    ]
+    assertNoLeak(errors)
+    for (const error of errors) {
+      expect(String(error)).toContain('Codex verification failed')
+      expect(String(error)).not.toContain(CODEX_RELEASE.archiveSha256)
+    }
+  })
+
+  test.each(codexRoles.flatMap(([agent, role]) => (['missing', 'substituted'] as const).map(fault => [agent, role, fault] as const)))(
+    'GS-%s cannot certify the %s when its proof is %s', async (agent, role, fault) => {
+      const h = harness(), s = spec(agent), image = h.images[agent], id = `GS-${agent}`
+      const matched = image.checks.codexLaunches(s, image.rows, [])
+      expect(matched).toEqual(launches(s))
+      const matchedReads = image.reads.filter(path => path.endsWith('/codex-release.json'))
+      // Remove one role before the wizard response or substitute it after
+      // the valid wizard projection, so finish has to read the files afresh.
+      const phase = fault === 'missing' ? 'wizard' : 'finish', exec = h.ctx.container.exec
+      h.ctx.container.exec = async (args, options) => {
+        if (args[2] === phase) {
+          if (fault === 'missing') image.files.delete(image.paths[role])
+          else image.files.set(image.paths[role], releaseLine().replace(CODEX_RELEASE.archiveSha256, '0'.repeat(64)))
+        }
+        return exec(args, options)
+      }
+      const results = await expectResolution(h.run([id])), row = results.find(r => r.id === id)!
+      assertNoLeak({ matched, results, states: h.states, retained: h.retained, notes: h.ctx.runNotes, logs: h.output, commands: image.commands })
+      expect(row.status).toBe('FAIL')
+      expect(row.reason).toContain(`${phase} failed`)
+      expect(matchedReads).toEqual(agent === 'codex' ? [image.paths.wizard, image.paths.bot] : [image.paths.bot])
+      expect(h.posts()).toBe(phase === 'wizard' ? 0 : s.channels.length)
+      expect(results.find(r => r.id === 'GS-complete')?.status).toBe('FAIL')
+      expect(await expectResolution(h.ctx.guided!.close())).toBe(true)
+    },
+  )
+})
 
 describe('Guided Setup safe failure diagnostics', () => {
   const roots: string[] = []
@@ -741,6 +926,9 @@ describe('Guided Setup safe failure diagnostics', () => {
     expect(readdirSync(root)).toEqual([name])
     expect(statSync(path).mode & 0o777).toBe(0o600)
     const beforeCleanup = readFileSync(path, 'utf8'), value = JSON.parse(beforeCleanup)
+    assertNoLeak({ files: writtenFile(root), states: h.states })
+    expect(beforeCleanup).toBe(h.states[0]!.text)
+    if (outcome === 'success') expect(value.codex).toEqual(launches(spec()))
     expect(value.phase).toBe(outcome === 'failure' ? 'wizard' : 'finish')
     expect(value.step).toBe(outcome === 'failure' ? 'wizard-turn' : 'finish')
     expect(value.wizard).toMatchObject({ instance_id: `guided_codex_${spec().nonce}`, session_id: 'wizard-session', state: 'working' })
@@ -783,14 +971,23 @@ describe('Guided Setup safe failure diagnostics', () => {
     assertNoLeak({ native, error, files: writtenFile(root) })
   })
   test.each(['oversize', 'malformed', 'scan', 'write', 'absent', 'non-string object', 'non-string number', 'non-string null',
-    'JSON null', 'JSON array', 'JSON string', 'JSON number', 'JSON boolean'] as const)('%s state failure cannot certify a successful run', async fault => {
+    'JSON null', 'JSON array', 'JSON string', 'JSON number', 'JSON boolean', 'earlier phase', 'other wizard session',
+    'other Bot session', 'other wizard instance', 'other Bot instance', 'duplicate proof key'] as const)('%s state failure cannot certify a successful run', async fault => {
     const root = scratch(), h = harness(undefined, '', root), secret = fakeToken(BOT_TOKEN_PREFIX, 'success-state')
     const exec = h.ctx.container.exec
     h.ctx.container.exec = async (args, options) => {
       const r = await exec(args, options)
       if (args[2] === 'finish') {
         const v = JSON.parse(r.stdout)
+        const state = JSON.parse(v.stateProjection)
+        const altered = (fields: object) => JSON.stringify({ ...state, ...fields }, null, 2) + '\n'
         const rejected: Record<string, unknown> = { absent: undefined, 'non-string object': {}, 'non-string number': 7, 'non-string null': null,
+          'earlier phase': altered({ phase: 'wizard' }),
+          'other wizard session': altered({ wizard: { ...state.wizard, session_id: 'foreign' } }),
+          'other Bot session': altered({ bot: { ...state.bot, session_id: 'foreign' } }),
+          'other wizard instance': altered({ wizard: { ...state.wizard, instance_id: 'foreign' } }),
+          'other Bot instance': altered({ bot: { ...state.bot, instance_id: 'foreign' } }),
+          'duplicate proof key': v.stateProjection.replace('"codex":', '"codex": null,\n  "codex":'),
           'JSON null': 'null', 'JSON array': '[]', 'JSON string': '"private state text"', 'JSON number': '7', 'JSON boolean': 'false' }
         v.stateProjection = fault in rejected ? rejected[fault]
           : fault === 'oversize' ? ' '.repeat(GUIDED_STATE_MAX_BYTES + 1) : fault === 'malformed' ? '{'
@@ -1037,13 +1234,131 @@ describe('registered Guided Setup checks', () => {
   })
 
   test('real check orchestration keeps each wizard and Bot separately attributable', async () => {
-    const h = harness(), results = await h.run()
+    const h = harness(), results = await expectResolution(h.run())
     expect(results.map(r => [r.id, r.status])).toEqual([['GS-claude', 'PASS'], ['GS-codex', 'PASS'], ['GS-complete', 'PASS']])
+    // Cross-check the live expected identity with the checkout, independently
+    // of the producer and validator sharing the same release object.
+    const installer = checkoutVerifier()
+    expect(h.verifierDigests).toEqual(Array(4).fill(verifierDigest(installer)))
+    const version = /^version=(\S+)$/m.exec(installer)![1]!
+    const release = { version, target: /^target=(\S+)$/m.exec(installer)![1],
+      archiveSha256: /^archive_sha256=([a-f0-9]{64})$/m.exec(installer)![1], executable: `/opt/codex/${version}/bin/codex` }
+    expect(h.states).toHaveLength(2)
+    for (const agent of ['claude', 'codex'] as const) {
+      const s = spec(agent), instances = agent === 'claude' ? [`cscb_${s.name}`] : [s.name, `cscb_${s.name}`]
+      const expected = instances.map(instance => ({ instance, selector: `${dirname(s.home)}/codex-native`,
+        selected: `/opt/codex/${version}/codex`, release }))
+      const lines = results.find(r => r.id === `GS-${agent}`)!.evidence
+      expect(lines.filter(line => line.startsWith('recorded: codex-native ')))
+        .toEqual(expected.map(entry => `recorded: codex-native ${JSON.stringify(entry)}`))
+      const state = h.states.find(file => file.name === `guided-${agent}-${s.nonce}-state.json`)!
+      expect(JSON.parse(state.text).codex).toEqual(expected)
+    }
+    h.ctx.runId = 'otherrun'
+    expect((await expectResolution(guidedCompleteCheck.run(h.ctx))).status).toBe('FAIL')
     expect(h.calls.filter(c => c === 'wizard')).toHaveLength(2)
     expect(h.calls.filter(c => c === 'restore')).toHaveLength(2)
     expect(await h.ctx.guided!.close()).toBe(true)
-    assertNoLeak({ results, logs: h.output, files: h.written })
+    assertNoLeak({ results, logs: h.output, files: h.written, states: h.states, retained: h.retained })
   })
+
+  test.each(['claude', 'codex'] as const)('GS-%s sends the checkout verifier digest and stops on a stale image', async agent => {
+    const h = harness(), s = spec(agent), image = h.images[agent]
+    const current = checkoutVerifier(), stale = current.replace(/^version=.+$/m, `version=${historicalCodex().version}`)
+    await expectResolution(image.checks.verifyGuidedInstall(s, verifierDigest(current)))
+    expect(image.commands).toEqual([['/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', '/bin/bash', CODEX_VERIFIER, '--verify', '/usr/local/bin/codex']])
+    image.commands.length = 0
+    // Change only the bytes. The command would still return the exact current proof.
+    image.io.readVerifier = () => Buffer.from(stale)
+    const results = await expectResolution(h.run([`GS-${agent}`]))
+    assertNoLeak({ results, errors: h.verifierErrors, commands: image.commands, notes: h.ctx.runNotes, logs: h.output, states: h.states, files: h.written })
+    expect(image.commands).toEqual([])
+    expect(h.verifierErrors).toHaveLength(1)
+    expect(h.verifierDigests).toEqual([verifierDigest(current)])
+    expect(h.written).not.toContain(current)
+    const row = results.find(r => r.id === `GS-${agent}`)!
+    expect(row.status).toBe('FAIL')
+    expect(row.reason).toContain('prepare failed')
+    expect(results.find(r => r.id === 'GS-complete')?.status).toBe('FAIL')
+    expect(h.calls).not.toContain('wizard')
+    expect(h.posts()).toBe(0)
+    expect(h.calls.slice(-2)).toEqual(['cleanup', 'restore'])
+    expect(await expectResolution(h.ctx.guided!.close())).toBe(true)
+  })
+
+  test.each(['wizard', 'finish'] as const)('a later valid %s proof cannot mask a duplicate JSON key', async phase => {
+    const h = harness(), exec = h.ctx.container.exec
+    h.ctx.container.exec = async (args, options) => {
+      const result = await exec(args, options)
+      if (args[2] === phase) result.stdout = result.stdout.replace('"codex":', '"codex":null,"codex":')
+      return result
+    }
+    const results = await expectResolution(h.run(['GS-codex']))
+    assertNoLeak({ results, logs: h.output, states: h.states, retained: h.retained, notes: h.ctx.runNotes })
+    expect(results.find(r => r.id === 'GS-codex')?.reason).toContain(`${phase} failed`)
+    expect(results.find(r => r.id === 'GS-complete')?.status).toBe('FAIL')
+    expect(h.posts()).toBe(phase === 'wizard' ? 0 : spec().channels.length)
+    expect(await expectResolution(h.ctx.guided!.close())).toBe(true)
+  })
+
+  type Boundary = 'wizard' | 'finish' | 'state'
+  type Change = (launches: GuidedCodexLaunch[]) => unknown
+  const defects: [Boundary, string, Change][] = [
+    ['wizard', 'absent', () => undefined],
+    ['wizard', 'version only', () => CODEX_RELEASE.version],
+    ['wizard', 'missing Bot', rows => rows.slice(0, -1)],
+    ['wizard', 'wrong Bot selection', rows => { rows.at(-1)!.selected = '/other/codex'; return rows }],
+    ['wizard', 'stale version', rows => { Object.assign(rows.at(-1)!.release, { version: historicalCodex().version }); return rows }],
+    ['finish', 'absent', () => undefined],
+    ['finish', 'malformed', () => [null]],
+    ['finish', 'duplicate Bot', rows => [...rows, rows.at(-1)]],
+    ['finish', 'different selector', rows => { rows.at(-1)!.selector += '-another-run'; return rows }],
+    ['finish', 'wrong artifact', rows => { Object.assign(rows.at(-1)!.release, { archiveSha256: '0'.repeat(64) }); return rows }],
+    ['finish', 'wrong executable', rows => { Object.assign(rows.at(-1)!.release, { executable: CODEX_NATIVE }); return rows }],
+    ['finish', 'untrusted field', rows => { Object.assign(rows.at(-1)!, { detail: fakeToken(BOT_TOKEN_PREFIX, 'launch') }); return rows }],
+    ['state', 'absent', () => undefined],
+    ['state', 'foreign instance', rows => { rows.at(-1)!.instance = 'another-bot'; return rows }],
+    ['state', 'stale version', rows => { Object.assign(rows.at(-1)!.release, { version: historicalCodex().version }); return rows }],
+    ['state', 'secret', rows => { rows.at(-1)!.selector = fakeToken(BOT_TOKEN_PREFIX, 'state-selector'); return rows }],
+  ]
+  const wizardDefects: [Boundary, string, Change][] = [
+    ['wizard', 'missing wizard', rows => rows.slice(1)],
+    ['finish', 'wizard replaced by Bot', rows => [rows[1], rows[1]]],
+    ['state', 'wrong wizard selection', rows => { rows[0]!.selected = '/other/codex'; return rows }],
+  ]
+  test.each((['claude', 'codex'] as const).flatMap(agent =>
+    (agent === 'codex' ? [...defects, ...wizardDefects] : defects).map(row => [agent, ...row] as const)))(
+    'GS-%s rejects %s verification with %s and invalidates an earlier PASS', async (agent, boundary, _name, change) => {
+      const h = harness(), id = `GS-${agent}`, exec = h.ctx.container.exec
+      const before = await expectResolution(h.run())
+      expect(verdictOf(before)).toBe('PASS')
+      expect(h.ctx.guided!.complete(h.ctx.runId)).toBe(true)
+      const posts = h.posts(), states = h.states.length
+      h.ctx.container.exec = async (args, options) => {
+        const r = await exec(args, options)
+        if (args[2] === (boundary === 'wizard' ? 'wizard' : 'finish')) {
+          const value = JSON.parse(r.stdout)
+          const target = boundary === 'state' ? JSON.parse(value.stateProjection) : value
+          target.codex = change(target.codex)
+          if (boundary === 'state') value.stateProjection = JSON.stringify(target, null, 2) + '\n'
+          r.stdout = JSON.stringify(value)
+        }
+        return r
+      }
+      const results = await expectResolution(h.run([id])), row = results.find(r => r.id === id)!
+      assertNoLeak({ before, results, states: h.states, retained: h.retained, notes: h.ctx.runNotes, logs: h.output, files: h.written })
+      expect(row.status).toBe('FAIL')
+      expect(row.reason).toContain(boundary === 'wizard' ? 'wizard failed' : boundary === 'finish'
+        ? 'Codex launch verification missing or mismatched' : 'state projection withheld')
+      expect(row.evidence.some(line => line.startsWith('recorded: codex-native '))).toBe(false)
+      expect(results.find(r => r.id === 'GS-complete')?.status).toBe('FAIL')
+      if (boundary === 'wizard') expect(h.posts()).toBe(posts)
+      else expect(h.states).toHaveLength(states)
+      expect(h.calls.at(-1)).toBe('restore')
+      expect(await expectResolution(h.ctx.guided!.close())).toBe(true)
+    },
+  )
+
   test('cancelled Guided close fences late native results and starts no second closer', async () => {
     const h = harness(), results = await h.run(), abort = new AbortController()
     const original = h.ctx.container.exec
@@ -1166,6 +1481,110 @@ describe('native structured evidence and scratch files', () => {
   afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
   function scratch() { const root = mkdtempSync(join(tmpdir(), 'guided-policy-')); roots.push(root); return root }
 
+  // Run the generated gate in a private directory. Only the paths are remapped.
+  // The verifier stand-in compares inert files. Installer tests own the real package digest.
+  function selectorFixture(agent: 'claude' | 'codex', role: 'wizard' | 'bot') {
+    const root = scratch(), s = spec(agent), selector = guidedCodexSelector(s)
+    expect(selector.path).toBe(`${dirname(s.home)}/codex-native`)
+    expect(Bun.TOML.parse(selector.config)).toMatchObject({ launch: { codex_path: selector.path } })
+    const script = selector.script.replaceAll(dirname(s.home), '.').replaceAll('/etc/cscb-ci-image', './image')
+      .replaceAll(CODEX_VERIFIER, './verify').replaceAll(CODEX_NATIVE, './selected')
+    expect(script).toContain('exec ./selected ')
+    expect(script.replace(JSON.stringify(CODEX_RELEASE), '')).not.toMatch(/\/opt\/|\/home\/testuser|\/etc\/cscb-ci-image/)
+    const file = (name: string) => join(root, name)
+    const selected = '#!/bin/bash\nprintf "%s\\n" "$@" >> ran\nif [[ $1 == --version ]]; then echo changed-banner; fi\n'
+    writeFileSync(file('image'), '')
+    writeFileSync(file('selected'), selected, { mode: 0o700 })
+    writeFileSync(file('trusted'), selected)
+    writeFileSync(file('answer'), releaseLine())
+    writeFileSync(file('verify'), [
+      '[[ $# == 2 && $1 == --verify && $2 == ./selected ]] || exit 1',
+      'cmp -s "$2" trusted || exit 1',
+      'cat answer',
+      '[[ ! -e refuse ]]',
+    ].join('\n'))
+    mkdirSync(file('guard-wizard'))
+    mkdirSync(file('guard-bot'))
+    const proofPath = file(`guard-${role}/codex-release.json`)
+    function run(...args: string[]) {
+      const { status, signal, error, stdout, stderr } = spawnSync('/bin/bash', ['-c', script, 'selector', ...(args.length ? args : ['launch-request'])], {
+        cwd: root, env: hostSafeChildEnv(root, { tools: [], extras: { CODEX_HOME: `./${role}-home` } }),
+        encoding: 'utf8', timeout: 2_000,
+      })
+      assertNoLeak({ error, stdout, stderr, files: writtenFile(root) })
+      expect(error).toBeUndefined()
+      expect(signal).toBeNull()
+      return status
+    }
+    return { run, file, selected, proofPath, root, s }
+  }
+
+  test.each(codexRoles)(
+    'the %s selector keeps the AD probe separate from the %s launch', (agent, role) => {
+      const h = selectorFixture(agent, role)
+      const files = () => readdirSync(dirname(h.proofPath))
+      const calls = () => readFileSync(h.file('ran'), 'utf8').trimEnd().split('\n')
+      const args = ['--model', h.s.model]
+      expect(h.run('--version')).toBe(0)
+      expect(files()).toEqual([])
+      expect(calls()).toEqual(['--version'])
+      expect(h.run(...args)).toBe(0)
+      expect(files()).toEqual(['codex-release.json'])
+      expect(readFileSync(h.proofPath, 'utf8')).toBe(releaseLine())
+      const launched = calls()
+      expect(launched.slice(-args.length)).toEqual(args)
+      expect(h.run(...args)).toBe(70)
+      expect(calls()).toEqual(launched)
+      expect(h.run('--version')).toBe(0)
+      expect(calls()).toEqual([...launched, '--version'])
+      expect(readFileSync(h.proofPath, 'utf8')).toBe(releaseLine())
+    },
+  )
+
+  test.each(['refused', 'wrong proof'] as const)('AD probe fails before exec on %s', fault => {
+    const h = selectorFixture('codex', 'wizard')
+    if (fault === 'refused') writeFileSync(h.file('refuse'), '')
+    else writeFileSync(h.file('answer'), releaseLine().repeat(2))
+    expect(h.run('--version')).not.toBe(0)
+    expect(readdirSync(dirname(h.proofPath))).toEqual([])
+    expect(readdirSync(h.root)).not.toContain('ran')
+  })
+
+  test('only a single --version argument counts as an AD probe', () => {
+    const h = selectorFixture('claude', 'bot')
+    expect(h.run('--version', '--model', h.s.model)).toBe(0)
+    expect(readFileSync(h.proofPath, 'utf8')).toBe(releaseLine())
+  })
+
+  test.each(codexRoles)(
+    'the %s selector verifies the %s before exec, without probing its banner', (agent, role) => {
+      const h = selectorFixture(agent, role)
+      expect(h.run()).toBe(0)
+      const args = readFileSync(h.file('ran'), 'utf8').trimEnd().split('\n')
+      expect(args).not.toContain('--version')
+      expect(args.at(-1)).toBe('launch-request')
+      expect(statSync(h.proofPath).mode & 0o777).toBe(0o600)
+      const instance = role === 'wizard' ? h.s.name : `cscb_${h.s.name}`
+      const launch = guidedCodexLaunch(h.s, instance, readFileSync(h.proofPath, 'utf8'))
+      expect(launch).toEqual({ instance, selector: `${dirname(h.s.home)}/codex-native`, selected: CODEX_NATIVE, release: CODEX_RELEASE })
+      expect(h.run()).not.toBe(0)
+      expect(readFileSync(h.file('ran'), 'utf8').trimEnd().split('\n')).toEqual(args)
+    },
+  )
+
+  test.each(['wrong bytes', 'missing', 'refused', 'stale', 'duplicate', 'wrong folder'] as const)(
+    'the selector blocks %s before any executable call', fault => {
+      const h = selectorFixture('claude', fault === 'wrong folder' ? 'wizard' : 'bot')
+      if (fault === 'wrong bytes') writeFileSync(h.file('selected'), h.selected.replace('changed-banner', `codex-cli ${CODEX_RELEASE.version}`))
+      if (fault === 'missing') rmSync(h.file('selected'))
+      if (fault === 'refused') writeFileSync(h.file('refuse'), '') // nonzero exit despite the exact proof
+      if (fault === 'stale') writeFileSync(h.file('answer'), releaseLine().replaceAll(CODEX_RELEASE.version, historicalCodex().version))
+      if (fault === 'duplicate') writeFileSync(h.file('answer'), releaseLine().repeat(2))
+      expect(h.run()).not.toBe(0)
+      expect(readdirSync(h.root)).not.toContain('ran')
+    },
+  )
+
   test('the native installed-skill fragment proves invocation; a path mention or wrong source does not', () => {
     const path = '/installed/package/skills/setup-slack-channel-bots/SKILL.md', s = spec()
     const fragment = (text: string) => JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] } }) + '\n'
@@ -1178,12 +1597,24 @@ describe('native structured evidence and scratch files', () => {
     assertNoLeak(result)
   })
   test('Bot input correlation reads native user headers, not strings in tools or message bodies', () => {
-    const raw = readFileSync(new URL('./fixtures/codex-0.166.0/receipt-records.jsonl', import.meta.url), 'utf8')
+    const raw = readFileSync(join(RECEIPT_DIR, 'receipt-records.jsonl'), 'utf8')
     const reply = { channel: 'C0TESTCHAN1', inputTs: '1792000000.000200' }
     expect(guidedInputReceived(raw, reply)).toBe(true)
     expect(guidedInputReceived(raw, { ...reply, channel: 'C0OTHER' })).toBe(false)
     expect(guidedInputReceived(raw, { ...reply, inputTs: '1792000000.999999' })).toBe(false)
     expect(guidedInputReceived(raw.replaceAll('"role":"user"', '"role":"assistant"'), reply)).toBe(false)
+    // A matching historical receipt proves input correlation only.
+    const native = historicalCodex(), s = spec()
+    s.channels[0] = reply.channel
+    const p = proof(s)
+    expect(native.version).not.toBe(CODEX_RELEASE.version)
+    Object.assign(p.replies[0]!, reply, { threadTs: reply.inputTs, replyTs: '1792000001.000200', receivedInput: guidedInputReceived(raw, reply) })
+    const bot = p.codex!.at(-1)!
+    bot.selected = native.executable
+    Object.assign(bot.release, { version: native.version })
+    const problems = guidedProblems(s, p)
+    assertNoLeak(problems)
+    expect(problems).toEqual(['Guided Setup Codex launch verification missing or mismatched'])
   })
   test('the raw scanner includes arbitrary artifacts and refuses unsafe aliases/oversize reads', () => {
     const root = scratch(), file = join(root, 'tool-result.data'), secret = fakeToken(BOT_TOKEN_PREFIX, 'file')

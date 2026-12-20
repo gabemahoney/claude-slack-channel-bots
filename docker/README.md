@@ -6,53 +6,56 @@ cache as a separate image and don't get invalidated on every CSCB source edit.
 
 ## Images
 
-- **`cscb-ci-base:v19`** (built from `docker/Dockerfile.test.base`) — slow base
-  layers (apt deps incl. tmux, pinned Bun 1.4.4, nodejs, cozempic, agent-director and native
-  Claude/Codex versions). Built lazily once per host. No checkout source
-  inside; published CSCB tarballs are fixtures. From the repo build context
-  it reads `docker/ubuntu-apt-install.sh`, `docker/ad-client-check.sh`,
-  `docker/install-real-agents.sh` and
-  `docker/install-real-codex.sh`, and no `package.json`. What it holds is in
-  [What the base holds](#what-the-base-holds).
-- **The run's test image** (built from `docker/Dockerfile.test`,
-  `FROM cscb-ci-base:v19`) — adds `docker/entrypoint.sh`, `tests/`,
-  `testplans/`, the `testuser` account, and the `ENTRYPOINT`. It also copies
-  the current tree's `docker/ad-client-check.sh` with mode `0755` over
-  `/opt/agent-director/check/ad-client-check.sh`, refreshing the checker even
-  when the base is cached. Each `/ci` run
-  builds its own, once, with the owner label `cscb-ci-owner=<RUN_ID>-<PID>`,
-  tags it only `cscb-ci-run:<RUN_ID>-<PID>-test`, and removes it at the run's
-  end (see [The run's images and tags](#the-runs-images-and-tags)). The build
-  should complete in under 10 s on a warm base.
-- **`cscb-ci-live:v2`** (built from `docker/Dockerfile.live`, `FROM cscb-ci-base:v19`)
-  — the `/ci-live` image (see [/ci-live](#ci-live-the-live-slack-acceptance-run)
-  below). It adds Claude Code at a pinned version with auto-update off, the
-  agent-director binary the runner stages, checked against the base's
-  independently pinned npm client (see
-  [The live image's agent-director](#the-live-images-agent-director)), a
-  `testuser` with the host's uid and gid, and `docker/live/`: the entrypoint,
-  and the testplan's shell helpers and pre-flight adapted to the container.
-  It also exposes the base's native Codex `0.166.0` on the live launch PATH,
-  with a credential-free build-time check as `testuser`.
-  The package under test is not in the image; the runner mounts its tarball.
-  Built on every `/ci-live` run.
+- **`cscb-ci-base:v20`** (`docker/Dockerfile.test.base`) caches the slow
+  layers once per host, including tmux, pinned Bun 1.4.4, Node.js, cozempic,
+  agent-director and native Claude and Codex. Its only checkout inputs are
+  `docker/ubuntu-apt-install.sh`, `docker/ad-client-check.sh`,
+  `docker/install-real-agents.sh` and `docker/install-real-codex.sh`.
+  Published CSCB tarballs are fixtures (see [What the base holds](#what-the-base-holds)).
+
+- **The run's test image** (`docker/Dockerfile.test`, `FROM cscb-ci-base:v20`)
+  adds `docker/entrypoint.sh`, `tests/`, `testplans/`, the `testuser` account
+  and the `ENTRYPOINT`. Even on a cached base, the build refreshes
+  `/opt/agent-director/check/ad-client-check.sh` from
+  `docker/ad-client-check.sh` with mode `0755`.
+
+  Each `/ci` run builds it once with owner label `cscb-ci-owner=<RUN_ID>-<PID>`,
+  tags it only `cscb-ci-run:<RUN_ID>-<PID>-test` and removes it at the
+  [end of the run](#the-runs-images-and-tags). A warm build should take
+  under 10 s.
+
+- **`cscb-ci-live:v2`** (`docker/Dockerfile.live`, `FROM cscb-ci-base:v20`)
+  builds on every [/ci-live run](#ci-live-the-live-slack-acceptance-run).
+  It adds pinned Claude Code with auto-update off and checks the
+  [staged agent-director binary](#the-live-images-agent-director) against
+  the base's independently pinned npm client. It also adds `testuser` with
+  the host's UID and GID and the entrypoint, helpers and preflight in
+  `docker/live/`.
+
+  The build exposes native Codex `0.179.0` on the live launch PATH and
+  verifies the selection as `testuser` without credentials. The runner
+  mounts the package tarball at run time.
 
 - **The candidate test image** (`docker/Dockerfile.test.candidate`,
-  `FROM cscb-ci-base:v19`) — the explicit `/ci --ad-candidate-dist` overlay.
+  `FROM cscb-ci-base:v20`) — the explicit `/ci --ad-candidate-dist` overlay.
   Its base passes the same pinned-release/provenance gate before the candidate
   is installed; its verdict remains selective and cannot satisfy a release gate.
 
 - **The heavy run's image** (`docker/Dockerfile.real-agent`,
-  `FROM cscb-ci-base:v19`) — a self-contained packed `package.tgz`, tests and
-  `docker/real-agent-job.sh` and `docker/real-agent-codex-job.sh`, tagged `cscb-real-agent:<run-id>` and removed
-  by `scripts/real-agent-matrix.ts`. Jobs select native Claude through
-  agent-director, install runtime latest inside the container when needed,
-  and run sequentially with runtime-only credentials. Claude gate/non-AI jobs use
-  `CI_ANTHROPIC_MODEL`; Claude AI uses optional `CI_ANTHROPIC_AI_MODEL`, defaulting
-  to that model, with native fallback disabled and the classifier enabled. The
-  separate local Codex job uses the host-selected model and single-file login
-  lease described below; it never goes to the scheduler. See
-  [the heavy invocation](../tests/README.md#heavy-inventory-and-invocation).
+  `FROM cscb-ci-base:v20`) includes `package.tgz`, tests,
+  `docker/real-agent-job.sh` and `docker/real-agent-codex-job.sh`.
+  `scripts/real-agent-matrix.ts` tags it `cscb-real-agent:<run-id>` and
+  removes it after the sequential jobs. Credentials enter only at run time.
+
+  Claude jobs select native Claude through agent-director and install
+  runtime latest in the container when needed. Claude gate and non-AI jobs
+  use `CI_ANTHROPIC_MODEL`. Claude AI uses `CI_ANTHROPIC_AI_MODEL` if set,
+  defaulting to that model, with native fallback disabled and the classifier
+  enabled.
+
+  The separate local Codex job uses the host-selected model and single-file
+  login lease described below. It never goes to the scheduler (see
+  [the heavy invocation](../tests/README.md#heavy-inventory-and-invocation)).
 
 - **The AD release gate's job image** (`scripts/ad-gate/template/Dockerfile`,
   `FROM ubuntu:22.04`) — pinned Bun 1.4.4 and a shipped CSCB release's tests and package against
@@ -90,18 +93,16 @@ downloaded into a scratch directory, never run on the host, and reaches only
 the live image build, where it is checked (see
 [The live image's agent-director](#the-live-images-agent-director)).
 
-The base build fetches bun, agent-director 0.10.0's binary and both binaries
-for each of the current and legacy displayed-state releases from GitHub,
-native Claude releases from their distribution service, and the pinned
-client, two 0.10.0 fixtures, the 0.18.0 downgrade fixture and native Codex
-platform package from the npm registry. `/ci` runs it with
-`docker build --network=host`. On some hosts the default docker bridge network
-intermittently fails those fetches with SSL/timeout errors even when the host
-itself reaches the same URLs fine; host networking sidesteps that. It affects
-only the one-time base build, so the blast radius is minimal. If you invoke
-the base build by hand (e.g. the cold-cache path below), pass
-`--network=host` too if you hit a fetch failure, and always the token secret
-and the build context below.
+The base build fetches Bun, the native Codex release archive, agent-director
+0.10.0's binary and both binaries for each of the current and legacy
+displayed-state releases from GitHub. Native Claude releases come from their
+distribution service. The pinned client, two 0.10.0 fixtures and the 0.18.0
+downgrade fixture come from npm.
+
+`/ci` uses `docker build --network=host` for the one-time base build to
+avoid intermittent SSL errors and timeouts on the default Docker bridge.
+For a manual base build, always supply the token secret and build context
+below. Add `--network=host` if a fetch fails.
 
 ## Bounded Ubuntu apt builds
 
@@ -358,17 +359,45 @@ Every path is readable by every user, `testuser` included, except the global cli
 | `/opt/agent-director-0.10.0/agent-director-0.10.0.tgz` | The published agent-director 0.10.0 client, from npm |
 | `/opt/claude-slack-channel-bots-0.10.0/claude-slack-channel-bots-0.10.0.tgz` | The published pre-persona claude-slack-channel-bots 0.10.0 package, from npm |
 | `/opt/claude-code/2.1.280/claude`, `/opt/claude-code/2.1.296/claude` | Native Linux x64 Claude programs, off PATH; manifests supply SHA-256 checks, and each `--version` must match. `DISABLE_AUTOUPDATER=1` is set in the base |
-| `/opt/codex/0.166.0/` | Full `x86_64-unknown-linux-musl` vendor tree from the Codex platform npm package, including `bin/codex`, `bin/codex-code-mode-host`, `codex-resources/bwrap` and `codex-path/rg`. The stable entry point `/opt/codex/0.166.0/codex` links to `bin/codex` so the CLI can find its sibling host. |
+| `/opt/codex/0.179.0/` | In the complete Linux x86_64 release, the stable `codex` link points to `bin/codex` beside `bin/codex-code-mode-host` and `bin/codex-exec-server`. Keep `codex-package.json`, `codex-path/rg` and all of `codex-resources/`, including `bwrap` and voice resources. Code Mode needs the host for MCP tools such as `reply` in [Test 78](../tests/README.md#serving-codex-bot-test-78). |
 | `/opt/cscb-ci/install-real-agents.sh`, `/opt/cscb-ci/install-real-codex.sh` | Marked-image-only native installers; the Claude installer also supports the heavy job's resolved latest |
 | `/opt/claude-slack-channel-bots-0.18.0/claude-slack-channel-bots-0.18.0.tgz` and `release.json` | Published downgrade fixture, separate from the retained 0.10.0 fixture. Publication: `2026-10-21T08:49:18.397Z`; SHA-256: `16d102793cc62395b771c431078b4124267b3d11cb8b56e84c48e8910d096b62`. Build checks the hash/version; record includes registry provenance |
 | `/opt/cscb-ci/ubuntu-apt-install.sh` | Shared bounded Ubuntu apt build helper (`docker/ubuntu-apt-install.sh`); see [bounds and interface](#bounded-ubuntu-apt-builds) |
 | `/etc/cscb-ci-image` | The image marker (see [Image marker](#image-marker)) |
 
-The base installer requires both Codex binaries to be regular executable ELF
-files and checks for `codex-cli 0.166.0`. The test, candidate, heavy and live
-image builds each check that the host is executable, even on a cached base.
-Models restricted to Code Mode need the host to call MCP tools such as
-`reply` in [Test 78](../tests/README.md#serving-codex-bot-test-78).
+**Native Codex install and proof.** CI and real-agent tests require exactly
+Codex CLI `0.179.0`. Keep the boxes on the tested version.
+
+In the marked Linux x86_64 base, [docker/install-real-codex.sh](install-real-codex.sh)
+runs with `--install`. It fetches `codex-package-x86_64-unknown-linux-musl.tar.gz`
+from OpenAI's GitHub release `rust-v0.179.0` and checks the published
+asset SHA-256 against the script's `archive_sha256` **before extraction**.
+It runs no downloaded code.
+
+The installer verifies the extracted package. Test, candidate, heavy and
+live builds copy the checkout's verifier over the cached one and check the
+inherited install again. For the stable entry point the read-only check is
+
+```sh
+/bin/bash /opt/cscb-ci/install-real-codex.sh --verify /opt/codex/0.179.0/codex
+```
+
+Pass the actual absolute selection. The verifier checks the stable link,
+the selected executable's file identity and resolved path, `release.json`
+and the manifest's version, target and entry point.
+
+Its independent
+`package_sha256`, derived from the verified archive, covers paths, types,
+permissions and file contents throughout the package. A copy elsewhere,
+a missing or altered companion, a stale tree or a substituted CLI fails
+even if the banner looks right.
+
+Require exit 0 and this single compact line with its final newline. In the
+gate and heavy records below, `<release>` means this JSON object.
+
+```json
+{"version":"0.179.0","target":"x86_64-unknown-linux-musl","archiveSha256":"415bdd1152999b6d54c36986fb8f0b6fcf0ed6dfd1fdeab6f3137273cf1eb3cf","executable":"/opt/codex/0.179.0/bin/codex"}
+```
 
 The base also installs `sqlite3` (the harness's store reads and edits) and `file`
 (the install script's pre-flight) with apt. Native agent directories stay off
@@ -514,7 +543,7 @@ git -C "$CSCB_AD_SRC_DIR" show "v$AD_VERSION:skills/install-agent-director/insta
 GH_TOKEN="$(gh auth token)" docker build --network=host \
   --secret id=gh_token,env=GH_TOKEN --progress=quiet \
   --build-context agent-director-install="$AD_INSTALL_CTX" \
-  -f docker/Dockerfile.test.base -t cscb-ci-base:v19 .
+  -f docker/Dockerfile.test.base -t cscb-ci-base:v20 .
 rm -rf "$AD_INSTALL_CTX"
 ```
 
@@ -535,7 +564,7 @@ rm -rf "$AD_INSTALL_CTX"
   `--progress=plain` to see which step failed and why.
 - **Check for build secrets by count only.** The inspection wrapper does
   not support `docker history`, so agents must skip this operator-only check.
-  For `cscb-ci-base:v19`, require a successful read of the full history and
+  For `cscb-ci-base:v20`, require a successful read of the full history and
   zero matches for `GH_TOKEN=` without displaying or logging the history.
 - **Earlier tags are retired.** Nothing names `v4` or an earlier tag. Tags
   before `v4` took the token as a build-arg, so their image history held its
@@ -711,13 +740,15 @@ relays the diagnostic verbatim and leaves recovery to the operator.
 
 ## When to bump the base image version
 
-The v16 base used Codex 0.159.2. Two different v17 images added either
-Codex 0.166.0 or pinned Bun 1.4.4. The v18 builds also differed. One
-included the [full Codex vendor tree and host check](#what-the-base-holds)
-and the other updated the apt helper. Use `cscb-ci-base:v19` for both,
-so neither cached v18 image can stand in for this base.
+Use `cscb-ci-base:v20` for the combined base with the verified native
+release. We skipped v19 without building or publishing it. Never reuse a
+tag for different bytes.
 
-Bump `cscb-ci-base`'s version tag (next, `v19` → `v20`) whenever you change
+The v16 base used Codex 0.159.2. Two different v17 images added either
+Codex 0.166.0 or pinned Bun 1.4.4. One v18 build included the full Codex
+vendor tree and host check, while another updated the apt helper.
+
+Bump `cscb-ci-base`'s version tag (next, `v20` → `v21`) whenever you change
 `docker/Dockerfile.test.base`, its pins included: the release's
 `AD_VERSION`, `AD_COMMIT`, `AD_SHA256`, `AD_ADMIN_SHA256`,
 `AD_INSTALL_SH_SHA256`, independent `AD_CLIENT_VERSION` and
@@ -725,12 +756,15 @@ Bump `cscb-ci-base`'s version tag (next, `v19` → `v20`) whenever you change
 `AD_PREV_VERSION` and `CSCB_PREV_VERSION`, the downgrade fixture's
 `CSCB_DOWNGRADE_VERSION`/`CSCB_DOWNGRADE_SHA256`, native agent versions, or
 its repo inputs `docker/ubuntu-apt-install.sh`, `docker/ad-client-check.sh`, `docker/install-real-agents.sh`
-and `docker/install-real-codex.sh`. The scoped exception is the per-run
-checker overlay for ordinary `/ci`, including test-13: `Dockerfile.test`
-copies the current checker without a coordinated base-tag bump. This does
-not refresh the checker embedded in cached bases used by `Dockerfile.live`
-or standalone `Dockerfile.real-agent`; delivering checker changes to those
-consumers still requires the coordinated base bump below.
+and `docker/install-real-codex.sh`. This includes the Codex version, target,
+archive and package digests, and verifier logic in that script. Keep the
+selected paths and expected release records in the images, runners, drivers
+and tests in sync.
+
+The exception for the per-run `docker/ad-client-check.sh` overlay applies
+only to ordinary `/ci`, including test-13. Delivering that checker to the
+cached base for live and standalone heavy runs still requires a coordinated
+bump. Refreshing the Codex verifier in derived images grants no exception.
 
 `/ci` builds a base only when its
 tag is missing. A present base must match the tree's AD provenance or the
@@ -809,7 +843,7 @@ the pin revision. A live-only pin change leaves `cscb-ci-base`'s tag alone.
 To simulate a fresh host, remove the base tag by its name, and nothing else:
 
 ```sh
-docker rmi cscb-ci-base:v19
+docker rmi cscb-ci-base:v20
 /ci   # with CSCB_AD_SRC_DIR set; or run the hand build above
 ```
 
@@ -827,7 +861,7 @@ stop the check and follow [Safe Docker inspection](../docs/testing-guide.md#safe
 without a raw fallback.
 
 ```sh
-bun scripts/safe-docker-inspect.ts docker image inspect --format '{{.Id}}' cscb-ci-base:v19
+bun scripts/safe-docker-inspect.ts docker image inspect --format '{{.Id}}' cscb-ci-base:v20
 ```
 
 Then edit a comment in (e.g.) `tests/integration/test-1-install-startup.sh`
@@ -907,7 +941,50 @@ A selected `-fmk-real-codex` script gets its own shard containing exactly test-1
 
 A mixed ordinary/Codex run also needs at least one ordinary shard. With no SCRIPT arguments, the implicit local full selection includes Test 41 and excludes only `test-78-fmk-real-codex-bot.sh`, so its isolation minimum is two shards. An explicit selection containing both Codex gates and ordinary work needs at least three; automatic admission never drops below the selection's isolation minimum.
 
-Discovery and image checks still require Test 78, and both full and selective selections retain transitive prerequisites. An unrelated filename numbered 78 is not excluded; a dependency on the operator-only gate is not silently dropped and remains subject to prerequisite/isolation validation.
+When the checkout contains Test 78, the image must include it even for an implicit local run. The combined gate requires evidence that the operator explicitly ran Test 78 and it passed.
+
+The exclusion leaves unrelated scripts numbered 78 in the implicit selection. Full and selective runs retain all transitive prerequisites, including dependencies on Test 78, and check them against the prerequisite and isolation rules.
+
+Only a [gate-eligible run](../tests/README.md#selective-runs) requires
+`tests/integration/test-41-fmk-real-codex.sh` at preflight. After checking
+prerequisites and before checking isolation, faults or credentials, a
+missing or renamed script gives exit 2 and
+`NOT RUN: A full gate requires test-41-fmk-real-codex.sh`. Restore that
+exact script before retrying.
+
+**Image and result checks.** Before mounting a login, Track B and the heavy
+coordinator probe the immutable image ID as `testuser`, read-only and
+without networking. The probe checks the verifier's SHA-256 against the
+checkout before running it.
+
+Require the runner UID followed by the exact [release proof](#what-the-base-holds).
+A failed check stops Codex work with
+`Codex image testuser UID or native install verification failed`.
+
+Both runners log `recorded: codex-image <proof>`, where `<proof>` is the
+compact object `{imageId, install}` with the release object in `install`.
+For `/ci`, `runner.log` and `summary.txt` carry this line and `results.json`
+stores `codexNative` (null until verified).
+
+A passing Codex script must match the admitted model, its shard assignment
+and the pinned, started and inspected image ID. The runner checks unique,
+complete records in each script log.
+
+| Script | Required records |
+|---|---|
+| Test 41 | `recorded: codex-native <release>` and `recorded: codex-model <model>` |
+| Test 78 | `recorded: codex-bot native=<release> model=<model>` |
+
+Every full PASS needs exactly one verified Test 41 pass on one normally
+ended dedicated shard with test-1 first. For a bare `PASS`, `scripts/ci-verdict.ts`
+checks `results.json` against that rule, the run ID, invocation and available
+PID.
+
+Missing or contradictory results give exit 1 and
+`FAIL: full PASS lacks matching verified Test 41 results`, followed by
+`results: <run dir>`. The directory stays. Unreadable display timings alone
+leave a verified full PASS at exit 0 or a selective PASS at exit 3 and
+keep the directory.
 
 The login, projection, scratch and retirement rules below also apply to
 selected `/ci-live` Guided Setup checks. Their selection, evidence and
@@ -916,7 +993,14 @@ the shard and heavy-job counts in this section belong to their own runners.
 
 **Host model and key projection.** These runners use non-empty `CODEX_HOME`, otherwise `$HOME/.codex`, and require a readable, well-formed `config.toml` with a non-empty top-level `model` string matching `[A-Za-z0-9._:/-]+`. There is no inherited override, profile-only selection or fallback model. The bounded scanner decodes only that value; other values, including native metadata values, are lexically skipped. It projects only key paths into `CODEX_HOST_CONFIG_KEYS` (plain environment metadata, at most 128 KiB), alongside plain `CODEX_TEST_MODEL`. Parsing is bounded to 1 MiB, 2,048 paths, depth 32 and 256-byte key segments; malformed or ambiguous TOML/projection refuses admission. The container validates the projection too. Never print host settings or environment values.
 
-For `/ci` and the heavy runner, `results.json` records `codexModel` as the admitted model, or null when no Codex lease was admitted. `summary.txt` and the heavy log report `recorded: codex-model <name>`; native rollout checks independently require the actual selected model. These records describe the test, not the host's other settings. `/ci-live` retains its existing per-check results format.
+For `/ci`, `results.json` records `codexModel` as the admitted model or null
+without admission. The `/ci` summary and heavy log report
+`recorded: codex-model <name>`. Native rollout checks independently require
+the selected model.
+
+The heavy runner records the admitted model in `plan.json` and the completed
+`job-codex.json`. A dry plan has no admitted Codex model. `/ci-live` uses
+its own per-check results.
 
 **One existing login file.** The runner privately validates the existing `auth.json`: regular, not a symlink, runner-owned, mode 0600 and valid JSON. The image's testuser UID must match the runner UID. It refuses instead of changing ownership or permissions. Only that file is bind-mounted read-write at `/run/codex-login/auth.json`; no Codex home or config is mounted. The scratch Codex home is private mode 0700, with `auth.json` a symlink to exactly that target, checked through preparation, spawn, idle and final cleanup.
 
@@ -934,27 +1018,57 @@ For `/ci`, Track B completes its retirement verification, login postcheck,
 and scans of retired login evidence and the runner log before releasing the
 lease, without waiting for Track A. Original and refreshed token strings
 stay in memory for masking and the final whole-run scan of late ordinary
-output. A released login is never reread. Login/model, survivor or UID
-admission errors at this stage fail the run; ordinary shards can already
-have started. The reader relays the actual failure rather than turning it
+output. A released login is never reread.
+
+Login/model, survivor, UID or install verification errors fail the run.
+Ordinary shards can already have started. The reader relays the actual failure rather than turning it
 into an early `NOT RUN`.
 
 **Native-written scratch config (the scratch-config policy).** The harness creates no Codex `config.toml` and copies no host settings. It must be absent before first spawn. Later preparation/recovery needs a durable successful-native-spawn receipt tied to the exact private home's device/inode; config presence alone grants nothing. The names-only checker allows only fixed native-written `tui.screen_reader_detection_done` and genuine parent tables containing exclusively allowed descendants. That leaf and its parent may overlap host key names without reading or copying their host values. All other host keys and every model, reasoning, profile/profiles, provider/auth or unknown key reject the script. Scalar/array namespace impostors and unknown descendants also reject it. Record only key names and unknown-key counts. New allowlist entries require native-source or observed-run evidence. Native CLI `tui.show_tooltips=false` avoids the optional startup counter without broadening this allowlist.
 
 **Resources and heavy execution.** Login-bearing containers set `--ulimit core=0`. Each Codex shard adds 2 GiB to the ordinary cap and reservation, currently 4 GiB memory and memory-swap, retaining 2 CPUs and 2,048 PIDs. Admission, concurrent-run commitments, cap reports and OOM accounting include the extra memory. The local heavy job uses the same 4 GiB/2 CPU/2,048 PID bounds, a 3-hour job timeout, exact login mount and verified final stopped/exit/cap reading. Its five AI criteria run three independent trials each; see [Codex gate and heavy AI](../tests/README.md#codex-gate-and-heavy-ai). Nothing carrying the login goes to a scheduler. `/ci-live` runs in its own container against the test workspace, with its existing credentials and isolation.
 
-The explicit coordinator option `--codex-only` selects those 15 local trials, skipping Claude jobs, runtime-latest fetching and Claude credential admission. It keeps the same Codex lease, UID/inspection, mount, token-scan, cleanup and interruption checks, including lease preservation when retirement is unresolved. Plan/results record `selection: codex-only`, empty Claude jobs and null Claude models/scheduler; its `REAL-AGENT-CODEX-VERDICT` and `REAL-AGENT-CODEX-PLAN` prefixes distinguish it from the default full selection with its commit-derived invocation count. `--plan` accesses no Codex auth/config and establishes no acceptance.
+For runs with Codex, the heavy build saves its immutable ID through
+`--iidfile` in `codex-image.id`. The job runs by that ID and checks the
+install again as `testuser` against the host's release object before the 15
+trial specifications run. It emits one `recorded: native Codex <release>`
+for the job and requires the Test 41 records above for each trial.
 
-For a Claude-only compatibility gate, use `--claude-versions 2.1.304,2.1.280`.
-It runs all ten gates, ten non-AI heavy scenarios and seven AI criteria three
-times per exact version, omitting unqualified scripts (currently Test 107 on
-2.1.280). Counts derive from the commit
-([Heavy inventory and invocation](../tests/README.md#heavy-inventory-and-invocation)). It skips runtime-latest lookup and all
-Codex login/config access, and cannot be combined with `--codex-only`.
-Plan/results record `selection: claude-only`, no local Codex jobs and a null
-Codex model. Its `REAL-AGENT-CLAUDE-VERDICT` certifies only those Claude trials.
-Use `--keep-going` to retain failures and execute the remaining trials; any
-failure still fails the selection.
+Every Codex `real-agent-result:` row and the completed `job-codex.json`
+carry the same `codexNative` and derive `version` from
+`codexNative.install.version`. The final safe inspection in
+`codex-final.json` must identify that image. Retain `run.log` and
+`codex-docker.log` with the results.
+
+**Heavy plans and completed jobs.** The coordinator writes `plan.json`
+before running jobs. Both the plan and each completed job record
+`selection`.
+
+| Selection | `plan.json` | Completed job |
+|---|---|---|
+| `--codex-only` (`codex-only`) | `totalInvocations: 15`, empty `jobs`, one Codex job in `localAgents` and null `model`, `aiModel` and `scheduler` | `job-codex.json` has exactly `selection`, `version`, `codexNative`, `codexModel`, `packageSha256` and `results`. Collab1 rejects extra keys. |
+| `--claude-versions 2.1.304,2.1.280` (`claude-only`) | Claude `jobs`, empty `localAgents` and null `codexModel` | Each `job-N.json` has `selection`, `version`, `runtimeLatest`, `packageSha256` and `results`. |
+
+`--codex-only` skips Claude jobs, runtime-latest lookup and Claude
+credential admission. It keeps all Codex lease, UID, inspection, mount,
+token-scan, cleanup and interruption checks, including lease preservation
+when retirement is unresolved. Its `REAL-AGENT-CODEX-VERDICT` covers only
+the 15 local trials.
+
+Adding `--plan` gives `REAL-AGENT-CODEX-PLAN` without Codex auth/config
+access or execution. The default full selection uses the commit-derived
+invocation count. A plan alone cannot establish acceptance.
+
+The Claude-only compatibility gate runs ten gates, ten non-AI heavy
+scenarios and seven AI criteria three times per exact version, omitting
+unqualified scripts (currently Test 107 on 2.1.280). Counts derive from
+the commit (see [Heavy inventory and invocation](../tests/README.md#heavy-inventory-and-invocation)).
+It skips runtime-latest lookup and Codex login/config access and cannot
+be combined with `--codex-only`.
+
+`REAL-AGENT-CLAUDE-VERDICT` certifies only those Claude trials.
+Use `--keep-going` to retain failures and execute the remaining trials.
+Any failure still fails the selection.
 
 Add `--ai-only` to `--claude-versions` to run just field-readback, command-prefix, multipart,
 sender-identity, compact/resume, DM/thread and duplicate-DM, three trials each (21 per version).
@@ -1287,7 +1401,7 @@ The sweep never touches:
 
 - anything whose owner is alive;
 - any `cscb-live=1` container, or any container without `cscb-ci=1`;
-- any other tag shape, such as `cscb-ci:latest`, `cscb-ci-base:v19`,
+- any other tag shape, such as `cscb-ci:latest`, `cscb-ci-base:v20`,
   `cscb-ci-live:v2` or a lane tag like `cscb-ci-l5:m5`;
 - an image that still has a tag, or an image with no owner label;
 - any file beside the lock but a dead owner's reservation;
@@ -2443,12 +2557,14 @@ run command) is in `ci-live/README.md`. The skill is `.claude/skills/ci-live/SKI
 runner lives in `ci-live/` and is not part of the npm package.
 
 A full run includes two native Guided Setup conversations and needs this
-host's existing Codex login, `cscb-ci-base:v19`, matching
-runner/testuser UIDs, and app D available in `d-home` and `coordination`.
-`Dockerfile.live` rebuilds `cscb-ci-live:v2` and verifies as `testuser` that
-`/usr/local/bin/codex` resolves to `/opt/codex/0.166.0/bin/codex` and reports
-the exact version on the live launch PATH. No login enters the build. Follow the
+host's existing Codex login, `cscb-ci-base:v20`, matching runner/testuser
+UIDs and app D available in `d-home` and `coordination`. Follow the
 [pair prerequisites and commands](../ci-live/README.md#guided-setup-prerequisites).
+
+`Dockerfile.live` rebuilds `cscb-ci-live:v2` without a login. As `testuser`
+it requires `command -v codex` on the launch PATH to select
+`/usr/local/bin/codex` and [verifies that selection](#what-the-base-holds)
+against the native release.
 
 ### What a run does
 
@@ -2816,7 +2932,7 @@ against the runtime record and proves the client accepts it.
   - Anything else (a missing or malformed release record, steps 1
     (tarball) to 4 (exports), a missing check script, the check's refusal or
     usage error):
-    `ERROR: the base image's global agent-director client or its ad-client check failed (the line above names what failed): the base image cscb-ci-base:v19 predates this tree's docker/Dockerfile.test.base or docker/ad-client-check.sh; bump the base image version as the When to bump the base image version section of docker/README.md describes`.
+    `ERROR: the base image's global agent-director client or its ad-client check failed (the line above names what failed): the base image cscb-ci-base:v20 predates this tree's docker/Dockerfile.test.base or docker/ad-client-check.sh; bump the base image version as the When to bump the base image version section of docker/README.md describes`.
 
   Whichever line it is, the run reports a `container` FAIL row for the failed
   build, `docker build of the live image failed (exit N)`, followed by what
@@ -3212,6 +3328,24 @@ skill fragment naming the canonical installed path reached through
 with the Epic 5 design-risk reason; the harness never injects the skill body,
 copies it elsewhere or substitutes another skill root.
 
+The driver checks the image verifier against the checkout digest and
+verifies the live PATH selection before starting the wizard. It rechecks
+the private selector and AD configuration before launch.
+
+The selector verifies the exact `/opt/codex/0.179.0/codex` it will execute.
+For AD's lone `--version` probe it still verifies the target, then forwards
+the argument unchanged without consuming the role's one-use launch record.
+
+Before Slack input, the wizard saves and returns the ordered `codex` array.
+It covers the Codex Bot for `GS-claude` and the Codex wizard followed by
+its Bot for `GS-codex`. Each entry binds `instance`, `selector`, `selected`
+and `release`.
+
+Finish checks the saved proof and rereads the role files. The host checks
+both instance/session pairs and the required launch evidence in the finish
+projection and retained state. Each passing row includes one
+`recorded: codex-native <launch JSON>` per entry.
+
 Each wizard writes a new Codex Bot's configuration and
 instructions, including a run-specific signature rule. The Bot omits the
 Claude-only delivery keys.
@@ -3265,12 +3399,18 @@ Step codes record the driver's control-flow checkpoint:
 
 Before cleanup, success and failure paths attempt to retain
 `RESULTS_DIR/guided-<agent>-<nonce>-state.json` (`agent` is `claude` or
-`codex`), mode 600 and at most 8 KiB. It holds only phase, step, turn/limit,
-wizard AD state, readiness flags, wizard/Bot instance and session IDs and AD
-states, and timestamps. It contains no raw state file, error, pane or
-transcript text. Both container and host validate and scan the projection
-for known secrets and token shapes before and after redaction; a finding
-withholds it even if masking could hide the value.
+`codex`), mode 600 and at most 8 KiB. Its fields cover phase, step,
+turn/limit, wizard AD state, readiness flags, wizard/Bot instance and
+session IDs, AD states, timestamps and verified launch records.
+
+A diagnostic snapshot can include the `codex` array as soon as the wizard
+saves it, even if a later step fails. Successful finish requires the array.
+Its presence alone cannot prove completion.
+
+The projection excludes raw state files, errors, panes and transcripts.
+Both container and host validate and scan it for known secrets and token
+shapes before and after redaction. A finding withholds it even if masking
+could hide the value.
 
 Unavailable, invalid or oversized exports are also withheld, as is state
 whose refreshed secret set cannot be collected inside containment. The
@@ -3575,8 +3715,15 @@ gates): no ad hoc burst submissions, shared 5-CPU bursts or separate ACK job.
 Test-41, Test-78 and the commit-derived heavy Codex trials belong on
 **gmahoney-test2**, in local disposable containers using that VM's own login.
 
-None runs on dev2. The kit is excluded
-from the npm package.
+None runs on dev2. The kit is excluded from the npm package.
+
+Both the lane/heavy contexts (including candidate builds) and the Collab1
+base kit stage the archived `docker/install-real-codex.sh` at the same path,
+mode 0644 for invocation by Bash. That one regular, nonempty file carries
+all installer pins and the verifier.
+
+The remote helper compares its bytes with the uploaded tree. Missing, linked, empty or mismatched inputs and
+incompatible archived Codex runners cannot supply current evidence.
 
 ### Commands and evidence
 
@@ -3737,15 +3884,17 @@ attempt directory.
 
 This proof-only option checks Git object equality for `tests/integration`
 (including its libraries and fixtures), `tests/real-agent`, `tests/fixtures`,
-`tests/test-helpers`, `tests/runner.sh` and `tests/ci-durations.tsv` between
-both commits. Any difference or missing object refuses the merge. The
-verdict records `proofOnly: true`, both commits and each matching object
-hash; the report labels it as proof only. It is not a release gate. Normal
+`tests/test-helpers`, `tests/runner.sh`, `tests/ci-durations.tsv`,
+`docker/install-real-codex.sh` and `docker/real-agent-codex-job.sh` between
+both commits. Any difference or missing object refuses the merge.
+
+The verdict records `proofOnly: true`, both commits and each matching object
+hash, and the report labels it as proof only. It is not a release gate. Normal
 merge requires the same commit in all three parts and never infers this
 exception from a manifest or an earlier merge.
 
 Proof mismatch reporting admits only complete reviewed messages for these
-six fixed test-input paths.
+eight fixed input paths.
 
 Collab1 provides Docker, its existing owner-1000/mode-0600 Codex sign-in and
 `model = "gpt-6.1-sol"`, plus Bun on `~/.local/bin` (1.4.5 satisfies the
@@ -4266,15 +4415,25 @@ normally ended dedicated shards, with test-1 first in each.
 Requested/effective/admitted/started shard counts must all be two, with no faults,
 skipped checks, integrity failures or cleanup failures. The retained verdict and
 JSON verdict must agree on `SELECTIVE (test-1 test-41 test-78): PASS`, with
-report exit 3, and the Test 78 shard log must contain exactly one
-`recorded: codex-bot native=0.166.0 model=gpt-6.1-sol` identity line.
+report exit 3. Under `collab1/evidence/lane/`, merge checks the image proof
+in `runner.log` against `results.json` and requires both shard logs' exact
+[driver records](#codex-admission-login-and-scratch-lifecycle), including
+`recorded: codex-bot native=<release> model=gpt-6.1-sol` for Test 78.
 
-The copied heavy JSON/log/verdict must also establish all 15 Codex trials under
-the matrix's assertions and package identity. Missing, old test-41-only, failed,
-skipped or misbound serving-gate evidence cannot establish the expanded PASS.
-The runners scan original/refreshed login generations on gmahoney-test2;
-the kit additionally scans copied diagnostics, and missing or mismatched
-collab1 evidence fails the combined check.
+Under `collab1/evidence/heavy/`, `job-codex.json` must agree with
+`codex-image.id`, the successful stopped inspection in `codex-final.json`
+and all 15 trial results in both `run.log` and `codex-docker.log`. Merge
+checks the host and job proof, per-trial records, model, package digest
+format and sole passing heavy verdict.
+
+The lane and heavy images can differ.
+`verdict.json` retains their proofs as `collab1.native.lane` and
+`collab1.native.heavy`. The merged `job-codex.json` includes the heavy
+`codexNative` and `version`.
+
+The runners scan original/refreshed login generations on gmahoney-test2.
+The kit additionally scans copied diagnostics. Missing or mismatched
+Collab1 evidence fails the combined check.
 
 Collab1 evidence exceptions use the same exact refusal list inside
 `collab1 part missing or invalid: <reason>`; unmatched exceptions use

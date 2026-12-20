@@ -13,7 +13,8 @@ import { assertNoLeak, writtenFile } from './test-helpers/credentials.ts'
 import { buildTagParts } from '../src/tag-wrapper.ts'
 import * as oracle from './real-agent/codex-ai.ts'
 import * as evidence from './real-agent/codex-evidence.ts'
-import { under } from './real-agent/codex-guards.ts'
+import { under, verifyCodexInstall } from './real-agent/codex-guards.ts'
+import { CODEX_RELEASE } from '../scripts/ci-run.ts'
 import { makeEngineHarness, type EngineHarness } from './test-helpers/delivery-engine.ts'
 import * as transport from '../src/agent-director-errors.ts'
 import { errSubmissionUnconfirmed, makeStubCallLog, makeStubClient } from './test-helpers/agent-director-stub.ts'
@@ -616,6 +617,21 @@ describe('recorded Codex receipt fixture integrity', () => {
   const fixture = readFileSync(fixturePath), provenance = JSON.parse(readFileSync(provenancePath, 'utf8'))
   const records = fixture.toString('utf8').trimEnd().split('\n').map(line => JSON.parse(line))
   const sha256 = (value: string | Buffer) => createHash('sha256').update(value).digest('hex')
+
+  test('the historical gate and heavy receipts cannot qualify the current native release', () => {
+    const { native, runners } = provenance
+    expect(native.version).toBe('0.166.0')
+    expect(native.executable).toBe(`/opt/codex/${native.version}/codex`)
+    expect(runners.heavy.results.map((row: any) => row.version)).toEqual(Array(15).fill(native.version))
+    const verify = (proof: unknown) => verifyCodexInstall(() => ({
+      success: true, exitCode: 0, stdout: Buffer.from(JSON.stringify(proof) + '\n'),
+    }))
+    expect(verify(CODEX_RELEASE)?.release).toEqual(CODEX_RELEASE)
+    for (const proof of [native, { version: native.version }, { ...CODEX_RELEASE, version: native.version },
+      { ...CODEX_RELEASE, executable: native.executable }, ...runners.heavy.results]) {
+      expect(verify(proof)).toBeUndefined()
+    }
+  })
 
   test('pins the extracted bytes, historical evidence digest and verified re-copy metadata', () => {
     expect(provenance.schemaVersion).toBe(1)

@@ -144,7 +144,8 @@
  *   the host runner never loads the Slack SDKs, the agent-director client or
  *   `bun:sqlite`.
  *
- * Nothing here runs docker: spawns go to a recording fake. The wiring that
+ * Docker calls go to a recording fake. The Codex installer runs only against
+ * synthetic archives under scratch paths with a local download adapter. The wiring that
  * lives in `ci-live/runtime/` and `ci-live/main.ts` (which load
  * playwright-core, so no test imports them) and the /ci images' Dockerfiles,
  * skills and scripts are pinned by source audits.
@@ -155,8 +156,9 @@
 import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
@@ -164,6 +166,7 @@ import semver from 'semver'
 import ts from 'typescript'
 import { hostAgentDirectorBinary, selectAgentDirectorBinary, type BinaryProbe } from '../ci-live/lib/agent-director-binary.ts'
 import { AGENT_DIRECTOR_BINARY_OPTION } from '../ci-live/lib/args.ts'
+import { CODEX_NATIVE, CODEX_RELEASE, CODEX_VERIFIER } from '../ci-live/lib/codex-scratch.ts'
 import { BOOT_DONE_FILE, bootProblem, bootReached, parseBootDone, type BootRecord } from '../ci-live/lib/container-boot.ts'
 import { HELPERS_PATH, TestContainer } from '../ci-live/lib/container.ts'
 import { CONTAINER_LOGS_URGENT_WAIT_MS, CONTAINER_LOGS_WAIT_MS } from '../ci-live/lib/container-logs.ts'
@@ -197,7 +200,7 @@ import { NotRunnableError } from '../ci-live/lib/secrets.ts'
 import { DEBUG_SKILL_PATH, meetsPhase1Floor, PHASE1_FLOOR_VERSION } from '../src/ad-version-gate.ts'
 import { LEGACY_DISPLAYED_STATE_AD_VERSION, LEGACY_DISPLAYED_STATE_AD_COMMIT, CI_AD_CLIENT_VERSION, CI_AD_RUNTIME_COMMIT, CI_AD_RUNTIME_VERSION, LIVE_CLAUDE_CODE_VERSION, MIN_CLAUDE_CODE_VERSION, OLD_AD_VERSION, PHASE1_RC_VERSION } from './test-helpers/agent-director-versions.ts'
 import { balancedAfter, callArguments, callsOf, indicesOf, objectProperties, onlyCallArguments, shellScriptCommands, splitTopLevel, stripComments } from './test-helpers/source-audit.ts'
-import { APP_TOKEN_PREFIX, assertNoLeak, BOT_TOKEN_PREFIX, fakeToken, LEAK_SENTINEL } from './test-helpers/credentials.ts'
+import { APP_TOKEN_PREFIX, assertNoLeak, BOT_TOKEN_PREFIX, fakeToken, LEAK_SENTINEL, writtenFile } from './test-helpers/credentials.ts'
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -1468,8 +1471,8 @@ describe('shellScriptCommands (the runner-wiring audit\'s bash -c collector)', (
 
 /** Native execution is container-only. Audit its actual syntax nodes, not
  * comments or matching text elsewhere, and exercise this audit with mutations
- * of in-memory source copies below. Shared projection behavior is tested live
- * through the injected host service in ci-live-guided-setup.test.ts. */
+ * of in-memory source copies below. ci-live-guided-setup.test.ts exercises
+ * the shared proof checks and projections with injected I/O. */
 function guidedNativeDiagnosticProblems(source: string): string[] {
   const sf = ts.createSourceFile('guided-native.ts', stripComments(source), ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
   const problems: string[] = []
@@ -1551,6 +1554,59 @@ function guidedNativeDiagnosticProblems(source: string): string[] {
   }`)
   exact('observed waiting', body('waiting'), '{ return control(s, state).waiting(id, deadline) }')
   exact('observed retirement', body('retire'), '{ if (r) await control(s, state).retire(r.instance_id) }')
+  // The library tests inject these operations. The contained driver must
+  // supply real image reads, the launch PATH and the checked command result.
+  for (const [name, module] of [
+    ['guidedCodexChecks', '../../ci-live/lib/guided-setup.ts'], ['validGuidedCodex', '../../ci-live/lib/guided-setup.ts'],
+    ['privateText', '../../ci-live/lib/guided-files.ts'],
+  ]) {
+    const bound = sf.statements.some(n => {
+      if (!ts.isImportDeclaration(n) || !ts.isStringLiteral(n.moduleSpecifier) || n.moduleSpecifier.text !== module) return false
+      const bindings = n.importClause?.namedBindings
+      return bindings && ts.isNamedImports(bindings) && bindings.elements.some(item => text(item) === name)
+    })
+    if (!bound) problems.push('Codex library binding')
+  }
+  const adapters = sf.statements.find(n => ts.isVariableStatement(n) && n.declarationList.declarations.some(d =>
+    d.initializer && ts.isCallExpression(d.initializer) && text(d.initializer.expression) === 'guidedCodexChecks'))
+  exact('Codex native adapters', adapters, `const { checkVerifier, checkSelector, verifyGuidedInstall, codexLaunches } = guidedCodexChecks({
+    readVerifier: path => readFileSync(path),
+    which: (s, name) => Bun.which(name, { PATH: nativeEnvironment(s).PATH, cwd: s.home }),
+    realpath: realpathSync,
+    privateText,
+    mode: path => lstatSync(path).mode,
+    command,
+  })`)
+  sequence('Codex command result', body('command')?.parent, [
+    'allowedCodes = [0]',
+    'const [code, out, err] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()])',
+    'if (!allowedCodes.includes(code)) throw safeFailure()', 'return out',
+  ])
+  // Require consecutive statements in the actual block. A check nested in
+  // an unused function or disabled branch must not qualify a launch.
+  function direct(label: string, block: ts.Statement | undefined, wanted: string[]) {
+    const statements = block && ts.isBlock(block) ? block.statements.map(text) : []
+    if (!statements.some((_, start) => wanted.every((line, i) => statements[start + i] === line))) problems.push(label)
+  }
+  direct('wizard selector', body('wizard'), [
+    "checkpoint(state, 'wizard-spawn')", 'checkSelector(s)', "if (s.agent === 'codex') guard.beforeSpawn()",
+    'state.wizard = await spawnGuidedWizard({ ad: args => ad(s, args) }, s)',
+  ])
+  direct('Bot selector', body('wizard'), [
+    "checkpoint(state, 'server-start')", 'checkSelector(s)', 'botGuard.beforeSpawn()',
+    "await command(s, ['claude-slack-channel-bots', 'start'], undefined, 180_000)",
+  ])
+  direct('saved Codex launches', body('wizard'), [
+    'botGuard.afterSpawn(bot.instance_id)', 'state.codex = codexLaunches(s, state, collectSecrets(secrets))', 'save(state)', 'return state',
+  ])
+  const finish = body('finish')
+  direct('fresh Codex launches', finish, [
+    'const secrets = collectSecrets(known)', 'if (!validGuidedCodex(s, state.codex)) throw safeFailure()',
+    'const codex = codexLaunches(s, state, secrets)',
+  ])
+  const result = finish?.statements.find(ts.isReturnStatement)?.expression
+  if (!result || !ts.isObjectLiteralExpression(result) || result.properties.some(ts.isSpreadAssignment)
+    || !result.properties.some(p => ts.isShorthandPropertyAssignment(p) && p.name.text === 'codex')) problems.push('fresh Codex response')
   exact('observed submission deadline', body('submitWizard'), `{
     try { return await control(s, state).submit(id, text, deadline) }
     catch (error) {
@@ -1583,21 +1639,49 @@ function guidedNativeDiagnosticProblems(source: string): string[] {
   for (const [phase, wanted] of [
     ['prepare', ["phase: 'prepare'", "step: 'prepare'", 'turn: 0', 'turnLimit: GUIDED_TURN_LIMIT', 'prepare(s, state)', 'save(state)', 'return { prepared: true, ...evidence() }']],
     ['wizard', ['checkpoint:wizard-spawn', 'wizard(s, state, collectSecrets(input.secrets))', 'evidence()']],
-    ['finish', ['checkpoint:finish', 'finish(s, state, input.secrets, input.replies ?? [])', 'evidence()']],
+    ['finish', ['checkpoint:finish', 'return { ...await finish(s, state, input.secrets, input.replies ?? []), ...evidence() }']],
     ['cleanup', ['checkpoint:cleanup', 'command:claude-slack-channel-bots stop', 'retire(s, state.bot, state)', 'retire(s, state.wizard, state)']],
   ] as const) {
     const branch = operation?.tryBlock.statements.find((n): n is ts.IfStatement => ts.isIfStatement(n) && text(n.expression) === `commandName === '${phase}'`)
     sequence(`${phase} dispatch checkpoint`, branch?.thenStatement, [...wanted])
+    if (phase === 'prepare') direct('prepare Codex verification', branch?.thenStatement, [
+      'await prepare(s, state)', 'await verifyGuidedInstall(s, input.verifierSha256)', 'save(state)', 'return { prepared: true, ...evidence() }',
+    ])
+    if (phase === 'wizard') direct('wizard Codex verification', branch?.thenStatement, [
+      'checkVerifier(input.verifierSha256)', 'const next = await wizard(s, state, collectSecrets(input.secrets))',
+      "return { instance: next.bot!.instance_id, session: next.bot!.session_id ?? '', codex: next.codex, ...evidence() }",
+    ])
   }
   return problems
 }
 
 describe('runner wiring (source audit of ci-live/)', () => {
   const nativeSource = () => readFileSync(join(CI_LIVE, '../docker/live/guided-native.ts'), 'utf8')
-  test('native diagnostics connect recorded state and refreshed-secret refusal to the failed executable response', () => {
+  test('native diagnostics and Codex proofs connect contained operations to the executable response', () => {
     expect(guidedNativeDiagnosticProblems(nativeSource())).toEqual([])
   })
   test.each([
+    ['Codex library binding', 'guidedCodexChecks, guidedCodexSelector', 'stub as guidedCodexChecks, guidedCodexSelector', 'Codex library binding'],
+    ['image verifier bytes', 'readVerifier: path => readFileSync(path)', "readVerifier: () => ''", 'Codex native adapters'],
+    ['launch PATH', 'PATH: nativeEnvironment(s).PATH', 'PATH: process.env.PATH', 'Codex native adapters'],
+    ['resolved executable', 'realpath: realpathSync', 'realpath: path => path', 'Codex native adapters'],
+    ['private proof reads', 'privateText,\n  mode:', "privateText: () => '',\n  mode:", 'Codex native adapters'],
+    ['selector permissions', 'mode: path => lstatSync(path).mode', 'mode: () => 0o700', 'Codex native adapters'],
+    ['verifier command', '  command,\n})', "  command: async () => '',\n})", 'Codex native adapters'],
+    ['command exit default', 'allowedCodes = [0]', 'allowedCodes = [0, 1]', 'Codex command result'],
+    ['command exit check', 'if (!allowedCodes.includes(code)) throw safeFailure()', '', 'Codex command result'],
+    ['awaited preparation', 'await verifyGuidedInstall(', 'void verifyGuidedInstall(', 'prepare Codex verification'],
+    ['transmitted digest', 'verifyGuidedInstall(s, input.verifierSha256)', 'verifyGuidedInstall(s, undefined)', 'prepare Codex verification'],
+    ['wizard verifier recheck', 'checkVerifier(input.verifierSha256)', '', 'wizard Codex verification'],
+    ['wizard selection', 'checkSelector(s)\n  if (s.agent', 'if (s.agent', 'wizard selector'],
+    ['Bot selection', 'checkSelector(s)\n  botGuard', 'if (false) checkSelector(s)\n  botGuard', 'Bot selector'],
+    ['wizard proof producer', 'codexLaunches(s, state, collectSecrets(secrets))', 'state.codex', 'saved Codex launches'],
+    ['wizard proof persistence', 'save(state)\n  return state', 'return state', 'saved Codex launches'],
+    ['wizard proof response', 'codex: next.codex', 'codex: []', 'wizard Codex verification'],
+    ['saved proof validation', 'if (!validGuidedCodex(s, state.codex)) throw safeFailure()', '', 'fresh Codex launches'],
+    ['fresh proof reads', 'const codex = codexLaunches(s, state, secrets)', 'const codex = state.codex', 'fresh Codex launches'],
+    ['fresh proof response', 'nonce: s.nonce, codex,', 'nonce: s.nonce, codex: state.codex,', 'fresh Codex response'],
+    ['finish response', '...await finish(s, state, input.secrets, input.replies ?? [])', 'codex: state.codex', 'finish dispatch checkpoint'],
     ['executable evidence forwarding', '...(error instanceof NativeFailure ? error.evidence : {})', '', 'executable failure response'],
     ['executable error code forwarding', 'error_code: error instanceof NativeFailure ? error.error_code :', "error_code: true ? 'operation_failed' :", 'executable failure response'],
     ['failure envelope evidence', ": 'operation_failed', evidence())", ": 'operation_failed', {})", 'native failure envelope'],
@@ -1639,7 +1723,10 @@ describe('runner wiring (source audit of ci-live/)', () => {
       'needsGuidedSetup(dry, env.options.only)', 'if (withGuided && env.options.keepContainer)',
       'if (withGuided) {', 'admission = acquireCodexLogin(', 'await admission\n', 'started = await container.start(',
     ])
-    expect(main).toContain("file === 'guided-native.ts' ? 'docker/live' : 'ci-live/lib'")
+    expectInOrder(main.slice(main.indexOf('guided = codex ? createGuidedService(')), [
+      'source: file => {', "if (file === 'install-real-codex.sh') return readFileSync(join(REPO_ROOT, 'docker', file), 'utf8')",
+      "file === 'guided-native.ts' ? 'docker/live' : 'ci-live/lib'",
+    ])
     expectInOrder(main.slice(main.indexOf('const cleanup = (cause?: StopCause)')), [
       'await collectLogs(cause?.memory === true)', 'ended.container = await container.stopAndRemove(',
       'await admission?.catch(', 'await codex.finish({', 'await container.assertCodexRetired()',
@@ -3070,6 +3157,9 @@ function rcLayoutAuditFiles(): string[] {
   return filesUnder(join('tests', 'integration'))
 }
 
+const CODEX_COPY = 'COPY --chmod=0755 docker/install-real-codex.sh /opt/cscb-ci/'
+const CODEX_VERIFY = `bash ${CODEX_VERIFIER} --verify`
+
 describe('the /ci images (source audit)', () => {
   test('the CI base installs the tested Bun pin and fails the build on an installed-version mismatch', () => {
     const instructions = dockerInstructions(BASE_DOCKERFILE)
@@ -3101,34 +3191,32 @@ describe('the /ci images (source audit)', () => {
     return [...files].flatMap(([name, text]) => [
       ...(!FROM_CONSUMERS.includes(name) ? [`unlisted base consumer: ${name}`] : []),
       ...[...text.matchAll(/^\s*FROM\s+(?:--\S+\s+)*(cscb-ci-base:[\w.-]+)/gim)]
-        .filter(match => match[1] !== 'cscb-ci-base:v19').map(match => `${name}: ${match[1]}`),
+        .filter(match => match[1] !== BASE_IMAGE).map(match => `${name}: ${match[1]}`),
     ])
   }
 
-  test('b.bvq: every FROM consumer is discovered, including candidate, and uses v19', () => {
+  test('b.bvq: every FROM consumer is discovered, including candidate, and uses v20', () => {
     const files = discoverBaseConsumers()
     expect([...files.keys()].sort()).toEqual(FROM_CONSUMERS)
     expect(consumerProblems(files)).toEqual([])
-    for (const file of FROM_CONSUMERS)
-      expect(dockerInstructions(file)).toContain('RUN test -x /opt/codex/0.166.0/bin/codex-code-mode-host')
-    expect(BASE_IMAGE).toBe('cscb-ci-base:v19')
+    expect(BASE_IMAGE).toBe('cscb-ci-base:v20')
   })
 
-  test('b.jjf: current base builders and live diagnostics agree on v19', () => {
+  test('b.jjf: current base builders and live diagnostics agree on v20', () => {
     for (const file of [CI_BASE_BUILD_STEP, 'scripts/real-agent-matrix.ts', 'ci-live/lib/docker.ts', 'docker/Dockerfile.live']) {
       const tags = repoFile(file).match(/cscb-ci-base:v[0-9]+/g) ?? []
       expect(tags.length, file).toBeGreaterThan(0)
-      expect([...new Set(tags)], file).toEqual(['cscb-ci-base:v19'])
+      expect([...new Set(tags)], file).toEqual([BASE_IMAGE])
     }
   })
 
-  test('b.bvq: discovery rejects a new unlisted consumer even on v19', () => {
+  test('b.bvq: discovery rejects a new unlisted consumer even on the current base', () => {
     const files = discoverBaseConsumers()
-    files.set('docker/Dockerfile.unlisted', 'FROM cscb-ci-base:v19\n')
+    files.set('docker/Dockerfile.unlisted', `FROM ${BASE_IMAGE}\n`)
     expect(consumerProblems(files)).toContain('unlisted base consumer: docker/Dockerfile.unlisted')
   })
 
-  test.each(['v9', 'v10', 'v11', 'v12', 'v13', 'v14', 'v15', 'v16', 'v17', previousBaseTag().split(':')[1]])('b.bvq: an obsolete %s FROM is refused', tag => {
+  test.each(['v9', 'v10', 'v11', 'v12', 'v13', 'v14', 'v15', 'v16', 'v17', 'v18', previousBaseTag().split(':')[1]])('b.bvq: an obsolete %s FROM is refused', tag => {
     const file = FROM_CONSUMERS[0]!
     expect(consumerProblems(new Map([[file, `FROM cscb-ci-base:${tag}\n`]]))).toContain(`${file}: cscb-ci-base:${tag}`)
   })
@@ -3204,6 +3292,42 @@ describe('the /ci images (source audit)', () => {
 
   test.each(FROM_CONSUMERS)('%s is built FROM BASE_IMAGE and nothing else', (rel) => {
     expect(dockerInstructions(rel).filter((i) => /^FROM\s/i.test(i))).toEqual([`FROM ${BASE_IMAGE}`])
+  })
+
+  // A cached base cannot choose the verifier or the release being verified.
+  // The live build must also check the same PATH used by the entrypoint.
+  const livePath = 'export PATH="/opt/agent-director/bin:$HOME/.bun/bin:/usr/local/bin:/usr/bin:/bin"'
+  function verifiesInheritedCodex(file: string, text: string): boolean {
+    const instructions = instructionsOf(text)
+    const checks = instructions.filter(i => i.includes('install-real-codex.sh'))
+    if (checks.length !== 2 || checks[0] !== CODEX_COPY || instructions[1] !== CODEX_COPY) return false
+    if (file !== LIVE_DOCKERFILE) return checks[1] === `RUN ${CODEX_VERIFY} ${CODEX_NATIVE}`
+    const run = checks[1]!.replace(/\s+/g, ' ')
+    const check = [
+      `ln -s ${CODEX_NATIVE} /usr/local/bin/codex;`, "gosu testuser bash -eu -c '", livePath + ';',
+      'test "$(id -un)" = testuser;', 'test "$HOME" = /home/testuser;', 'selected=$(command -v codex);',
+      'test "$selected" = /usr/local/bin/codex;', `${CODEX_VERIFY} "$selected";`,
+      "' || {",
+    ].join(' ')
+    return run.startsWith('RUN set -eux; ') && new RegExp(`${escapeRegExp(check)} [^}]*; exit 1; };`).test(run)
+  }
+
+  test.each(FROM_CONSUMERS)('%s replaces the cached verifier and checks the inherited Codex installation', file => {
+    const text = repoFile(file)
+    expect(verifiesInheritedCodex(file, text)).toBe(true)
+    if (file === LIVE_DOCKERFILE) expect(repoFile('docker/live/entrypoint.sh')).toContain(livePath)
+    expect(verifiesInheritedCodex(file, planted(text, CODEX_COPY, ''))).toBe(false)
+    expect(verifiesInheritedCodex(file, planted(text, CODEX_VERIFY, 'true'))).toBe(false)
+  })
+
+  test.each([
+    ['wrong user', 'gosu testuser bash', 'gosu root bash'],
+    ['different PATH', livePath, 'export PATH=/usr/local/bin:/usr/bin'],
+    ['hard-coded selection', '$(command -v codex)', '/usr/local/bin/codex'],
+    ['unchecked selection', '--verify "$selected"', `--verify ${CODEX_NATIVE}`],
+    ['ignored failure', '>&2; exit 1; };', '>&2; true; };'],
+  ])('the live image refuses %s in the testuser Codex check', (_name, from, to) => {
+    expect(verifiesInheritedCodex(LIVE_DOCKERFILE, planted(repoFile(LIVE_DOCKERFILE), from!, to!))).toBe(false)
   })
 
   test("the /ci base-build step's BASE_TAG is BASE_IMAGE, and it builds docker/Dockerfile.test.base under that tag", () => {
@@ -3373,7 +3497,7 @@ describe('the /ci images (source audit)', () => {
   test('the base installs native Claude versions and Codex off PATH, retaining the ordinary stub selection', () => {
     const { instructions, path } = baseImage()
     expect(instructions).toContain('ENV DISABLE_AUTOUPDATER=1')
-    expect(instructions).toContain(`RUN bash /opt/cscb-ci/install-real-agents.sh ${MIN_CLAUDE_CODE_VERSION} ${LIVE_CLAUDE_CODE_VERSION} && bash /opt/cscb-ci/install-real-codex.sh`)
+    expect(instructions).toContain(`RUN bash /opt/cscb-ci/install-real-agents.sh ${MIN_CLAUDE_CODE_VERSION} ${LIVE_CLAUDE_CODE_VERSION} && bash ${CODEX_VERIFIER} --install`)
     expect(path.some(p => /claude-code|codex/.test(p))).toBe(false)
     const ordinary = repoFile('tests/integration/lib/scenario.sh')
     expect(ordinary.includes('_scenario_place "${SCENARIO_FIXTURES}/stub-claude.sh" "${SCENARIO_BIN}/claude"')).toBe(true)
@@ -3433,66 +3557,37 @@ describe('native agent installers and contained heavy image', () => {
       'DISABLE_AUTOUPDATER=1 "$dir/claude" --version',
       '[[ "${actual%% *}" == "$version" ]]',
     ]) if (!claude.includes(fragment)) problems.push(`Claude lacks ${fragment}`)
-    for (const fragment of [
-      'version=0.166.0', 'dir="/opt/codex/$version"',
-      'npm pack --ignore-scripts --pack-destination "$stage" "@openai/codex@$version-linux-x64"',
-      'vendor="$stage/package/vendor/x86_64-unknown-linux-musl"',
-      'for native in "$vendor/bin/codex" "$vendor/bin/codex-code-mode-host"; do',
-      '[[ -f "$native" && ! -L "$native" && -x "$native" ]]',
-      "file -b \"$native\" | grep -q '^ELF '", 'cp -a "$vendor/." "$dir/"', 'ln -s bin/codex "$dir/codex"',
-      '"$dir/codex" --version', '[[ "$actual" == "codex-cli $version" ]]',
-    ]) if (!codex.includes(fragment)) problems.push(`Codex lacks ${fragment}`)
+    const pins = codex.match(/^(?:version|target|archive_sha256|package_sha256)=.*$/gm)
+    if (JSON.stringify(pins) !== JSON.stringify([
+      `version=${CODEX_RELEASE.version}`, `target=${CODEX_RELEASE.target}`,
+      `archive_sha256=${CODEX_RELEASE.archiveSha256}`, `package_sha256=${PACKAGE_SHA256}`,
+    ])) problems.push('Codex native release pins')
+    if (/\bnpm\b|@openai\/codex|--version|codex-cli/.test(instructionsOf(codex).join('\n'))) problems.push('Codex uses npm or a version banner')
     return problems
   }
   const claude = () => repoFile('docker/install-real-agents.sh')
   const codex = () => repoFile('docker/install-real-codex.sh')
+  // Derived from the verified release tree, independent of the image and the synthetic pins below.
+  const PACKAGE_SHA256 = 'cb25bceb2f99b367dcc3d5eae0768d24a0eb0873210a4e6a1183126af4ac9e9b'
 
-  test.each(['present', 'missing', 'not ELF', 'not executable', 'symlink'])('Codex vendor install with Code Mode host %s', state => {
-    // Only exercise the staging block against inert local ELF files. Never
-    // execute either staged file, fetch a package or touch the image prefix.
-    const root = mkdtempSync(join(tmpdir(), 'codex-vendor-'))
-    try {
-      const vendor = join(root, 'package/vendor/x86_64-unknown-linux-musl'), dir = join(root, 'installed')
-      const cli = join(vendor, 'bin/codex'), host = join(vendor, 'bin/codex-code-mode-host')
-      mkdirSync(join(vendor, 'bin'), { recursive: true })
-      mkdirSync(join(vendor, 'codex-path'))
-      writeFileSync(join(vendor, 'codex-path/rg'), 'resource')
-      copyFileSync('/usr/bin/true', cli)
-      if (state === 'symlink') symlinkSync('codex', host)
-      else if (state === 'not ELF') writeFileSync(host, '#!/bin/sh\n', { mode: 0o755 })
-      else if (state !== 'missing') {
-        copyFileSync(cli, host)
-        if (state === 'not executable') chmodSync(host, 0o644)
-      }
-      const block = codex().split(' -C "$stage"\n')[1]?.split('actual=$(')[0]
-      expect(block).toBeDefined()
-      const child = spawnSync('bash', ['-euc', 'stage=$1\ndir=$2\n' + block, 'stage', root, dir], {
-        env: hostSafeChildEnv(root, { tools: ['bash', 'mkdir', 'cp', 'ln', 'file', 'grep', 'install'] }),
-        encoding: 'utf8', timeout: 5000,
-      })
-      assertNoLeak([child.stdout, child.stderr])
-      expect(child.error).toBeUndefined()
-      expect(child.signal).toBeNull()
-      expect(child.status).toBe(state === 'present' ? 0 : 1)
-      if (state === 'present') {
-        expect(realpathSync(join(dir, 'codex'))).toBe(join(dir, 'bin/codex'))
-        expect(statSync(join(dir, 'bin/codex-code-mode-host')).mode & 0o111).toBe(0o111)
-        expect(readFileSync(join(dir, 'codex-path/rg'), 'utf8')).toBe('resource')
-      }
-    } finally { rmSync(root, { recursive: true, force: true }) }
-  })
-
-  test('installs manifest-verified native Claude and the Codex ELF, verifies their actual versions and refuses use outside a CI image', () => {
+  test('pins the published native Codex archive, complete package and live verifier alongside the independent Claude checks', () => {
+    expect(CODEX_RELEASE.version).toBe('0.179.0')
+    expect(CODEX_RELEASE.target).toBe('x86_64-unknown-linux-musl')
+    expect(CODEX_RELEASE.archiveSha256).toBe('415bdd1152999b6d54c36986fb8f0b6fcf0ed6dfd1fdeab6f3137273cf1eb3cf')
+    expect(CODEX_RELEASE.executable).toBe(`/opt/codex/${CODEX_RELEASE.version}/bin/codex`)
+    expect(CODEX_NATIVE).toBe(`/opt/codex/${CODEX_RELEASE.version}/codex`)
+    expect(CODEX_VERIFIER).toBe('/opt/cscb-ci/install-real-codex.sh')
     expect(nativeProblems(claude(), codex())).toEqual([])
   })
 
   test.each([
     ['Claude checksum omitted', 'claude', 'sha256sum --check --status', 'true'],
     ['Claude version verification omitted', 'claude', '[[ "${actual%% *}" == "$version" ]]', 'true'],
-    ['Codex launcher accepted', 'codex', "file -b \"$native\" | grep -q '^ELF '", 'true'],
-    ['Codex version verification omitted', 'codex', '[[ "$actual" == "codex-cli $version" ]]', 'true'],
-    ['Codex host omitted', 'codex', ' "$vendor/bin/codex-code-mode-host"', ''],
-    ['Codex vendor tree omitted', 'codex', 'cp -a "$vendor/." "$dir/"', 'true'],
+    ['Codex wrong release', 'codex', `version=${CODEX_RELEASE.version}`, 'version=0.0.1'],
+    ['Codex unpinned archive', 'codex', CODEX_RELEASE.archiveSha256, '0'.repeat(64)],
+    ['Codex image-supplied package digest', 'codex', PACKAGE_SHA256, '$(package_digest)'],
+    ['Codex npm install', 'codex', 'install_release() {', 'install_release() {\n    npm install @openai/codex'],
+    ['Codex banner probe', 'codex', 'verify "$dir/codex"', '"$dir/codex" --version'],
     ['Claude installer on host', 'claude', '[[ -e /etc/cscb-ci-image ]]', 'true'],
     ['Codex installer on host', 'codex', '[[ -e /etc/cscb-ci-image ]]', 'true'],
     ['Codex on PATH', 'codex', 'set -euo pipefail', 'set -euo pipefail\nexport PATH=/opt/codex:$PATH'],
@@ -3501,10 +3596,191 @@ describe('native agent installers and contained heavy image', () => {
     expect(nativeProblems(file === 'claude' ? changed : claude(), file === 'codex' ? changed : codex()).length).toBeGreaterThan(0)
   })
 
-  test('the heavy image copies only the packed package, test tree and entrypoints, and accepts credentials solely at run time', () => {
+  describe('synthetic Codex release (no native qualification)', () => {
+    let root: string
+    beforeEach(() => { root = realpathSync(mkdtempSync(join(tmpdir(), 'codex-archive-'))) })
+    afterEach(() => { rmSync(root, { recursive: true, force: true }) })
+
+    const sha = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex')
+    const instrumented = '#!/bin/sh\nprintf "called\\n" >> "$HOME/events/executed"\n'
+    const impostor = instrumented + `echo "codex-cli ${CODEX_RELEASE.version}"\n`
+    const voice = 'codex-resources/voice/models/synthetic.bin'
+
+    function fixture(manifestVersion: string = CODEX_RELEASE.version) {
+      const bin = join(root, 'tools'), events = join(root, 'events'), tree = join(root, 'release')
+      const archive = join(root, 'download.tar.gz'), marker = join(root, 'cscb-ci-image')
+      const dir = join(root, 'opt/codex', CODEX_RELEASE.version), record = join(dir, 'release.json')
+      const selected = join(bin, 'codex')
+      for (const path of [bin, events, tree]) mkdirSync(path)
+      writeFileSync(marker, 'synthetic image')
+      // Only these utilities and the adapters below are reachable on PATH.
+      for (const name of ['bash', 'cp', 'mkdir', 'mktemp', 'rm', 'ln', 'readlink', 'cmp', 'find', 'sort', 'sha256sum', 'jq', 'gzip', 'tar']) {
+        const path = Bun.which(name)
+        if (!path) throw new Error(`missing fixture utility: ${name}`)
+        symlinkSync(path, join(bin, name === 'tar' ? 'real-tar' : name))
+      }
+      const adapter = (name: string, script: string) => writeFileSync(join(bin, name), '#!/bin/bash\nset -eu\n' + script, { mode: 0o700 })
+      adapter('uname', 'echo "Linux x86_64"')
+      adapter('tar', 'echo unpack >> "$HOME/events/unpacked"\nexec real-tar "$@"')
+      adapter('curl', `[[ $# == 7 && "$1 $2 $3 $4 $5" == "-q -fsSL --proto =https -o" && "$6" == "$TMPDIR"/*/* ]]
+echo "$7" >> "$HOME/events/downloads"
+cp "$HOME/download.tar.gz" "$6"`)
+      symlinkSync(join(dir, 'codex'), selected)
+
+      function run(command: string, ...args: string[]) {
+        const child = spawnSync('/bin/bash', ['-c', command, 'fixture', ...args], {
+          cwd: root, encoding: 'utf8', timeout: 3000,
+          env: hostSafeChildEnv(root, { tools: [], pathDirs: [bin], extras: { TMPDIR: root } }),
+        })
+        assertNoLeak({ error: child.error, stdout: child.stdout, stderr: child.stderr,
+          events: writtenFile(events), proof: existsSync(record) ? writtenFile(record) : undefined })
+        expect(child.error).toBeUndefined()
+        expect(child.signal).toBeNull()
+        expect(existsSync(join(events, 'executed'))).toBe(false)
+        return { status: child.status, stdout: child.stdout, stderr: child.stderr }
+      }
+
+      // Build the expected tree digest independently from the fixture's member
+      // list. Asking the installer for it would hide a dropped subtree.
+      const records: string[] = []
+      for (const path of ['bin', 'codex-path', 'codex-resources', 'codex-resources/voice', 'codex-resources/voice/models']) {
+        mkdirSync(join(tree, path))
+        chmodSync(join(tree, path), 0o755)
+        records.push(`d 755 ${path}\0`)
+      }
+      const files: Record<string, string> = {
+        'bin/codex': instrumented + 'echo "different banner"\nexit 73\n',
+        'bin/codex-code-mode-host': instrumented + 'exit 74\n',
+        'bin/codex-exec-server': instrumented + 'exit 75\n',
+        'codex-path/rg': instrumented + 'exit 76\n',
+        'codex-resources/bwrap': instrumented + 'exit 77\n',
+        [voice]: 'synthetic resource',
+        'codex-package.json': JSON.stringify({ version: manifestVersion, target: CODEX_RELEASE.target, entrypoint: 'bin/codex' }),
+      }
+      for (const [path, bytes] of Object.entries(files)) {
+        const mode = bytes.startsWith('#!') ? 0o755 : 0o644
+        writeFileSync(join(tree, path), bytes)
+        chmodSync(join(tree, path), mode)
+        records.push(`f ${mode.toString(8)} ${path}\0`, `${sha(bytes)}  ${path}\0`)
+      }
+      expect(run('real-tar -czf download.tar.gz -C release .').status).toBe(0)
+      const archiveSha256 = sha(readFileSync(archive))
+      const proof = JSON.stringify({ ...CODEX_RELEASE, archiveSha256, executable: join(dir, 'bin/codex') }) + '\n'
+      // Remap only the two image paths and the pins for our local bytes.
+      const source = planted(codex(), '/etc/cscb-ci-image', '"$HOME/cscb-ci-image"')
+        .replace('dir="/opt/codex/', 'dir="$HOME/opt/codex/')
+        .replace('mkdir -p /opt/codex', 'mkdir -p "$HOME/opt/codex"')
+        .replace(CODEX_RELEASE.archiveSha256, archiveSha256)
+        .replace(PACKAGE_SHA256, sha(records.sort().join('')))
+      expect(source).not.toMatch(/\/etc\/cscb-ci-image|(?<!\$HOME)\/opt\/codex/)
+      const install = (script = source) => run(script, '--install')
+      const verify = (script = source) => run(script, '--verify', join(dir, 'codex'))
+      const verifyPath = (script = source) => run('set -- --verify "$(command -v codex)"\n' + script)
+      const success = { status: 0, stdout: proof, stderr: '' }
+      return { archive, archiveSha256, dir, events, marker, record, selected, source, install, verify, verifyPath, success }
+    }
+
+    function refused(reason: string) {
+      return { status: 1, stdout: '', stderr: expect.stringContaining(reason) }
+    }
+    function installed() {
+      const f = fixture()
+      expect(f.install()).toEqual(f.success)
+      return f
+    }
+
+    test('installs the complete native layout and verifies the selected link without requesting a banner or re-downloading', () => {
+      const f = installed()
+      expect(realpathSync(f.selected)).toBe(join(f.dir, 'bin/codex'))
+      expect(readFileSync(f.record, 'utf8')).toBe(f.success.stdout)
+      expect(readFileSync(join(f.dir, voice), 'utf8')).toBe('synthetic resource')
+      assertNoLeak(writtenFile(f.dir))
+      expect(f.verifyPath()).toEqual(f.success)
+      expect(readFileSync(join(f.events, 'downloads'), 'utf8')).toBe(
+        `https://github.com/openai/codex/releases/download/rust-v${CODEX_RELEASE.version}/codex-package-${CODEX_RELEASE.target}.tar.gz\n`)
+      expect(readFileSync(join(f.events, 'unpacked'), 'utf8')).toBe('unpack\n')
+    })
+
+    test('without the CI marker both operations refuse before any download, extraction or execution', () => {
+      const f = fixture()
+      rmSync(f.marker)
+      for (const result of [f.install(), f.verify()]) expect(result).toEqual({ status: 2, stdout: '', stderr: '' })
+      expect(readdirSync(f.events)).toEqual([])
+    })
+
+    // Change only gzip mtime. The tar stream and all installed hashes still match.
+    function repack(archive: string) {
+      const bytes = readFileSync(archive)
+      bytes[4] ^= 1
+      writeFileSync(archive, bytes)
+      return sha(bytes)
+    }
+
+    test('a wrong archive digest refuses before extraction even when the package bytes would verify', () => {
+      const f = fixture()
+      repack(f.archive)
+      expect(f.install()).toEqual(refused('archive checksum mismatch'))
+      expect(readdirSync(f.events)).toEqual(['downloads'])
+      expect(existsSync(f.dir)).toBe(false)
+      expect(f.install(planted(f.source, 'sha256sum --check --status', 'sha256sum >/dev/null'))).toEqual(f.success)
+    })
+
+    test('a wrong version in a digest-matching package is refused at install time', () => {
+      const f = fixture('0.0.1')
+      expect(f.install()).toEqual(refused('release manifest mismatch'))
+    })
+
+    test('a cached checker can certify its own archive, but the checkout pin refuses that same installation', () => {
+      const f = fixture()
+      const staleDigest = repack(f.archive)
+      const stale = planted(f.source, f.archiveSha256, staleDigest)
+      const oldProof = { ...f.success, stdout: planted(f.success.stdout, f.archiveSha256, staleDigest) }
+      expect(f.install(stale)).toEqual(oldProof)
+      expect(f.verifyPath(stale)).toEqual(oldProof)
+      expect(f.verifyPath()).toEqual(refused('release provenance mismatch'))
+    })
+
+    test('a different PATH executable fails even with identical bytes unless selection verification is bypassed', () => {
+      const f = installed()
+      expect(f.verifyPath()).toEqual(f.success)
+      rmSync(f.selected)
+      copyFileSync(join(f.dir, 'bin/codex'), f.selected)
+      expect(f.verifyPath()).toEqual(refused('executable selection mismatch'))
+      expect(f.verifyPath(planted(f.source, 'verify "$2"', 'verify "$dir/codex"'))).toEqual(f.success)
+    })
+
+    test.each([
+      ['missing CLI', 'bin/codex', 'remove', 'executable selection mismatch'],
+      ['non-executable CLI', 'bin/codex', 'mode', 'executable selection mismatch'],
+      ['wrong CLI with the expected banner', 'bin/codex', 'replace', 'package contents or permissions mismatch'],
+      ['missing Code Mode host', 'bin/codex-code-mode-host', 'remove', 'package contents or permissions mismatch'],
+      ['non-executable Code Mode host', 'bin/codex-code-mode-host', 'mode', 'package contents or permissions mismatch'],
+      ['linked Code Mode host', 'bin/codex-code-mode-host', 'link', 'package contents or permissions mismatch'],
+      ['substituted exec server', 'bin/codex-exec-server', 'replace', 'package contents or permissions mismatch'],
+      ['substituted rg', 'codex-path/rg', 'replace', 'package contents or permissions mismatch'],
+      ['substituted sandbox', 'codex-resources/bwrap', 'replace', 'package contents or permissions mismatch'],
+      ['missing voice resource', voice, 'remove', 'package contents or permissions mismatch'],
+      ['stale release version', 'release.json', 'version', 'release provenance mismatch'],
+    ])('verification refuses a %s without executing package code', (_name, member, fault, reason) => {
+      const f = installed()
+      const file = join(f.dir, member!)
+      if (fault === 'remove' || fault === 'link') rmSync(file)
+      if (fault === 'link') symlinkSync('codex', file)
+      if (fault === 'mode') chmodSync(file, 0o644)
+      if (fault === 'replace') writeFileSync(file, impostor)
+      if (fault === 'version') writeFileSync(file, planted(f.success.stdout, CODEX_RELEASE.version, '0.0.1'))
+      expect(f.verify()).toEqual(refused(reason!))
+      if (member === 'bin/codex-exec-server') {
+        const bypass = planted(f.source, '== "$package_sha256"', '== "${digest%% *}"')
+        expect(f.verify(bypass)).toEqual(f.success)
+      }
+    })
+  })
+
+  test('the heavy image copies only the checkout verifier, packed package, test tree and entrypoints, and accepts credentials solely at run time', () => {
     const instructions = dockerInstructions('docker/Dockerfile.real-agent')
     expect(instructions.filter(i => /^(?:COPY|ADD)\s/.test(i))).toEqual([
-      'COPY package.tgz /tmp/package.tgz', 'COPY tests /tests',
+      CODEX_COPY, 'COPY package.tgz /tmp/package.tgz', 'COPY tests /tests',
       'COPY docker/real-agent-job.sh /opt/cscb-ci/real-agent-job.sh',
       'COPY docker/real-agent-codex-job.sh /opt/cscb-ci/real-agent-codex-job.sh',
     ])

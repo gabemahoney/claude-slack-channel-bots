@@ -1,7 +1,8 @@
 import type { ContainerExec } from './container.ts'
 import type { CheckContext } from '../checks/context.ts'
-import { guidedSpec, guidedPrompt, guidedProblems, safeInstructionsReview, GUIDED_TIMEOUT_MS, type GuidedProjection, type GuidedReply, type SetupAgent } from './guided-setup.ts'
+import { guidedSpec, guidedPrompt, guidedProblems, safeInstructionsReview, validGuidedCodex, GUIDED_TIMEOUT_MS, type GuidedProjection, type GuidedReply, type SetupAgent } from './guided-setup.ts'
 import { guidedFailureReason, readGuidedState, type GuidedPhase } from './guided-diagnostics.ts'
+import { createHash } from 'node:crypto'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
@@ -21,7 +22,7 @@ class DriverFailure extends Error {
 
 export interface GuidedService {
   run(agent: SetupAgent, ctx: CheckContext): Promise<{ problems: string[]; evidence: string[] }>
-  complete(): boolean
+  complete(run?: string): boolean
   close(signal?: AbortSignal): Promise<boolean>
 }
 
@@ -30,13 +31,14 @@ export interface GuidedService {
 export function createGuidedService(options: {
   model: string
   secrets(): readonly string[]
-  source(name: typeof GUIDED_DRIVER_FILES[number]): string
+  source(name: typeof GUIDED_DRIVER_FILES[number] | 'install-real-codex.sh'): string
   nonce(): string
   restoreCredentials(): void
   retainInstructions(name: string, text: string): void
   retainState(name: string, text: string): void
 }): GuidedService {
-  const passed = new Set<SetupAgent>()
+  const passed = new Map<SetupAgent, string>()
+  const verifierSha256 = createHash('sha256').update(options.source('install-real-codex.sh')).digest('hex')
   const closers: (() => Promise<any>)[] = []
   let running = false
   let closing: Promise<boolean> | undefined
@@ -58,7 +60,7 @@ export function createGuidedService(options: {
     installed = true
   }
   return {
-    complete: () => !cancelled && passed.has('claude') && passed.has('codex'),
+    complete: (run = passed.get('claude')) => !cancelled && !!run && passed.get('claude') === run && passed.get('codex') === run,
     close(signal) {
       if (signal?.aborted) cancelled = true
       signal?.addEventListener('abort', () => { cancelled = true }, { once: true })
@@ -78,14 +80,15 @@ export function createGuidedService(options: {
     async run(agent, ctx) {
       if (closing || running) throw new Error('Guided Setup cannot overlap or run after cleanup')
       checkOpen()
+      passed.delete(agent)
       if (ctx.mode !== 'real' || !ctx.human) throw new Error('Guided Setup requires the real test workspace')
       const spec = guidedSpec(ctx.runId, agent, options.nonce(), options.model, [ctx.ids.dHome, ctx.ids.coordination], ctx.ids.bots.d.userId, ctx.ids.bots.d.botId)
       guidedPrompt(spec, options.secrets()) // refusal before any container or chat operation
       let snapshot: any, stateNotice: string | undefined
       const stateName = `guided-${agent}-${spec.nonce}-state.json`
-      const retainState = () => {
+      const retainState = (finish?: GuidedProjection) => {
         if (stateNotice) return stateNotice
-        const text = readGuidedState(snapshot?.stateProjection, options.secrets())
+        const text = readGuidedState(snapshot?.stateProjection, options.secrets(), spec, finish)
         stateNotice = 'Guided Setup state projection withheld: unavailable, invalid or scan finding'
         if (text) {
           try { options.retainState(stateName, text); stateNotice = `retained state file: ${stateName}` }
@@ -94,7 +97,13 @@ export function createGuidedService(options: {
         return stateNotice
       }
       const parse = (text: string) => {
-        try { const v = JSON.parse(text); return v && typeof v === 'object' && !Array.isArray(v) ? v : undefined }
+        try {
+          const v = JSON.parse(text)
+          // The driver emits one JSON.stringify record. Reject duplicate
+          // members before a later value can hide a failed verification.
+          if (!v || typeof v !== 'object' || Array.isArray(v) || JSON.stringify(v) !== text.replace(/\n$/, '')) return undefined
+          return v
+        }
         catch { return undefined }
       }
       const recoverSnapshot = async () => {
@@ -113,7 +122,7 @@ export function createGuidedService(options: {
         let result
         try {
           result = await ctx.container.exec(['bun', `${GUIDED_DRIVER_DIR}/guided-native.ts`, phase], {
-            stdin: JSON.stringify({ spec, secrets: options.secrets(), replies }), timeoutMs: GUIDED_TIMEOUT_MS + 240_000,
+            stdin: JSON.stringify({ spec, secrets: options.secrets(), verifierSha256, replies }), timeoutMs: GUIDED_TIMEOUT_MS + 240_000,
           })
         } catch { checkOpen(); throw new DriverFailure(phase) }
         checkOpen()
@@ -137,7 +146,7 @@ export function createGuidedService(options: {
         checkOpen()
         const bot = await native('wizard')
         checkOpen()
-        if (typeof bot.instance !== 'string' || typeof bot.session !== 'string') throw new Error('Guided Setup Bot identity unavailable')
+        if (bot.instance !== `cscb_${spec.name}` || typeof bot.session !== 'string' || !validGuidedCodex(spec, bot.codex)) throw new DriverFailure('wizard')
         const replies: GuidedReply[] = []
         for (const channel of spec.channels) {
           checkOpen()
@@ -158,12 +167,13 @@ export function createGuidedService(options: {
         // Refreshed secrets were checked inside containment before export.
         projection.instructionsReview = safeInstructionsReview(projection.instructionsReview?.text, projection.scans, options.secrets())
         const problems = guidedProblems(spec, projection)
-        const stateEvidence = retainState()
+        if (bot.session && projection.bot.session !== bot.session) problems.push('Guided Setup Bot session changed')
+        const stateEvidence = retainState(projection)
         if (!stateEvidence.startsWith('retained state file:')) problems.push(stateEvidence)
         const review = projection.instructionsReview
         const retainedName = `guided-${agent}-${spec.nonce}-instructions.md`
         if (review) options.retainInstructions(retainedName, review.text)
-        if (problems.length === 0) passed.add(agent)
+        if (problems.length === 0) passed.set(agent, spec.run)
         return { problems, evidence: [
           `Guided Setup ${agent}: run=${spec.run}; nonce=${spec.nonce}`,
           stateEvidence,
@@ -174,6 +184,7 @@ export function createGuidedService(options: {
           ...(problems.length ? ['Guided Setup evidence failed validation; raw fields withheld'] : [
             `wizard: instance=${projection.wizard.instance}; session=${projection.wizard.session}; installed skill verified`,
             `bot: instance=${projection.bot.instance}; session=${projection.bot.session}; agent=codex; fresh=true`,
+            ...projection.codex!.map(launch => `recorded: codex-native ${JSON.stringify(launch)}`),
             `wizard-generated instructions: ${spec.instructions}; rule=SETUP-${spec.nonce}; required template sections preserved; Recall absent; configuration validated`,
             `raw scans: ${projection.scans.sources} sources; 0 findings; complete=true`,
             ...projection.replies.map(r => `channel=${r.channel}; input=${r.inputTs}; reply=${r.replyTs}`),

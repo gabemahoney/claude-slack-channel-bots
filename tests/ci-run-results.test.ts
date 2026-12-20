@@ -438,6 +438,7 @@ describe('shared runner helpers: the verdict write', () => {
 describe('shared runner helpers: results.json', () => {
   /** top-level keys, in its order. */
   const RESULTS_JSON_KEYS = [
+    'codexNative',
     'codexModel',
     'version',
     'runId',
@@ -559,6 +560,26 @@ describe('shared runner helpers: results.json', () => {
     const parsed = parseResults(text)
     expect(parsed).toEqual({ ok: true, value: results })
     if (parsed.ok) expect(serializeResults(parsed.value)).toBe(text)
+  })
+
+  test('a passing Codex result must bind the installer, model, assignment, pinned and inspected images', () => {
+    const results = resultHelpers.makeFullPassResults({ runId: RUN_ID, pid: RUNNER_PID }, ['synthetic timing'])
+    const text = serializeResults(results)
+    expect(parseResults(text)).toEqual({ ok: true, value: results })
+    const summary = e10.renderSummary(results)
+    expect(summary.split('\n')).toContain(`recorded: codex-image ${JSON.stringify(results.codexNative)}`)
+    assertNoLeak({ text, summary })
+
+    const codexNative = results.codexNative!
+    for (const change of [
+      { codexNative: undefined }, { codexNative: { ...codexNative, extra: true } },
+      { invocation: { ...results.invocation, args: ['test-2'] } }, { invocation: { ...results.invocation, selective: true } },
+      { failures: [{ line: 'FAIL: synthetic', shard: 1 }] }, { skippedChecks: ['schedule-coverage'] },
+    ]) {
+      const parsed = parseResults(JSON.stringify({ ...results, ...change }))
+      assertNoLeak(parsed)
+      expect(parsed.ok).toBe(false)
+    }
   })
 
   test('the serializer writes exactly keys in its order, whatever the value’s own key order', () => {
@@ -1123,7 +1144,7 @@ describe('shard management: shard containers (to)', () => {
         expect((await rig.start(1)).start.kind).toBe('started')
         expect((await rig.start(2, {
           assignment: { shard: 2, assigned: [realScriptFileName(1), realScriptFileName(41)] },
-          codexLoginSource: join(root, 'fake-login.json'), codexModel: 'test/model:1',
+          codexLoginSource: join(root, 'fake-login.json'), codexModel: 'test/model:1', codexNative: { imageId: PINNED_IMAGE_ID, install: e9.CODEX_RELEASE },
           codexHostConfigKeys: JSON.stringify({ version: 1, keys: [['model']] }),
         })).start.kind).toBe('started')
         for (const spawn of runSpawns(rig)) {
@@ -1149,7 +1170,7 @@ describe('shard management: shard containers (to)', () => {
         const projection = JSON.stringify({ version: 1, keys: [['model']] })
         expect((await rig.start(5, {
           assignment: { shard: 5, assigned: [realScriptFileName(1), 'test-999-fmk-real-codex.sh'] },
-          codexLoginSource: join(root, 'fake-login.json'), codexModel: 'test/model:1', codexHostConfigKeys: projection,
+          codexLoginSource: join(root, 'fake-login.json'), codexModel: 'test/model:1', codexNative: { imageId: PINNED_IMAGE_ID, install: e9.CODEX_RELEASE }, codexHostConfigKeys: projection,
         })).start.kind).toBe('started')
         const spawns = runSpawns(rig)
         expect(spawns).toHaveLength(5)
@@ -1242,7 +1263,7 @@ describe('shard management: shard containers (to)', () => {
       const projection = JSON.stringify({ version: 1, keys: [['model'], ['profiles'], ['profiles', 'private']] })
       const result = await rig.start(1, {
         assignment: { shard: 1, assigned: [rig.assigned(1)[0]!, 'test-999-fmk-real-codex.sh'] },
-        codexLoginSource: join(root, 'fake-login.json'), codexModel: 'test/model:1',
+        codexLoginSource: join(root, 'fake-login.json'), codexModel: 'test/model:1', codexNative: { imageId: PINNED_IMAGE_ID, install: e9.CODEX_RELEASE },
         codexHostConfigKeys: kind === 'valid' ? projection : kind === 'missing' ? undefined : kind === 'incomplete' ? JSON.stringify({ version: 1, keys: [['model'], ['profiles', 'private']] }) : '{',
       })
       if (kind === 'valid') {
@@ -1257,6 +1278,19 @@ describe('shard management: shard containers (to)', () => {
         expect(rig.recorder.spawns()).toEqual([])
         expect(rig.logged).toEqual([])
       }
+    })
+
+    test.each(['absent', 'different', 'drift'] as const)('Codex shard refuses %s image proof before docker run', async kind => {
+      const rig = shardRig(kind === 'drift' ? { inject: ['image-drift:2'], drift: 'built' } : {})
+      const result = await rig.start(2, {
+        assignment: { shard: 2, assigned: [realScriptFileName(1), realScriptFileName(41)] },
+        codexLoginSource: join(root, 'fake-login.json'), codexModel: 'test/model:1',
+        codexHostConfigKeys: JSON.stringify({ version: 1, keys: [['model']] }),
+        codexNative: kind === 'absent' ? null : { imageId: DRIFT_IMAGE_ID, install: e9.CODEX_RELEASE },
+      })
+      expect(result.start).toMatchObject({ kind: 'failed-to-start', detail: 'Codex shard image has no matching install verification' })
+      expect(rig.recorder.spawns()).toEqual([])
+      assertNoLeak({ result, logged: rig.logged })
     })
 
     test('ordinary shards clear inherited Codex metadata before spawning', async () => {
@@ -1749,7 +1783,7 @@ describe('result rendering: outcomes, verdict and results ()', () => {
     }
   }
 
-  const verdictOf = (run: DecidedRun): string => e10.buildVerdictLine({ invocation: run.invocation, scripts: run.expected, passed: run.passed, ranked: run.ranked })
+  const verdictOf = (run: DecidedRun, gateEvidence?: Results): string => e10.buildVerdictLine({ invocation: run.invocation, scripts: run.expected, passed: run.passed, ranked: run.ranked, gateEvidence })
   const linesOf = (failures: readonly e10.Failure[]): string[] => failures.map((failure) => failure.line)
 
   /** The timing summary's groups, recognizable lines whose wording is never asserted; the duration-table block holds real tabs. */
@@ -2286,8 +2320,56 @@ describe('result rendering: outcomes, verdict and results ()', () => {
       ['--shard-timeout', () => ['--shard-timeout', '90']],
       ['--shards and --shard-timeout', () => ['--shard-timeout', '90', '--shards', '1']],
     ])('a passing full run without --inject (%s) writes exactly PASS', (_what, args) => {
-      const run = decideRun({ args: args(), shards: [passingShard(1, [script(1), script(2)]), passingShard(2, [script(1), script(3)])] })
-      expect(verdictOf(run)).toBe(e10.PASS_VERDICT)
+      const evidence = resultHelpers.makeFullPassResults({ runId: RUN_ID, pid: RUNNER_PID })
+      const shard = evidence.shards[0]!
+      const run = decideRun({ args: args(), shards: [passingShard(1, shard.assigned, { inspection: shard.inspection, imageId: shard.imageId })] })
+      expect(verdictOf(run, evidence)).toBe(e10.PASS_VERDICT)
+    })
+
+    test('a bare PASS requires both the expected Test 41 and its evidence', () => {
+      const evidence = resultHelpers.makeFullPassResults({ runId: RUN_ID, pid: RUNNER_PID })
+      const run = decideRun({ shards: [passingShard(1, [script(1), script(41)])] })
+      expect(() => verdictOf(run)).toThrow(/Test 41/)
+      expect(() => verdictOf({ ...run, expected: [script(1)] }, evidence)).toThrow(/Test 41/)
+    })
+
+    const foreign = 'sha256:' + 'b'.repeat(64)
+    // A malformed receipt can reach the runtime checks only from outside the literal release type.
+    const badInstall = (field: 'version' | 'executable', value: string) => (r: Results) => ({
+      codexNative: { ...r.codexNative!, install: { ...e10.CODEX_RELEASE, [field]: value } },
+    })
+    const gateChanges: [string, (results: Results) => Partial<Results>][] = [
+      ['missing Test 41 row', r => ({ scripts: r.scripts.slice(0, 1) })],
+      ['duplicate Test 41 row', r => ({ scripts: [...r.scripts, r.scripts[1]!] })],
+      ['failed Test 41', r => ({ scripts: [r.scripts[0]!, { ...r.scripts[1]!, result: RESULT_WORD_FAIL }] })],
+      ['pass with a notrun reason', r => ({ scripts: [r.scripts[0]!, { ...r.scripts[1]!, notrunReason: 'unsafe-cleanup' }] })],
+      ['pass with a failure line', r => ({ scripts: [r.scripts[0]!, { ...r.scripts[1]!, failLine: scriptFailLine(script(41), 1) }] })],
+      ['wrong shard', r => ({ scripts: [r.scripts[0]!, { ...r.scripts[1]!, shard: 2 }] })],
+      ['missing shard', () => ({ shards: [] })],
+      ['duplicate shard', r => ({ shards: [...r.shards, ...r.shards] })],
+      ['foreign assignment', r => ({ shards: [{ ...r.shards[0]!, assigned: [script(1), script(2)] }] })],
+      ['shared login shard', r => ({ shards: [{ ...r.shards[0]!, assigned: [script(1), script(2), script(41)] }] })],
+      ['abnormal end', r => ({ shards: [{ ...r.shards[0]!, endedNormally: false }] })],
+      ['contradictory end', r => ({ shards: [{ ...r.shards[0]!, end: 'stopped' }] })],
+      ['inspection error', r => ({ shards: [{ ...r.shards[0]!, inspectionError: 'failed' }] })],
+      ['missing inspection', r => ({ shards: [{ ...r.shards[0]!, inspection: null }] })],
+      ['foreign inspection', r => ({ shards: [{ ...r.shards[0]!, inspection: { ...r.shards[0]!.inspection!, imageId: foreign } }] })],
+      ['foreign shard image', r => ({ shards: [{ ...r.shards[0]!, imageId: foreign }] })],
+      ['foreign pinned image', r => ({ images: { ...r.images, pinned: foreign } })],
+      ['missing model', () => ({ codexModel: null })],
+      ['malformed model', () => ({ codexModel: 'not a model' })],
+      ['missing proof', () => ({ codexNative: null })],
+      ['stale version', badInstall('version', '0.0.1')],
+      ['foreign executable', badInstall('executable', '/other/codex')],
+    ]
+    test.each(gateChanges)('a full PASS with %s fails both verdict construction and strict results parsing', (_label, change) => {
+      const evidence = resultHelpers.makeFullPassResults({ runId: RUN_ID, pid: RUNNER_PID }, ['synthetic timing'])
+      const run = decideRun({ shards: [passingShard(1, [script(1), script(41)])] })
+      const invalid = { ...evidence, ...change(evidence) }
+      const parsed = parseResults(JSON.stringify(invalid))
+      assertNoLeak({ invalid, parsed })
+      expect(parsed.ok).toBe(false)
+      expect(() => verdictOf(run, invalid)).toThrow(/buildVerdictLine/)
     })
 
     test.each([
@@ -2407,7 +2489,7 @@ describe('result rendering: outcomes, verdict and results ()', () => {
 
     test('the top level holds exactly keys', () => {
       expect(sortedKeys(assembled())).toEqual(
-        ['version', 'runId', 'pid', 'packageSha256', 'codexModel', 'images', 'verdict', 'invocation', 'scripts', 'shards', 'shardCount', 'cap', 'workingSet', 'failedReadings', 'modes', 'failures', 'skippedChecks', 'cleanupFailures', 'timing', 'timingSummary'].sort(),
+        ['version', 'runId', 'pid', 'packageSha256', 'codexNative', 'codexModel', 'images', 'verdict', 'invocation', 'scripts', 'shards', 'shardCount', 'cap', 'workingSet', 'failedReadings', 'modes', 'failures', 'skippedChecks', 'cleanupFailures', 'timing', 'timingSummary'].sort(),
       )
     })
 
@@ -3042,6 +3124,40 @@ describe('integrity checks: integrity checks and secret-scan', () => {
     const failures = integrityRunner.checkIsolationMounts(inputs)
     expect(failures.length === 0).toBe(kind === 'valid')
     integrityAssertNoLeak(failures)
+  })
+
+  test.each([41, 78])('result coverage requires complete, unique and bound driver records for Test %i', number => {
+    const script = realScriptFileName(number), model = 'test/model:1'
+    const run = integrityRun({ shards: 1, assigned: scripts => [[scripts.testOne, script]] })
+    const path = integrityRunner.shardScriptLogPath(run.shardDir(1), script)
+    const install = JSON.stringify(integrityRunner.CODEX_RELEASE)
+    const gate = `recorded: codex-native ${install}\nrecorded: codex-model ${model}\n`
+    const bot = `recorded: codex-bot native=${install} model=${model}\n`
+    const valid = number === 41 ? gate : bot
+    const inputs = { ...run.inputs, codexModel: model, codexNative: { imageId: PINNED_IMAGE_ID, install: integrityRunner.CODEX_RELEASE } }
+    const read = () => readIntegrityEvidence(run.runDir, [1], [], model)
+    const coverage = (data: IntegrityEntryInputs = inputs) => integrityRunner.checkResultCoverage(data, read())
+    writeFileSync(path, 'x'.repeat(1024 * 1024 - 8) + '\n' + valid)
+    expect(coverage()).toEqual([])
+    const foreign = 'sha256:' + 'f'.repeat(64)
+    for (const change of [{ ...inputs, codexNative: null }, { ...inputs, pinnedImageId: foreign },
+      withShard(inputs, 1, shard => withInspection(shard, () => ({ imageId: foreign })))]) {
+      expect(coverage(change)).toHaveLength(1)
+    }
+    for (const log of ['', valid.trimEnd(), valid + valid, valid.replace(model, 'foreign'), valid.replace(install, '{}'),
+      valid.replace(integrityRunner.CODEX_RELEASE.version, '0.0.1'), number === 41 ? bot : gate, valid + 'recorded: codex-native invalid\n']) {
+      writeFileSync(path, log)
+      const failures = coverage()
+      integrityAssertNoLeak(failures)
+      expect(failures).toHaveLength(1)
+      expect(failures[0]!.line).toContain('lacks matching Codex install and model evidence')
+    }
+    rmSync(path)
+    expect(coverage()).toHaveLength(1)
+    const other = join(root, 'valid.log')
+    writeFileSync(other, valid)
+    symlinkSync(other, path)
+    expect(coverage()).toHaveLength(1)
   })
 
   // .S1: the clean run, the order, the granularity, the skip rules, fault-fired and the entry spawning nothing.

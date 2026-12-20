@@ -1473,9 +1473,11 @@ async function runFull(env: RunEnv, signals: SignalControl): Promise<number> {
           restoreCredentials: () => restoreD(ws, env.log),
           retainInstructions: (name, text) => writeFileSync(join(env.resultsDir, name), env.redactor.redact(text), { mode: 0o600, flag: 'wx' }),
           retainState: guidedStateSink(env.resultsDir),
-          source: file => readFileSync(join(REPO_ROOT,
-            file === 'guided-native.ts' ? 'docker/live' : 'ci-live/lib', file), 'utf8')
-            .replaceAll('../../ci-live/lib/', './') }) : undefined
+          source: file => {
+            if (file === 'install-real-codex.sh') return readFileSync(join(REPO_ROOT, 'docker', file), 'utf8')
+            return readFileSync(join(REPO_ROOT, file === 'guided-native.ts' ? 'docker/live' : 'ci-live/lib', file), 'utf8')
+              .replaceAll('../../ci-live/lib/', './')
+          } }) : undefined
       const ctx: CheckContext = {
         guided,
         mode,

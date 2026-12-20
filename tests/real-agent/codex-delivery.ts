@@ -9,7 +9,7 @@ if (!existsSync('/etc/cscb-ci-image')) {
   process.exit(2)
 }
 
-const { codexContainment, codexArguments, configureScratchCodex, createScratchCodexLifecycle, codexRetirementCheckpoint, readCodexCapture, CODEX_NATIVE, CODEX_AUTH_MOUNT, CODEX_NO_REPLY, under } = await import('./codex-guards.ts')
+const { codexContainment, codexArguments, configureScratchCodex, createScratchCodexLifecycle, codexRetirementCheckpoint, readCodexCapture, verifyCodexInstall, CODEX_AUTH_MOUNT, CODEX_NO_REPLY, under } = await import('./codex-guards.ts')
 let paths: ReturnType<typeof codexContainment>
 try { paths = codexContainment(process.env, realpathSync) }
 catch { console.error('FAIL: codex-delivery: refused: scratch HOME/TMUX_TMPDIR, unset TMUX and selected model are required'); process.exit(2) }
@@ -44,6 +44,7 @@ let multipartSend: ((params: any) => Promise<any>) | undefined
 const shim = join(paths.home, '.config/agent-director/bin/agent-director')
 const shimLog = join(paths.home, '.config/agent-director/bin/agent-director-shim.log')
 let scratchLifecycle: ReturnType<typeof createScratchCodexLifecycle> | undefined
+let verifiedInstall: NonNullable<ReturnType<typeof verifyCodexInstall>>
 let crashProgress: import('./codex-crash-barrier.ts').CrashProgress = { version: 1, pid: process.pid, instance: 'cscb_codex_gate',
   stage: 'startup', firstSeq: null, successorSeq: null, prepared: false, clientReady: false, queueReady: false,
   textStarted: false, textReturned: false, failed: false, errors: 0, error: 'none' }
@@ -119,13 +120,17 @@ async function prepare() {
   })
   authContract('prepare')
   process.env.CODEX_HOME = codexHome
-  const version = Bun.spawn([CODEX_NATIVE, '--version'], { stdout: 'pipe', stderr: 'pipe' })
-  const [stdout, , exit] = await Promise.all([new Response(version.stdout).text(), new Response(version.stderr).text(), version.exited])
-  if (exit !== 0 || stdout.trim() !== 'codex-cli 0.166.0') throw failure.harnessError('native-codex-version-mismatch', {}, 'native Codex version mismatch')
+  const install = verifyCodexInstall(argv => Bun.spawnSync(argv, {
+    stdin: 'ignore', stdout: 'pipe', stderr: 'ignore', env: { PATH: '/usr/bin:/bin' },
+  }))
+  if (!install) {
+    throw failure.harnessError('native-codex-version-mismatch', {}, 'native Codex version mismatch')
+  }
   authContract('prepare')
   // Resolve config only inside scratch; no copied host settings.
-  configureScratchCodex(paths.root, paths.home)
-  console.log('recorded: codex-native {"version":"0.166.0"}')
+  configureScratchCodex(paths.root, paths.home, install.selected)
+  verifiedInstall = install
+  console.log(`recorded: codex-native ${JSON.stringify(install.release)}`)
 }
 
 function startupFailure(error?: unknown): never {
@@ -395,7 +400,8 @@ async function start(label = 'delivery', instructions = 'For observation probes,
   scratchLifecycle!.afterSpawn(instance)
   stage = `${label}-idle`
   const ready = await waiting()
-  record('launch', { label, instance, agent: 'codex', version: '0.166.0', relay: 'on', tagPrompt: true, nativePath: CODEX_NATIVE, model: paths.model })
+  record('launch', { label, instance, agent: 'codex', version: verifiedInstall.release.version, relay: 'on', tagPrompt: true,
+    nativePath: verifiedInstall.selected, model: paths.model })
   return ready
 }
 async function accept(input: any) {
@@ -487,7 +493,7 @@ async function captureNativeRecords() {
   if (!nativeRollouts.has(r.session_id)) nativeRollouts.set(r.session_id, bound)
   if (!/^cscb_codex_(delivery|gate|ai_[0-9]+(?:_[0-9]+)?)$/.test(instance)) throw new Error('Codex receipt capture case unavailable')
   const value = { instance, mode: process.argv[2] === 'ai' ? 'ai' : 'gate', trial: Number(process.env.REAL_AGENT_TRIAL ?? 0),
-    native: CODEX_NATIVE, nativeVersion: '0.166.0', model: paths.model, ...capture }
+    native: verifiedInstall.selected, nativeVersion: verifiedInstall.release.version, model: paths.model, ...capture }
   const text = JSON.stringify(value)
   if (observation.redactRealObservation(text, process.env) !== text) throw new Error('Codex receipt capture redaction refused')
   record('receipt-projection', value)

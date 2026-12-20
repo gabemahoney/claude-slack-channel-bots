@@ -30,7 +30,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, chmodSync, existsSync, 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import ts from 'typescript'
-import { ADMISSION_MARGIN_BYTES, BASE_BUILD_ALLOWANCE_MINUTES, BASE_DOCKERFILE_PATH, BUILD_ALLOWANCE_MINUTES, CANARY_FILE_NAME, CANARY_LENGTH, CAP_MARGIN_BYTES, CAP_ROUNDING_STEP_BYTES, CI_CPUS, CI_LABEL, CI_LABEL_VALUE, CI_LIVE_RUNNER_ALLOWANCE_BYTES, CI_REQUIRES_KEYWORD, CPUS_PER_SHARD, BURST_DRIVER_SCRIPTS, DRIVER_CPUS, DRIVER_SHARD_SECURITY_OPT, DRIVER_SHARD_CGROUPNS, DEFAULT_ESTIMATE_SECONDS, DEFAULT_TEMP_DIR, DEPENDENCY_FINGERPRINT_FILE_NAME, DISK_CHECK_ALLOWANCE_BYTES, DISK_LINE_PERCENT, DOCKER_LOG_FILE_NAME, DOCKER_NO_SUCH_CONTAINER_TEXT, DOCKER_NO_SUCH_IMAGE_TEXT, DURATION_TABLE_PATH, FAIL_PREFIX, FAILURE_EXIT_STATUS, FAULT_LABEL, FAULT_LABEL_VALUES, FAULT_POLL_INTERVAL_MS, GH_AUTH_TOKEN_ARGV, GH_PERSONAL_CONFIG_SUBPATH, GIB_BYTES, INJECTED_FAILURE_TEXT, INSPECTION_REREAD_DELAY_MS, INTEGRATION_DIR_PATH, LIMIT_ADDEND_MINUTES, LIMIT_FACTOR, LIMIT_FLOOR_MINUTES, LOCK_WAIT_MS, MARKER_REFUSAL_EXIT_STATUS, MARKER_REFUSAL_LINE, MAX_SHARD_TIMEOUT_MINUTES, MAX_SHARDS, MEMORY_CEILING_PERCENT, MERGE_ALLOWANCE_MINUTES, MIN_SHARD_MEMORY_CAP_BYTES, NOT_RUN_PREFIX, NUMBER_FORM_PATTERN, OPTION_RANGE_MIN, OWNER_LABEL, PACKAGE_DIR_NAME, PACKAGE_SHA256_FILE_NAME, PRUNE_ALREADY_RUNNING_TEXT, PRUNE_RETRIES, PRUNE_RETRY_INTERVAL_MS, RAW_KEY_PREFIX, REAL_PASSWORD_FILE, REDACTION_PLACEHOLDER, REFUSAL_EXIT_STATUS, RESERVATION_FILE_SUFFIX, RESERVATION_FORMAT_VERSION, RESULT_FILE_NAME, RESULT_SECONDS_PATTERN, RESULT_WORD_DONE, RESULT_WORD_END, RESULT_WORD_FAIL, RESULT_WORD_NOTRUN, RESULT_WORD_PASS, RESULT_WORD_START, RESULTS_FILE_NAME, RESULTS_FORMAT_VERSION, RUN_DIR_MODE, RUN_DIR_PREFIX, RUN_ID_PATTERN, RUN_TAG_REPOSITORY, RUN_TAG_ROLES, RUNNER_LOG_FILE_NAME, RUNNER_PATH_SUFFIX, SAMPLE_INTERVAL_MS, SCRIPT_FILE_NAME_PATTERN, SCRIPT_LOG_SUFFIX, SECRET_MIN_LENGTH, SHA256_HEX_LENGTH, SHARD_DIR_PREFIX, SHARD_MEMORY_CAP_BYTES, SHARD_PIDS_LIMIT, SIGNAL_EXIT_STATUS_BASE, SLOW_FACTOR, SPAWN_FAILED_EXIT_STATUS, STATUS_FILE_NAME, STATUS_FORMAT_VERSION, STOP_LINE_OFFSET_BYTES, SUMMARY_FILE_NAME, TEST_DOCKERFILE_PATH, UNREADABLE_READING, USAGE_EXIT_STATUS, USAGE_PREFIX, VERDICT_FILE_NAME, WRITTEN_FILE_MODE, checkDockerAnswers, childEnvironment, copyOutOfContainer, createContainer, failTimeoutConflictReason, fileNameNumber, fileNameNumberForm, firstTokenLookupEnvironment, formatOwner, formatRunTag, faultText, injectedFaultsText, injectedVerdictPrefix, inspectContainerState, inspectImage, isCapSourceEligible, isDefaultFullRun, isFullRun, isGateEligible, isInjectedRun, isScriptFileName, isSelectiveRun, killContainer, listContainers, listImages, lookUpBaseBuildToken, malformedFaultReason, notAnOptionReason, notWholeNumberReason, optionEqualsFormReason, optionWithoutValueReason, outOfRangeReason, parseCiArguments, parseFault, pruneUntaggedImages, readContainerInspection, readContainerLogs, removeContainer, removeImageTag, repeatedOptionReason, runContainer, runKindOf, sameShardLeakReason, secretCredentialSet, sortCanonical, startDerivedImageBuild, startTestImageBuild, tagImage, unknownFaultReason, unknownOptionReason, type ArgumentFailure, type ChildEnvironmentSource, type DockerContext, type DockerSignalSender, type Fault, type Invocation, type Owner, type RunKind, type SpawnFn, badCredentialReason, checkCredentials, isClaudeScript, badScriptNameReason, dockerAnswersArgs, dockerDownRefusal, duplicateNumberReason, emptyPrerequisiteLineReason, extraPrerequisiteLineReason, faultScriptMissingReason, faultScriptNotInRunReason, faultShardOutOfRangeReason, integrationReadFailedText, main, matchesScriptGlob, missingApiKeyReason, missingTest1Reason, notRegularEntryReason, numberFormOf, prerequisiteCycleReason, prerequisiteOrderReason, readStatusFile, runDirPath, scriptReadFailedText, unknownPrerequisiteReason, unmatchedScriptReason, validateRun, type ExtraPrerequisiteLines, type MissingApiKeyCause, type Refusal, type RunnerDeps, type Script, type ValidatedRun, SHARD_ENV_NAMES, NON_SECRET_VARIABLES, scannedSecretValues } from '../scripts/ci-run.ts'
+import { CODEX_RELEASE, ADMISSION_MARGIN_BYTES, BASE_BUILD_ALLOWANCE_MINUTES, BASE_DOCKERFILE_PATH, BUILD_ALLOWANCE_MINUTES, CANARY_FILE_NAME, CANARY_LENGTH, CAP_MARGIN_BYTES, CAP_ROUNDING_STEP_BYTES, CI_CPUS, CI_LABEL, CI_LABEL_VALUE, CI_LIVE_RUNNER_ALLOWANCE_BYTES, CI_REQUIRES_KEYWORD, CPUS_PER_SHARD, BURST_DRIVER_SCRIPTS, DRIVER_CPUS, DRIVER_SHARD_SECURITY_OPT, DRIVER_SHARD_CGROUPNS, DEFAULT_ESTIMATE_SECONDS, DEFAULT_TEMP_DIR, DEPENDENCY_FINGERPRINT_FILE_NAME, DISK_CHECK_ALLOWANCE_BYTES, DISK_LINE_PERCENT, DOCKER_LOG_FILE_NAME, DOCKER_NO_SUCH_CONTAINER_TEXT, DOCKER_NO_SUCH_IMAGE_TEXT, DURATION_TABLE_PATH, FAIL_PREFIX, FAILURE_EXIT_STATUS, FAULT_LABEL, FAULT_LABEL_VALUES, FAULT_POLL_INTERVAL_MS, GH_AUTH_TOKEN_ARGV, GH_PERSONAL_CONFIG_SUBPATH, GIB_BYTES, INJECTED_FAILURE_TEXT, INSPECTION_REREAD_DELAY_MS, INTEGRATION_DIR_PATH, LIMIT_ADDEND_MINUTES, LIMIT_FACTOR, LIMIT_FLOOR_MINUTES, LOCK_WAIT_MS, MARKER_REFUSAL_EXIT_STATUS, MARKER_REFUSAL_LINE, MAX_SHARD_TIMEOUT_MINUTES, MAX_SHARDS, MEMORY_CEILING_PERCENT, MERGE_ALLOWANCE_MINUTES, MIN_SHARD_MEMORY_CAP_BYTES, NOT_RUN_PREFIX, NUMBER_FORM_PATTERN, OPTION_RANGE_MIN, OWNER_LABEL, PACKAGE_DIR_NAME, PACKAGE_SHA256_FILE_NAME, PRUNE_ALREADY_RUNNING_TEXT, PRUNE_RETRIES, PRUNE_RETRY_INTERVAL_MS, RAW_KEY_PREFIX, REAL_PASSWORD_FILE, REDACTION_PLACEHOLDER, REFUSAL_EXIT_STATUS, RESERVATION_FILE_SUFFIX, RESERVATION_FORMAT_VERSION, RESULT_FILE_NAME, RESULT_SECONDS_PATTERN, RESULT_WORD_DONE, RESULT_WORD_END, RESULT_WORD_FAIL, RESULT_WORD_NOTRUN, RESULT_WORD_PASS, RESULT_WORD_START, RESULTS_FILE_NAME, RESULTS_FORMAT_VERSION, RUN_DIR_MODE, RUN_DIR_PREFIX, RUN_ID_PATTERN, RUN_TAG_REPOSITORY, RUN_TAG_ROLES, RUNNER_LOG_FILE_NAME, RUNNER_PATH_SUFFIX, SAMPLE_INTERVAL_MS, SCRIPT_FILE_NAME_PATTERN, SCRIPT_LOG_SUFFIX, SECRET_MIN_LENGTH, SHA256_HEX_LENGTH, SHARD_DIR_PREFIX, SHARD_MEMORY_CAP_BYTES, SHARD_PIDS_LIMIT, SIGNAL_EXIT_STATUS_BASE, SLOW_FACTOR, SPAWN_FAILED_EXIT_STATUS, STATUS_FILE_NAME, STATUS_FORMAT_VERSION, STOP_LINE_OFFSET_BYTES, SUMMARY_FILE_NAME, TEST_DOCKERFILE_PATH, UNREADABLE_READING, USAGE_EXIT_STATUS, USAGE_PREFIX, VERDICT_FILE_NAME, WRITTEN_FILE_MODE, checkDockerAnswers, childEnvironment, copyOutOfContainer, createContainer, failTimeoutConflictReason, fileNameNumber, fileNameNumberForm, firstTokenLookupEnvironment, formatOwner, formatRunTag, faultText, injectedFaultsText, injectedVerdictPrefix, inspectContainerState, inspectImage, isCapSourceEligible, isDefaultFullRun, isFullRun, isGateEligible, isInjectedRun, isScriptFileName, isSelectiveRun, killContainer, listContainers, listImages, lookUpBaseBuildToken, malformedFaultReason, notAnOptionReason, notWholeNumberReason, optionEqualsFormReason, optionWithoutValueReason, outOfRangeReason, parseCiArguments, parseFault, pruneUntaggedImages, readContainerInspection, readContainerLogs, removeContainer, removeImageTag, repeatedOptionReason, runContainer, runKindOf, sameShardLeakReason, secretCredentialSet, sortCanonical, startDerivedImageBuild, startTestImageBuild, tagImage, unknownFaultReason, unknownOptionReason, type ArgumentFailure, type ChildEnvironmentSource, type DockerContext, type DockerSignalSender, type Fault, type Invocation, type Owner, type RunKind, type SpawnFn, badCredentialReason, checkCredentials, isClaudeScript, badScriptNameReason, dockerAnswersArgs, dockerDownRefusal, duplicateNumberReason, emptyPrerequisiteLineReason, extraPrerequisiteLineReason, faultScriptMissingReason, faultScriptNotInRunReason, faultShardOutOfRangeReason, integrationReadFailedText, main, matchesScriptGlob, missingApiKeyReason, missingTest1Reason, notRegularEntryReason, numberFormOf, prerequisiteCycleReason, prerequisiteOrderReason, readStatusFile, runDirPath, scriptReadFailedText, unknownPrerequisiteReason, unmatchedScriptReason, validateRun, type ExtraPrerequisiteLines, type MissingApiKeyCause, type Refusal, type RunnerDeps, type Script, type ValidatedRun, SHARD_ENV_NAMES, NON_SECRET_VARIABLES, scannedSecretValues } from '../scripts/ci-run.ts'
 import { assertNoLeak, fakeToken, writtenFile } from './test-helpers/credentials.ts'
 import { AD_LATEST_DEADLINE_MS, SECRET_MIN_LENGTH as AD_SECRET_MIN_LENGTH } from '../scripts/lib/ad-latest.ts'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
@@ -1412,6 +1412,19 @@ describe('validation: validation stages 2–8', () => {
       expect(namesOf(validated(wt, [numberForm(0)]).runScripts)).toEqual(files(1, 0))
     })
 
+    test.each([
+      ['missing', []],
+      ['renamed', ['test-41-fmk-real-codex-renamed.sh']],
+    ] as const)('a %s Test 41 refuses the full gate before Docker even when Test 78 exists', async (_label, replacement) => {
+      const wt = worktree({ scripts: [...files(1, 2, 78), ...replacement] })
+      const { refusal } = await refused(wt)
+      expect(refusal).toEqual(stageRefusalOf([`A full gate requires ${scriptFile(41)}`]))
+      expect(namesOf(validated(wt, [numberForm(2)]).runScripts)).toEqual(files(1, 2))
+
+      const restored = worktree({ scripts: files(1, 2, 41, 78) })
+      expect(namesOf(validated(restored).runScripts)).toEqual(files(1, 2, 41))
+    })
+
     test('heavy real-agent scripts outside tests/integration never enter an ordinary CI assignment', () => {
       const wt = worktree()
       const heavy = join(wt, 'tests', 'real-agent')
@@ -1963,7 +1976,7 @@ describe('validation: validation stages 2–8', () => {
     })
 
     test('a run that passes every stage, GH_TOKEN unset, spawns no gh auth token lookup and no other child during validation', async () => {
-      const wt = worktree({ scripts: realScriptFileNames().filter(file => !file.includes('-fmk-real-codex')) })
+      const wt = worktree()
       const env: ChildEnvironmentSource = { ANTHROPIC_API_KEY: gatewayKey(), ANTHROPIC_BASE_URL: GATEWAY_URL }
       expect(validated(wt, [], env).effectiveShards).toBe(MAX_SHARDS)
       const rig = mainRig(wt, env)
@@ -2156,6 +2169,17 @@ describe('validation: validation stages 2–8', () => {
 })
 
 // the selected model is public routing data, never a scan value.
+test('the CI proof pins the published native release selected by the image installer', () => {
+  const installer = readFileSync(join(import.meta.dir, '../docker/install-real-codex.sh'), 'utf8')
+  expect(CODEX_RELEASE.version).toBe('0.179.0')
+  expect({
+    version: installer.match(/^version=(.+)$/m)?.[1],
+    target: installer.match(/^target=(.+)$/m)?.[1],
+    archiveSha256: installer.match(/^archive_sha256=(.+)$/m)?.[1],
+    executable: `/opt/codex/${CODEX_RELEASE.version}/bin/codex`,
+  }).toEqual(CODEX_RELEASE)
+})
+
 test('the memory guard: Codex model has one plain shard variable and cannot enter the secret set', () => {
   const env = { CODEX_TEST_MODEL: 'test/model:1', ANTHROPIC_API_KEY: fakeToken('', 'model-control') }
   expect(SHARD_ENV_NAMES.filter(name => name === 'CODEX_TEST_MODEL')).toHaveLength(1)

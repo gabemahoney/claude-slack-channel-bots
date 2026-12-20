@@ -1,5 +1,6 @@
-FROM cscb-ci-base:v19
-RUN test -x /opt/codex/0.166.0/bin/codex-code-mode-host
+FROM cscb-ci-base:v20
+COPY --chmod=0755 docker/install-real-codex.sh /opt/cscb-ci/
+RUN bash /opt/cscb-ci/install-real-codex.sh --verify /opt/codex/0.179.0/codex
 
 # Refresh the checker even when the base image is cached.
 COPY --chmod=0755 docker/ad-client-check.sh /opt/agent-director/check/ad-client-check.sh

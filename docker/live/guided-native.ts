@@ -5,15 +5,17 @@ import { existsSync, lstatSync, mkdirSync, readlinkSync, realpathSync, readFileS
 import { dirname, join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { guidedSpec, guidedPrompt, guidedInputReceived, inspectGeneratedSetup, generatedSetupReady, safeInstructionsReview,
+  guidedCodexChecks, guidedCodexSelector, validGuidedCodex, type GuidedCodexLaunch,
   GUIDED_INSTRUCTIONS_MAX_BYTES, inspectGuidedConversation, GUIDED_NATIVE_ROOT,
   GUIDED_TIMEOUT_MS, GUIDED_TURN_LIMIT, type GuidedSpec, type GuidedProjection, type GuidedReply } from '../../ci-live/lib/guided-setup.ts'
-import { createScratchCodexLifecycle, CODEX_AUTH_MOUNT, CODEX_NATIVE, under } from '../../ci-live/lib/codex-scratch.ts'
+import { createScratchCodexLifecycle, CODEX_AUTH_MOUNT, under } from '../../ci-live/lib/codex-scratch.ts'
 import { checkCodexScratchConfigKeys } from '../../ci-live/lib/codex-config-keys.ts'
 
 import { guidedAgent, spawnGuidedWizard, GuidedWaitingDeadline, type GuidedRow as Row } from '../../ci-live/lib/guided-agent.ts'
 import { privateText, scanGuidedFiles, rawViolations } from '../../ci-live/lib/guided-files.ts'
 import { guidedDiagnosticExport, guidedFailureMetadata, GUIDED_PHASES, GUIDED_READINESS, type GuidedStep, type GuidedPhase } from '../../ci-live/lib/guided-diagnostics.ts'
 type NativeState = { spec: GuidedSpec; baseline: string; wizard?: Row; bot?: Row; wizardReady?: boolean; skillTargetCorrect?: boolean;
+  codex?: GuidedCodexLaunch[];
   phase: GuidedPhase; step: GuidedStep; turn: number; turnLimit: number;
   readiness: Record<typeof GUIDED_READINESS[number], boolean>; startedAt: string; updatedAt: string }
 const safeFailure = () => new Error('Guided Setup contained operation failed; no raw output exported')
@@ -114,6 +116,15 @@ function prepareFolder(s: GuidedSpec, home: string, tag: string): void {
   lifecycle(s, home, tag).check('prepare')
 }
 
+const { checkVerifier, checkSelector, verifyGuidedInstall, codexLaunches } = guidedCodexChecks({
+  readVerifier: path => readFileSync(path),
+  which: (s, name) => Bun.which(name, { PATH: nativeEnvironment(s).PATH, cwd: s.home }),
+  realpath: realpathSync,
+  privateText,
+  mode: path => lstatSync(path).mode,
+  command,
+})
+
 function collectSecrets(known: readonly string[]): string[] {
   const values = new Set(known)
   const visit = (v: unknown, secret = false) => {
@@ -196,9 +207,9 @@ async function prepare(s: GuidedSpec, state: NativeState): Promise<NativeState> 
   mkdirSync(config, { recursive: true, mode: 0o700 })
   // A test executable selector supplies documented native policy flags,
   // keeping the Agent Folder free of harness-authored config.toml.
-  const selector = join(root, 'codex-native')
-  writeFileSync(selector, `#!/bin/bash\nset -euo pipefail\n[[ -f /etc/cscb-ci-image ]] || exit 70\nexec ${CODEX_NATIVE} -c 'cli_auth_credentials_store="file"' -c 'tui.show_tooltips=false' -c 'approval_policy="on-request"' -c 'sandbox_mode="workspace-write"' "$@"\n`, { mode: 0o700 })
-  writeFileSync(join(config, 'config.toml'), `[launch]\ncodex_path = ${JSON.stringify(selector)}\n`, { mode: 0o600 })
+  const selector = guidedCodexSelector(s)
+  writeFileSync(selector.path, selector.script, { mode: 0o700, flag: 'wx' })
+  writeFileSync(join(config, 'config.toml'), selector.config, { mode: 0o600, flag: 'wx' })
   if (s.agent === 'claude') {
     mkdirSync(join(s.home, '.claude'), { recursive: true, mode: 0o700 })
     const key = process.env.ANTHROPIC_API_KEY
@@ -212,6 +223,7 @@ async function prepare(s: GuidedSpec, state: NativeState): Promise<NativeState> 
 async function wizard(s: GuidedSpec, state: NativeState, secrets: readonly string[]): Promise<NativeState> {
   const id = `guided_${s.agent}_${s.nonce}`, guard = lifecycle(s, join(dirname(s.home), 'wizard-home'), 'wizard')
   checkpoint(state, 'wizard-spawn')
+  checkSelector(s)
   if (s.agent === 'codex') guard.beforeSpawn()
   // Never supply a first prompt in Codex argv. Inputs go through the
   // structured waiting/send-keys contract, one attempt each.
@@ -254,6 +266,7 @@ async function wizard(s: GuidedSpec, state: NativeState, secrets: readonly strin
   if (s.agent === 'codex') guard.check('idle')
   const botGuard = lifecycle(s, s.folder, 'bot')
   checkpoint(state, 'server-start')
+  checkSelector(s)
   botGuard.beforeSpawn()
   await command(s, ['claude-slack-channel-bots', 'start'], undefined, 180_000)
   checkpoint(state, 'bot-waiting')
@@ -263,6 +276,8 @@ async function wizard(s: GuidedSpec, state: NativeState, secrets: readonly strin
   state.bot = bot
   save(state)
   botGuard.afterSpawn(bot.instance_id)
+  state.codex = codexLaunches(s, state, collectSecrets(secrets))
+  save(state)
   return state
 }
 
@@ -300,6 +315,8 @@ async function finish(s: GuidedSpec, state: NativeState, known: readonly string[
   await retire(s, state.bot, state)
   await retire(s, state.wizard, state)
   const secrets = collectSecrets(known)
+  if (!validGuidedCodex(s, state.codex)) throw safeFailure()
+  const codex = codexLaunches(s, state, secrets)
   const facts = inspect(s, state, secrets)
   const configText = privateText(dirname(s.home), join(s.state, 'config.json')), instructionText = privateText(dirname(s.home), s.instructions, GUIDED_INSTRUCTIONS_MAX_BYTES)
   const generated = inspectGeneratedSetup(JSON.parse(configText), instructionText, s, installedTemplate(s))
@@ -322,13 +339,13 @@ async function finish(s: GuidedSpec, state: NativeState, known: readonly string[
   // bytes have already failed the raw scan above.
   if (scans.violations) for (const reply of replies) reply.text = ''
   const instructionsReview = safeInstructionsReview(instructionText, scans, secrets)
-  return { run: s.run, agent: s.agent, nonce: s.nonce,
+  return { run: s.run, agent: s.agent, nonce: s.nonce, codex,
     wizard: { instance: state.wizard!.instance_id, session: state.wizard!.session_id ?? '', skillTargetCorrect: state.skillTargetCorrect === true, facts },
     bot: { instance: state.bot!.instance_id, session: state.bot!.session_id ?? '', agent: state.bot!.agent, fresh: true },
     generated, instructionsReview, replies, scans, restored: baseline() === state.baseline }
 }
 
-export async function guidedNativeMain(commandName: string, input: { spec: GuidedSpec; secrets: string[]; replies?: GuidedReply[] }): Promise<unknown> {
+export async function guidedNativeMain(commandName: string, input: { spec: GuidedSpec; secrets: string[]; verifierSha256?: string; replies?: GuidedReply[] }): Promise<unknown> {
   let state: NativeState | undefined
   let contained = false
   // Failure details are fixed labels only. Identifiers leave only after the
@@ -351,6 +368,7 @@ export async function guidedNativeMain(commandName: string, input: { spec: Guide
       state = { spec: s, baseline: '', phase: 'prepare', step: 'prepare', turn: 0, turnLimit: GUIDED_TURN_LIMIT,
         readiness: Object.fromEntries(GUIDED_READINESS.map(key => [key, false])) as NativeState['readiness'], startedAt: now, updatedAt: now }
       await prepare(s, state)
+      await verifyGuidedInstall(s, input.verifierSha256)
       save(state)
       return { prepared: true, ...evidence() }
     }
@@ -361,8 +379,9 @@ export async function guidedNativeMain(commandName: string, input: { spec: Guide
     state.phase = commandName as GuidedPhase
     if (commandName === 'wizard') {
       checkpoint(state, 'wizard-spawn')
+      checkVerifier(input.verifierSha256)
       const next = await wizard(s, state, collectSecrets(input.secrets))
-      return { instance: next.bot!.instance_id, session: next.bot!.session_id ?? '', ...evidence() }
+      return { instance: next.bot!.instance_id, session: next.bot!.session_id ?? '', codex: next.codex, ...evidence() }
     }
     if (commandName === 'finish') {
       checkpoint(state, 'finish')

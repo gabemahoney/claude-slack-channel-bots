@@ -2,10 +2,11 @@
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { baseDockerfile, command, preparationEnv, stageUbuntuAptHelper, treeDigest } from './context.ts'
+import type { CodexImageProof } from '../ci-run.ts'
+import { baseDockerfile, command, preparationEnv, stageCodexInstaller, stageUbuntuAptHelper, treeDigest } from './context.ts'
 import { saveJson } from './scheduler.ts'
 import { CODEX_HOST, CODEX_MODEL, CODEX_CI_ARGS, CODEX_GATE_SCRIPTS } from './settings.ts'
-import { COLLAB_RECOVERY_REFUSALS, fullCommit, planningRefusalReason, type Modules, type Plan } from './plan.ts'
+import { COLLAB_RECOVERY_REFUSALS, fullCommit, planningRefusalReason, requireCollabCodex, type Modules, type Plan } from './plan.ts'
 
 export { CODEX_CI_ARGS } from './settings.ts'
 export interface CollabManifest {
@@ -17,13 +18,18 @@ export interface CollabCommitProof {
   schedulerCommit: string; collab1Commit: string
   objects: { path: string; scheduler: string; collab1: string }[]
 }
-export interface CollabEvidence { directory?: string; problems: string[]; manifest?: CollabManifest; proof?: CollabCommitProof; results: import('../real-agent-matrix.ts').MatrixResult[] }
+export interface CollabEvidence {
+  directory?: string; problems: string[]; manifest?: CollabManifest; proof?: CollabCommitProof
+  native?: { lane: CodexImageProof; heavy: CodexImageProof }
+  results: import('../real-agent-matrix.ts').MatrixResult[]
+}
 export interface Transfer {
   call(argv: string[], input?: Uint8Array): Promise<{ code: number; text: string }>
 }
 /** Integration includes its lib/ and fixtures/. Unit tests and documentation
  * may change with the runner; the executed tests and shared inputs may not. */
-export const COLLAB_PROOF_PATHS = ['tests/integration', 'tests/real-agent', 'tests/fixtures', 'tests/test-helpers', 'tests/runner.sh', 'tests/ci-durations.tsv'] as const
+export const COLLAB_PROOF_PATHS = ['tests/integration', 'tests/real-agent', 'tests/fixtures', 'tests/test-helpers', 'tests/runner.sh', 'tests/ci-durations.tsv',
+  'docker/install-real-codex.sh', 'docker/real-agent-codex-job.sh'] as const
 export function proveCollabCommit(repo: string, schedulerCommit: string, collab1Commit: string, home: string, run = command): CollabCommitProof {
   const commits = [fullCommit(schedulerCommit), fullCommit(collab1Commit)]
   const env = { ...preparationEnv(home), GIT_CONFIG_NOSYSTEM: '1', GIT_NO_REPLACE_OBJECTS: '1' }
@@ -50,7 +56,8 @@ export function stageCollabKit(tree: string, stage: string): void {
   const base = readFileSync(join(tree, 'docker/Dockerfile.test.base'), 'utf8')
   stageUbuntuAptHelper(tree, join(stage, 'base'), base)
   writeFileSync(join(stage, 'base/Dockerfile'), baseDockerfile(base))
-  for (const name of ['ad-client-check.sh', 'install-real-agents.sh', 'install-real-codex.sh']) copyFileSync(join(tree, 'docker', name), join(stage, 'base/docker', name))
+  stageCodexInstaller(tree, join(stage, 'base'))
+  for (const name of ['ad-client-check.sh', 'install-real-agents.sh']) copyFileSync(join(tree, 'docker', name), join(stage, 'base/docker', name))
   for (const name of ['collab1-remote.ts', 'context.ts', 'plan.ts', 'settings.ts']) copyFileSync(join(import.meta.dir, name), join(stage, name))
 }
 export async function startCollab(transfer: Transfer, remote: string, archive: Uint8Array, kit: string, commit: string, beforeLaunch: () => void = () => {}): Promise<void> {
@@ -104,6 +111,71 @@ export function scanCopiedFiles(root: string, scrub: (text: string, env: NodeJS.
   }
   return flagged
 }
+function hasImageRecord(log: string, proof: CodexImageProof): boolean {
+  const lines = log.split('\n').filter(line => line.startsWith('recorded: codex-image'))
+  return lines.length === 1 && lines[0] === `recorded: codex-image ${JSON.stringify(proof)}`
+}
+
+async function checkCollabLane(files: string, plan: Plan, modules: Modules, tree: string): Promise<CodexImageProof> {
+  const lane = modules.ci.parseResults(readFileSync(join(files, 'lane/results.json'), 'utf8'))
+  const jobs = CODEX_GATE_SCRIPTS.map(script => plan.jobs.find(j => j.executor === 'collab1' && !j.codex && j.scripts[1] === script))
+  if (!lane.ok) throw new Error('collab1 lane results malformed')
+  const r = lane.value
+  const shardIds = new Set(r.shards.map(s => s.shard))
+  if (r.codexModel !== CODEX_MODEL || r.failures.length || r.cleanupFailures.length || r.skippedChecks.length || r.invocation.faults.length || !r.invocation.selective
+    || JSON.stringify(r.invocation.args) !== JSON.stringify(CODEX_CI_ARGS)
+    || jobs.some(j => !j) || r.scripts.some(s => s.result !== 'pass' || !shardIds.has(s.shard))
+    || r.shardCount.requested !== 2 || r.shardCount.effective !== 2 || r.shardCount.admitted !== 2 || r.shardCount.started !== 2
+    || r.shards.length !== 2 || shardIds.size !== 2
+    // Each shard runs its own test-1 before its assigned Codex test.
+    || r.scripts.length !== r.shards.reduce((total, shard) => total + shard.assigned.length, 0)
+    || r.shards.some(shard => {
+      const scripts = r.scripts.filter(row => row.shard === shard.shard).map(row => row.script)
+      return JSON.stringify(scripts) !== JSON.stringify(shard.assigned)
+    })
+    || jobs.some(job => {
+      const shards = r.shards.filter(s => JSON.stringify(s.assigned) === JSON.stringify(job!.scripts))
+      return shards.length !== 1 || !shards[0]!.endedNormally || r.scripts.find(s => s.script === job!.scripts[1])?.shard !== shards[0]!.shard
+    })) throw new Error('collab1 test-1/test-41/test-78 incomplete')
+  const reader: typeof import('../ci-verdict.ts') = await import(pathToFileURL(join(tree, 'scripts/ci-verdict.ts')).href)
+  const verdictLine = readFileSync(join(files, 'lane/verdict.txt'), 'utf8').split('\n')[0]!
+  const judged = reader.judgeFirstLine(CODEX_CI_ARGS, verdictLine)
+  if (r.verdict !== verdictLine) throw new Error('collab1 lane verdict failed')
+  if (!judged.valid || !judged.pass || !judged.selective || judged.injected) throw new Error('collab1 lane verdict failed')
+  if (!modules.ci.isCodexImageProof(r.codexNative) ||
+      !hasImageRecord(readFileSync(join(files, 'lane', modules.ci.RUNNER_LOG_FILE_NAME), 'utf8'), r.codexNative)) {
+    throw new Error('collab1 gate native identity differs')
+  }
+  for (const script of CODEX_GATE_SCRIPTS) {
+    const gate = r.scripts.find(s => s.script === script)!
+    const dir = join(files, 'lane', `${modules.ci.SHARD_DIR_PREFIX}${gate.shard}`)
+    if (!modules.ci.hasCodexGateEvidence(dir, script, CODEX_MODEL)) throw new Error('collab1 gate native identity differs')
+  }
+  return r.codexNative
+}
+
+function checkCollabHeavy(files: string, plan: Plan, modules: Modules): { proof: CodexImageProof; results: CollabEvidence['results'] } {
+  const heavy = JSON.parse(readFileSync(join(files, 'heavy/job-codex.json'), 'utf8'))
+  if (Object.keys(heavy).sort().join(',') !== 'codexModel,codexNative,packageSha256,results,selection,version' ||
+      heavy.selection !== 'codex-only' || heavy.codexModel !== CODEX_MODEL || !/^[a-f0-9]{64}$/.test(heavy.packageSha256)) throw new Error('collab1 heavy metadata differs')
+  const final = JSON.parse(readFileSync(join(files, 'heavy/codex-final.json'), 'utf8'))
+  const imageId = readFileSync(join(files, 'heavy/codex-image.id'), 'utf8').trim()
+  const log = readFileSync(join(files, 'heavy/run.log'), 'utf8')
+  if (!modules.ci.isCodexImageProof(heavy.codexNative) || heavy.version !== heavy.codexNative.install.version ||
+      heavy.codexNative.imageId !== imageId || final.imageId !== imageId || final.running !== false || final.oomKilled !== false ||
+      final.exitCode !== 0 || !hasImageRecord(log, heavy.codexNative)) throw new Error('collab1 heavy native identity differs')
+  const results = heavy.results.map((row: unknown) => modules.matrix.parseResultLine(`real-agent-result: ${JSON.stringify(row)}`))
+  modules.matrix.assertCodexJobComplete(plan.jobs.find(j => j.codex)!.codex!, results, CODEX_MODEL, imageId)
+  for (const source of [log, readFileSync(join(files, 'heavy/codex-docker.log'), 'utf8')]) {
+    modules.matrix.assertCodexJobLog(source, heavy.codexNative)
+    const rows = source.split('\n').filter(l => l.startsWith('real-agent-result')).map(l => modules.matrix.parseResultLine(l))
+    if (rows.some(r => r === null) || JSON.stringify(rows) !== JSON.stringify(results)) throw new Error('collab1 heavy log/results differ')
+  }
+  const verdicts = log.split('\n').filter(l => l.startsWith('REAL-AGENT-CODEX-VERDICT'))
+  if (verdicts.length !== 1 || !/^REAL-AGENT-CODEX-VERDICT PASS real-[0-9]+-[0-9]+$/.test(verdicts[0]!)) throw new Error('collab1 heavy verdict missing or failed')
+  return { proof: heavy.codexNative, results }
+}
+
 export async function readCollabEvidence(output: string, plan: Plan, modules: Modules, tree: string, proof?: CollabCommitProof): Promise<CollabEvidence> {
   const root = join(output, 'collab1'), files = join(root, 'evidence')
   const evidence: CollabEvidence = { directory: root, problems: [], results: [], ...(proof ? { proof } : {}) }
@@ -116,44 +188,11 @@ export async function readCollabEvidence(output: string, plan: Plan, modules: Mo
     if (!m.exportHash || treeDigest(files) !== m.exportHash) throw new Error('collab1 evidence missing or changed')
     const diagnostics: typeof import('../../tests/real-agent/ai-failure-diagnostics.ts') = await import(pathToFileURL(join(tree, 'tests/real-agent/ai-failure-diagnostics.ts')).href)
     if (scanCopiedFiles(files, diagnostics.scrubDiagnosticText)) evidence.problems.push('collab1 copied evidence failed existing secret scanner')
-    const lane = modules.ci.parseResults(readFileSync(join(files, 'lane/results.json'), 'utf8'))
-    const jobs = CODEX_GATE_SCRIPTS.map(script => plan.jobs.find(j => j.executor === 'collab1' && !j.codex && j.scripts[1] === script))
-    if (!lane.ok) throw new Error('collab1 lane results malformed')
-    const r = lane.value
-    const shardIds = new Set(r.shards.map(s => s.shard))
-    if (r.codexModel !== CODEX_MODEL || r.failures.length || r.cleanupFailures.length || r.skippedChecks.length || r.invocation.faults.length || !r.invocation.selective
-      || JSON.stringify(r.invocation.args) !== JSON.stringify(CODEX_CI_ARGS)
-      || jobs.some(j => !j) || r.scripts.some(s => s.result !== 'pass' || !shardIds.has(s.shard))
-      || r.shardCount.requested !== 2 || r.shardCount.effective !== 2 || r.shardCount.admitted !== 2 || r.shardCount.started !== 2
-      || r.shards.length !== 2 || shardIds.size !== 2
-      // Each shard runs its own test-1 before its assigned Codex test.
-      || r.scripts.length !== r.shards.reduce((total, shard) => total + shard.assigned.length, 0)
-      || r.shards.some(shard => {
-        const scripts = r.scripts.filter(row => row.shard === shard.shard).map(row => row.script)
-        return JSON.stringify(scripts) !== JSON.stringify(shard.assigned)
-      })
-      || jobs.some(job => {
-        const shards = r.shards.filter(s => JSON.stringify(s.assigned) === JSON.stringify(job!.scripts))
-        return shards.length !== 1 || !shards[0]!.endedNormally || r.scripts.find(s => s.script === job!.scripts[1])?.shard !== shards[0]!.shard
-      })) throw new Error('collab1 test-1/test-41/test-78 incomplete')
-    const reader: typeof import('../ci-verdict.ts') = await import(pathToFileURL(join(tree, 'scripts/ci-verdict.ts')).href)
-    const verdictLine = readFileSync(join(files, 'lane/verdict.txt'), 'utf8').split('\n')[0]!
-    const judged = reader.judgeFirstLine(CODEX_CI_ARGS, verdictLine)
-    if (r.verdict !== verdictLine) throw new Error('collab1 lane verdict failed')
-    if (!judged.valid || !judged.pass || !judged.selective || judged.injected) throw new Error('collab1 lane verdict failed')
-    const bot = r.scripts.find(s => s.script === CODEX_GATE_SCRIPTS[1])!
-    const botLog = readFileSync(modules.ci.shardScriptLogPath(join(files, 'lane', `${modules.ci.SHARD_DIR_PREFIX}${bot.shard}`), bot.script), 'utf8')
-    const native = botLog.split('\n').filter(line => line.startsWith('recorded: codex-bot native='))
-    if (native.length !== 1 || native[0] !== `recorded: codex-bot native=${modules.codex.CODEX_VERSION} model=${CODEX_MODEL}`) throw new Error('collab1 test-78 native identity differs')
-    const heavy = JSON.parse(readFileSync(join(files, 'heavy/job-codex.json'), 'utf8'))
-    if (heavy.selection !== 'codex-only' || heavy.codexModel !== CODEX_MODEL || !/^[a-f0-9]{64}$/.test(heavy.packageSha256)) throw new Error('collab1 heavy metadata differs')
-    evidence.results = heavy.results.map((row: unknown) => modules.matrix.parseResultLine(`real-agent-result: ${JSON.stringify(row)}`))
-    modules.matrix.assertCodexJobComplete(plan.jobs.find(j => j.codex)!.codex!, evidence.results, CODEX_MODEL)
-    const log = readFileSync(join(files, 'heavy/run.log'), 'utf8')
-    const rows = log.split('\n').filter(l => l.startsWith('real-agent-result')).map(l => modules.matrix.parseResultLine(l))
-    if (rows.some(r => r === null) || JSON.stringify(rows) !== JSON.stringify(evidence.results)) throw new Error('collab1 heavy log/results differ')
-    const verdicts = log.split('\n').filter(l => l.startsWith('REAL-AGENT-CODEX-VERDICT'))
-    if (verdicts.length !== 1 || !/^REAL-AGENT-CODEX-VERDICT PASS real-[0-9]+-[0-9]+$/.test(verdicts[0]!)) throw new Error('collab1 heavy verdict missing or failed')
+    requireCollabCodex(modules)
+    const lane = await checkCollabLane(files, plan, modules, tree)
+    const heavy = checkCollabHeavy(files, plan, modules)
+    evidence.results = heavy.results
+    if (!evidence.problems.length) evidence.native = { lane, heavy: heavy.proof }
   } catch (error) { evidence.problems.push(`collab1 part missing or invalid: ${planningRefusalReason(error) ?? 'incomplete evidence'}`) }
   return evidence
 }

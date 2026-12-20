@@ -14,23 +14,31 @@ to run each kind safely and how the integration suite is laid out.
 
 ## Pinned AD release and uncertain-input coverage
 
-The base `cscb-ci-base:v19` pins Bun `1.4.4` and AD runtime and client `0.21.1` independently
-of the retained Phase 1 floor `0.12.0` and the Agent Delivery and Codex Bots serving
-floors (see [the floor reference](../docs/agent-director.md#delivery-and-reconnect-compatibility)). Runtime provenance is release commit
-`d5a8038014ac47afd793526b777edb58aa050330`, verified binary/admin/installer
-hashes and the npm client's separate tarball hash/integrity. The legacy
-`0.17.0` fixture fetches and verifies its own installer. See [the base records](../docker/README.md#what-the-base-holds)
-and [pinned-release failure codes/recovery](../docker/README.md#pinned-agent-director-release-check).
-Every `/ci` admission and prepare recheck FAILs lookup, pin, digest or cached
-base drift without an offline path or override; candidate uses the same v19
-base. The next coordinated base bump is v19 to v20.
+The base `cscb-ci-base:v20` pins Bun `1.4.4` and AD runtime and client `0.21.1`
+independently of the retained Phase 1 floor `0.12.0` and the Agent Delivery
+and Codex Bots [serving floors](../docs/agent-director.md#delivery-and-reconnect-compatibility).
+The [base records](../docker/README.md#what-the-base-holds) cover release commit
+`d5a8038014ac47afd793526b777edb58aa050330`, verified binary, admin and
+installer hashes, and separate npm client tarball hash and integrity.
+The legacy `0.17.0` fixture fetches and verifies its own installer.
+
+Every `/ci` admission and prepare recheck [fails on lookup, pin, digest or
+cached base drift](../docker/README.md#pinned-agent-director-release-check)
+without an offline path or override. Candidate builds use the same v20
+base. The next coordinated bump is v20 to v21.
 
 Epic 3's logical qualification runtime/client is the frozen AD RC satisfying
 the Agent Delivery floor, through `/ci --ad-candidate-dist`, while the
 committed pins stayed 0.18.8 on v11; the Published-client gate moved them to
 the published 0.19.1 on v12, and Epic `t1.dtm.wm`'s integration gate to the
-published 0.21.1 on main’s v16. The current v19 base retains those AD pins
-and uses Codex 0.166.0.
+published 0.21.1 on main’s v16. The v20 base uses the
+[verified native Codex CLI 0.179.0 release](../docker/README.md#what-the-base-holds).
+Keep Codex on the boxes at this exact test version.
+
+**Native qualification is pending.** It requires published agent-director
+0.21.2 (`b.xdb`), the login refresh work and fresh Codex CLI 0.179.0
+evidence from `t2.1yd.7f.9k` and the Integration gate. A verified install,
+dry plan or synthetic test cannot establish a native PASS.
 
 The frozen-RC run must prove the revised scripts'
 assertions; retain each invocation's code/package, runtime/client and native
@@ -296,14 +304,19 @@ scratch HOME, every `homedir()` path lands in `$S`, never in the real
 
 ## Docker integration suite
 
-Bash scripts that install the packed package, write a persona config and
-start the server in dry run. Test 4, Test 0, Tests 10, 12, 29 and 70, and every
-fmk scenario leave dry run: Test 4 runs its driver, which spawns under a stub
-`claude` and starts no server, and the others start a live server, against
-the loopback Slack stub. Ordinary scenarios use the stub Claude; the ten
-`-fmk-real-` scripts make real model calls on every full `/ci` run. They
-select native Claude Code except for the Codex scripts identified by
-`-fmk-real-codex.sh` or `-fmk-real-codex-<suffix>.sh`.
+The Bash scenarios install the packed package in a disposable container.
+Ordinary scenarios use a stub `claude` and usually start the server in dry
+run. Tests 0, 10, 12, 29 and 70 use a live server with the loopback Slack
+stub, while Test 4 runs its driver under the stub `claude` without a server.
+
+Every full `/ci` run includes [ten real Claude gates](#real-claude-gate-and-heavy-legs)
+(Tests 32–40 and 71) and [Codex Test 41](#codex-gate-and-heavy-ai).
+The Claude gates use a live server and the Slack stub. Test 41 checks D1
+receipts without either.
+
+Of the discovered `-fmk-real-` scripts, only [Test 78](#serving-codex-bot-test-78)
+requires [explicit operator selection](#two-lane-integration-procedure).
+The Codex scripts end in `-fmk-real-codex.sh` or `-fmk-real-codex-<suffix>.sh`.
 
 The `/ci` skill (`.claude/skills/ci/SKILL.md`) launches the host runner,
 `scripts/ci-run.ts`, detached, and polls it with the verdict reader,
@@ -314,9 +327,9 @@ image ID. It admits N shards, up to 6, and starts one shard container per
 shard from that image, each running `tests/runner.sh` with its assigned
 scripts (see Sharding).
 
-When every shard has ended, the runner merges the shards' results into one
-verdict. The verdict reader reports it, and its exit code is `/ci`'s: see
-Verdict file format for the verdict's shapes, and the skill for the report.
+After the shards end, the runner merges their results into one verdict.
+The reader checks the verdict and, for a bare `PASS`, the retained results.
+Its exit code is `/ci`'s (see [Verdict file format](#verdict-file-format)).
 
 The scripts run only in a shard container, never on a dev box or a host with
 a real CSCB install: they write to `~/.config/claude-slack-channel-bots/`, start a server
@@ -425,7 +438,8 @@ tests/
   slack-stub-server-files.test.ts # opt-in upload/download evidence, loopback HTTPS trust/routing and redaction controls
   agent-delivery-upgrade.test.ts    # historical bytes, materializer/generator refusals; proven resumes, final exact take-ins and success/failure leak controls
   fixtures/
-    codex-0.166.0/                # receipt-records.jsonl: native projections; provenance.json: source/transforms and pending transfer verification (see Codex gate and heavy AI)
+    codex-0.166.0/                # native projections in receipt-records.jsonl (see Codex gate and heavy AI)
+                                  # provenance.json records the source, transforms and verified 2026-12-16 re-copy after the b.xcp fix
     shared-channel-upgrade/       # generated reference-0.18.0, new-baseline, pending-edits and manifest
     agent-delivery-upgrade/         # 0.19.4 release-commit (9bd2f3af) bridge-produced config/authority and three queue journals; manifest and regeneration README
   test-helpers/
@@ -639,7 +653,7 @@ tests/
     test-38-fmk-real-cron.sh       # three down-persona fires in order, fire-time timestamps and non-loopback bind
     test-39-fmk-real-fidelity.sh   # Unicode body/attribute rewrites, NFD attachment/display names, paste frames, 850/1,400/1,900-byte bodies; exact receipts, no retype (a send AD refused inside its attempt's window typed nothing), one take-in per part
     test-40-fmk-real-downgrade.sh  # joint rollback to CSCB 0.18.0/AD 0.18.8 on native Claude 2.1.280; separate stores, guarded old start, candidate restore, queue/Thread Memory evidence
-    test-41-fmk-real-codex.sh      # guarded Codex 0.166.0 / published AD 0.21.1 D1 receipt-only gate: native observations, FIFO/faults,
+    test-41-fmk-real-codex.sh      # verified Codex 0.179.0 D1 receipt-only gate: native observations, FIFO/faults,
                                    # actual harness SIGKILL/recovery and trailing @/$ fidelity
     test-42-fmk-displayed-current.sh # explicit Typed delayed legacy receipt proof: raw working/displayed idle_screen; aged permissions stay check_permission;
                                    # subagent permission/Stop registered-hook stamp gap < 1000 ms; one prompt and denial closure while waiting;
@@ -712,7 +726,7 @@ tests/
     test-76-fmk-typed-shutdown.sh  # Lane 1, real server/AD with stub workers: bounded Typed shutdown settling, timeout retention,
                                    # exact restart redelivery/FIFO and zero shutdown calls for the empty peer
     test-77-fmk-persona-reactions.sh # per-persona reactions: alpha's false/false makes no reaction call; bravo's inherited queued then delivered reactions, cleared by its first correlated reply, on one shared message in strict and open mode and on its own DM
-    test-78-fmk-real-codex-bot.sh  # serving Codex 0.166.0 with stub-Claude peer and fake Slack; 21 independent legs,
+    test-78-fmk-real-codex-bot.sh  # serving Codex 0.179.0 with stub-Claude peer and fake Slack; 21 independent legs,
                                    # native receipts/tools/relay/instructions/recovery/switching and Codex N3; operator-only on gmahoney-test2
     lib/
       codex-bot-scenario.sh        # Test 78 production config/launch and fake Slack workloads, lifecycle steps and Test 32 N3 oracle
@@ -2136,7 +2150,7 @@ Only the CI-image marker is substituted in the isolated child; receipt audits,
 production parsers, CLI logic and stdout/stderr remain real. These host cases
 need no container, installed package, native agent or model call.
 
-Run these controls only in the marked `cscb-ci-base:v19` image or a CI test
+Run these controls only in the marked `cscb-ci-base:v20` image or a CI test
 image derived from it (see
 `docker/README.md`), which supplies Bun, Python 3, Bash and jq. Set
 `AI_CONTROLS_PACKAGE` to the absolute `package/` directory extracted from a
@@ -2153,7 +2167,7 @@ docker run --rm --network none --memory 512m --cpus 1 --pids-limit 128 \
   --mount type=bind,src="$PWD/tests",dst=/tests,readonly \
   --mount type=bind,src="$AI_CONTROLS_PACKAGE",dst=/control/package,readonly \
   --mount type=bind,src="$PWD/node_modules",dst=/control/node_modules,readonly \
-  --entrypoint /usr/local/bin/bun cscb-ci-base:v19 \
+  --entrypoint /usr/local/bin/bun cscb-ci-base:v20 \
   /tests/real-agent/ai-readback-controls.ts
 ```
 
@@ -2331,19 +2345,25 @@ Codex's 4 GiB/2 CPU/2,048 PID local containers run on gmahoney-test2, with no lo
 transport. See [scheduler lanes](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run)
 for the combined gate and operator step.
 
-Output is private `run.log`, `plan.json` and completed `job-N.json` files,
-including the packed package SHA-256, versions and per-scenario results.
+Keep the private `run.log` and `plan.json`. Completed Claude jobs write
+`job-N.json` and the Codex job writes `job-codex.json`, each with the
+packed package SHA-256, version and per-scenario results (see the
+[plan and job fields](../docker/README.md#codex-admission-login-and-scratch-lifecycle)).
+
 Each Claude trial writes stdout and stderr directly to a local log. The
 runner streams that log once as the trial runs, so the job log retains
 progress even on timeout. When the trial exits, the runner parses the log
 and reports the trial's exit code even if a child still holds stdout open.
-Output paths inside the checkout or `/test-results/`, including symlink
-aliases, are refused; result files are exclusive, no-follow and secret
-scanned, with child output masked before logging. `real-agent-result:` uses
-`reported:false` and nullable token/duplicate fields when reports are
-missing; totals retain observed usage even on failure. A real run ends with
-one `REAL-AGENT-VERDICT PASS|FAIL <run-id>` line; plan-only ends with
-`REAL-AGENT-PLAN`. Do not interpret a plan or missing report as a pass.
+
+The coordinator refuses output paths inside the checkout or `/test-results/`,
+including symlink aliases. It creates exclusive, no-follow result files,
+scans for secrets and masks child output before logging. Missing reports
+use `reported:false` and nullable token/duplicate fields in `real-agent-result:`,
+and totals retain observed usage even on failure.
+
+The default full run ends with `REAL-AGENT-VERDICT PASS|FAIL <run-id>`.
+Its plan-only counterpart ends with `REAL-AGENT-PLAN <run-id>`.
+A plan or missing report cannot establish a pass.
 
 #### Downgrade scenario (Test 40)
 
@@ -2469,7 +2489,37 @@ Nothing carrying a login leaves that VM or goes to the scheduler; dev2 runs
 no Codex test. The [scheduler lanes](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run) instructions explain the operator entry,
 merged verdict and keyless collab1 environment requirements.
 
-`tests/integration/test-41-fmk-real-codex.sh` is the D1 receipt-only gate implementation, discovered by `/ci`. It runs `/opt/codex/0.166.0/codex` with published AD runtime/client 0.21.1 and drives the installed packed wrapper, queue, preparation, engine and Codex receipt matcher through `tests/real-agent/codex-delivery.ts`, with injected persona readings and the existing agent-director shim. It starts no CSCB server or MCP session, passes no home/store override, and launches no production Codex persona.
+A full `/ci` gate requires exactly one passing
+[`test-41-fmk-real-codex.sh`](integration/test-41-fmk-real-codex.sh) on
+verified Codex CLI `0.179.0`. The [runner and verdict reader](../docker/README.md#codex-admission-login-and-scratch-lifecycle)
+require its dedicated shard and matching model and image evidence.
+Only [gate-eligible runs](#selective-runs) refuse a missing or renamed
+Test 41 at preflight (exit 2).
+
+Test 41 drives the installed packed wrapper, queue, preparation, engine and
+Codex receipt matcher through `tests/real-agent/codex-delivery.ts`, with
+injected persona readings and the existing agent-director shim. This D1
+receipt-only gate starts no CSCB server or MCP session, passes no home/store
+override and launches no production Codex persona.
+
+The D1 and [Test 78](#serving-codex-bot-test-78) drivers run the same
+[read-only verifier](../docker/README.md#what-the-base-holds) in the image.
+
+```sh
+/bin/bash /opt/cscb-ci/install-real-codex.sh --verify /opt/codex/0.179.0/codex
+```
+
+Require exit 0 and one exact compact JSON line with a final newline.
+`<release>` below is that object, in field order `version`, `target`,
+`archiveSha256`, `executable`. A version banner cannot replace it.
+
+Test 41 and each heavy trial emit one `recorded: codex-native <release>`
+and one `recorded: codex-model <model>`. The crash worker verifies
+separately with its output suppressed.
+
+Launch evidence uses `version` and `nativePath` for the verified version
+and selected stable link. Receipt projections use `nativeVersion` and
+`native` for those values and keep their own schema version 1.
 
 The tag description and scenario instructions live in `AGENTS.md`, including D1's exact sentence: “In this test there is no reply tool; answer only as the test's instructions say.” No positional/bootstrap first prompt is passed. Fixed product notices and certified fixtures remain unchanged.
 
@@ -2489,7 +2539,16 @@ Use the explicit focused selection for only the 15 Codex trials:
 bun scripts/real-agent-matrix.ts --codex-only --output <fresh-private-directory>
 ```
 
-This uses the existing guarded local Codex lifecycle and skips Claude jobs, runtime-latest fetching and Claude credential admission. Plan/results record `selection: codex-only`, `totalInvocations: 15`, empty `jobs` and null `model`, `aiModel` and `scheduler`. The final line is `REAL-AGENT-CODEX-VERDICT PASS|FAIL <run-id>`; it cannot certify the Claude matrix. Add `--plan` for `REAL-AGENT-CODEX-PLAN <run-id>` without Codex auth/config access or execution. The default selection records `selection: full` and keeps `REAL-AGENT-VERDICT` / `REAL-AGENT-PLAN`; neither plan establishes acceptance.
+This selection keeps the guarded local Codex lifecycle and skips Claude
+jobs, runtime-latest lookup and Claude credential admission. Both
+[`plan.json` and the completed `job-codex.json`](../docker/README.md#codex-admission-login-and-scratch-lifecycle)
+record `selection: codex-only`. Only the plan records `totalInvocations: 15`,
+empty `jobs` and null `model`, `aiModel` and `scheduler`.
+
+`REAL-AGENT-CODEX-VERDICT PASS|FAIL <run-id>` covers only the Codex trials.
+Add `--plan` for `REAL-AGENT-CODEX-PLAN <run-id>` without Codex auth/config
+access or execution. The default `selection: full` uses `REAL-AGENT-VERDICT`
+or `REAL-AGENT-PLAN`, and neither plan establishes acceptance.
 
 | Codex heavy script | Required completed native evidence in each trial |
 |---|---|
@@ -2517,7 +2576,9 @@ None is an observed native variant or an identified older-only form. Other envel
 
 `delivery-receipt.test.ts` replays each capture through the real profile, bounded reader, durable queue/credits and scenario consumer; it separately tests synthetic compatibility/negative derivatives, AC106's distinct equal-text offsets, reader boundaries and late AD path binding. `codex-ai-controls.test.ts` checks fixture integrity and input/provenance binding. These unit results do not certify a native run.
 
-Preliminary capture `835e19fa` on gmahoney-test2 reports remote Test 41 and AC11/12/15/20/106 at 3/3 each PASS; complete transfer verification remains pending under `b.xcp` (`transferVerified: false`). Final native qualification on the final commit/package/image/runtime/client runs at the merge gate; no final native PASS is claimed. The [credential-save source compatibility record](../docker/README.md#codex-admission-login-and-scratch-lifecycle) is distinct from observed native results.
+In the Codex 0.166.0 run at `835e19fa` on gmahoney-test2, Test 41 passed and AC11/12/15/20/106 each passed 3/3 trials. After the `b.xcp` fix, `collab1-part --resume` re-copied the evidence on 2026-12-16, preserved file modes and verified the export hash. That verification (`transferVerified: true`) supersedes the original transfer failure.
+
+The 0.166.0 captures and trial results cannot qualify Codex 0.179.0. The merge gate requires fresh evidence on the final commit, package, image, runtime and client. The [credential-save source compatibility record](../docker/README.md#codex-admission-login-and-scratch-lifecycle) is distinct from observed native results.
 
 Oracle rejections emit `recorded: codex-oracle {"case":"case_13","reason":"read-back-differs","fields":["attributes.user"]}` through the existing redaction. Fields are fixed schema names only; values, answer text and invented JSON keys are never recorded.
 
@@ -2640,7 +2701,19 @@ The shell failure hook passes that folder only for Codex, after the final-states
 
 The no-value boundary applies to `codex-failure`, the snapshot and its retained projection: no native error text, paths, session IDs, row values, rollout content or argument text. Existing transcript projections and driver records keep their established, separately scrubbed contract; these diagnostics do not change their retained fields.
 
-Each trial emits exactly one `duplicates:` line, `tokens:` with input/output/cache-read/cache-creation counts, `recorded: codex-model <name>`, `recorded: codex-completed true` and `recorded: codex-auth-symlink true`. The coordinator validates native version, actual model, completion, usage and trial identity, records `job-codex.json`, and includes observed duplicate/token totals on failure too. Bounded polls use 120 s ordinarily, 180 s for delivery/completion and 300 s for launch; no unchanged automatic paid retry is permitted.
+Alongside its native and model records, each trial emits exactly one
+`duplicates:` line, `tokens:` with input/output/cache-read/cache-creation
+counts, `recorded: codex-completed true` and `recorded: codex-auth-symlink true`.
+The job rechecks the install against the host probe before running trials.
+Each `real-agent-result:` row and `job-codex.json` carry `codexNative`
+(image ID and installation proof) and the verified `version`.
+
+The coordinator checks all 15 identities, actual model, completion, usage,
+logs and inspected image. It includes observed duplicate/token totals on
+failure too.
+
+Bounded polls use 120 s ordinarily, 180 s for delivery/completion
+and 300 s for launch. No unchanged automatic paid retry is permitted.
 
 Codex fixtures verify exact receipt matching independently of AD readiness and typed refusals. Native composer ownership and soft-wrap presentation are not CSCB contracts.
 
@@ -2676,15 +2749,21 @@ See [the testing guide](../docs/testing-guide.md#real-agent-evidence-and-heavy-r
 
 #### Serving Codex Bot (Test 78)
 
-[`integration/test-78-fmk-real-codex-bot.sh`](integration/test-78-fmk-real-codex-bot.sh) runs the packed CSCB server with one real Codex Bot, one typed stub-Claude peer and fake Slack. It uses production configuration, reviewed apply, launch, delivery, MCP and relay paths on published AD 0.21.1 and Codex 0.166.0, with gpt-6.1-sol. The stub proves coexistence, routing and the Claude side of Agent Switch; existing real-Claude gates supply native Claude evidence.
+[`integration/test-78-fmk-real-codex-bot.sh`](integration/test-78-fmk-real-codex-bot.sh) runs the packed CSCB server with one real Codex Bot, one typed stub-Claude peer and fake Slack. It uses production configuration, reviewed apply, launch, delivery, MCP and relay paths on released AD and verified Codex CLI 0.179.0 with gpt-6.1-sol. The stub proves coexistence, routing and the Claude side of Agent Switch; existing real-Claude gates supply native Claude evidence.
 
 Only bootstrap Test 1 is an implicit prerequisite, so Test 78 is independently selectable from Test 41. It remains in discovery and the image inventory but is excluded from the implicit local full selection; the operator's combined selection runs both gates in dedicated login-bearing shards. Use [the operator procedure](../docker/README.md#commands-and-evidence), never a host-native invocation.
 
 Unit controls and plans establish no native acceptance or measured duration. Qualification belongs to the final commit/package/image/runtime/client merge gate, which requires Test 78 even after a local full-selection PASS.
 
-The v19 base keeps the full Codex vendor tree. The stable CLI entry point
-resolves to `bin/codex` beside `bin/codex-code-mode-host`. Preparation fails
-with `code-mode-host-unavailable` if that helper is missing or cannot execute.
+At preparation and before each probe, spawn or resume, Test 78 checks the
+private mode-0700 wrapper against the reviewed script and requires the
+[verified native install](#codex-gate-and-heavy-ai). A missing or
+non-executable `bin/codex-code-mode-host` beside `bin/codex` fails with
+`code-mode-host-unavailable`.
+
+The selector forwards AD's lone `--version` probe unchanged after
+verification and adds no launch record. Only validated spawn and resume
+arguments enter the launch log and receive policy flags.
 
 For each reply, Test 78 checks the Slack router's structured MCP completion
 in the AD-bound turn. It accepts a legacy `mcp_tool_call_end` or a paginated
@@ -2762,7 +2841,12 @@ At the stopped checkpoint, mark the selector, AD trail, shim, send-exit and serv
 
 Both directions require one durable attempt, successful typed text and Enter, and one exact session-bound receipt per fixed part on the new Agent. Only schema-validated compact markers and same-sequence reply-reminder metadata are excluded from the delivery count. An accepted interjection remains a separate input. The Claude direction uses the canonical stub's structured receipt and AD waiting and permits no Slack output from that stub turn. The Codex direction also requires completed native tool/reply evidence and instruction-tail use. Later observations and final closure recheck the saved switch evidence against full histories and old/new transcripts.
 
-`codex-bot-assertions.ts` binds observations to AD's native session/path; `codex-bot-records.ts` verifies the accepted/fixed/sent/delivered chain, exact native take-in offsets, one attributed typed send, FIFO, own-turn completion, model and positive usage. Native tool calls/results and independent Slack effects must agree on destination, thread and content. `recorded: codex-bot native=0.166.0 model=gpt-6.1-sol`, the package/client/runtime line, per-leg verdicts, `duplicates:` and `tokens:` identify the result; fixed failure reasons never echo arbitrary evidence.
+`codex-bot-assertions.ts` binds observations to AD's native session/path; `codex-bot-records.ts` verifies the accepted/fixed/sent/delivered chain, exact native take-in offsets, one attributed typed send, FIFO, own-turn completion, model and positive usage. Native tool calls/results and independent Slack effects must agree on destination, thread and content.
+
+Preparation emits exactly one `recorded: codex-bot native=<release> model=<model>`
+line with the admitted model (`gpt-6.1-sol` on Collab1). That line, the
+package/client/runtime line, per-leg verdicts, `duplicates:` and `tokens:`
+identify the result. Fixed failure reasons never echo arbitrary evidence.
 
 Every `chat.postMessage` and `files.completeUploadExternal` record must match exactly one explicit expected effect by method, Bot, channel, thread or intentional top-level destination, payload, success and time window. Expectations come from completed own turns, AD-bound permission checks or individually verified switch waiting notices. Both peer routing checks and the final check after server shutdown compare the complete population before any text or thread filtering.
 
@@ -3450,13 +3534,21 @@ container that exits after `done` all the same still ended normally. The
 host runner then saves the container's Docker logs as `docker.log` in the
 same subdirectory.
 
-**Where to look after a FAIL.** The verdict reader removes the run directory
-only after a full or selective PASS, or a refusal. It keeps every other run's
-directory, a FAIL's included, and its `results:` line names it.
-Start with `summary.txt`, which lists every failure with its shard, then the
-failing shard's `shard-<k>/result.txt`, the failing script's
-`shard-<k>/<file name>.log` and `shard-<k>/docker.log`; `runner.log` holds
-the host runner's own steps. Remove the directory by hand once inspected.
+**Where to look after a FAIL.** Open the directory named by the reader's
+`results:` line.
+
+For a runner failure, start with `summary.txt` and
+`runner.log`. For a failed shard, inspect `shard-<k>/result.txt`, the
+script's `shard-<k>/<file name>.log` and `shard-<k>/docker.log`.
+
+For `FAIL: full PASS lacks matching verified Test 41 results` (exit 1),
+the runner summary can show PASS with no failed shard. Check the retained
+`results.json` against the actual invocation and the [run identity and
+Test 41 requirements](../docker/README.md#codex-admission-login-and-scratch-lifecycle).
+That reference also covers retention for unreadable display timings alone.
+
+The reader may remove a run after a verified full PASS, a selective PASS
+or a refusal. Remove a retained directory by hand once inspected.
 
 ### Known-flaky scripts
 
@@ -3507,7 +3599,7 @@ root, with the existing base image available (no pull/build):
     --mount "type=bind,src=$PWD/tests/runner.sh,dst=/source/runner.sh,readonly" \
     --mount "type=bind,src=$PWD/tests/runner-keep-going-controls.py,dst=/controls.py,readonly" \
     --mount "type=bind,src=$CI_CONTROL_LOCK,dst=/run/cscb-ci-performance.lock,readonly" \
-    --entrypoint /usr/bin/python3 cscb-ci-base:v19 /controls.py
+    --entrypoint /usr/bin/python3 cscb-ci-base:v20 /controls.py
 )
 ```
 
@@ -3650,11 +3742,18 @@ smaller of the requested N and the number of units, but at least 1, so
 `/ci test-1` runs one shard. The run uses the effective N, or the smaller N
 admission picks for a run with neither `--shards` nor `--inject`.
 
-These checks run in the worktree, before the docker check, the base-image
-check, packing, the admission lock or any build, in this order: the
-arguments, the script names, duplicate numbers, a missing test-1, the
-selection (see Selective runs), the prerequisite lines, the faults and the
-credentials.
+Validation precedes Docker, the base-image check, packing, the admission
+lock and any build. The runner checks arguments and any candidate files,
+script names, duplicate numbers, test-1, the selection and prerequisite
+headers, in that order.
+
+Only a [gate-eligible invocation](#selective-runs) then requires the exact
+`test-41-fmk-real-codex.sh`. If it is missing or renamed, the reader reports
+`NOT RUN: A full gate requires test-41-fmk-real-codex.sh` and exits 2.
+Restore the canonical script in `tests/integration/` before retrying.
+
+The runner next checks Codex prerequisite isolation and the minimum shard
+count, then faults and credentials.
 
 The credential stage requires the selected Claude API key only
 when the run's scripts, including prerequisites, contain a `-fmk-real-`
@@ -3680,7 +3779,10 @@ follows as one detail line. Within a stage the failures come in this order:
 
 ### Selective runs
 
-Any SCRIPT argument makes the run selective; with none, it is a full run.
+A SCRIPT argument or `--ad-candidate-dist` makes a run selective, even
+when the candidate runs the whole implicit selection. A run with neither
+is full. Only full runs without `--inject` are gate-eligible.
+
 A SCRIPT is a number form (`test-3`) or a whole file name
 (`test-3-cozempic-restart.sh`).
 
@@ -3707,12 +3809,11 @@ The operator-only exclusion is by exact filename, not test number. A dependency
 on that gate is still followed and checked; invalid prerequisite/isolation
 groupings fail rather than silently omitting required work.
 
-A selective run uses the same validation, units and effective N as a full
-run, counted over the run's scripts, so `/ci test-1` (no unit) and
-`/ci test-2` (one unit) each run one shard. Every script's prerequisite line
-is still checked, not only those of the run's scripts. See Script names,
-prerequisites and canonical order above for the prerequisite line and
-canonical order.
+Selective and injected runs skip the gate-only Test 41 inventory check.
+Every script's prerequisite line still undergoes validation, including
+scripts outside the selection. The runner computes units and effective N
+over the run's scripts, so `/ci test-1` (no unit) and `/ci test-2` (one
+unit) each run one shard.
 
 A `fail:` or `timeout:` fault must name an existing script (a number form, or
 some script's whole file name) that is one of the run's scripts. Otherwise the
@@ -3789,17 +3890,20 @@ script list, commit, diagnostic state, actual verdict and run evidence.
 Retained scheduler evidence is mode-normalized because jobsched skips
 setuid, setgid, sticky and world-writable `/out` members; original source
 modes are logged as `SCHED-LANES-EVIDENCE-MODE` lines before copying.
+
 The lane merge ignores diagnostic lines beginning with `SCHED-LANES-EVIDENCE-MODE`
 followed by a space; every other `SCHED-LANES` line is protocol.
 Hard-linked inputs become independent files; unsafe output, including paths
 deeper than 64 components relative to `/out`, fails collection.
+
 Every explicit SCRIPT invocation stays `SELECTIVE`, even if it names a whole
 lane or every integration script; a selective PASS has reader exit **3**.
 The caller judges complete combined coverage under its recorded authorization.
+
 Do not turn individual verdicts into default-full PASS or change exit codes,
-gate eligibility or cap eligibility. With no SCRIPT arguments, default-full
-means the implicit local population described under [Selective runs](#selective-runs);
-the combined Epic gate additionally requires operator-only Test 78 evidence.
+gate eligibility or cap eligibility. A default `/ci` with no arguments uses
+the [implicit local population](#selective-runs). The combined Epic gate
+also requires operator-only Test 78 evidence.
 
 ### Version-specific displayed-state coverage (b.iy3)
 
@@ -6613,13 +6717,15 @@ else `/tmp`). It writes it last, through a temporary file in the run
 directory and a rename, and writes nothing after it. No shard writes one: the
 in-container runner writes only its shard's files.
 
-The verdict reader (`scripts/ci-verdict.ts`) is the only code that reads it,
-and it reads only the first line. That line is the whole verdict: one line,
-not JSON, no decoration, no embedded newline. Detail goes elsewhere: the
-runner log (`runner.log`), each shard's `docker.log` in its `shard-<k>`
-subdirectory, `summary.txt` and `results.json`. The verdict, the summary and
-the results file are written with every secret value replaced by
-`<redacted>`.
+The first line of `verdict.txt` is the runner's verdict, a single plain
+line without decoration or embedded newlines. The verdict reader
+(`scripts/ci-verdict.ts`) reads only that line from the file and checks it
+against the invocation. For a bare `PASS` it also checks `results.json`
+before reporting success.
+
+The runner puts details in `runner.log`, each shard's `shard-<k>/docker.log`,
+`summary.txt` and `results.json`. It replaces secret values with
+`<redacted>` in the verdict, summary and results.
 
 A refused run writes no verdict: it records its refusal in its status file
 instead, and the reader reports it as `NOT RUN: <reason>`. Besides the
@@ -6639,14 +6745,16 @@ skill (`.claude/skills/ci/SKILL.md`) documents them.
 
 #### The pass condition and the four shapes
 
-A run passes only when every expected script passed (test-1 in every shard
-used, every other expected script once) and nothing else failed: no failure
-line of any kind below, out-of-memory lines included, and no script `notrun`.
+The runner requires test-1 to pass in every shard used and each other
+expected script to pass once. Any failure, including an out-of-memory
+line or a `notrun` script, prevents a pass. A bare `PASS` also requires
+exactly one verified Test 41 pass after test-1 on its own normally ended
+shard, with matching model, release and image evidence.
 
 | Run | Verdict |
 |---|---|
 | Full, without `--inject` | `PASS`, or a line beginning `FAIL: ` |
-| Selective (a SCRIPT argument) | `SELECTIVE (<scripts>): PASS` or `SELECTIVE (<scripts>): <FAIL line>` |
+| Selective (SCRIPT or `--ad-candidate-dist`) | `SELECTIVE (<scripts>): PASS` or `SELECTIVE (<scripts>): <FAIL line>` |
 | Injected (an `--inject`) | `INJECTED (<faults>): ` followed by the line the run would otherwise write |
 | Selective and injected | `INJECTED (<faults>): SELECTIVE (<scripts>): …` |
 
@@ -6655,21 +6763,25 @@ order, separated by single spaces: the selection, its prerequisites (taken
 transitively) and test-1. `<faults>` is the run's normalized faults, in
 order, separated by single spaces.
 
-The double guard: only a full run without `--inject` can write exactly
-`PASS`. The runner treats any other `PASS`, or any input that does not add up
-(a passing run with a failure line, a failing run with none, a top line not
-beginning `FAIL:`), as an internal error, never a `PASS`: the verdict is then
-the first run-level stop's line when one was recorded, else
-`FAIL: ci-run: internal error: <error>` (see Run-level stops), in the run's
-selective or injected shape. The reader in turn rejects `PASS` from a
-selective or injected invocation.
+Only a gate-eligible invocation can produce a bare `PASS`. The runner
+treats missing gate evidence or inconsistent inputs as an internal error.
+Examples include a passing run with a failure line, a failing run with
+none, or a top failure line without `FAIL:`.
 
-A full run without `--inject` writes exactly `PASS` or a line beginning
-`FAIL: `. When that line is a failing script's, it is still the script's first
-`FAIL:` line or the fallback line below. With one shard (N = 1) the run
-keeps the serial order and selected failure mode. A full keep-going run is
-gate-eligible only with complete passing coverage and no integrity/cleanup
-failure; selective and injected runs retain their wrappers and non-gate exits.
+A recorded run-level stop takes precedence over
+`FAIL: ci-run: internal error: <error>`. Selective and injected runs keep
+their wrappers, and the reader rejects a bare `PASS` from either.
+
+For a full `PASS` the reader independently validates the retained
+`results.json`, including the Test 41 proof, run ID, exact arguments and
+runner PID when available. Missing or inconsistent proof gives exit 1
+and [keeps the evidence](#the-in-container-runner-and-the-in-shard-files)
+even when the runner reported success.
+
+A failing script contributes its first `FAIL:` line or the fallback below.
+A single shard runs serially with the selected failure mode. A full
+`--keep-going` run still needs complete passing coverage and successful
+integrity and cleanup checks.
 
 #### Script lines
 
@@ -6801,8 +6913,10 @@ A build that a run-level stop ended writes neither: the stop's line stands.
 
 #### Which line is the verdict
 
-Every failure is listed, with its shard, in `summary.txt` and in
-`results.json`'s `failures`. The verdict takes the highest-ranked one:
+The runner lists its failures in `summary.txt` and `results.json`'s
+`failures`, with shard numbers where applicable. Its verdict takes the
+highest-ranked one. A [reader rejection](#the-in-container-runner-and-the-in-shard-files)
+after a runner PASS has no entry in that ranking.
 
 | Tier | Failures | Order within the tier |
 |---|---|---|
@@ -7170,13 +7284,14 @@ feature/N3 gate and the native-version qualification. Relevant suites:
 
 | Suite | Responsibility |
 |---|---|
-| `ci-live-guided-setup.test.ts` | Installed-skill, generated-config/instructions and own-session/input/reply evidence; raw secrecy despite masking, AD-only guarded input/retirement, scratch/file policy, pair completeness and D credential restoration. |
+| `ci-live-guided-setup.test.ts` | Verifier digest, PATH and selector checks, per-role 0.179.0 launch proof and retained state, installed-skill, generated-config/instructions and own-session/input/reply evidence; raw secrecy despite masking, AD-only guarded input/retirement, scratch/file policy, pair completeness and D credential restoration. |
 | `ci-live-codex-login.test.ts` | Bounded model/key projection, local login ownership/mode/identity, shared lease, exact mounts, survivor refusal, refreshed-secret scans and cleanup failures; standalone parser agreement. |
 | `ci-live-checks.test.ts` | Registration/order, existing framework and baseline checks; GS adds no Results column or production AD call budget. |
-| `ci-live-docker.test.ts` | Image and host-safety source audit, selected-only login admission, keep-container refusal, UID/mount/label constraints and cleanup/scan wiring. |
+| `ci-live-docker.test.ts` | Offline native install and refusal controls, image and contained-driver wiring audit, selected-only login admission, keep-container refusal, UID/mount/label constraints and cleanup/scan wiring. |
 
-Retain the native pair's safe identities, nonce/signature rule, both channel
-timestamp tuples and complete scan counts with package/image identity.
+Retain the native pair's safe identities, three verified Codex launch
+records, nonce/signature rule, both channel timestamp tuples and complete
+scan counts with package/image identity.
 Do not archive Agent Folders, credentials or raw native transcripts; follow
 the [contained evidence boundary](../docker/README.md#guided-setup-native-pair).
 

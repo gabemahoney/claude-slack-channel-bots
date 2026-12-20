@@ -52,6 +52,7 @@ import {
   CI_LABEL_VALUE,
   CI_LIVE_TEMP_DIR_VARIABLES,
   CI_REQUIRES_KEYWORD,
+  CODEX_RELEASE,
   compareCanonical,
   CONTAINER_ID_PATTERN,
   CONTAINER_INSPECTION_FORMAT,
@@ -94,6 +95,7 @@ import {
   INTEGRATION_DIR_PATH,
   isScriptFileName,
   MAX_SHARDS,
+  NORMAL_SHARD_END,
   numberFormOf,
   OWNER_LABEL,
   PACKAGE_SHA256_FILE_NAME,
@@ -101,9 +103,11 @@ import {
   parseResultLine,
   parseResults,
   parseRunTag,
+  PASS_VERDICT,
   PRUNE_ALREADY_RUNNING_TEXT,
   RESERVATION_FORMAT_VERSION,
   RESULT_FILE_NAME,
+  RESULT_WORD_PASS,
   RESULTS_FILE_NAME,
   RESULTS_FORMAT_VERSION,
   RUN_DIR_MODE,
@@ -118,6 +122,8 @@ import {
   SHA256_HEX_LENGTH,
   SHARD_DIR_PREFIX,
   SHARD_MEMORY_CAP_BYTES,
+  SHARD_PIDS_LIMIT,
+  shardContainerName,
   SIGNAL_EXIT_STATUS_BASE,
   sortCanonical,
   SPAWN_FAILED_EXIT_STATUS,
@@ -3005,6 +3011,7 @@ export function makeResults(spec: ResultsSpec, runDir?: string): Results {
     pid: spec.pid,
     packageSha256: null,
     codexModel: null,
+    codexNative: null,
     images: { pinned: null, drift: null, retag: null, retagMoved: false },
     verdict: '',
     invocation: { args: [], selective: false, faults: [] },
@@ -3024,7 +3031,32 @@ export function makeResults(spec: ResultsSpec, runDir?: string): Results {
   return { ...defaults, ...spec }
 }
 
-/** The key of `results.json`'s timing summary, the one key the reader reads besides `version`. */
+/** Synthetic full gate over a minimal inventory. Both the writer and the reader need the inspected Test 41 shard. */
+export function makeFullPassResults(owner: Owner, timingSummary: readonly string[] = []): Results {
+  const imageId = `sha256:${hexValue('verified image', SHA256_HEX_LENGTH)}`
+  const packageSha256 = hexValue('package', SHA256_HEX_LENGTH)
+  const assigned = [realScriptFileName(1), realScriptFileName(41)]
+  return makeResults({
+    ...owner, verdict: PASS_VERDICT, packageSha256, timingSummary,
+    codexNative: { imageId, install: CODEX_RELEASE }, codexModel: 'test/model:1',
+    images: { pinned: imageId, drift: null, retag: null, retagMoved: false },
+    shardCount: { requested: MAX_SHARDS, effective: 1, admitted: 1, started: 1, reasons: [] },
+    scripts: assigned.map(script => ({ script, shard: 1, result: RESULT_WORD_PASS, seconds: 10, failLine: null })),
+    shards: [{
+      shard: 1, assigned, expectedSeconds: 120, limitMinutes: 30, endedNormally: true, end: NORMAL_SHARD_END, seconds: 20,
+      anonPeak: { bytes: 1024, pageCacheBytes: 0, mark: null }, peakPids: 40, final: { oomKilled: false, oomKillCount: 0 },
+      failedReadings: 0, packageSha256, dependencyFingerprint: hexValue('dependencies', SHA256_HEX_LENGTH), imageId,
+      inspection: {
+        name: shardContainerName(owner, 1), imageId, mounts: [], networkMode: 'none', pidMode: '', ipcMode: 'private',
+        privileged: false, memoryBytes: SHARD_MEMORY_CAP_BYTES, memorySwapBytes: SHARD_MEMORY_CAP_BYTES,
+        pidsLimit: SHARD_PIDS_LIMIT, nanoCpus: CPUS_PER_SHARD * 1e9, labels: ciShardLabels(owner), autoRemove: false,
+      },
+      inspectionError: null,
+    }],
+  })
+}
+
+/** The key of `results.json`'s timing summary, read independently for display. */
 const TIMING_SUMMARY_KEY: keyof Results = 'timingSummary'
 
 /** A named change to a valid results file: a JSON change, or one of the timing-summary changes the reader tells apart. */
@@ -3351,7 +3383,7 @@ export function linkOutOfRunDir(runDir: string, target: string, name = 'link-out
   return link
 }
 
-/** The keys `results.json` keeps valid in an off-shape file: the two the reader reads. */
+/** The two keys needed to read display lines independently of full-gate verification. */
 const READER_RESULTS_KEYS: readonly (keyof Results)[] = ['version', 'timingSummary']
 
 /** A key does not have, added by the off-shape change: test data. */
@@ -5244,9 +5276,8 @@ export function makeFakeCodexHome(root: string, model = 'test/model:1') {
 export function makeFakeCodexLogin(clock: RunnerClock, uid = 1000) {
   let held = false, releases = 0, reads = 0, busyUntil = 0
   const events: string[] = []
-  let login: LoginRead = { identity: { dev: 1, ino: 10, uid, mode: 0o600 }, json: {
-    tokens: { access_token: fakeToken('', 'codex-access'), refresh_token: fakeToken('', 'codex-refresh') },
-  } }
+  const tokens = { access_token: fakeToken('', 'codex-access'), refresh_token: fakeToken('', 'codex-refresh') }
+  let login: LoginRead = { identity: { dev: 1, ino: 10, uid, mode: 0o600 }, json: { tokens } }
   const deps: CodexLoginDeps = {
     readConfig: () => { events.push('config'); return 'model = "test/model:1"\n' },
     readLogin: () => { events.push('read'); reads++; return login },
@@ -5257,7 +5288,7 @@ export function makeFakeCodexLogin(clock: RunnerClock, uid = 1000) {
     }, release: () => { held = false; releases++; events.push('released') } }),
     now: () => clock.now(), sleep: ms => new Promise(resolve => clock.setTimeout(resolve, ms)),
   }
-  return { deps, events, held: () => held, releases: () => releases, reads: () => reads,
+  return { deps, events, tokens, held: () => held, releases: () => releases, reads: () => reads,
     setLogin: (value: LoginRead) => { login = value }, login: () => login,
     busyUntil: (value: number) => { busyUntil = value } }
 }

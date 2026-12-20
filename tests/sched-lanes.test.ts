@@ -9,15 +9,15 @@ import * as matrix from '../scripts/real-agent-matrix.ts'
 import * as codex from '../scripts/codex-login.ts'
 import * as planApi from '../scripts/sched-lanes/plan.ts'
 import { assertCoverage, commitModules, fullCommit, jobTimeout, makePlan, selectedParts, type Plan } from '../scripts/sched-lanes/plan.ts'
-import { archiveCommit, prepareContexts, treeDigest, baseDockerfile, imageDockerfile, pidBoundEntrypoint, preparationEnv } from '../scripts/sched-lanes/context.ts'
+import { checkCodexInstaller, archiveCommit, prepareContexts, treeDigest, baseDockerfile, imageDockerfile, pidBoundEntrypoint, preparationEnv } from '../scripts/sched-lanes/context.ts'
 import { jobContext, jobName, newState, placementProblem, recordedIsolation, runJobs, saveJson, submitArgs, type RunState, type Scheduler, type Status } from '../scripts/sched-lanes/scheduler.ts'
 import { admitAndRun, collect, execute, hasRedaction, parseArgs, parseMergeArgs, runSchedLanes, strictLatestAd, writeVerdict } from '../scripts/sched-lanes/sched-lanes.ts'
 import { mergeVerdict, laneProblems, type Evidence } from '../scripts/sched-lanes/verdict.ts'
 import { burstIntegrityProblems } from '../scripts/sched-lanes/integrity.ts'
-import { type CollabManifest, CODEX_CI_ARGS, collectCollab, readCollabEvidence, proveCollabCommit, COLLAB_PROOF_PATHS, remoteDirectory, scanCopiedFiles, sshArgs, stageCollabKit, startCollab } from '../scripts/sched-lanes/collab1.ts'
+import { type CollabEvidence, type CollabManifest, CODEX_CI_ARGS, collectCollab, readCollabEvidence, proveCollabCommit, COLLAB_PROOF_PATHS, remoteDirectory, scanCopiedFiles, sshArgs, stageCollabKit, startCollab } from '../scripts/sched-lanes/collab1.ts'
 import { buildBase, remoteFailureReason, requireKeylessEnvironment, remoteChildEnvironment, verifyModel } from '../scripts/sched-lanes/collab1-remote.ts'
 import { runCollabPart } from '../scripts/sched-lanes/collab1-part.ts'
-import { makeResults } from './test-helpers/ci-run.ts'
+import { makeFakeCodexHome, makeResults } from './test-helpers/ci-run.ts'
 import { adJson, makeAdLatestFixture, AD_FIXTURE_OTHER_VERSION } from './test-helpers/ad-latest.ts'
 import { scrubDiagnosticText } from './real-agent/ai-failure-diagnostics.ts'
 import { BOT, BURST_HOSTS, BURST_HOST_MUTEX, BURST_ISOLATION, BURST_PARALLEL_LIMIT, CODEX_HOST, CODEX_MODEL, PARTS, type BurstIsolation } from '../scripts/sched-lanes/settings.ts'
@@ -28,11 +28,36 @@ import { makeFifo, mkfifoAvailable } from './test-helpers/fifo.ts'
 import { COVERED_AD_RC_VERSION, COVERED_AD_VERSION, MIN_CLAUDE_CODE_VERSION, LIVE_CLAUDE_CODE_VERSION } from './test-helpers/agent-director-versions.ts'
 
 const repo = resolve(import.meta.dir, '..'), modules = { ci, matrix, codex }, sha = 'a'.repeat(40)
+const CODEX_INSTALLER = 'docker/install-real-codex.sh'
+const CODEX_JOB = 'docker/real-agent-codex-job.sh'
 const APT_HELPER = 'docker/ubuntu-apt-install.sh'
 const APT_IMAGE_HELPER = '/opt/cscb-ci/ubuntu-apt-install.sh'
 // b.4ix owns TLA apt fail-over and the full checker/evidence refresh it requires.
 const DEFERRED_APT_DOCKERFILE = 'spec/tla/jobs/lib/Dockerfile'
 const roots: string[] = []
+
+function expectCodexCopy(context: string, tree: string, image: string) {
+  const staged = join(context, CODEX_INSTALLER)
+  expect(lstatSync(staged).isFile()).toBe(true)
+  expect(statSync(staged).mode & 0o777).toBe(0o644)
+  expect(fileSha256(staged)).toBe(fileSha256(join(tree, CODEX_INSTALLER)))
+  expect(fileSha256(staged)).not.toBe(fileSha256(join(repo, CODEX_INSTALLER)))
+  expect(() => checkCodexInstaller(tree, context)).not.toThrow()
+  if (image !== 'base') expect(readFileSync(join(context, CODEX_JOB))).toEqual(readFileSync(join(tree, CODEX_JOB)))
+  const recipes = readdirSync(context).filter(file => /^Dockerfile(?:\.|$)/.test(file))
+  expect(recipes).toContain('Dockerfile')
+  for (const file of recipes) {
+    const text = readFileSync(join(context, file), 'utf8')
+    expect(text).not.toMatch(/COPY --chmod|--mount=|--build-context/)
+    expect(text).toContain('COPY docker/install-real-agents.sh docker/install-real-codex.sh /opt/cscb-ci/')
+    expect(text).toContain('bash /opt/cscb-ci/install-real-codex.sh --install')
+    if (image !== 'base') {
+      expect(text).toContain(`bash /opt/cscb-ci/install-real-codex.sh --verify /opt/codex/${codex.CODEX_VERSION}/codex`)
+    }
+  }
+  expect([...new Bun.Glob('**/auth.json').scanSync({ cwd: context, dot: true })]).toEqual([])
+  assertNoLeak({ installer: writtenFile(staged), recipes: recipes.map(file => writtenFile(join(context, file))) })
+}
 
 function expectAptCopy(context: string, archivedTree: string) {
   const staged = join(context, APT_HELPER)
@@ -113,7 +138,23 @@ afterAll(() => {
   }
   finally { for (const root of seedRoots.splice(0)) rmSync(root, { recursive: true, force: true }) }
 }, FIXTURE_SEED_CLEANUP_TIMEOUT_MS)
-const goodCollab = { problems: [], results: [] }
+// Synthetic image IDs deliberately differ. No login, agent or native run.
+const laneImage = 'sha256:' + 'd'.repeat(64), heavyImage = 'sha256:' + 'e'.repeat(64)
+const noCollab = { problems: [], results: [] }
+function syntheticCollab(p: Plan, install = ci.CODEX_RELEASE) {
+  const native = { lane: { imageId: laneImage, install }, heavy: { imageId: heavyImage, install } }
+  const results: matrix.MatrixResult[] = p.jobs.find(j => j.codex)!.codex!.invocations.map(i => ({
+    agent: 'codex' as const, completed: true, script: i.script, trial: i.trial, version: install.version,
+    codexNative: native.heavy, model: CODEX_MODEL, exit: 0, reported: true, duplicates: 0,
+    tokens: { input: 1, output: 1, cache_read: 0, cache_creation: 0 },
+  }))
+  const manifest: CollabManifest = { version: 1, commit: p.commit, hostname: CODEX_HOST, model: CODEX_MODEL,
+    startedAt: '2026-12-06T00:00:00Z', endedAt: '2026-12-06T01:00:00Z', laneExit: 0, reportExit: 3, heavyExit: 0,
+    outcome: 'PASS', reason: 'passed', exportHash: 'a'.repeat(64) }
+  return { problems: [], results, native, manifest }
+}
+let goodCollab: CollabEvidence
+beforeAll(() => { goodCollab = syntheticCollab(plan()) })
 const ISOLATIONS: BurstIsolation[] = ['exclusive-parallel', 'exclusive-serial', 'exclusive-per-host']
 const UNPINNED_ISOLATIONS: BurstIsolation[] = ['exclusive-parallel', 'exclusive-serial']
 // Four-CPU job: sibling before reducing its inputs was 3.4 s median / 5.0 s max
@@ -1345,29 +1386,55 @@ describe('clean commit and collab1 operator boundary', () => {
     expect(loaded.stdout.toString()).toBe('loaded\n')
     expect(loaded.stderr.toString()).toBe('')
   })
-  test('lane, heavy and collab1 copy archived apt bytes with normalized mode, excluding uncommitted helper bytes', async () => {
-    const root = scratch(), head = fixtureGit(repo, root, 'rev-parse', 'HEAD')
+  test('lane, heavy and collab1 copy committed apt and Codex verifier bytes, excluding local changes and login', async () => {
+    const root = scratch(), head = fixtureHead
     const helperBytes = readFileSync(join(repo, APT_HELPER), 'utf8')
     const seed = committedFixtureSeed('bounded apt archive', head, tree => {
       cpSync(join(repo, 'docker/Dockerfile.test.base'), join(tree, 'docker/Dockerfile.test.base'))
       writeFileSync(join(tree, APT_HELPER), helperBytes + '\n# archived apt byte sentinel\n')
       chmodSync(join(tree, APT_HELPER), 0o755)
-    })
+      writeFileSync(join(tree, CODEX_INSTALLER), readFileSync(join(tree, CODEX_INSTALLER), 'utf8') + '\n# committed verifier fixture\n')
+      chmodSync(join(tree, CODEX_INSTALLER), 0o755)
+    }, runnerRepo)
     const checkout = join(root, 'checkout'); copyFixtureSeed(join(seed, 'tree'), checkout)
     const commit = fixtureGit(checkout, root, 'rev-parse', 'HEAD')
     writeFileSync(join(checkout, APT_HELPER), '# uncommitted helper bytes must never ship\n')
+    writeFileSync(join(checkout, CODEX_INSTALLER), '# uncommitted verifier\n')
+    const login = makeFakeCodexHome(checkout)
     const output = join(root, 'run'), tree = archiveCommit(checkout, commit, output)
+    expect(existsSync(join(tree, 'codex-home'))).toBe(false)
     const archived = await commitModules(tree), p = makePlan(tree, archived, { ...plan(), commit })
     const hashes = prepareContexts(tree, output, p)
     for (const image of ['lane', 'heavy']) {
       expectAptCopy(join(output, image), tree)
+      expectCodexCopy(join(output, image), tree, image)
       expect(readFileSync(join(output, image, APT_HELPER))).not.toEqual(readFileSync(join(checkout, APT_HELPER)))
       expect(hashes[image]).toBe(treeDigest(join(output, image)))
     }
     const kit = join(root, 'collab-kit'); stageCollabKit(tree, kit)
     expectAptCopy(join(kit, 'base'), tree)
+    expectCodexCopy(join(kit, 'base'), tree, 'base')
+    expect(readFileSync(join(kit, 'base', CODEX_INSTALLER))).not.toEqual(readFileSync(join(checkout, CODEX_INSTALLER)))
+    expect(existsSync(login.auth)).toBe(true)
+    assertNoLeak({ kit: writtenFile(kit), plan: p, hashes })
     expect(readFileSync(join(kit, 'base', APT_HELPER))).not.toEqual(readFileSync(join(checkout, APT_HELPER)))
   }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+  test.each(['missing', 'empty', 'linked'] as const)('both staging paths refuse a %s archived Codex verifier', async kind => {
+    const { tree, root, p } = await driverFixture()
+    const installer = join(tree, CODEX_INSTALLER)
+    rmSync(installer)
+    if (kind === 'empty') writeFileSync(installer, '')
+    if (kind === 'linked') {
+      const target = join(root, 'valid-installer')
+      cpSync(join(repo, CODEX_INSTALLER), target)
+      symlinkSync(target, installer)
+    }
+    const reason = kind === 'missing' ? /ENOENT.*install-real-codex\.sh/ : /Invalid Codex installer/
+    expect(() => stageCollabKit(tree, join(root, 'kit'))).toThrow(reason)
+    expect(() => prepareContexts(tree, root, p)).toThrow(reason)
+    for (const ctx of ['kit/base', 'lane', 'heavy']) expect(existsSync(join(root, ctx, CODEX_INSTALLER))).toBe(false)
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+
   test.each(['scheduler', 'collab1'])('%s refuses an archived base requiring an absent apt helper', async kind => {
     const { tree, root, p } = await driverFixture()
     const basePath = join(tree, 'docker/Dockerfile.test.base'), base = readFileSync(basePath, 'utf8')
@@ -1386,11 +1453,17 @@ describe('clean commit and collab1 operator boundary', () => {
     writeFileSync(join(tree, APT_HELPER), '# unused future helper sentinel\n')
     prepareContexts(tree, root, p)
     stageCollabKit(tree, join(root, 'collab-kit'))
-    for (const ctx of ['lane', 'heavy', 'collab-kit/base']) expect(existsSync(join(root, ctx, APT_HELPER))).toBe(false)
+    expect(() => planApi.requireCollabCodex(archived)).toThrow(`collab1 requires verified Codex ${codex.CODEX_VERSION}`)
+    for (const ctx of ['lane', 'heavy', 'collab-kit/base']) {
+      expect(existsSync(join(root, ctx, APT_HELPER))).toBe(false)
+      const staged = readFileSync(join(root, ctx, CODEX_INSTALLER))
+      expect(staged).toEqual(readFileSync(join(tree, CODEX_INSTALLER)))
+      expect(staged).not.toEqual(readFileSync(join(repo, CODEX_INSTALLER)))
+    }
   }, SLOW_DRIVER_CASE_TIMEOUT_MS)
   test('archive imports and contexts use the commit, excluding uncommitted kit/source', async () => {
     const root = scratch()
-    const commit = fixtureGit(repo, root, 'rev-parse', 'HEAD'), tree = archiveCommit(repo, commit, root)
+    const commit = fixtureGit(runnerRepo, root, 'rev-parse', 'HEAD'), tree = archiveCommit(runnerRepo, commit, root)
     const archived = await commitModules(tree)
     const p = makePlan(tree, archived, { commit, latest: '2.1.999', parts: [...PARTS], model: 'fixture/model', aiModel: 'fixture/ai', baseUrl: 'https://example.invalid' })
     expect(p.jobs.filter(j => j.executor === 'scheduler')).toHaveLength(4)
@@ -1410,7 +1483,7 @@ describe('clean commit and collab1 operator boundary', () => {
     expect(hashes.heavy).toBe(treeDigest(join(root, 'heavy')))
     expect(readFileSync(join(root, 'lane/Dockerfile.bursts'), 'utf8')).toContain(commit)
     expect(() => readFileSync(join(root, 'lane/Dockerfile.test-41'))).toThrow()
-    const proof = proveCollabCommit(repo, commit, commit, root)
+    const proof = proveCollabCommit(runnerRepo, commit, commit, root)
     expect(proof.objects.map(o => o.path)).toEqual([...COLLAB_PROOF_PATHS])
     expect(proof.objects.every(o => o.scheduler === o.collab1 && /^[a-f0-9]{40}$/.test(o.scheduler))).toBe(true)
   }, SLOW_DRIVER_CASE_TIMEOUT_MS)
@@ -1670,34 +1743,57 @@ describe('clean commit and collab1 operator boundary', () => {
 
 
 function laneFrom(root: string) { return JSON.parse(readFileSync(join(root, 'collab1/evidence/lane/results.json'), 'utf8')) as ci.Results }
-function collabFixture(root: string, p: Plan, codexVersion: string = codex.CODEX_VERSION) {
+function collabFixture(root: string, p: Plan, install = ci.CODEX_RELEASE) {
+    const { results: rows, native, manifest: m } = syntheticCollab(p, install)
     const base = join(root, 'collab1'), files = join(base, 'evidence')
     mkdirSync(join(files, 'lane'), { recursive: true }); mkdirSync(join(files, 'heavy'))
     // ci-run's fr20 lane assigns the longer bot gate to shard 1.
     const laneJobs = ['test-78', 'test-41'].map(key => p.jobs.find(j => j.key === key)!)
     const line = 'SELECTIVE (test-1 test-41 test-78): PASS'
-    const lane = makeResults({ runId: '20261206t000000z-unit0001', pid: 1234, codexModel: CODEX_MODEL,
+    const lane = makeResults({ runId: '20261206t000000z-unit0001', pid: 1234, codexModel: CODEX_MODEL, codexNative: native.lane,
+      images: { pinned: laneImage, drift: null, retag: null, retagMoved: false },
       invocation: { args: CODEX_CI_ARGS, selective: true, faults: [] }, verdict: line,
       scripts: laneJobs.flatMap((job, i) => job.scripts.map(script => ({ script, shard: i + 1, result: 'pass' as const, seconds: 1, failLine: null }))),
       shardCount: { requested: 2, effective: 2, admitted: 2, started: 2, reasons: [] },
       shards: laneJobs.map((job, i) => ({ shard: i + 1, assigned: job.scripts, expectedSeconds: job.expectedSeconds, limitMinutes: job.timeoutMinutes,
         endedNormally: true, end: 'normal', seconds: 2, anonPeak: { bytes: 1, pageCacheBytes: 0, mark: null }, peakPids: 1,
         final: { oomKilled: false, oomKillCount: 0 }, failedReadings: 0,
-        packageSha256: 'b'.repeat(64), dependencyFingerprint: 'c'.repeat(64), imageId: 'sha256:' + 'd'.repeat(64), inspection: null, inspectionError: null })) })
+        packageSha256: 'b'.repeat(64), dependencyFingerprint: 'c'.repeat(64), imageId: laneImage,
+        inspection: { name: `shard-${i + 1}`, imageId: laneImage, mounts: [], networkMode: 'bridge', pidMode: '', ipcMode: 'private',
+          privileged: false, memoryBytes: job.memory, memorySwapBytes: job.memory, pidsLimit: ci.SHARD_PIDS_LIMIT,
+          nanoCpus: job.cpus * 1e9, labels: {}, autoRemove: false }, inspectionError: null })) })
     writeFileSync(join(files, 'lane/results.json'), ci.serializeResults(lane))
     writeFileSync(join(files, 'lane/verdict.txt'), line + '\n')
-    const bot = lane.scripts.find(row => row.script === 'test-78-fmk-real-codex-bot.sh')!
-    const botDirectory = join(files, 'lane', `${ci.SHARD_DIR_PREFIX}${bot.shard}`)
-    mkdirSync(botDirectory)
-    writeFileSync(ci.shardScriptLogPath(botDirectory, bot.script), `recorded: codex-bot native=${codexVersion} model=${CODEX_MODEL}\n`)
-    const rows = p.jobs.find(j => j.codex)!.codex!.invocations.map(i => ({ agent: 'codex', completed: true, script: i.script, trial: i.trial, version: codexVersion,
-      model: CODEX_MODEL, exit: 0, reported: true, duplicates: 0, tokens: { input: 1, output: 1, cache_read: 0, cache_creation: 0 } }))
-    writeFileSync(join(files, 'heavy/job-codex.json'), JSON.stringify({ selection: 'codex-only', codexModel: CODEX_MODEL, packageSha256: 'b'.repeat(64), results: rows }))
-    writeFileSync(join(files, 'heavy/run.log'), rows.map(r => `real-agent-result: ${JSON.stringify(r)}`).join('\n') + '\nREAL-AGENT-CODEX-VERDICT PASS real-1-1234\n')
-    const m = { version: 1, commit: sha, hostname: CODEX_HOST, model: CODEX_MODEL, startedAt: '2026-12-06T00:00:00Z', endedAt: '2026-12-06T01:00:00Z', laneExit: 0, reportExit: 3, heavyExit: 0, outcome: 'PASS', reason: 'passed', exportHash: treeDigest(files) }
+    const release = JSON.stringify(install)
+    const image = (proof: ci.CodexImageProof) => `recorded: codex-image ${JSON.stringify(proof)}\n`
+    writeFileSync(join(files, 'lane', ci.RUNNER_LOG_FILE_NAME), image(native.lane))
+    for (const gate of lane.scripts.filter(row => codex.isCodexScript(row.script))) {
+      const dir = join(files, 'lane', `${ci.SHARD_DIR_PREFIX}${gate.shard}`)
+      mkdirSync(dir)
+      writeFileSync(ci.shardScriptLogPath(dir, gate.script), gate.script.endsWith('-codex-bot.sh')
+        ? `recorded: codex-bot native=${release} model=${CODEX_MODEL}\n`
+        : `recorded: codex-native ${release}\nrecorded: codex-model ${CODEX_MODEL}\n`)
+    }
+    const heavy = join(files, 'heavy')
+    writeFileSync(join(heavy, 'codex-image.id'), heavyImage + '\n')
+    saveJson(join(heavy, 'codex-final.json'), { imageId: heavyImage, running: false, oomKilled: false, exitCode: 0,
+      memoryCapBytes: ci.SHARD_MEMORY_CAP_BYTES + codex.CODEX_EXTRA_MEMORY_BYTES })
+    const job = { selection: 'codex-only', version: install.version, codexNative: native.heavy,
+      codexModel: CODEX_MODEL, packageSha256: 'b'.repeat(64), results: rows }
+    // Keep all three copies identical unless the test explicitly damages one log.
+    const writeHeavy = (data = job) => {
+      const log = [`recorded: native Codex ${release}`, ...data.results.flatMap(r => [
+        `recorded: codex-native ${release}`, `real-agent-result: ${JSON.stringify(r)}`,
+      ]), ''].join('\n')
+      saveJson(join(heavy, 'job-codex.json'), data)
+      writeFileSync(join(heavy, 'codex-docker.log'), log)
+      writeFileSync(join(heavy, 'run.log'), image(native.heavy) + log + 'REAL-AGENT-CODEX-VERDICT PASS real-1-1234\n')
+    }
+    writeHeavy()
+    m.exportHash = treeDigest(files)
     const write = () => writeFileSync(join(base, 'manifest.json'), JSON.stringify(m))
     write()
-    return { files, rows, m, write }
+    return { files, rows, m, write, writeHeavy }
 }
 
 describe('retained evidence adapters', () => {
@@ -1733,13 +1829,13 @@ describe('retained evidence adapters', () => {
       if (damage === 'wrong-commit') fixture.m.commit = 'e'.repeat(40)
       if (damage === 'wrong-model') changed.codexModel = 'wrong-model'
       if (damage === 'wrong-version') {
-        const path = join(fixture.files, 'heavy/job-codex.json'), heavy = JSON.parse(readFileSync(path, 'utf8'))
-        heavy.results[0].version = '0.0.1'; writeFileSync(path, JSON.stringify(heavy))
+        fixture.rows[0]!.version = '0.0.1'
+        fixture.writeHeavy()
       }
       if (damage === 'old-verdict') writeFileSync(join(fixture.files, 'lane/verdict.txt'), 'SELECTIVE (test-1 test-41): PASS\n')
       const botLog = ci.shardScriptLogPath(join(fixture.files, 'lane', `${ci.SHARD_DIR_PREFIX}${gate.shard}`), gate.script)
-      if (damage === 'bot-version') writeFileSync(botLog, `recorded: codex-bot native=0.0.1 model=${CODEX_MODEL}\n`)
-      if (damage === 'bot-model') writeFileSync(botLog, `recorded: codex-bot native=${codex.CODEX_VERSION} model=wrong\n`)
+      if (damage === 'bot-version') writeFileSync(botLog, `recorded: codex-bot native=${JSON.stringify({ ...ci.CODEX_RELEASE, version: '0.0.1' })} model=${CODEX_MODEL}\n`)
+      if (damage === 'bot-model') writeFileSync(botLog, `recorded: codex-bot native=${JSON.stringify(ci.CODEX_RELEASE)} model=wrong\n`)
       if (damage === 'bot-identity-duplicate') writeFileSync(botLog, readFileSync(botLog, 'utf8').repeat(2))
       if (damage === 'bot-log-missing') rmSync(botLog)
       if (damage === 'json-verdict') changed.verdict = 'SELECTIVE (test-1 test-41): PASS'
@@ -1747,10 +1843,105 @@ describe('retained evidence adapters', () => {
       fixture.m.exportHash = treeDigest(fixture.files); fixture.write()
       const collab = await readCollabEvidence(root, p, modules, repo)
       expect(collab.problems.length).toBeGreaterThan(0)
+      expect(collab.native).toBeUndefined()
       const verdict = mergeVerdict(root, p, evidence(p, root), modules, collab, identity(p))
       expect(verdict.parts.codex).toBe('FAIL'); expect(verdict.heavy).toBe('FAIL'); expect(verdict.outcome).toBe('FAIL')
       assertNoLeak({ collab, verdict, files: writtenFile(join(root, 'collab1')) })
     })
+
+  test.each(['absent', 'duplicate', 'old', 'foreign', 'unverified', 'inspected', 'lane image', 'repeated image'] as const)(
+    'copied Test 41 with %s evidence fails despite a clean manifest and script PASS', async kind => {
+      const root = scratch(), p = plan(), { files, m, write } = collabFixture(root, p)
+      const result = join(files, 'lane/results.json'), lane = JSON.parse(readFileSync(result, 'utf8'))
+      const gate = ci.shardScriptLogPath(join(files, 'lane', `${ci.SHARD_DIR_PREFIX}2`), 'test-41-fmk-real-codex.sh')
+      const runner = join(files, 'lane', ci.RUNNER_LOG_FILE_NAME)
+      const log = readFileSync(gate, 'utf8'), host = readFileSync(runner, 'utf8')
+      if (kind === 'absent') writeFileSync(gate, `codex-cli ${codex.CODEX_VERSION}\nrecorded: codex-model ${CODEX_MODEL}\n`)
+      if (kind === 'duplicate') writeFileSync(gate, log + log)
+      if (kind === 'old') writeFileSync(gate, log.replace(codex.CODEX_VERSION, '0.0.1'))
+      if (kind === 'foreign') writeFileSync(gate, log.replace(CODEX_MODEL, 'another-model'))
+      if (kind === 'unverified') delete lane.codexNative
+      if (kind === 'inspected') lane.shards[1].inspection.imageId = heavyImage
+      if (kind === 'lane image') writeFileSync(runner, host.replace(laneImage, heavyImage))
+      if (kind === 'repeated image') writeFileSync(runner, host + host)
+      saveJson(result, lane)
+      m.exportHash = treeDigest(files); write()
+      const collab = await readCollabEvidence(root, p, modules, repo)
+      expect(collab.problems).toEqual([`collab1 part missing or invalid: ${kind === 'unverified' || kind === 'inspected'
+        ? 'collab1 lane results malformed' : 'collab1 gate native identity differs'}`])
+      expect(collab.native).toBeUndefined()
+      assertNoLeak({ collab, files: writtenFile(files) })
+    })
+
+  test.each(['old', 'no proof', 'wrong image', 'wrong artifact', 'extra field', 'missing trial', 'repeat trial',
+    'wrong script', 'wrong model', 'no usage', 'unfinished', 'bad copies', 'extra trial field', 'trial image',
+    'image file', 'final image', 'image record', 'repeated image', 'absent job', 'duplicate job', 'old driver',
+    'missing driver', 'docker mismatch', 'runner mismatch'] as const)(
+    'copied heavy %s cannot pass with exit zero and a fresh export hash', async kind => {
+      const root = scratch(), p = plan(), { files, m, write, writeHeavy } = collabFixture(root, p)
+      const heavy = join(files, 'heavy'), job = join(heavy, 'job-codex.json')
+      const data = JSON.parse(readFileSync(job, 'utf8')), last = data.results.at(-1)
+      const docker = join(heavy, 'codex-docker.log'), runner = join(heavy, 'run.log')
+      const output = readFileSync(docker, 'utf8'), log = readFileSync(runner, 'utf8')
+      const image = log.split('\n')[0]! + '\n', native = output.split('\n')[0]! + '\n'
+      const trial = `recorded: codex-native ${JSON.stringify(ci.CODEX_RELEASE)}\n`
+      if (kind === 'old') data.version = '0.0.1'
+      if (kind === 'no proof') delete data.codexNative
+      if (kind === 'wrong image') data.codexNative.imageId = laneImage
+      if (kind === 'wrong artifact') data.codexNative.install.archiveSha256 = '0'.repeat(64)
+      if (kind === 'extra field') data.banner = `codex-cli ${codex.CODEX_VERSION}`
+      if (kind === 'missing trial') data.results.pop()
+      if (kind === 'repeat trial') data.results[14] = data.results[0]
+      if (kind === 'wrong script') last.script = data.results[0].script
+      if (kind === 'wrong model') last.model = 'foreign'
+      if (kind === 'no usage') last.tokens.input = last.tokens.output = 0
+      if (kind === 'unfinished') last.completed = false
+      if (kind === 'bad copies') last.duplicates = -1
+      if (kind === 'extra trial field') last.extra = true
+      if (kind === 'trial image') last.codexNative.imageId = laneImage
+      if (kind !== 'missing trial') expect(data.results).toHaveLength(15)
+      writeHeavy(data)
+      if (kind === 'image file') writeFileSync(join(heavy, 'codex-image.id'), laneImage)
+      if (kind === 'final image') {
+        const path = join(heavy, 'codex-final.json')
+        saveJson(path, { ...JSON.parse(readFileSync(path, 'utf8')), imageId: laneImage })
+      }
+      if (kind === 'image record') writeFileSync(runner, log.replace(image, ''))
+      if (kind === 'repeated image') writeFileSync(runner, image + log)
+      if (kind === 'absent job') writeFileSync(docker, output.replace(native, ''))
+      if (kind === 'duplicate job') writeFileSync(runner, native + log)
+      if (kind === 'old driver') writeFileSync(docker, output.replace(trial, trial.replace(codex.CODEX_VERSION, '0.0.1')))
+      if (kind === 'missing driver') writeFileSync(runner, log.replace(trial, ''))
+      if (kind === 'docker mismatch' || kind === 'runner mismatch') {
+        const path = kind === 'docker mismatch' ? docker : runner
+        writeFileSync(path, readFileSync(path, 'utf8').replace('"duplicates":0', '"duplicates":1'))
+      }
+      m.exportHash = treeDigest(files); write()
+      const collab = await readCollabEvidence(root, p, modules, repo)
+      if (kind === 'docker mismatch' || kind === 'runner mismatch') {
+        expect(collab.problems).toEqual(['collab1 part missing or invalid: collab1 heavy log/results differ'])
+      } else expect(collab.problems).toHaveLength(1)
+      expect(collab.native).toBeUndefined()
+      const verdict = mergeVerdict(root, p, evidence(p, root), modules, collab, identity(p))
+      expect([verdict.outcome, verdict.heavy, verdict.parts.codex]).toEqual(['FAIL', 'FAIL', 'FAIL'])
+      assertNoLeak({ collab, verdict, files: writtenFile(files) })
+    })
+
+  test('merge independently rejects empty, unverified or mismatched native evidence', () => {
+    const p = plan(), root = scratch(), rows = evidence(p, root)
+    const valid = syntheticCollab(p)
+    for (const invalid of [noCollab, { ...valid, manifest: undefined }, { ...valid, native: undefined },
+      { ...valid, native: { ...valid.native, heavy: valid.native.lane } }, { ...valid, results: valid.results.slice(1) }]) {
+      const verdict = mergeVerdict(root, p, rows, modules, invalid, identity(p))
+      expect(verdict.reasons).toContain('collab1 native Codex evidence missing or inconsistent')
+      expect(verdict.outcome).toBe('FAIL')
+      assertNoLeak(verdict)
+    }
+    const selected = selectedPlan({ scripts: ['44'] })
+    const extra = mergeVerdict(root, selected, evidence(selected, root, selectJobs(selected)), modules,
+      { ...noCollab, native: valid.native }, identity(selected))
+    expect(extra.reasons).toContain('extra evidence for unselected collab1 part')
+  })
 
   test('fr20-shaped two-shard evidence passes while heavy retains exactly 15 trials', async () => {
     const root = scratch(), p = plan()
@@ -1761,6 +1952,8 @@ describe('retained evidence adapters', () => {
     ])
     expect(CODEX_CI_ARGS).toEqual(['--shards', '2', 'test-41-fmk-real-codex.sh', 'test-78-fmk-real-codex-bot.sh'])
     expect(collab.problems).toEqual([]); expect(collab.results).toHaveLength(15)
+    expect(collab.native).toEqual({ lane: { imageId: laneImage, install: ci.CODEX_RELEASE }, heavy: { imageId: heavyImage, install: ci.CODEX_RELEASE } })
+    expect(collab.results).toEqual(fixture.rows)
     expect(mergeVerdict(root, p, evidence(p, root), modules, collab, identity(p)).outcome).toBe('PASS')
     assertNoLeak({ collab, evidence: writtenFile(fixture.files) })
   })
@@ -1805,7 +1998,7 @@ describe('retained evidence adapters', () => {
     expect(readFileSync(join(root, 'jobs', first.key, 'run.log'), 'utf8')).toBe(first.runLog!)
   })
   test('collab1 manifest, selective verdict, exact 15-trial log/JSON and secret scanner are all required', async () => {
-    const root = scratch(), p = plan(), { files, rows, m, write } = collabFixture(root, p)
+    const root = scratch(), p = plan(), { files, rows, m, write, writeHeavy } = collabFixture(root, p)
     expect((await readCollabEvidence(root, p, modules, repo)).problems).toEqual([])
     const failingLane = { ...laneFrom(root), skippedChecks: ['package-hash'] }
     writeFileSync(join(files, 'lane/results.json'), ci.serializeResults(failingLane))
@@ -1818,9 +2011,14 @@ describe('retained evidence adapters', () => {
     m.reportExit = 3; m.commit = 'b'.repeat(40); write()
     expect((await readCollabEvidence(root, p, modules, repo)).problems.length).toBeGreaterThan(0)
     m.commit = sha
-    writeFileSync(join(files, 'heavy/job-codex.json'), JSON.stringify({ selection: 'codex-only', codexModel: CODEX_MODEL, packageSha256: 'b'.repeat(64), results: [...rows.slice(1), rows[1]] }))
+    rows[0] = rows[1]!
+    expect(rows).toHaveLength(15)
+    writeHeavy()
     m.exportHash = treeDigest(files); write()
-    expect((await readCollabEvidence(root, p, modules, repo)).problems.length).toBeGreaterThan(0)
+    const duplicate = await readCollabEvidence(root, p, modules, repo)
+    expect(duplicate.problems).toEqual(['collab1 part missing or invalid: incomplete evidence'])
+    expect(duplicate.native).toBeUndefined()
+    assertNoLeak({ duplicate, files: writtenFile(files) })
   })
 })
 
@@ -1856,12 +2054,22 @@ function archiveFixtureCopy(sourceRepo: string, commit: string, root: string): s
   copyFixtureSeed(seed, root)
   return join(root, 'tree')
 }
+// Positive runs need a commit containing the runners under test, including
+// before their first commit. Keep all fixed historical archives unmodified.
+const RUNNER_INPUTS = ['scripts/ci-run.ts', 'scripts/codex-login.ts', 'scripts/real-agent-matrix.ts',
+  'docker/Dockerfile.test.base', 'docker/Dockerfile.test', 'docker/Dockerfile.real-agent', CODEX_INSTALLER, CODEX_JOB]
+let runnerRepo: string
 let fixtureHead: string
 beforeAll(function prepareArchiveFixtureSeed() {
   const home = mkdtempSync(join(tmpdir(), 'sched-lanes-head-'))
   try {
-    fixtureHead = fixtureGit(repo, home, 'rev-parse', 'HEAD')
-    archiveFixtureSeed(repo, fixtureHead)
+    const head = fixtureGit(repo, home, 'rev-parse', 'HEAD')
+    const seed = committedFixtureSeed('native runner', head, tree => {
+      for (const file of RUNNER_INPUTS) cpSync(join(repo, file), join(tree, file))
+    })
+    runnerRepo = join(seed, 'tree')
+    fixtureHead = fixtureGit(runnerRepo, home, 'rev-parse', 'HEAD')
+    archiveFixtureSeed(runnerRepo, fixtureHead)
   } finally { rmSync(home, { recursive: true, force: true }) }
 }, FIXTURE_ARCHIVE_SEED_TIMEOUT_MS)
 
@@ -1881,7 +2089,7 @@ const COLLAB_SOURCE_FILES = [
 let collabSource: { repo: string; commit: string }
 beforeAll(async function prepareCollabSourceFixture() {
   const seed = fixtureSeed(`collab-source:${fixtureHead}`, root => {
-    const source = join(archiveFixtureSeed(repo, fixtureHead), 'tree'), tree = join(root, 'repo'), home = join(root, 'git-home')
+    const source = join(archiveFixtureSeed(runnerRepo, fixtureHead), 'tree'), tree = join(root, 'repo'), home = join(root, 'git-home')
     mkdirSync(tree); mkdirSync(home)
     const scripts = ['tests/integration', 'tests/real-agent'].flatMap(dir =>
       readdirSync(join(source, dir)).filter(file => file.endsWith('.sh')).map(file => `${dir}/${file}`))
@@ -1919,9 +2127,9 @@ function attemptSnapshot(root: string) {
   visit(root, '')
   return entries
 }
-function committedFixtureSeed(kind: string, commit: string, edit: (tree: string) => void): string {
+function committedFixtureSeed(kind: string, commit: string, edit: (tree: string) => void, sourceRepo = repo): string {
   return fixtureSeed(`committed:${kind}:${commit}`, root => {
-    const tree = archiveFixtureCopy(repo, commit, root), home = join(root, 'git-home')
+    const tree = archiveFixtureCopy(sourceRepo, commit, root), home = join(root, 'git-home')
     mkdirSync(home)
     edit(tree)
     fixtureGit(tree, home, 'init', '-q'); configureFixtureGit(tree, home)
@@ -1955,7 +2163,7 @@ async function proofCommitFixture(): Promise<ProofFixture> {
     mkdirSync(home)
     // The shared clone reads source objects through an alternate; all refs,
     // index changes and new commit objects belong to this disposable repository.
-    fixtureGit(root, home, 'clone', '--shared', '--no-checkout', '--', repo, tree)
+    fixtureGit(root, home, 'clone', '--shared', '--no-checkout', '--', runnerRepo, tree)
     fixtureGit(tree, home, 'checkout', '--detach', 'HEAD')
     configureFixtureGit(tree, home)
     fixtureGit(tree, home, 'commit', '--quiet', '--allow-empty', '-m', 'sched-lanes proof fixture\n\nCo-authored-by: Codex <noreply@openai.com>')
@@ -1973,7 +2181,7 @@ async function proofCommitFixture(): Promise<ProofFixture> {
   return cachedProofFixture
 }
 
-async function driverFixture(editTree?: (tree: string) => void, recordedPlan?: Plan, sourceRepo = repo, inputCommit?: string) {
+async function driverFixture(editTree?: (tree: string) => void, recordedPlan?: Plan, sourceRepo = runnerRepo, inputCommit?: string) {
   const root = scratch()
   const commit = inputCommit ?? fixtureGit(sourceRepo, root, 'rev-parse', 'HEAD'), tree = archiveFixtureCopy(sourceRepo, commit, root)
   if (inputCommit === NINE_GATE_COMMIT) addCodexBotFixture(tree)
@@ -1989,7 +2197,7 @@ async function completeDriverFixture(editTree?: (tree: string) => void, recorded
   const s = { ...state(p), treeHash, kitHash, contexts: {} }, rows = evidence(p, root)
   s.jobs = Object.fromEntries(rows.map(e => [e.key, { phase: 'submitted' as const, id: e.id, host: BURST_HOSTS[0] }]))
   // Native evidence comes from the archived installer, not this working tree.
-  const collab = collabFixture(root, p, fixture.archived.codex.CODEX_VERSION); collab.m.commit = commit; collab.write()
+  const collab = collabFixture(root, p, fixture.archived.ci.CODEX_RELEASE); collab.m.commit = commit; collab.write()
   const calls: string[] = []
   const scheduler: Scheduler = {
     async list() { return { jobs: [] } },
@@ -2241,15 +2449,15 @@ async function candidateFixture(edit?: (tree: string, dist: string) => void, opt
     writeFileSync(join(base, APT_HELPER), helperBytes + '\n# archived candidate apt fixture\n')
     chmodSync(join(base, APT_HELPER), 0o755)
     // Different bytes from the checkout prove the script comes from the commit.
-    for (const name of ['docker/ad-candidate-overlay.sh', 'tests/integration/fixtures/install-candidate-client.sh']) {
+    for (const name of [CODEX_INSTALLER, 'docker/ad-candidate-overlay.sh', 'tests/integration/fixtures/install-candidate-client.sh']) {
       writeFileSync(join(base, name), readFileSync(join(base, name), 'utf8') + '\n# archived candidate fixture\n')
     }
     cpSync(join(repo, 'scripts/sched-lanes'), join(base, 'scripts/sched-lanes'), { recursive: true })
-  })
+  }, runnerRepo)
   // driverFixture already copied this commit's archive. Overlay only the kit,
   // base/helper, marker files and independent git metadata from the committed seed.
   copyFixtureSeed(join(seed, 'tree', '.git'), join(tree, '.git'))
-  for (const name of ['docker/Dockerfile.test.base', APT_HELPER, 'docker/ad-candidate-overlay.sh', 'tests/integration/fixtures/install-candidate-client.sh', 'scripts/sched-lanes']) {
+  for (const name of ['docker/Dockerfile.test.base', APT_HELPER, CODEX_INSTALLER, 'docker/ad-candidate-overlay.sh', 'tests/integration/fixtures/install-candidate-client.sh', 'scripts/sched-lanes']) {
     cpSync(join(seed, 'tree', name), join(tree, name), { recursive: true })
   }
   edit?.(tree, dist)
@@ -2304,7 +2512,7 @@ async function candidateMergeFixture() {
     const dir = join(output, 'jobs', row.key); mkdirSync(dir, { recursive: true })
     writeFileSync(join(dir, 'build.log'), `build start\n${CANDIDATE_LINE}\nbuild complete\n`)
   }
-  const collab = collabFixture(output, p, f.archived.codex.CODEX_VERSION); collab.m.commit = p.commit; collab.write()
+  const collab = collabFixture(output, p, f.archived.ci.CODEX_RELEASE); collab.m.commit = p.commit; collab.write()
   const calls: string[] = [], scheduler: Scheduler = {
     async list() { return { jobs: [] } },
     async submit() { calls.push('submit'); throw new Error('submit forbidden') },
@@ -2360,6 +2568,7 @@ describe('AD candidate overlay regression', () => {
     for (const image of ['lane', 'heavy']) {
       const ctx = join(output, image)
       expectAptCopy(ctx, tree)
+      expectCodexCopy(ctx, tree, image)
       expect(readFileSync(join(ctx, APT_HELPER))).not.toEqual(readFileSync(join(repo, APT_HELPER)))
       expect(treeDigest(ctx)).toBe(s.contexts[image]!)
       expect(readFileSync(join(ctx, overlay))).toEqual(readFileSync(join(tree, overlay)))
@@ -2805,7 +3014,7 @@ describe('per-script selection regression', () => {
     const results = rows[0]!.runLog!.split('\n').filter(line => line.startsWith('real-agent-result: ')).map(line => f.archived.matrix.parseResultLine(line)!)
     expect(() => f.archived.matrix.assertJobComplete(jobs[0]!.matrix!, results, p.model, p.aiModel)).not.toThrow()
     expect(() => planApi.assertSelection(p, f.archived)).not.toThrow()
-    const verdict = mergeVerdict(f.root, p, rows, f.archived, goodCollab, identity(p))
+    const verdict = mergeVerdict(f.root, p, rows, f.archived, noCollab, identity(p))
     expect(verdict.outcome).toBe('PASS'); expect(verdict.reasons).toEqual([])
     expect(verdict.results[jobs[0]!.key]).toEqual(results)
     const planner = f.archived.matrix.selectedClaudePlan as (...args: unknown[]) => matrix.MatrixJob[]
@@ -2827,7 +3036,7 @@ describe('per-script selection regression', () => {
       expect(() => planApi.assertSelection(saved, f.archived)).toThrow('Selected job inventory drift')
       // Matching result evidence cannot make a damaged saved selection valid.
       const badRows = evidence(saved, f.root, saved.selectedHeavyJobs!)
-      const badVerdict = mergeVerdict(f.root, saved, badRows, f.archived, goodCollab, identity(saved))
+      const badVerdict = mergeVerdict(f.root, saved, badRows, f.archived, noCollab, identity(saved))
       expect(badVerdict.outcome).toBe('FAIL')
       expect(badVerdict.reasons).toContain('Selected job inventory drift')
       refused.push(badVerdict)
@@ -2977,7 +3186,7 @@ describe('per-script selection regression', () => {
     Object.assign(row.status!, { requested_host: UNPINNED_ISOLATIONS.includes(isolation) ? null : BURST_HOSTS[0], exclusive: true, remote_host: 'outside-host.example.invalid' })
     const scheduler: Scheduler = { ...forbiddenScheduler([]), async status() { return row.status! } }
     await expectRejectionToThrow(runJobs(output, s, scheduler, () => {}), /different host/)
-    const verdict = mergeVerdict(output, p, rows, modules, goodCollab, s)
+    const verdict = mergeVerdict(output, p, rows, modules, noCollab, s)
     expect(verdict.outcome).toBe('FAIL')
     expect(verdict.reasons).toContain(`${job.key}: Burst placed on a different host`)
     assertNoLeak(verdict)
@@ -3091,16 +3300,16 @@ describe('per-script selection regression', () => {
     const jobs = [selectedBurst(p)], rows = evidence(p, output, jobs)
     const verdict = mergeVerdict(output, p, rows, modules, { problems: ['collab1 part missing'], results: [] }, identity(p))
     expect(verdict.outcome).toBe('PASS'); expect(verdict.reasons).toEqual([])
-    const stdout = await checkedWriteVerdict(output, repo, p, verdict, rows, identity(p).packageSha256, goodCollab)
+    const stdout = await checkedWriteVerdict(output, repo, p, verdict, rows, identity(p).packageSha256, noCollab)
     expect(stdout).toContain(`SCHED-LANES SELECTIVE PASS ${sha}`)
     expect(stdout).not.toContain('SCHED-LANES PASS')
     const report = readFileSync(join(output, 'report.md'), 'utf8')
     expect(report).toMatch(/not selected/i)
     expect(report).not.toMatch(/missing|exists 0 times/i)
     const extra = evidence(p, scratch(), [p.jobs.find(j => j.part === 'bursts')!])[0]!
-    const refused = mergeVerdict(output, p, [...rows, extra], modules, goodCollab, identity(p))
+    const refused = mergeVerdict(output, p, [...rows, extra], modules, noCollab, identity(p))
     expect(refused.outcome).toBe('FAIL'); expect(refused.reasons.join('\n')).toMatch(/extra|unselected|not selected/i)
-    const failedLine = await checkedWriteVerdict(output, repo, p, refused, [...rows, extra], identity(p).packageSha256, goodCollab)
+    const failedLine = await checkedWriteVerdict(output, repo, p, refused, [...rows, extra], identity(p).packageSha256, noCollab)
     expect(failedLine).toContain(`SCHED-LANES SELECTIVE FAIL ${sha}`)
     expect(failedLine).not.toContain('SCHED-LANES PASS')
     assertNoLeak({ verdict, refused, report })
@@ -3157,11 +3366,11 @@ describe('per-script selection regression', () => {
     results[0]!.exit = 1
     item.runLog = results.map(row => `real-agent-result: ${JSON.stringify(row)}\n`).join('') + 'SCHED-LANES-HEAVY FAIL\n'
     item.status!.state = 'failed'; item.status!.exit_code = 1
-    const verdict = mergeVerdict(output, p, rows, f.archived, goodCollab, identity(p))
+    const verdict = mergeVerdict(output, p, rows, f.archived, noCollab, identity(p))
     expect(verdict.outcome).toBe('FAIL'); expect(verdict.heavy).toBe('FAIL')
     expect(verdict.jobs![job.key]).toBe('FAIL')
     expect(verdict.results[job.key]).toEqual(results)
-    const line = await checkedWriteVerdict(output, repo, p, verdict, rows, identity(p).packageSha256, goodCollab)
+    const line = await checkedWriteVerdict(output, repo, p, verdict, rows, identity(p).packageSha256, noCollab)
     expect(line).toContain(`SCHED-LANES SELECTIVE FAIL ${p.commit}`)
     const retained = JSON.parse(readFileSync(join(output, `${job.key}.json`), 'utf8'))
     expect(retained.results).toEqual(results)
@@ -3236,7 +3445,7 @@ describe('per-script selection regression', () => {
     for (const parts of [['bursts'], ['heavy'], ['bursts', 'heavy']] as Plan['parts'][]) {
       const p = { ...current, parts }
       expect(selectJobs(p)).toEqual(current.jobs.filter(j => j.executor === 'scheduler' && parts.includes(j.part)))
-      expect(mergeVerdict(root, p, evidence(p, root), currentModules, goodCollab, identity(p)).outcome).toBe('FAIL')
+      expect(mergeVerdict(root, p, evidence(p, root), currentModules, noCollab, identity(p)).outcome).toBe('FAIL')
     }
     assertNoLeak({ current, args })
   }, SLOW_DRIVER_CASE_TIMEOUT_MS)
@@ -3437,7 +3646,7 @@ export function selectedClaudePlan(...args: Parameters<typeof fixtureOriginalSel
     expect(results.map(row => row.model)).toEqual(Array(6).fill(p.aiModel))
     expect(p.model).not.toBe(p.aiModel)
     expect(() => f.archived.matrix.assertJobComplete(job.matrix!, results, p.model, p.aiModel)).not.toThrow()
-    const verdict = mergeVerdict(f.root, p, rows, f.archived, goodCollab, identity(p))
+    const verdict = mergeVerdict(f.root, p, rows, f.archived, noCollab, identity(p))
     expect(verdict.outcome).toBe('PASS'); expect(verdict.heavy).toBe('PASS')
     expect(verdict.results[job.key]).toEqual(results)
     for (const kind of ['wrong model', 'missing']) {
@@ -3446,7 +3655,7 @@ export function selectedClaudePlan(...args: Parameters<typeof fixtureOriginalSel
       else changed[0]!.model = p.model
       expect(() => f.archived.matrix.assertJobComplete(job.matrix!, changed, p.model, p.aiModel)).toThrow()
       const badRows = [{ ...rows[0]!, runLog: changed.map(row => `real-agent-result: ${JSON.stringify(row)}\n`).join('') + 'SCHED-LANES-HEAVY PASS\n' }]
-      const failed = mergeVerdict(f.root, p, badRows, f.archived, goodCollab, identity(p))
+      const failed = mergeVerdict(f.root, p, badRows, f.archived, noCollab, identity(p))
       expect(failed.outcome).toBe('FAIL'); expect(failed.heavy).toBe('FAIL')
       expect(failed.jobs![job.key]).toBe('FAIL')
     }
@@ -3747,13 +3956,26 @@ describe('extra real gate inventory regression', () => {
     }
   }, SLOW_DRIVER_CASE_TIMEOUT_MS)
 
-  test('collab1-part plans the ten-gate fixture archive through a fake transport', async () => {
-    const f = tenGateFixture(), root = scratch(), output = join(root, 'run'), calls: string[][] = []
-    const driver: typeof import('../scripts/sched-lanes/collab1-part.ts') = await import(join(f.tree, 'scripts/sched-lanes/collab1-part.ts'))
-    // Codex's 15 trials are unchanged by the tenth Claude gate. The existing
-    // evidence factory needs only that Codex portion of the nine-gate plan.
+  test('historical ten-gate runners cannot start a transfer or establish current proof', async () => {
+    const f = tenGateFixture(), root = scratch(), calls: string[][] = []
+    const transfer = { async call(argv: string[]) { calls.push(argv); return { code: 1, text: '' } } }
+    const result = await capturedDriver(root, () => runCollabPart([f.commit, '--output', root], transfer, f.tree))
+    expect(result.code).toBe(1)
+    expect(result.stdout).toContain(`collab1 requires verified Codex ${codex.CODEX_VERSION}`)
+    expect(calls).toEqual([])
     const archived = await commitModules(f.tree)
-    const source = collabFixture(join(root, 'source'), plan(), archived.codex.CODEX_VERSION)
+    const p = makePlan(f.tree, archived, { ...plan(), commit: f.commit })
+    expect(archived.codex.CODEX_VERSION).not.toBe(codex.CODEX_VERSION)
+    const verdict = mergeVerdict(root, p, evidence(p, root), archived, goodCollab, identity(p))
+    expect(verdict.parts.codex).toBe('FAIL')
+    assertNoLeak({ result, calls, verdict, refusal: writtenFile(join(root, 'collab1-failure.json')) })
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+
+  test('collab1-part plans the current ten-gate fixture archive through a fake transport', async () => {
+    const f = { tree: runnerRepo, commit: fixtureHead }, root = scratch(), output = join(root, 'run'), calls: string[][] = []
+    const archived = await commitModules(f.tree)
+    expect(archived.matrix.GATE_SLUGS).toHaveLength(TEN_GATE_FILES.length)
+    const source = collabFixture(join(root, 'source'), plan(), archived.ci.CODEX_RELEASE)
     source.m.commit = f.commit; source.write()
     const transfer = { async call(argv: string[]) {
       calls.push(argv)
@@ -3761,7 +3983,7 @@ describe('extra real gate inventory regression', () => {
       if (calls.length === 5) cpSync(source.files, argv.at(-1)!, { recursive: true })
       return { code: 0, text: '' }
     } }
-    const result = await capturedDriver(output, () => driver.runCollabPart([f.commit, '--output', output], transfer))
+    const result = await capturedDriver(output, () => runCollabPart([f.commit, '--output', output], transfer, f.tree))
     expect(result).toEqual({ code: 0, stdout: 'SCHED-LANES-COLLAB1 PASS ' + f.commit + ' Codex evidence validated\n', stderr: '' })
     expect(calls).toHaveLength(5)
     expect(calls.map(args => args[0])).toEqual(['ssh', 'scp', 'ssh', 'ssh', 'scp'])
@@ -3776,11 +3998,11 @@ describe('extra real gate inventory regression', () => {
 
 // b.feo gap 3a. The input commit is fixed independently of the kit under test.
 // Every ref/index/object write is inside this disposable repository.
-async function refusalFixture(edit?: (tree: string) => void) {
-  const seed = committedFixtureSeed('refusal', NINE_GATE_COMMIT, tree => {
-    addCodexBotFixture(tree)
+async function refusalFixture(edit?: (tree: string) => void, currentRunner = false) {
+  const seed = committedFixtureSeed('refusal', currentRunner ? fixtureHead : NINE_GATE_COMMIT, tree => {
+    if (!currentRunner) addCodexBotFixture(tree)
     cpSync(join(repo, 'scripts/sched-lanes'), join(tree, 'scripts/sched-lanes'), { recursive: true })
-  })
+  }, currentRunner ? runnerRepo : repo)
   const root = scratch(); copyFixtureSeed(seed, root)
   const home = join(root, 'git-home'), tree = join(root, 'tree')
   edit?.(tree)
@@ -3924,7 +4146,11 @@ describe('kit refusal literal reporting', () => {
     "collab1 evidence missing or changed",
     "collab1 lane results malformed",
     "collab1 test-1/test-41/test-78 incomplete",
-    "collab1 test-78 native identity differs",
+    `collab1 requires verified Codex ${codex.CODEX_VERSION}`,
+    "collab1 gate native identity differs",
+    "collab1 heavy native identity differs",
+    "Invalid Codex installer",
+    "Codex installer differs from archive",
     "collab1 lane verdict failed",
     "collab1 heavy metadata differs",
     "collab1 heavy log/results differ",
@@ -3935,6 +4161,8 @@ describe('kit refusal literal reporting', () => {
     "collab1 proof tests differ: tests/test-helpers",
     "collab1 proof tests differ: tests/runner.sh",
     "collab1 proof tests differ: tests/ci-durations.tsv",
+    "collab1 proof tests differ: docker/install-real-codex.sh",
+    "collab1 proof tests differ: docker/real-agent-codex-job.sh",
   ])('maps only the exact reviewed literal: %s', reason => {
     expect(planApi.planningRefusalReason(new Error(reason))).toBe(reason)
     for (const message of [reason + ': external payload', 'external prefix: ' + reason, reason + '\n']) {
@@ -4093,8 +4321,9 @@ describe('kit refusal literal reporting', () => {
     test('verdict coverage wrapper hides commit exception text (selective=' + selective + ')', async () => {
       const output = scratch(), p = selective ? selectedPlan({ scripts: ['44'] }) : plan()
       const changed = { ...modules, ci: { ...ci, fileNameNumber() { throw new Error(fakeToken('', 'coverage-reason')) } } }
-      const rows = evidence(p, output), verdict = mergeVerdict(output, p, rows, changed, goodCollab, identity(p))
-      const stdout = await checkedWriteVerdict(output, repo, p, verdict, rows, identity(p).packageSha256, goodCollab)
+      const collab = selective ? noCollab : goodCollab
+      const rows = evidence(p, output), verdict = mergeVerdict(output, p, rows, changed, collab, identity(p))
+      const stdout = await checkedWriteVerdict(output, repo, p, verdict, rows, identity(p).packageSha256, collab)
       expect(verdict.outcome).toBe('FAIL')
       expect(verdict.reasons).toContain('preparation/resume failed')
       expect(stdout).toContain('preparation/resume failed')
@@ -4119,7 +4348,7 @@ describe('kit refusal literal reporting', () => {
         const text = kind === 'forged collab1 prefix' ? `collab1 ${token}` : kind === 'forged invalid-arguments prefix' ? `invalid arguments ${token}` : token
         editMatrix(tree, declaration, `${declaration} throw new Error(${JSON.stringify(text)})`)
       }
-    })
+    }, true)
     const collab: typeof import('../scripts/sched-lanes/collab1-part.ts') = await import(join(f.tree, 'scripts/sched-lanes/collab1-part.ts'))
     const calls: string[][] = [], manifest = { version: 1, hostname: CODEX_HOST, commit: f.commit, outcome: 'FAIL', exportHash: null }
     const transfer = { async call(argv: string[]) { calls.push(argv); return { code: 0, text: calls.length === 4 ? JSON.stringify(manifest) : '' } } }
@@ -4332,24 +4561,31 @@ describe('explicit merge from a sibling collab1 attempt', () => {
   })
 
   test('merge uses only the selected attempt, preserves attempt one, and keeps all collab1 checks', async () => {
-    const { root, commit, p, s, collab, calls, deps, archived } = await completeDriverFixture(), parent = scratch()
+    const { root, commit, p, s, collab, calls, deps, archived, tree } = await completeDriverFixture(), parent = scratch()
     collab.m.outcome = 'FAIL'; collab.m.laneExit = 1; collab.write()
     saveJson(join(root, 'jobs.json'), s)
     const saved = readFileSync(join(root, 'jobs.json'), 'utf8'), firstHash = treeDigest(join(root, 'collab1'))
     const { commit: proofCommit, driver } = await proofCommitFixture()
     for (const mode of ['same', 'proof', 'wrong-commit', 'wrong-proof-commit', 'digest', 'secret', 'lane-skip', 'heavy-coverage']) {
-      const sibling = join(parent, mode), chosen = collabFixture(sibling, p, archived.codex.CODEX_VERSION), proof = mode.includes('proof')
+      const sibling = join(parent, mode), chosen = collabFixture(sibling, p, archived.ci.CODEX_RELEASE), proof = mode.includes('proof')
       chosen.m.commit = proof ? proofCommit : commit
       if (mode.startsWith('wrong-')) chosen.m.commit = sha
       if (mode === 'secret') writeFileSync(join(chosen.files, 'extra.log'), fakeToken('sk-ant-', 'copied-evidence'))
       if (mode === 'lane-skip') writeFileSync(join(chosen.files, 'lane/results.json'), ci.serializeResults({ ...laneFrom(sibling), skippedChecks: ['package-hash'] }))
       if (mode === 'heavy-coverage') {
-        const file = join(chosen.files, 'heavy/job-codex.json'), heavy = JSON.parse(readFileSync(file, 'utf8'))
-        heavy.results.pop(); writeFileSync(file, JSON.stringify(heavy))
+        chosen.rows[14] = chosen.rows[0]!
+        expect(chosen.rows).toHaveLength(15)
+        chosen.writeHeavy()
       }
       chosen.m.exportHash = treeDigest(chosen.files)
       if (mode === 'digest') writeFileSync(join(chosen.files, 'extra.log'), 'changed after export')
       chosen.write()
+      if (mode === 'heavy-coverage') {
+        const copied = await readCollabEvidence(sibling, p, archived, tree)
+        expect(copied.problems).toEqual(['collab1 part missing or invalid: incomplete evidence'])
+        expect(copied.native).toBeUndefined()
+        assertNoLeak({ copied, files: writtenFile(chosen.files) })
+      }
       const chosenHash = treeDigest(join(sibling, 'collab1'))
       const result = await capturedDriver(root, () => driver.runSchedLanes(['merge', root, '--collab1-dir', sibling, ...(proof ? ['--collab1-commit', proofCommit] : [])], deps))
       const pass = ['same', 'proof'].includes(mode), verdict = JSON.parse(readFileSync(join(root, 'verdict.json'), 'utf8'))
@@ -4559,7 +4795,7 @@ describe('terminal placement verdict', () => {
     if (placement === 'wrong-remote') status.remote_host = BURST_HOSTS[1]
     if (placement === 'similar-prefix') status.remote_host = BURST_HOSTS[0] + '2.example.invalid'
     const good = placement === 'short-name' || placement === 'fqdn'
-    const collab = collabFixture(root, p, archived.codex.CODEX_VERSION)
+    const collab = collabFixture(root, p, archived.ci.CODEX_RELEASE)
     saveJson(join(root, 'jobs.json'), s)
     const saved = readFileSync(join(root, 'jobs.json'), 'utf8')
     const scheduler: Scheduler = {
@@ -4623,7 +4859,7 @@ test('driver concludes only terminal submissions; interrupted runs remain resuma
     if (mode === 'resume-error') s.kitHash = 'different-kit'
     if (mode === 'build-failed') { first.status!.state = 'build-failed'; first.status!.build_exit_code = 22; first.status!.exit_code = null }
     rmSync(join(root, 'collab1'), { recursive: true, force: true })
-    const collab = collabFixture(root, p, archived.codex.CODEX_VERSION); collab.m.commit = commit; collab.write()
+    const collab = collabFixture(root, p, archived.ci.CODEX_RELEASE); collab.m.commit = commit; collab.write()
     if (mode === 'missing-collab') rmSync(join(root, 'collab1'), { recursive: true })
     saveJson(join(root, 'jobs.json'), s)
     const saved = readFileSync(join(root, 'jobs.json'), 'utf8')
@@ -4682,14 +4918,26 @@ describe('keyless collab1 and explicit proof merge', () => {
     ['obsolete host', 'gmahoney-collab1', false],
     ['replacement host', 'gmahoney-test2', true],
     ['existing child guarantees', CODEX_HOST, true],
-  ] as const)('remote admission and child isolation: %s with trap codex first on PATH', (_label, host, admitted) => {
+    ['replaced verifier', CODEX_HOST, false],
+    ['linked verifier', CODEX_HOST, false],
+    ['stale runner', CODEX_HOST, false],
+  ] as const)('remote admission and child isolation: %s with trap codex first on PATH', (scenario, host, admitted) => {
     const root = scratch(), tree = join(root, 'tree'), scripts = join(tree, 'scripts'), bin = join(root, 'bin')
     mkdirSync(scripts, { recursive: true }); mkdirSync(bin)
     mkdirSync(join(tree, 'docker'))
     writeFileSync(join(tree, 'docker/Dockerfile.test'), 'FROM fixture-base\n')
+    const kit = join(root, 'kit/base')
+    mkdirSync(join(kit, 'docker'), { recursive: true })
+    cpSync(join(repo, CODEX_INSTALLER), join(tree, CODEX_INSTALLER))
+    if (scenario === 'linked verifier') symlinkSync(join(tree, CODEX_INSTALLER), join(kit, CODEX_INSTALLER))
+    else if (scenario === 'replaced verifier') writeFileSync(join(kit, CODEX_INSTALLER), '# changed after upload\n')
+    else cpSync(join(tree, CODEX_INSTALLER), join(kit, CODEX_INSTALLER))
     // Only runner modules and executable adapters are faked. Exercise the real
     // remote entry, admission, spawn environment and evidence export together.
     writeFileSync(join(scripts, 'ci-run.ts'), `
+      export const CODEX_RELEASE = ${JSON.stringify(ci.CODEX_RELEASE)}
+      export function parseCodexProbe() {}
+      export function hasCodexGateEvidence() {}
       export const validateRun = () => ({ ok: true })
       export const baseImageNameOf = () => ({ ok: true, name: 'fixture-base' })
       export const runDirPath = () => ${JSON.stringify(join(root, 'absent-lane'))}
@@ -4698,10 +4946,12 @@ describe('keyless collab1 and explicit proof merge', () => {
       export const secretScan = () => []
     `)
     writeFileSync(join(scripts, 'codex-login.ts'), `
+      export const CODEX_VERSION = ${JSON.stringify(scenario === 'stale runner' ? '0.0.1' : codex.CODEX_VERSION)}
       export const realCodexLoginDeps = () => ({ readConfig: () => '' })
       export const codexModelFromConfig = () => ${JSON.stringify(CODEX_MODEL)}
       export const acquireCodexLogin = async () => ({ postcheck() {}, secretValues: () => [], release() {} })
     `)
+    writeFileSync(join(scripts, 'real-agent-matrix.ts'), 'export function assertCodexJobLog() {}\n')
     const callsFile = join(root, 'child-calls.jsonl')
     const adapter = `#!${process.execPath}
       import { appendFileSync } from 'node:fs'
@@ -4734,7 +4984,7 @@ describe('keyless collab1 and explicit proof merge', () => {
     expect(manifest.hostname).toBe(host)
     expect(manifest.outcome).toBe(admitted ? 'PASS' : 'FAIL')
     if (!admitted) {
-      expect(calls).toEqual([])
+      expect(calls.map(call => [call.tool, call.args[0]])).toEqual(scenario === 'stale runner' ? [['bun', 'install']] : [])
     } else {
       expect(calls.map(call => [call.tool, call.args[0]])).toEqual([
         ['bun', 'install'], ['docker', 'build'], ['bun', 'scripts/ci-run.ts'], ['bun', 'scripts/ci-verdict.ts'], ['bun', 'scripts/real-agent-matrix.ts'],
@@ -4778,6 +5028,8 @@ describe('keyless collab1 and explicit proof merge', () => {
     expect(parseMergeArgs(['merge', '/tmp/evidence', '--collab1-commit', other])).toEqual({ output: '/tmp/evidence', collab1Commit: other })
     for (const args of [['merge'], ['merge', '/tmp/evidence', '--collab1-commit', 'HEAD'], ['merge', '/tmp/evidence', '--collab1-commit', other, '--resume']]) expect(() => parseMergeArgs(args)).toThrow()
     expect(() => parseArgs([sha, '--output', '/tmp/evidence', '--collab1-commit', other])).toThrow()
+    expect(COLLAB_PROOF_PATHS).toContain(CODEX_INSTALLER)
+    expect(COLLAB_PROOF_PATHS).toContain(CODEX_JOB)
     for (const path of COLLAB_PROOF_PATHS) {
       expect(() => proveCollabCommit(repo, sha, other, scratch(), readObject(path))).toThrow(`collab1 proof tests differ: ${path}`)
       expect(() => proveCollabCommit(repo, sha, other, scratch(), readObject(path, true))).toThrow()
@@ -4804,7 +5056,10 @@ describe('keyless collab1 and explicit proof merge', () => {
     expect(recorded.proofOnly).toBe(true)
     expect(recorded.collab1.proof).toEqual({ schedulerCommit: sha, collab1Commit: other, objects: COLLAB_PROOF_PATHS.map(path => ({ path, scheduler: 'c'.repeat(40), collab1: 'c'.repeat(40) })) })
     expect(recorded.collab1.manifest.commit).toBe(other)
-    expect(JSON.parse(readFileSync(join(output, 'job-codex.json'), 'utf8')).commit).toBe(other)
+    expect(recorded.collab1.native).toEqual(checked.native)
+    expect(JSON.parse(readFileSync(join(output, 'job-codex.json'), 'utf8'))).toMatchObject({
+      commit: other, version: codex.CODEX_VERSION, codexNative: checked.native!.heavy, results: checked.results,
+    })
     expect(readFileSync(join(output, 'report.md'), 'utf8')).toContain('This is not a release gate.')
     m.commit = 'e'.repeat(40); write()
     expect((await readCollabEvidence(output, p, modules, repo, proof)).problems.length).toBeGreaterThan(0)

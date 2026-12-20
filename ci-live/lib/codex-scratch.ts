@@ -4,7 +4,17 @@ import { isAbsolute, relative, resolve } from 'node:path'
 import { constants, closeSync, fstatSync, fsyncSync, lstatSync, openSync, readSync, readlinkSync, realpathSync, writeSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
-export const CODEX_NATIVE = '/opt/codex/0.166.0/codex'
+export const CODEX_VERSION = '0.179.0'
+export const CODEX_NATIVE = `/opt/codex/${CODEX_VERSION}/codex`
+export const CODEX_VERIFIER = '/opt/cscb-ci/install-real-codex.sh'
+// Expected output of this checkout's verifier. The image's own release
+// record alone cannot certify the executable selected by a live launch.
+export const CODEX_RELEASE = Object.freeze({
+  version: CODEX_VERSION,
+  target: 'x86_64-unknown-linux-musl',
+  archiveSha256: '415bdd1152999b6d54c36986fb8f0b6fcf0ed6dfd1fdeab6f3137273cf1eb3cf',
+  executable: `/opt/codex/${CODEX_VERSION}/bin/codex`,
+})
 export const CODEX_AUTH_MOUNT = '/run/codex-login/auth.json'
 export function under(root: string, path: string): boolean {
   const part = relative(root, path)

@@ -628,8 +628,10 @@ function inTypeQuery(node: ts.Node): boolean {
  * an object, re-exported), and a dynamic load of `child_process` used in a
  * form the audit cannot follow. Method calls on other objects (a stub's or
  * client's `spawn`, a `RegExp`'s `exec`) are not calls.
+ * The image-only Codex drivers check their exact call text, including env,
+ * separately. Only those same AST nodes can skip the host environment check.
  */
-function childProcessAudit(sf: ts.SourceFile): ChildProcessAudit {
+function childProcessAudit(sf: ts.SourceFile, reviewedCalls?: ReadonlySet<ts.CallExpression>): ChildProcessAudit {
   const findings: string[] = []
   const flag = (node: ts.Node, what: string): void => {
     findings.push(finding(sf, node, what))
@@ -747,6 +749,7 @@ function childProcessAudit(sf: ts.SourceFile): ChildProcessAudit {
       const fn = ts.isIdentifier(callee) ? functions.get(callee.text) : memberFunction(callee)
       if (fn === undefined || fn === 'Bun.$') return
       calls++
+      if (reviewedCalls?.has(node)) return
       const problem = envFinding(optionsOf(fn, node))
       if (problem !== undefined) flag(node, `${fn}: ${problem}`)
     } else if (ts.isTaggedTemplateExpression(node)) {
@@ -3307,6 +3310,49 @@ function codexAIEntrypointFindings(file: string, ac: number, source: string): st
   return JSON.stringify(actual) === JSON.stringify(expected) ? [] : [`${file}: source/metadata inventory differs`]
 }
 
+const CODEX_VERIFIER_PROCESS = "Bun.spawnSync(argv, { stdin: 'ignore', stdout: 'pipe', stderr: 'ignore', env: { PATH: '/usr/bin:/bin' }, })"
+
+/** Pin the ordered calls first. The broader audit must also account for
+ * every call and reject process references passed on without a direct call. */
+function codexProcessesMatch(sf: ts.SourceFile, expected: string[]): boolean {
+  // None of these modules needs child_process, even through a copied namespace.
+  for (const statement of sf.statements) {
+    const specifier = ts.isImportEqualsDeclaration(statement) && ts.isExternalModuleReference(statement.moduleReference)
+      ? statement.moduleReference.expression : staticLoadOf(statement)
+    if (CHILD_PROCESS_MODULES.includes(stringText(specifier) ?? '')) return false
+  }
+  const calls: ts.CallExpression[] = []
+  let indirectBun = false
+  forEachNode(sf, node => {
+    // The binding pass sees named process members. Copying the namespace or
+    // computing a member can hide the spawn entirely. No shell API is approved.
+    if (ts.isIdentifier(node) && node.text === 'Bun') {
+      const access = node.parent
+      if (!ts.isPropertyAccessExpression(access) || access.expression !== node || access.name.text === '$') indirectBun = true
+    }
+    if (ts.isElementAccessExpression(node) && stringText(unwrap(node.argumentExpression)) === 'Bun') {
+      const receiver = unwrap(node.expression)
+      if (ts.isIdentifier(receiver) && receiver.text === 'globalThis') indirectBun = true
+    }
+    if (ts.isCallExpression(node) && /^Bun\.(spawn|spawnSync)$/.test(node.expression.getText(sf))) {
+      calls.push(node)
+    }
+  })
+  if (indirectBun || calls.length !== expected.length) return false
+  if (calls.some((call, i) => call.getText(sf).replace(/\s+/g, ' ') !== expected[i])) return false
+  const audit = childProcessAudit(sf, new Set(calls))
+  return audit.calls === calls.length && audit.findings.length === 0
+}
+
+function codexDynamicImports(sf: ts.SourceFile): string[] {
+  const loads: string[] = []
+  forEachNode(sf, node => {
+    if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword
+      || ts.isIdentifier(node.expression) && node.expression.text === 'require')) loads.push(node.arguments.map(arg => arg.getText(sf)).join(','))
+  })
+  return loads
+}
+
 /** Pin guarded process and signal boundaries, reading syntax only. Runtime
  * guard refusals live in codex-delivery-controls; units never run this driver. */
 function codexProcessFindings(source: string): string[] {
@@ -3323,24 +3369,27 @@ function codexProcessFindings(source: string): string[] {
       previous = at
     }
   }
-  order(top, ["if (!existsSync('/etc/cscb-ci-image'))", "paths = codexContainment(process.env, realpathSync)",
+  order(top, ["if (!existsSync('/etc/cscb-ci-image'))", "await import('./codex-guards.ts')", "paths = codexContainment(process.env, realpathSync)",
+    'const pkg = resolve(process.env.CSCB_PKG_DIR',
     "if (!under('/test-repo/node_modules', realpathSync(pkg)))", 'await prepare().catch(startupFailure)',
     "import(join(pkg, 'src/delivery-engine.ts'))", "await failureContext.adCall('client-create', () => transport.Client.create()).catch(startupFailure)"], 'guard order')
-  order(body('prepare'), ["!existsSync(CODEX_AUTH_MOUNT)", "authContract('prepare')", "Bun.spawn([CODEX_NATIVE, '--version']"], 'version guard')
+  order(body('prepare'), ["!existsSync(CODEX_AUTH_MOUNT)", "authContract('prepare')",
+    `const install = verifyCodexInstall(argv => ${CODEX_VERIFIER_PROCESS})`,
+    "if (!install) { throw failure.harnessError('native-codex-version-mismatch'", "authContract('prepare')",
+    'configureScratchCodex(paths.root, paths.home, install.selected)', 'verifiedInstall = install',
+    'console.log(`recorded: codex-native ${JSON.stringify(install.release)}`)'], 'verified install before configuration')
   order(body('start'), ["writeFileSync(join(work, 'AGENTS.md')", 'scratchLifecycle!.beforeSpawn()',
     "client.spawn({ agent: 'codex'", 'agent_args: codexArguments(paths.model)', 'scratchLifecycle!.afterSpawn(instance)',
-    'const ready = await waiting()'], 'prompt-free startup')
+    'const ready = await waiting()', "record('launch', { label, instance, agent: 'codex', version: verifiedInstall.release.version",
+    'nativePath: verifiedInstall.selected, model: paths.model'], 'prompt-free startup')
   order(body('captureNativeRecords'), ['if (!queue) return', 'const r = await row()', "!['ended', 'missing'].includes(r.state)",
     'const fixed = journal()', 'receipts.shimSends(receipts.readShimLog(shimLog))',
     'readCodexCapture(codexHome, r.jsonl_path)', 'evidence.projectCodexReceiptCapture(bytes, r.session_id, inputs, Date.now())',
-    'evidence.bindCodexConversation(nativeRollouts', 'observation.redactRealObservation(text, process.env) !== text',
+    'evidence.bindCodexConversation(nativeRollouts', 'native: verifiedInstall.selected, nativeVersion: verifiedInstall.release.version',
+    'observation.redactRealObservation(text, process.env) !== text',
     "record('receipt-projection', value)"], 'native capture boundary')
-  const spawns: string[] = []
-  forEachNode(sf, node => {
-    if (ts.isCallExpression(node) && /^Bun\.(spawn|spawnSync)$/.test(node.expression.getText(sf))) spawns.push(compact(node.getText(sf)))
-  })
-  if (JSON.stringify(spawns) !== JSON.stringify([
-    "Bun.spawn([CODEX_NATIVE, '--version'], { stdout: 'pipe', stderr: 'pipe' })",
+  if (!codexProcessesMatch(sf, [
+    CODEX_VERIFIER_PROCESS,
     "Bun.spawn([process.execPath, import.meta.path, 'crash-worker'], { stdout: 'ignore', stderr: 'ignore', env: { ...process.env } })",
   ])) failures.push('codex-delivery.ts: unreviewed process surface')
   order(body('gate'), ["stage = 'gate-crash-between-text-and-enter'", 'await stopEngine()',
@@ -3527,8 +3576,40 @@ describe('Codex executable inventory and import safety', () => {
       expect(changed).not.toBe(source); expect(audit(changed)).toBe(false)
     }
   })
-  test('Codex Bot dynamic import graph is explicitly reviewed behind containment', () => {
+  test('the import-safe verifier checks only the selected release through its injected runner', () => {
+    const source = readFileSync(join(TESTS_DIR, 'real-agent/codex-guards.ts'), 'utf8')
+    const audit = (text: string) => {
+      const sf = parse(text)
+      const calls: string[] = []
+      forEachNode(sf, node => {
+        if (ts.isCallExpression(node) && node.expression.getText(sf) === 'run') calls.push(node.getText(sf))
+      })
+      return codexProcessesMatch(sf, []) && !codexDynamicImports(sf).length && calls.length === 1
+        && calls[0] === "run(['/bin/bash', '/opt/cscb-ci/install-real-codex.sh', '--verify', selected])"
+        && text.includes('const selected = CODEX_NATIVE')
+        && text.includes("return { selected, release: JSON.parse(Buffer.from(stdout).toString('utf8'))")
+    }
+    expect(audit(source)).toBe(true)
+    for (const changed of [source.replace("'--verify', selected", "'--verify', '/different/codex'"),
+      source.replace('const selected = CODEX_NATIVE', "const selected = 'codex'"),
+      source.replace('release: JSON.parse', 'release: expected || JSON.parse'),
+      source + "\nfunction extra() { return verifyCodexInstall(Bun.spawnSync) }",
+      source + "\nfunction extra() { Bun.spawn(['codex', '--version']) }",
+      source + "\nasync function extra() { await import('node:child_process') }"]) {
+      expect(changed).not.toBe(source); expect(audit(changed)).toBe(false)
+    }
+  })
+  test('Codex driver dynamic import graphs are explicitly reviewed behind containment', () => {
     const expected: Record<string, string[]> = {
+      '../../real-agent/codex-delivery.ts': ["'./codex-guards.ts'", "'./codex-crash-barrier.ts'", "'./ai-failure-diagnostics.ts'",
+        "'./codex-failure.ts'", "'./codex-failure-snapshot.ts'", "'node:fs'", "join(pkg, 'src/codex-config-keys.ts')",
+        ...['delivery-engine', 'delivery-queue', 'delivery-intake', 'persona-diagnostics', 'persona-identity', 'delivery-notices',
+          'tag-description'].map(name => `join(pkg, 'src/${name}.ts')`),
+        "'./codex-evidence.ts'", "'../integration/fixtures/real-observations.ts'",
+        "import.meta.resolve('agent-director', join(pkg, 'src/agent-director-startup.ts'))",
+        "'../integration/fixtures/transcript-receipts.ts'", "join(pkg, 'src/ad-version-gate.ts')",
+        "join(pkg, 'src/ad-error-class.ts')", "join(pkg, 'src/agent-director-errors.ts')",
+        "'./codex-ai.ts'", "'./codex-gate.ts'", "'./codex-ai.ts'", "'./codex-gate.ts'"],
       'codex-bot-assertions.ts': ["'../../real-agent/codex-guards.ts'", "join(pkg, 'src/codex-config-keys.ts')",
         "'./codex-bot-records.ts'", "'./transcript-receipts.ts'", "join(pkg, 'src/agent-profiles.ts')",
         "join(pkg, 'src/permission-action-id.ts')", "'./codex-bot-file-host.ts'",
@@ -3536,14 +3617,7 @@ describe('Codex executable inventory and import safety', () => {
       'codex-bot-file-host.ts': ["'../../real-agent/codex-guards.ts'"],
       'codex-bot-records.ts': [],
     }
-    const imports = (text: string) => {
-      const sf = parse(text), loads: string[] = []
-      forEachNode(sf, node => {
-        if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword
-          || ts.isIdentifier(node.expression) && node.expression.text === 'require')) loads.push(node.arguments.map(arg => arg.getText(sf)).join(','))
-      })
-      return loads
-    }
+    const imports = (text: string) => codexDynamicImports(parse(text))
     for (const [file, loads] of Object.entries(expected)) {
       const source = readFileSync(join(INTEGRATION_DIR, 'fixtures', file), 'utf8')
       expect(imports(source)).toEqual(loads)
@@ -3569,13 +3643,47 @@ describe('Codex executable inventory and import safety', () => {
         "const pkg = realpathSync(process.env.CSCB_PKG_DIR ?? '/test-repo/node_modules/claude-slack-channel-bots')",
         "if (!guard.under('/test-repo/node_modules', pkg)) throw new Error('packed-package-required')",
       ])) failures.push('observation CLI image/scratch checks must precede package/process access')
+      if (!codexProcessesMatch(sf, [
+        "Bun.spawn([binary, ...argv], { stdout: 'pipe', stderr: 'ignore', env: { ...process.env, NODE_EXTRA_CA_CERTS: undefined, HTTPS_PROXY: undefined, NO_PROXY: undefined } })",
+        CODEX_VERIFIER_PROCESS,
+      ])) failures.push('observation CLI process inventory changed')
+      const body = compact(main?.body?.getText(sf) ?? '')
+      let offset = 0
+      for (const step of ["if (command !== 'watch-launch') lifecycle.check(command)", 'const verifyNative = () => {',
+        "read(selectorPath).equals(readFileSync('/tests/integration/fixtures/codex-bot-native.sh'))",
+        "proof.verifyCodeModeHost(join(guard.CODEX_NATIVE, '..', 'bin', 'codex-code-mode-host'))",
+        `const install = guard.verifyCodexInstall(argv => ${CODEX_VERIFIER_PROCESS})`,
+        "proof.requireEvidence(install, 'native-version-mismatch')", 'return install',
+        "if (command === 'prepare') { const install = verifyNative()", 'guard.configureScratchCodex(paths.root, paths.home, selectorPath)',
+        'console.log(`recorded: codex-bot native=${JSON.stringify(install.release)} model=${paths.model}`)',
+        "else if (command === 'selector') {", 'const install = verifyNative()',
+        "if (!(args.length === 1 && args[0] === '--version')) {", 'proof.verifyLaunchArguments(args, key)',
+        'appendFileSync(transitionFiles.selectors,', 'process.stdout.write(install.selected)']) {
+        const at = body.indexOf(step, offset)
+        if (at < 0) { failures.push(`observation CLI missing or delayed: ${step}`); break }
+        offset = at + step.length
+      }
       return failures
     }
     expect(audit(source)).toEqual([])
+    const aliased = source.replace('const verifyNative = () => {',
+      "const verifyNative = () => { const runNative = Bun.spawnSync; runNative(['codex', '--version'])\n")
+    expect(audit(aliased)).toEqual(['observation CLI process inventory changed'])
     for (const changed of [source.replace('if (import.meta.main)', 'if (true)'),
       source.replace("if (!existsSync('/etc/cscb-ci-image')) throw new Error('image-required')", ''),
       source.replace('const paths = guard.codexContainment(process.env, realpathSync)', 'const paths = {} as any'),
       source.replace('async function main() {', 'async function main() { const pkg = process.env.CSCB_PKG_DIR;'),
+      source.replace('lifecycle.check(command)', 'void 0'),
+      source.replace('guard.verifyCodexInstall(', 'other('),
+      source.replace('proof.verifyCodeModeHost(', 'other('),
+      source.replace('read(selectorPath).equals', 'other(selectorPath).equals'),
+      source.replace('const install = verifyNative()', 'const install = unchecked()'),
+      source.replace("if (!(args.length === 1 && args[0] === '--version'))", 'if (true)'),
+      source.replace("proof.requireEvidence(install, 'native-version-mismatch')", ''),
+      source.replace('process.stdout.write(install.selected)', 'process.stdout.write(guard.CODEX_NATIVE)'),
+      source.replace('JSON.stringify(install.release)', 'JSON.stringify(expected)'),
+      source.replace('const verifyNative = () => {', "const verifyNative = () => { Bun.spawn(['codex'])"),
+      source.replace("env: { PATH: '/usr/bin:/bin' }", 'env: process.env'),
       "import './unreviewed.ts'\n" + source,
     ]) { expect(changed).not.toBe(source); expect(audit(changed).length).toBeGreaterThan(0) }
     const findings: string[] = []
@@ -3708,8 +3816,20 @@ describe('Codex executable inventory and import safety', () => {
       expect(inspect(changed).length).toBeGreaterThan(0)
     }
   })
-  test('native version and crash-worker processes run behind containment and the actual SIGKILL barrier', () => {
+  test('the native verifier and crash worker run behind containment and the actual SIGKILL barrier', () => {
     expect(codexProcessFindings(readFileSync(CODEX_DELIVERY_PATH, 'utf8'))).toEqual([])
+  })
+  test.each([
+    ['an aliased spawn', "const runNative = Bun.spawnSync\nrunNative(['codex', '--version'])"],
+    ['a namespace alias', "const runtime = Bun\nruntime.spawnSync(['codex', '--version'])"],
+    ['a computed process member', "const method = 'spawnSync'\nBun[method](['codex', '--version'])"],
+    ['a global namespace access', "globalThis.Bun.spawnSync(['codex', '--version'])"],
+    ['a bracketed global Bun alias', "const runtime = globalThis['Bun']\nruntime.spawnSync(['codex', '--version'])"],
+    ['a child_process namespace alias', "import * as cp from 'node:child_process'\nconst runtime = cp\nruntime.spawnSync('codex', ['--version'])"],
+  ])('the shared Test 41 and heavy driver rejects %s before containment', (_label, extra) => {
+    const source = readFileSync(CODEX_DELIVERY_PATH, 'utf8')
+    const changed = source.replace('const { codexContainment,', `${extra}\nconst { codexContainment,`)
+    expect(codexProcessFindings(changed)).toEqual(['codex-delivery.ts: unreviewed process surface'])
   })
   test('private crash protocol retains identity, atomic publication, bounds and failure diagnostics', () => {
     expect(codexCrashProtocolFindings(readFileSync(join(TESTS_DIR, 'real-agent/codex-crash-barrier.ts'), 'utf8'))).toEqual([])
@@ -3729,6 +3849,13 @@ describe('Codex executable inventory and import safety', () => {
     ['containment removed', 'paths = codexContainment(process.env, realpathSync)', 'paths = {} as any'],
     ['packed package guard removed', "if (!under('/test-repo/node_modules', realpathSync(pkg)))", 'if (false)'],
     ['prepare removed', 'await prepare().catch(startupFailure)', 'void 0'],
+    ['unverified install', 'verifyCodexInstall(argv =>', 'unchecked(argv =>'],
+    ['ignored verifier refusal', 'if (!install) {', 'if (false) {'],
+    ['inherited verifier environment', "env: { PATH: '/usr/bin:/bin' }", 'env: process.env'],
+    ['unchecked configuration', 'configureScratchCodex(paths.root, paths.home, install.selected)', 'configureScratchCodex(paths.root, paths.home, CODEX_NATIVE)'],
+    ['constant proof', 'JSON.stringify(install.release)', 'JSON.stringify(expected)'],
+    ['constant launch version', 'version: verifiedInstall.release.version', 'version: expected.version'],
+    ['constant capture version', 'nativeVersion: verifiedInstall.release.version', 'nativeVersion: expected.version'],
     ['startup prompt restored', 'agent_args: codexArguments(paths.model)', 'agent_args: codexArguments(paths.model, tagDescription)'],
     ['live capture', "!['ended', 'missing'].includes(r.state)", 'false'],
     ['unbounded raw capture', 'readCodexCapture(codexHome, r.jsonl_path)', 'readFileSync(r.jsonl_path)'],

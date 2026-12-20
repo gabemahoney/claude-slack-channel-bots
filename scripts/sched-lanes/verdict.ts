@@ -1,6 +1,6 @@
 import { burstIntegrityProblems, type BurstIdentity } from './integrity.ts'
 import type { MatrixResult } from '../real-agent-matrix.ts'
-import { assertCoverage, assertSelection, planningRefusalReason, selectedJobs, type Job, type Modules, type Plan } from './plan.ts'
+import { assertCoverage, assertSelection, planningRefusalReason, requireCollabCodex, selectedJobs, type Job, type Modules, type Plan } from './plan.ts'
 import { jobContext, jobName, placementProblem, type PlacementState, type Status } from './scheduler.ts'
 import { PARTS } from './settings.ts'
 import type { CollabEvidence } from './collab1.ts'
@@ -121,10 +121,20 @@ export function mergeVerdict(output: string, plan: Plan, evidence: Evidence[], m
   const integrity = burstIntegrityProblems(output, plan, modules, identity)
   if (integrity.length) { parts.bursts = 'FAIL'; reasons.push(...integrity) }
   if (plan.selection) {
-    if (collab.results.length || collab.manifest || collab.proof || collab.problems.includes('evidence for unselected collab1 part')) reasons.push('extra evidence for unselected collab1 part')
+    if (collab.results.length || collab.manifest || collab.proof || collab.native || collab.problems.includes('evidence for unselected collab1 part')) reasons.push('extra evidence for unselected collab1 part')
   } else if (!plan.parts.includes('codex') || collab.problems.length) {
     parts.codex = 'FAIL'
     reasons.push(...(!plan.parts.includes('codex') ? ['collab1 Codex part not run'] : collab.problems))
+  } else {
+    try {
+      requireCollabCodex(modules)
+      if (collab.manifest?.outcome !== 'PASS' || !collab.native || !modules.ci.isCodexImageProof(collab.native.lane) ||
+          !modules.ci.isCodexImageProof(collab.native.heavy)) throw new Error('Missing native evidence')
+      modules.matrix.assertCodexJobComplete(plan.jobs.find(j => j.codex)!.codex!, collab.results, plan.codexModel, collab.native.heavy.imageId)
+    } catch {
+      parts.codex = 'FAIL'
+      reasons.push('collab1 native Codex evidence missing or inconsistent')
+    }
   }
   if (!plan.selection) results['job-codex'] = collab.results
   return { outcome: reasons.length ? 'FAIL' : 'PASS', commit: plan.commit, reasons, parts,

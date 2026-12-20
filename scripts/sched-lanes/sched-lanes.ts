@@ -234,7 +234,9 @@ export async function writeVerdict(output: string, tree: string, plan: Plan, ver
   // Merging a resumed run replaces its derived evidence, never appends twice.
   await Bun.write(failurePath, '')
   for (const job of (plan.selection ? selectedJobs(plan) : plan.jobs).filter(j => j.matrix || j.codex)) {
-    saveJson(join(output, `${job.key}.json`), { selection: job.executor, commit: job.executor === 'scheduler' ? plan.commit : collab.manifest?.commit, packageSha256: job.executor === 'scheduler' ? packageSha256 : undefined, ...job.matrix, codexModel: job.codex ? plan.codexModel : undefined, results: verdict.results[job.key] ?? [] })
+    saveJson(join(output, `${job.key}.json`), { selection: job.executor, commit: job.executor === 'scheduler' ? plan.commit : collab.manifest?.commit, packageSha256: job.executor === 'scheduler' ? packageSha256 : undefined, ...job.matrix,
+      ...(job.codex ? { codexModel: plan.codexModel, codexNative: collab.native?.heavy, version: collab.native?.heavy.install.version } : {}),
+      results: verdict.results[job.key] ?? [] })
     for (const line of evidence.find(e => e.key === job.key)?.runLog?.split('\n') ?? []) {
       try { diagnostic.retainFailureLine(output, line, value => value, { job: job.key }) } catch { verdict.outcome = 'FAIL'; verdict.reasons.push('Malformed failure diagnostic') }
     }
@@ -247,7 +249,7 @@ export async function writeVerdict(output: string, tree: string, plan: Plan, ver
     ...(selective ? { selective: true } : {}),
     ...(plan.candidate ? { candidate: { ...plan.candidate, identity: verdict.candidate ?? null, collab1: 'not on candidate' } } : {}),
     ...(plan.selection ? { selection: plan.selection, selectedCounts: executedCounts } : {}),
-    collab1: { directory, manifest: collab.manifest, proof: collab.proof, problems: collab.problems }, evidence: evidence.map(({ runLog: _log, ...e }) => e) })
+    collab1: { directory, manifest: collab.manifest, proof: collab.proof, native: collab.native, problems: collab.problems }, evidence: evidence.map(({ runLog: _log, ...e }) => e) })
   const heavyLine = `REAL-AGENT-VERDICT ${selective ? 'SELECTIVE ' : ''}${verdict.heavy} (${executedCounts.claude} Claude + ${executedCounts.codex} Codex invocations${plan.candidate ? '; Codex not on candidate' : ''})`
   const last = `${resultLine(plan.commit, verdict.outcome, selective, verdict.candidate, !!plan.candidate)}${verdict.reasons.length ? ` ${verdict.reasons.join('; ')}` : ''}`
   await Bun.write(join(output, 'report.md'), [`# Scheduler lanes: ${plan.commit}`, '', heavyLine, '',

@@ -80,7 +80,7 @@ import {
   createSignalRecorder,
   createSpawnRecorder,
   linkOutOfRunDir,
-  makeResults,
+  makeFullPassResults,
   makeStatus,
   plantNonDirectoryAtRunDir,
   realScriptFileName,
@@ -88,6 +88,7 @@ import {
   writeOffShapeResults,
   type FakeProcessOptions,
   type FakeProcessTable,
+  type ResultsFileChange,
   type RunDirectorySpec,
   type SignalRecorder,
   type SpawnAnswer,
@@ -1125,7 +1126,7 @@ const OTHER_PID_ARGUMENT = 4242
 const GRACE_LINE_MINUTES = '138'
 /** A PASS's timing summary as `results.json` holds it: test data, test-1's file name from the repository's listing. */
 function reportTimingSummary(): readonly string[] {
-  return ['shards: 6 requested, 6 effective', 'build 4 min (base build 0 min); shard-1 38 min; total 43 min', `${realScriptFileName(EVERY_SHARD_NUMBER)}: 2 min`]
+  return ['shards: 6 requested, 1 effective', 'build 4 min (base build 0 min); shard-1 38 min; total 43 min', `${realScriptFileName(EVERY_SHARD_NUMBER)}: 2 min`]
 }
 
 /** A run directory's files for `buildRun`, its RUN_ID the case's. */
@@ -1141,12 +1142,15 @@ function reportRefusedStatus(h: VerbHarness, kind: runner.RefusalKind, reason: s
   return h.status({ pid: REPORTED_PID, phase: 'refused', refusal: { kind, reason, details } })
 }
 
-/** `results.json` holding `reportTimingSummary()`. */
-function reportSummaryResults(): { readonly runId: string; readonly pid: number; readonly timingSummary: readonly string[] } {
+/** A selective reader needs only display data. A bare PASS must also prove the full gate. */
+function selectiveSummaryResults() {
   return { runId: RUN_ID, pid: REPORTED_PID, timingSummary: reportTimingSummary() }
 }
 
-/** A full PASS's run files: a running status, the timing summary and `PASS`. */
+function reportSummaryResults(timingSummary = reportTimingSummary()): runner.Results {
+  return makeFullPassResults({ runId: RUN_ID, pid: REPORTED_PID }, timingSummary)
+}
+
 function fullPassFiles(h: VerbHarness): ReportRunFiles {
   return { status: reportRunningStatus(h), results: reportSummaryResults(), verdict: runner.PASS_VERDICT }
 }
@@ -1309,7 +1313,7 @@ const OUTCOME_ROWS: ReadonlyArray<readonly [string, OutcomeRow]> = [
     'selective PASS (the contract example), with its timing summary',
     {
       ciArgs: ['test-23'],
-      files: (h) => ({ status: reportRunningStatus(h), results: reportSummaryResults() }),
+      files: (h) => ({ status: reportRunningStatus(h), results: selectiveSummaryResults() }),
       verdict: 'SELECTIVE (test-1 test-23): PASS',
       typedLines: () => ['SELECTIVE (not a gate result): PASS: test-1 test-23', ...reportTimingSummary()],
       typedExit: 3,
@@ -1345,10 +1349,22 @@ const OUTCOME_ROWS: ReadonlyArray<readonly [string, OutcomeRow]> = [
     },
   ],
   [
-    'full PASS with no results file: its timing summary cannot be read',
+    'a bare PASS without results cannot establish a full gate',
     {
       ciArgs: [],
       files: (h) => ({ status: reportRunningStatus(h) }),
+      verdict: 'PASS',
+      typedLines: (runDir) => ['FAIL: full PASS lacks matching verified Test 41 results', `results: ${runDir}`],
+      typedExit: 1,
+      builtLines: (runDir) => [reader.UNVERIFIED_FULL_PASS_TEXT, reader.resultsLine(runDir)],
+      exportedExit: reader.REPORT_EXIT_FAIL,
+    },
+  ],
+  [
+    'verified full PASS with unreadable timing lines',
+    {
+      ciArgs: [],
+      files: (h) => ({ status: reportRunningStatus(h), results: { results: reportSummaryResults(), change: { kind: 'broken-timing-summary' } } }),
       verdict: 'PASS',
       typedLines: (runDir) => ['✓ Integration tests passed.', `timing summary could not be read from ${runDir}/results.json`],
       typedExit: 0,
@@ -1520,20 +1536,28 @@ const PASS_FORMS: ReadonlyArray<readonly [string, () => readonly string[], () =>
   ],
 ]
 
-/** The results files whose timing summary cannot be read, each a valid file with one stated change, or none. */
-const UNREADABLE_SUMMARY_RESULTS: ReadonlyArray<readonly [string, () => RunDirectorySpec['results']]> = [
-  ['no results file', () => undefined],
-  ['an unparseable results file', () => ({ results: reportSummaryResults(), change: { kind: 'unparseable' } })],
-  ['a results file of another version', () => ({ results: reportSummaryResults(), change: { kind: 'version', version: runner.RESULTS_FORMAT_VERSION + 1 } })],
-  ['a results file with no timingSummary', () => ({ results: reportSummaryResults(), change: { kind: 'no-timing-summary' } })],
-  ['a timingSummary that is one string, not an array', () => ({ results: reportSummaryResults(), change: { kind: 'broken-timing-summary' } })],
-  ['a timingSummary array holding a number', () => ({ results: reportSummaryResults(), change: { kind: 'set-key', key: 'timingSummary', value: [reportTimingSummary()[0], 1] } })],
+/** These damage only display data. The other cases leave no readable proof for a full gate. */
+const BAD_TIMINGS: [string, ResultsFileChange][] = [
+  ['no timingSummary', { kind: 'no-timing-summary' }],
+  ['timingSummary is a string', { kind: 'broken-timing-summary' }],
+  ['timingSummary holds a number', { kind: 'set-key', key: 'timingSummary', value: [reportTimingSummary()[0], 1] }],
 ]
-
-/** Every PASS form with every unreadable results file, but a full PASS with no results file: the row-example table's row. */
-const UNREADABLE_SUMMARY_ROWS = PASS_FORMS.flatMap((form) =>
-  UNREADABLE_SUMMARY_RESULTS.filter(([, spec]) => form[0] !== 'full PASS' || spec() !== undefined).map(([results, spec]) => [`${form[0]}, ${results}`, form, spec] as const),
+const BAD_RESULTS: [string, ResultsFileChange | undefined][] = [
+  ['no results file', undefined],
+  ['unparseable results', { kind: 'unparseable' }],
+  ['another format version', { kind: 'version', version: runner.RESULTS_FORMAT_VERSION + 1 }],
+]
+const UNREADABLE_SUMMARY_ROWS = PASS_FORMS.flatMap(form =>
+  (form[0] === 'full PASS' ? BAD_TIMINGS : [...BAD_TIMINGS, ...BAD_RESULTS])
+    .map(([label, change]) => [`${form[0]}, ${label}`, form, change] as const),
 )
+
+function expectUnverifiedPass(result: VerbResult, runDir: string) {
+  expect(result.exitCode).toBe(reader.REPORT_EXIT_FAIL)
+  expect(result.stdout).toEqual([reader.UNVERIFIED_FULL_PASS_TEXT, reader.resultsLine(runDir)])
+  expect(result.stderr).toEqual([])
+  expect(result.callsTo('removeRunDir')).toEqual([])
+}
 
 describe('outcomes and report lines', () => {
   test.each(OUTCOME_ROWS)('row example: %s', async (_label, row) => {
@@ -1645,27 +1669,81 @@ describe('outcomes and report lines', () => {
     },
   )
 
-  test.each(UNREADABLE_SUMMARY_ROWS)('a %s: the PASS line, then the could-not-be-read line, and the PASS exit code', async (_label, form, results) => {
-    const [, ciArgs, verdict, passLine, exitCode] = form
+  test.each(UNREADABLE_SUMMARY_ROWS)('%s preserves the PASS exit code and retains the run', async (_label, form, change) => {
+    const [kind, ciArgs, verdict, passLine, exitCode] = form
     const h = verbHarness()
-    const spec = results()
-    const runDir = h.buildRun({ status: reportRunningStatus(h), verdict: verdict(), ...(spec === undefined ? {} : { results: spec }) })
-
+    const results = kind === 'full PASS' ? reportSummaryResults() : selectiveSummaryResults()
+    const runDir = h.buildRun({ status: reportRunningStatus(h), verdict: verdict(), results: change ? { results, change } : undefined })
     const result = await h.run(reportArgv(REPORTED_PID, GRACE_NONE, ciArgs()))
-
     expect(result.stdout).toEqual([passLine(), reader.timingSummaryUnreadableLine(runDir)])
     expect(result.exitCode).toBe(exitCode())
+    expect(result.callsTo('removeRunDir')).toEqual([])
   })
 
-  test('a results file whose other keys depart from the shape still prints its timing summary', async () => {
+  test.each(BAD_RESULTS)('a bare PASS with %s fails and retains the run', async (_label, change) => {
     const h = verbHarness()
-    const runDir = h.buildRun({ status: reportRunningStatus(h), verdict: runner.PASS_VERDICT })
-    writeOffShapeResults(runDir, makeResults({ runId: RUN_ID, pid: REPORTED_PID, timingSummary: reportTimingSummary() }, runDir))
+    const runDir = h.buildRun({ status: reportRunningStatus(h), verdict: runner.PASS_VERDICT, results: change ? { results: reportSummaryResults(), change } : undefined })
+    expectUnverifiedPass(await h.run(reportArgv(REPORTED_PID)), runDir)
+  })
 
+  const badProof: [string, (r: runner.Results) => ResultsFileChange][] = [
+    ['missing Test 41', r => ({ kind: 'set-key', key: 'scripts', value: r.scripts.filter(row => row.script !== realScriptFileName(41)) })],
+    ['duplicate Test 41', r => ({ kind: 'set-key', key: 'scripts', value: [...r.scripts, r.scripts[1]] })],
+    ['historical install', r => {
+      const { native } = JSON.parse(readFileSync(join(import.meta.dir, 'fixtures/codex-0.166.0/provenance.json'), 'utf8'))
+      return { kind: 'set-key', key: 'codexNative', value: { ...r.codexNative, install: { ...runner.CODEX_RELEASE, version: native.version } } }
+    }],
+    ['a failed run', () => ({ kind: 'set-key', key: 'verdict', value: `${runner.FAIL_PREFIX}synthetic failure` })],
+    ['another PID', () => ({ kind: 'set-key', key: 'pid', value: OTHER_PID_ARGUMENT })],
+    ['other full arguments', r => ({ kind: 'set-key', key: 'invocation', value: { ...r.invocation, args: ['--keep-going'] } })],
+  ]
+  test.each(badProof)('a bare PASS with %s cannot use readable timings to pass or remove evidence', async (_label, change) => {
+    const h = verbHarness()
+    const results = reportSummaryResults()
+    const runDir = h.buildRun({ status: reportRunningStatus(h), verdict: runner.PASS_VERDICT, results: { results, change: change(results) } })
+    const before = treeSnapshot(runDir, { extended: true })
     const result = await h.run(reportArgv(REPORTED_PID))
+    expectUnverifiedPass(result, runDir)
+    expect(treeSnapshot(runDir, { extended: true })).toEqual(before)
+    expect(result.callsTo('readRunFile').filter(call => call.dep === 'readRunFile' && call.path === join(runDir, runner.RESULTS_FILE_NAME))).toHaveLength(1)
+  })
 
+  test.each(['directory', 'status'] as const)('a bare PASS with a run ID that conflicts with the %s retains the evidence', async source => {
+    const h = verbHarness()
+    const status = source === 'status' ? h.status({ runId: OTHER_RUN_ID, pid: REPORTED_PID, phase: 'merge' }) : undefined
+    const results = makeFullPassResults({ runId: source === 'directory' ? OTHER_RUN_ID : RUN_ID, pid: REPORTED_PID }, reportTimingSummary())
+    const runDir = h.buildRun({ status, results, verdict: runner.PASS_VERDICT })
+    expectUnverifiedPass(await h.run(reportArgv(REPORTED_PID)), runDir)
+  })
+
+  test('without status the reader checks the PID argument against the verified run', async () => {
+    const h = verbHarness()
+    const runDir = h.buildRun({ results: reportSummaryResults(), verdict: runner.PASS_VERDICT })
+    expectUnverifiedPass(await h.run(reportArgv(OTHER_PID_ARGUMENT)), runDir)
+    const matched = await h.run(reportArgv(REPORTED_PID))
+    expect(matched.exitCode).toBe(reader.REPORT_EXIT_FULL_PASS)
+    expect(matched.stdout).toEqual([reader.FULL_PASS_TEXT, ...reportTimingSummary()])
+  })
+
+  test('a verified full PASS matches explicit full arguments and the PID from status', async () => {
+    const h = verbHarness()
+    const results = reportSummaryResults()
+    const args = ['--keep-going']
+    h.buildRun({ status: reportRunningStatus(h), verdict: runner.PASS_VERDICT, results: { ...results, invocation: { ...results.invocation, args } } })
+    const result = await h.run(reportArgv(OTHER_PID_ARGUMENT, GRACE_NONE, args))
     expect(result.stdout).toEqual([reader.FULL_PASS_TEXT, ...reportTimingSummary()])
     expect(result.exitCode).toBe(reader.REPORT_EXIT_FULL_PASS)
+  })
+
+  test('off-shape results can supply selective timings but cannot establish a full PASS', async () => {
+    const h = verbHarness()
+    const runDir = h.buildRun(fullPassFiles(h))
+    writeOffShapeResults(runDir, reportSummaryResults())
+    expectUnverifiedPass(await h.run(reportArgv(REPORTED_PID)), runDir)
+    expect(runner.writeVerdictFile(runDir, selectiveVerdictLine([23], runner.PASS_VERDICT))).toEqual({ ok: true })
+    const result = await h.run(reportArgv(REPORTED_PID, GRACE_NONE, [runner.numberFormOf(23)]))
+    expect(result.stdout).toEqual([reader.selectivePassLine([1, 23].map(runner.numberFormOf).join(reader.SCRIPT_LIST_SEPARATOR)), ...reportTimingSummary()])
+    expect(result.exitCode).toBe(reader.REPORT_EXIT_SELECTIVE_PASS)
   })
 
   test('the same run files give the same report whether the runner is alive or gone', async () => {
@@ -2077,7 +2155,7 @@ const PLANTED_TEXT_KINDS: ReadonlyArray<readonly [string, (h: VerbHarness, text:
     'a timing-summary line',
     (h, text) => {
       const plain = reportTimingSummary()[0] ?? ''
-      const runDir = h.buildRun({ status: reportRunningStatus(h), results: { runId: RUN_ID, pid: REPORTED_PID, timingSummary: [plain, text] }, verdict: runner.PASS_VERDICT })
+      const runDir = h.buildRun({ status: reportRunningStatus(h), results: reportSummaryResults([plain, text]), verdict: runner.PASS_VERDICT })
       return { ciArgs: [], planted: [join(runDir, runner.RESULTS_FILE_NAME)], report: (_dir, masked) => [reader.FULL_PASS_TEXT, plain, masked] }
     },
   ],
@@ -2112,7 +2190,7 @@ interface RetentionRun {
 /** The outcomes after which the run directory is removed. */
 const REMOVED_ROWS: ReadonlyArray<readonly [string, RetentionRun]> = [
   ['a full PASS', { files: fullPassFiles }],
-  ['a selective PASS', { ciArgs: () => [runner.numberFormOf(23)], files: (h) => ({ ...fullPassFiles(h), verdict: selectiveVerdictLine([23], runner.PASS_VERDICT) }) }],
+  ['a selective PASS', { ciArgs: () => [runner.numberFormOf(23)], files: (h) => ({ status: reportRunningStatus(h), results: selectiveSummaryResults(), verdict: selectiveVerdictLine([23], runner.PASS_VERDICT) }) }],
   ['a refusal', { files: (h) => ({ status: reportRefusedStatus(h, null, 'a refusal summary', ['a detail']) }) }],
 ]
 
@@ -2124,7 +2202,7 @@ const KEPT_ROWS: ReadonlyArray<readonly [string, RetentionRun]> = [
   ['a runner-died report: no verdict', { files: (h) => ({ status: reportRunningStatus(h), runnerLog: { pid: REPORTED_PID, lineCount: 3 } }) }],
   ['a runner-died report: a signalled grace over a full PASS', { grace: KILL_GRACE, files: fullPassFiles }],
   ['an invalid verdict (an empty verdict.txt)', { files: (h) => ({ status: reportRunningStatus(h), verdict: { line: runner.PASS_VERDICT, change: { kind: 'empty' } } }) }],
-  ['a PASS whose timing summary cannot be read (no results file)', { files: (h) => ({ status: reportRunningStatus(h), verdict: runner.PASS_VERDICT }) }],
+  ['a bare PASS with no results file', { files: (h) => ({ status: reportRunningStatus(h), verdict: runner.PASS_VERDICT }) }],
 ]
 
 /** Runs `report` over a retention case's run. */
@@ -2481,6 +2559,28 @@ function lifecycleSkillProblems(text: string): string[] {
     }
   }
 
+  // A bare PASS without proof fails before the verified PASS row. Only display errors keep a PASS exit.
+  const outcomes = findSection(text, '## Outcomes and exit codes') ?? ''
+  const rows = lifecycleTableRows(outcomes)
+  const unverified = rows.findIndex(row => row[0] === 'Full `PASS` with missing, stale or mismatched Test 41 evidence')
+  const verified = rows.findIndex(row => row[0] === 'Verified full PASS')
+  const failure = `\`${reader.UNVERIFIED_FULL_PASS_TEXT}\`, then \`${reader.resultsLine('<run dir>')}\`. The reader keeps the run directory.`
+  if (unverified < 0 || verified <= unverified || rows[unverified]?.[1] !== String(reader.REPORT_EXIT_FAIL) ||
+      rows[unverified]?.[2] !== failure || rows[verified]?.[1] !== String(reader.REPORT_EXIT_FULL_PASS)) {
+    problems.push('incorrect unverified full PASS outcome')
+  }
+  const timing = 'If the timing summary is unreadable for a verified full PASS or a selective PASS, the reader keeps the exit code and run directory.'
+  if (!flat(outcomes).includes(`${timing} It prints the PASS line followed by \`${reader.timingSummaryUnreadableLine('<run dir>')}\`.`)) {
+    problems.push('incorrect PASS timing exception')
+  }
+
+  const refusals = lifecycleTableRows(findSection(text, '## Refusals and what to do') ?? '')
+  const reason = runner.refusalLine(runner.buildRefusal(null, `A full gate requires ${realScriptFileName(41)}`))
+  const preflight = refusals.find(row => row[0] === `\`${reason}\` (exit ${reader.REPORT_EXIT_NOT_RUN})`)
+  if (preflight?.[1] !== `Restore the canonical Test 41 script in \`${runner.INTEGRATION_DIR_PATH}\` before retrying`) {
+    problems.push('incorrect Test 41 preflight refusal')
+  }
+
   // What the skill does after each wait exit.
   const poll = findSection(text, /^### .*\bPoll$/)
   if (poll === undefined) problems.push('has no Poll step')
@@ -2582,6 +2682,20 @@ describe('the run lifecycle: the /ci skill audit (.S1)', () => {
 
   // Each row plants one change in the committed skill; the audit must name it.
   test.each<[string, (text: string) => string, () => string | string[]]>([
+    ['missing unverified PASS row', t => lifecyclePlanted(t, /^\| Full `PASS` with .*Test 41 evidence.*\n/m, ''), () => 'incorrect unverified full PASS outcome'],
+    ['unverified PASS given a success exit', t => lifecyclePlanted(t,
+      `Test 41 evidence | ${reader.REPORT_EXIT_FAIL} |`, `Test 41 evidence | ${reader.REPORT_EXIT_FULL_PASS} |`), () => 'incorrect unverified full PASS outcome'],
+    ['unverified PASS with reversed report lines', t => lifecyclePlanted(t,
+      `\`${reader.UNVERIFIED_FULL_PASS_TEXT}\`, then \`${reader.resultsLine('<run dir>')}\``,
+      `\`${reader.resultsLine('<run dir>')}\`, then \`${reader.UNVERIFIED_FULL_PASS_TEXT}\``), () => 'incorrect unverified full PASS outcome'],
+    ['unverified PASS discarding evidence', t => lifecyclePlanted(t, 'The reader keeps the run directory.', 'The reader removes the run directory.'), () => 'incorrect unverified full PASS outcome'],
+    ['timing exception for a bare PASS', t => lifecyclePlanted(t, 'unreadable for a verified full PASS', 'unreadable for any full PASS'), () => 'incorrect PASS timing exception'],
+    ['timing exception omitting selective PASS', t => lifecyclePlanted(t, /unreadable for a verified full PASS or a selective\s+PASS/, 'unreadable for a verified full PASS'), () => 'incorrect PASS timing exception'],
+    ['missing Test 41 refusal row', t => lifecyclePlanted(t, /^\| `NOT RUN: A full gate requires .*\n/m, ''), () => 'incorrect Test 41 preflight refusal'],
+    ['wrong Test 41 filename', t => lifecyclePlanted(t, `A full gate requires ${realScriptFileName(41)}`, 'A full gate requires test-41-renamed.sh'), () => 'incorrect Test 41 preflight refusal'],
+    ['wrong Test 41 refusal exit', t => lifecyclePlanted(t, `(exit ${reader.REPORT_EXIT_NOT_RUN}) | Restore the canonical`,
+      `(exit ${reader.REPORT_EXIT_FAIL}) | Restore the canonical`), () => 'incorrect Test 41 preflight refusal'],
+    ['wrong Test 41 recovery', t => lifecyclePlanted(t, 'Restore the canonical Test 41 script', 'Remove the canonical Test 41 script'), () => 'incorrect Test 41 preflight refusal'],
     ['dropped stop verb', (t) => lifecyclePlanted(t, `${lifecycleVerbLine('stop')}\n`, ''), () => `the verbs block does not name the stop verb as gives it: ${lifecycleVerbLine('stop')}`],
     [
       "report verb in READER_USAGE_TEXT's form",

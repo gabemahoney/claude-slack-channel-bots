@@ -15,7 +15,7 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
   This needs AD executing the session guard: older AD retains the duplicate-session defect; older CSCB paired with guarded AD remains non-destructive but covered reconnect can reach its deadline and report `automatic reconnect disabled`. This refusal handling needs no further client-pin or AD-floor change. See [compatibility](docs/agent-director.md#resume-of-a-session-another-row-records) and [recovery](skills/debug-slack-channel-bots/SKILL.md#resume-refused-because-another-row-records-the-session).
 
 - **Breaking:** CSCB requires Bun >=1.4.1. Server start refuses an older runtime with `cscb-bun-version-too-old`; upgrade Bun in the server launcher environment before starting. On Bun 1.3.x, a Slack post can be resent and malformed Codex config TOML is accepted. See [Prerequisites](README.md#prerequisites) (b.gkj).
-- Development: the host-safety preload refuses `bun test` on Bun below 1.4.1 with exit 78, after its HOME check. Unit tests support jq 1.6 or 1.7.x and Bash 5.1 or 5.2; native-jq expectations follow the verified host version and name the prerequisite for missing or unsupported jq. The CI base moves to `cscb-ci-base:v19`, and it and the AD-gate template pin Bun 1.4.4. See [Running the unit suite](tests/README.md#running-the-unit-suite) (b.gkj).
+- Development builds now use `cscb-ci-base:v20`, which pins Bun 1.4.4 along with the AD-gate template. The host-safety preload refuses `bun test` on Bun below 1.4.1 with exit 78 after its HOME check. [Unit tests](tests/README.md#running-the-unit-suite) support jq 1.6 or 1.7.x and Bash 5.1 or 5.2, with native-jq expectations matching the verified host version and naming the prerequisite for missing or unsupported jq (b.gkj).
 
 - Added *Handover held*: one alert after a covered `handover_in_progress` wait with pending Turn Start lasts more than about 15 minutes, and a clear line afterward. Notices name the persona, hold duration, held count and human restart remedy. Optional server-wide `box_admin_channel` adds a second destination; unset keeps only the persona destination. See [Handover held](docs/troubleshooting.md#handover-held) (b.j75).
 
@@ -23,11 +23,13 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 - Development only: add the serving Codex integration gate, `test-78-fmk-real-codex-bot.sh`, covering channel/DM delivery, Slack tools, relay, edited instructions, queued Agent Switch, per-Bot reminders, recovery and N3; native qualification remains at the merge gate. See [Test 78](tests/README.md#serving-codex-bot-test-78).
 
-- **Development only.** The v16 base used Codex `0.159.2`. The merged `cscb-ci-base:v19` pairs Bun 1.4.4 with the full Codex `0.166.0` vendor tree, including `codex-code-mode-host`, `bwrap` and `rg`. The build checks that the host is an executable ELF file because Code Mode-only models need it to call MCP tools.
+- **Development only.** The combined `cscb-ci-base:v20` pairs Bun 1.4.4 with the [native Codex CLI `0.179.0` release](docker/README.md#what-the-base-holds), up from Codex `0.159.2` on v16. The build checks the published archive digest before extraction.
+
+  CI verifies the selected executable and complete package, including `codex-code-mode-host`, and records the release identity in run evidence.
 
   When the tag is missing, `/ci` builds the base automatically through `scripts/ci-base-build.sh`. Follow the [missing-base prerequisites](docker/README.md#how-the-base-gets-the-release) and [pinned-release check](docker/README.md#pinned-agent-director-release-check).
 
-  The native harness checks published agent-director `0.21.1` readiness before input and binds session and path evidence afterward. Capture transfer verification and final native qualification remain pending. See [Codex gate and heavy AI](tests/README.md#codex-gate-and-heavy-ai).
+  The native harness checks published agent-director `0.21.1` readiness before input and binds session and path evidence afterward. Fresh capture, transfer verification and final native qualification remain pending for Codex `0.179.0`. The [Codex gate and heavy AI](tests/README.md#codex-gate-and-heavy-ai) results for `0.166.0` cannot qualify this release.
 
 - Release operators: the scheduler lanes' Codex part now runs on `gmahoney-test2` with that host's own login; `/ci` memory preflight falls back to the process's own cgroup when the namespace root has no `memory.max`; image builds also accept containerd manifest targets. Burst isolation now defaults to `exclusive-per-host`, pinning each exclusive batch to `gmahoney-test` or `gmahoney-test3`; unpinned modes remain explicit options. Use the operator entry and pinned SSH configuration described in [scheduler lanes](docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run) (b.r8k).
 
@@ -39,7 +41,9 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 - Fixed Busy Send holding a previous Typed send indefinitely because unrelated older transcripts had been removed or could no longer contain its receipt. Current and recorded-send transcripts remain required; a decided receipt records delivery or permits one covered resend. The `covered-legacy-held` log now distinguishes `receipt-incomplete` from `receipt-unavailable` and identifies incomplete candidates and reasons. See [Held legacy input](docs/troubleshooting.md#held-legacy-input) (b.ehq).
 
-- **Development only.** The v19 base retains the published agent-director runtime and client pins at `0.21.1` and bounded Ubuntu apt fail-over through `docker/ubuntu-apt-install.sh`. Scheduler lane, heavy, Collab1 and AD gate contexts use the same helper. The TLA job image remains unchanged (follow-up b.4ix). See [the helper and bounds](docker/README.md#bounded-ubuntu-apt-builds) (b.jjf).
+- **Development only.** The v20 base retains the published agent-director runtime and client pins at `0.21.1` and bounded Ubuntu apt fail-over through [`docker/ubuntu-apt-install.sh`](docker/README.md#bounded-ubuntu-apt-builds) (b.jjf). Scheduler lane, heavy, Collab1 and AD gate contexts use the same helper.
+
+  The TLA job image remains unchanged (follow-up b.4ix).
 
 - **Claude and Codex personas are supported.** Codex `0.166.0` is the Supported Codex Version; agent-director 0.20.0 or later (release candidates included) is required for every serving host.
 
@@ -118,7 +122,7 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 - Development only: Ubuntu apt builds rotate on failure, insufficient apt-file progress or a network phase's fair share of the remaining 540 s invocation budget. When reserves fit, network and local phases also preserve later mirrors' turns, including termination time; tiny override budgets retain total-budget precedence. Mirrors stopped only for their share or reserve are retried after the others. Progress sums positive byte deltas and recognizes completed-file changes, so apt's file cleanup does not erase active setup work (b.89g). Package downloads and local installation have separate bounds; the optional update/download/setup caps are unset by default.
 
-  The CI base moves to `cscb-ci-base:v19`; rebuild it on each host through the [base build procedure](docker/README.md#how-the-base-gets-the-release). Runtime/client pins stay unchanged. See [the helper and bounds](docker/README.md#bounded-ubuntu-apt-builds) (b.2i5).
+  The CI base moves to `cscb-ci-base:v20`; rebuild it on each host through the [base build procedure](docker/README.md#how-the-base-gets-the-release). Runtime/client pins stay unchanged. See [the helper and bounds](docker/README.md#bounded-ubuntu-apt-builds) (b.2i5).
 
 - Startup cleanup and permission polling now skip another server's labelled rows in a shared agent-director store. Every fresh/reused launch carries `cscb_server`, derived from its real state directory; resumed rows keep their labels. Rows from earlier releases without that label enter startup cleanup only when their persona is configured here; unconfigured persona rows stay untouched and unrecorded as retired, with a `reconcileOrphans: skipping row` log line. Rows without either server or persona labels retain their existing cleanup. For two servers under one Linux user, use distinct real state directories and persona keys, and upgrade **every sharing server**: an older server still ignores ownership. Same-key instances and the shared templates remain unisolated; see the [supported layout and limits](docs/cli.md#pid-file) (b.agu).
 

@@ -4,6 +4,7 @@
 import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -14,7 +15,7 @@ import {
   CODEX_AI_CRITERIA, localCodexExtension, assertCodexJobComplete, codexMatrixDockerArgs,
   type MatrixJob, type MatrixResult,
 } from '../scripts/real-agent-matrix.ts'
-import { CPUS_PER_SHARD, SHARD_MEMORY_CAP_BYTES, SHARD_PIDS_LIMIT } from '../scripts/ci-run.ts'
+import { CODEX_RELEASE, CPUS_PER_SHARD, SHARD_MEMORY_CAP_BYTES, SHARD_PIDS_LIMIT } from '../scripts/ci-run.ts'
 import * as ciRunner from '../scripts/ci-run.ts'
 import { assertNoLeak, fakeToken, writtenFile } from './test-helpers/credentials.ts'
 import { makeFakeCodexHome, probeFlock } from './test-helpers/ci-run.ts'
@@ -33,8 +34,15 @@ const heavyNames = () => [...HEAVY_SCRIPTS, ...AI_CRITERIA.map(ac => `test-${100
 const codexNames = () => CODEX_AI_CRITERIA.map(ac => `test-${100 + ac}-fmk-real-codex-ai-ac${ac}.sh`)
 const codexExtension = () => localCodexExtension(codexNames())
 const codexModel = 'test/model:1'
+const codexNative = { imageId: 'sha256:' + 'a'.repeat(64), install: CODEX_RELEASE }
+const releaseLine = JSON.stringify(CODEX_RELEASE)
+const trialNative = `recorded: codex-native ${releaseLine}`
+const jobNative = `recorded: native Codex ${releaseLine}`
+function codexLog(rows = codexResults()): string {
+  return [jobNative, ...rows.flatMap(row => [trialNative, resultLine(row)]), ''].join('\n')
+}
 function codexResults(): MatrixResult[] {
-  return codexExtension().invocations.map(i => ({ script: i.script, trial: i.trial, version: CODEX_VERSION, model: codexModel, agent: 'codex', completed: true, exit: 0, reported: true, duplicates: 0, tokens: { input: 7, output: 3, cache_read: 5, cache_creation: 1 } }))
+  return codexExtension().invocations.map(i => ({ script: i.script, trial: i.trial, version: CODEX_VERSION, codexNative, model: codexModel, agent: 'codex', completed: true, exit: 0, reported: true, duplicates: 0, tokens: { input: 7, output: 3, cache_read: 5, cache_creation: 1 } }))
 }
 const gates = () => discoverGateScripts(gateNames())
 const plan = (latest = '2.1.999') => matrixPlan(latest, gates(), heavyNames())
@@ -244,6 +252,15 @@ describe('heavy planning and result validation', () => {
     expect(SCHEDULER_JOB_CONTRACT.context.some(item => item.includes('auth.json'))).toBe(false)
   })
 
+  test.each([
+    undefined, null, { ...codexNative, extra: true }, { ...codexNative, imageId: 'mutable:latest' },
+    ...[{ version: '0.0.1' }, { target: 'other' }, { archiveSha256: '0'.repeat(64) }, { executable: '/other/codex' }, { extra: true }]
+      .map(change => ({ ...codexNative, install: { ...CODEX_RELEASE, ...change } })),
+  ])('strict trial reader rejects absent or inconsistent proof %j', proof => {
+    const row = { ...codexResults()[0], codexNative: proof }
+    expect(() => parseResultLine(resultLine(row))).toThrow('Malformed real-agent-result')
+  })
+
   test.each([0, 3, Number.MAX_SAFE_INTEGER])('preserves a Codex message-copy count of %s without failing completed trials', duplicates => {
     const rows = codexResults()
     rows[0]!.duplicates = duplicates
@@ -441,37 +458,71 @@ describe('Codex entrypoint trial reporting', () => {
   beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'codex-trial-report-')) })
   afterEach(() => { rmSync(root, { recursive: true, force: true }) })
 
-  // Audit strings only: never execute the shell's native/container commands.
-  function nativeIdentityProblems(entrypoint: string): string[] {
-    return [
-      `actual="$(/opt/codex/${CODEX_VERSION}/codex --version)"`,
-      `[[ "$actual" == 'codex-cli ${CODEX_VERSION}' ]] || exit 1`,
-      `'version':'${CODEX_VERSION}'`,
-    ].filter(fragment => !entrypoint.includes(fragment))
+  const entrypoint = readFileSync(join(import.meta.dir, '../docker/real-agent-codex-job.sh'), 'utf8')
+  // Run admission through the first report with the job's own shell options,
+  // argument shifts and Python invocation. Skip the image guard and package setup.
+  function runTrial(count: string, records: readonly string[], proof: string,
+    { verifierStatus = 0, wrongSelection = false, staleProbe }: { verifierStatus?: number; wrongSelection?: boolean; staleProbe?: string } = {}) {
+    const header = entrypoint.match(/^([\s\S]*?)^\[\[ -e \/etc\/cscb-ci-image .*?\n([\s\S]*?)^gosu testuser bun install /m)
+    const loop = entrypoint.match(/^declare -A seen\n[\s\S]*?^PY$/m)?.[0]
+    expect(header).not.toBeNull()
+    expect(loop).toContain('log="$(mktemp /tmp/cscb-codex-trial.XXXXXX)"')
+    const program = `${header![1]}
+gosu() {
+  if [[ "$1" == testuser && "$2" == env ]]; then
+    printf '%s\\n' "$fixture"
+    return 0
+  fi
+  [[ "$*" == "testuser bash /opt/cscb-ci/install-real-codex.sh --verify $selected" ]] || exit 7
+  printf '%s\\n' "$proof"
+  return "$verifierStatus"
+}
+${header![2]}
+${loop!.replace('log="$(mktemp /tmp/cscb-codex-trial.XXXXXX)"', 'log="$HOME/trial.log"')}
+    exit "$status"
+done`
+    const args = codexMatrixDockerArgs('fixture', codexNative.imageId, codexExtension(), '/fixture/auth.json')
+    const job = args.slice(args.indexOf('/opt/cscb-ci/real-agent-codex-job.sh'))
+    // Only the stale-host negative control changes the coordinator's expected proof.
+    if (staleProbe !== undefined) job[2] = staleProbe
+    const fixture = [
+      `duplicates: ${count}`, `tokens: ${JSON.stringify(codexResults()[0]!.tokens)}`, ...records,
+      `recorded: codex-model ${codexModel}`, 'recorded: codex-completed true', 'recorded: codex-auth-symlink true',
+    ].join('\n')
+    const child = spawnSync('bash', ['-c', program, ...job], {
+      env: hostSafeChildEnv(root, { tools: ['bash', 'cat', 'python3'], extras: {
+        selected: wrongSelection ? '/other/codex' : `/opt/codex/${CODEX_VERSION}/codex`,
+        verifierStatus: String(verifierStatus), proof, fixture, CODEX_TEST_MODEL: codexModel,
+        CODEX_HOST_CONFIG_KEYS: JSON.stringify({ version: 1, keys: [['model']] }),
+      } }), encoding: 'utf8', timeout: 5000,
+    })
+    const log = join(root, 'trial.log'), started = existsSync(log)
+    assertNoLeak({ log: started ? writtenFile(log) : undefined, stdout: child.stdout, stderr: child.stderr })
+    expect(child.error).toBeUndefined()
+    expect(child.signal).toBeNull()
+    expect(child.stderr).toBe('')
+    const lines = child.stdout.split('\n')
+    return { status: child.status, started, first: lines[0], results: lines.filter(line => line.startsWith('real-agent-result: ')) }
   }
 
-  test('the native probe and emitted trial version agree with the pinned installer and runner', () => {
-    const installer = readFileSync(join(import.meta.dir, '..', 'docker/install-real-codex.sh'), 'utf8')
-    expect(installer.match(/^version=(.+)$/m)?.[1]).toBe(CODEX_VERSION)
-    const entrypoint = readFileSync(join(import.meta.dir, '..', 'docker/real-agent-codex-job.sh'), 'utf8')
-    expect(nativeIdentityProblems(entrypoint)).toEqual([])
-  })
-
-  test.each([
-    `/opt/codex/${CODEX_VERSION}/codex`,
-    `codex-cli ${CODEX_VERSION}`,
-    `'version':'${CODEX_VERSION}'`,
-  ])('rejects a stale Codex job identity at %s', identity => {
-    const entrypoint = readFileSync(join(import.meta.dir, '..', 'docker/real-agent-codex-job.sh'), 'utf8')
-    const changed = entrypoint.replace(identity, identity.replace(CODEX_VERSION, '0.159.2'))
-    expect(changed).not.toBe(entrypoint)
-    expect(nativeIdentityProblems(changed)).toHaveLength(1)
-  })
+  test.each(['verified', 'failed', 'missing', 'old', 'banner', 'duplicate', 'wrong selection'] as const)(
+    'the entrypoint checks the selected install before starting any trial (%s)', kind => {
+      const actual = kind === 'missing' ? '' : kind === 'old' ? JSON.stringify({ ...CODEX_RELEASE, version: '0.0.1' })
+        : kind === 'banner' ? `codex-cli ${CODEX_VERSION}` : kind === 'duplicate' ? `${releaseLine}\n${releaseLine}` : releaseLine
+      const job = runTrial('0', [trialNative], actual, {
+        verifierStatus: kind === 'failed' ? 1 : 0, wrongSelection: kind === 'wrong selection',
+      })
+      expect(job.started).toBe(kind === 'verified')
+      expect(job.status).toBe(kind === 'verified' ? 0 : kind === 'wrong selection' ? 7 : 1)
+      if (kind === 'verified') {
+        expect(job.first).toBe(jobNative)
+        expect(job.results.map(line => parseResultLine(line))).toEqual([codexResults()[0]!])
+      } else expect(job.results).toEqual([])
+    })
 
   test.each(['valid', 'missing', 'malformed', 'incomplete'] as const)('entrypoint host-key preflight %s validates the real environment payload', kind => {
     // Run only the entrypoint's admission program against its repo module.
     // The surrounding shell/native/container commands are never executed.
-    const entrypoint = readFileSync(join(import.meta.dir, '..', 'docker/real-agent-codex-job.sh'), 'utf8')
     const program = entrypoint.match(/^gosu testuser bun -e '(.+)'$/m)?.[1]
     expect(program).toBeDefined()
     const code = program!.replace('/test-repo/node_modules/claude-slack-channel-bots/src/codex-config-keys.ts', join(import.meta.dir, '..', 'src/codex-config-keys.ts'))
@@ -490,33 +541,35 @@ describe('Codex entrypoint trial reporting', () => {
     assertNoLeak({ stdout: child.stdout, stderr: child.stderr })
   })
 
+  function runReporter(count: string, records = [trialNative], staleProbe?: string) {
+    const { status, results } = runTrial(count, records, staleProbe ?? releaseLine, { staleProbe })
+    expect(results).toHaveLength(1)
+    const line = results[0]!
+    return { status, line, report: JSON.parse(line.slice('real-agent-result: '.length)) }
+  }
+
   test.each([
     ['0', 0, true], ['4', 4, true], ['-1', -1, false],
     ['1.5', null, false], ['invalid', null, false],
   ] as const)('reports message-copy text %j as count %s with completed=%s', (count, expected, valid) => {
-    // Execute only the entrypoint's real report parser, never its container,
-    // package-install, agent-director or native-model commands.
-    const entrypoint = readFileSync(join(import.meta.dir, '..', 'docker/real-agent-codex-job.sh'), 'utf8')
-    const parser = entrypoint.match(/<<'PY'[^\n]*\n([\s\S]*?)\nPY\n/)?.[1]
-    expect(parser).toBeDefined()
-    const log = join(root, 'trial.log')
-    const row = { ...codexResults()[0]!, duplicates: expected, completed: valid, reported: valid }
-    writeFileSync(log, [
-      `duplicates: ${count}`, `tokens: ${JSON.stringify(row.tokens)}`,
-      `recorded: codex-model ${codexModel}`, 'recorded: codex-completed true',
-      'recorded: codex-auth-symlink true',
-    ].join('\n') + '\n')
-    const child = spawnSync('python3', ['-B', '-c', parser!, row.script, String(row.trial), codexModel, '0', log], {
-      env: hostSafeChildEnv(root, { tools: ['python3'] }), encoding: 'utf8', timeout: 5000,
-    })
-    expect(child.error).toBeUndefined()
-    expect(child.signal).toBeNull()
-    expect(child.stderr).toBe('')
-    expect(child.status).toBe(valid ? 0 : 1)
-    const report = JSON.parse(child.stdout.trim().slice('real-agent-result: '.length))
+    const { status, line, report } = runReporter(count)
+    expect(status).toBe(valid ? 0 : 1)
     expect(report).toMatchObject({ agent: 'codex', duplicates: expected, completed: valid, reported: valid })
-    if (valid) expect(parseResultLine(child.stdout.trim())).toEqual(row)
-    assertNoLeak({ log: writtenFile(log), stdout: child.stdout, stderr: child.stderr })
+    if (valid) expect(parseResultLine(line)).toEqual({ ...codexResults()[0], duplicates: expected })
+  })
+
+  test.each([['missing', []], ['duplicate', [trialNative, trialNative]], ['different', [trialNative + 'x']]] as const)(
+    'reporter refuses %s driver proof despite completion and usage', (_, records) => {
+      const { status, report } = runReporter('0', [...records])
+      expect(status).toBe(1)
+      expect(report).toMatchObject({ completed: false, reported: false })
+    })
+
+  test('trial version comes from the verifier, and the host rejects a self-consistent old trial', () => {
+    const old = { ...CODEX_RELEASE, version: '0.0.1' }
+    const { line, report } = runReporter('0', [`recorded: codex-native ${JSON.stringify(old)}`], JSON.stringify(old))
+    expect(report).toMatchObject({ version: old.version, codexNative: { install: old } })
+    expect(() => parseResultLine(line)).toThrow('Malformed real-agent-result')
   })
 })
 
@@ -525,7 +578,7 @@ describe('heavy execution with fake children', () => {
   let stdout: string[], stderr: string[], calls: { argv: string[]; key: string | undefined; model: string | undefined; aiModel: string | undefined; codexModel: string | undefined; hostConfigKeys: string | undefined; pid: number; detached: boolean | undefined; tmpdir: string | undefined }[], stage: string | undefined
   let response: (argv: string[]) => { code?: number; text?: string; stderr?: string; hang?: boolean; retainPipes?: boolean; ignoreKill?: boolean }
   let latestResponse: () => Promise<Response>
-  let activeJobs: number, maxJobs: number
+  let activeJobs: number, maxJobs: number, loginInChildEnv: boolean
   const clock = createFakeClock()
   let kills: string[]
   let groupKills: { pid: number; signal: string | number | undefined }[], cancelledPipes: number[]
@@ -540,8 +593,9 @@ describe('heavy execution with fake children', () => {
     for (const dir of ['tests/integration', 'tests/real-agent', 'docker']) mkdirSync(join(repo, dir), { recursive: true })
     for (const name of gateNames()) writeFileSync(join(repo, 'tests/integration', name), '')
     for (const name of [...heavyNames(), ...codexNames()]) writeFileSync(join(repo, 'tests/real-agent', name), '')
+    cpSync(join(import.meta.dir, '../docker/install-real-codex.sh'), join(repo, 'docker/install-real-codex.sh'))
     stdout = []; stderr = []; calls = []; kills = []; stage = undefined; activeJobs = 0; maxJobs = 0
-    groupKills = []; cancelledPipes = []
+    groupKills = []; cancelledPipes = []; loginInChildEnv = false
     oldEnv = Object.fromEntries(envNames.map(n => [n, process.env[n]]))
     codex = makeFakeCodexHome(root, codexModel)
     process.env.CODEX_HOME = codex.home
@@ -568,27 +622,33 @@ describe('heavy execution with fake children', () => {
     restore.push(() => timerSpy.mockRestore(), () => clearSpy.mockRestore())
     const spawnSpy = spyOn(Bun, 'spawn').mockImplementation(((argv: string[], options: { env?: Record<string, string | undefined>; detached?: boolean }) => {
       const pid = 600_000 + calls.length
+      // Capture only the comparison, never the child's inherited environment.
+      loginInChildEnv ||= Object.values(options.env ?? {}).some(value =>
+        Object.values(codex.tokens).some(token => value?.includes(token)))
       calls.push({ argv: [...argv], key: options.env?.ANTHROPIC_API_KEY, model: options.env?.ANTHROPIC_MODEL, aiModel: options.env?.REAL_AGENT_AI_MODEL, codexModel: options.env?.CODEX_TEST_MODEL, hostConfigKeys: options.env?.CODEX_HOST_CONFIG_KEYS, pid, detached: options.detached, tmpdir: options.env?.TMPDIR })
       stage = options.env?.TMPDIR
-      const isJob = argv[0] === 'docker' && argv[1] === 'run' && !argv.includes('id')
+      const isJob = argv[0] === 'docker' && argv[1] === 'run' && !argv.includes('codex-probe')
       if (isJob) { activeJobs++; maxJobs = Math.max(maxJobs, activeJobs) }
       if (argv[0] === 'bun') {
         const archive = argv[argv.indexOf('--filename') + 1]!
         stage = dirname(archive); writeFileSync(archive, 'fake packed production')
       }
       const answer = response(argv)
+      if (argv[1] === 'build' && argv.includes('--iidfile') && !answer.code) {
+        writeFileSync(argv[argv.indexOf('--iidfile') + 1]!, codexNative.imageId)
+      }
       let text = answer.text ?? ''
       if (argv[0] === 'docker' && argv[1] === 'image' && argv[2] === 'inspect' && answer.text === undefined) {
         text = JSON.stringify([{ Id: 'a'.repeat(64), Config: { Env: [`ANTHROPIC_API_KEY=${fakeToken('', 'inspect-default')}`] } }])
       }
       if (argv[0] === 'docker' && argv[1] === 'container' && argv[2] === 'inspect' && answer.text === undefined) {
-        text = JSON.stringify([{ Id: 'b'.repeat(64), Image: 'sha256:' + 'a'.repeat(64), Name: '/' + argv[3],
+        text = JSON.stringify([{ Id: 'b'.repeat(64), Image: codexNative.imageId, Name: '/' + argv[3],
           State: { Running: false, OOMKilled: false, ExitCode: 0 }, Config: { Env: [], Labels: {} },
           HostConfig: { Memory: Number(MATRIX_MEMORY) + CODEX_EXTRA_MEMORY_BYTES },
           Mounts: [{ Type: 'bind', Source: codex.auth, Destination: CODEX_LOGIN_TARGET, RW: true }] }])
       }
-      if (argv[0] === 'docker' && argv[1] === 'run' && argv.includes('id') && answer.text === undefined) text = String(process.getuid!()) + '\n'
-      if (isJob && argv.includes('/opt/cscb-ci/real-agent-codex-job.sh') && answer.text === undefined) text = codexResults().map(resultLine).join('\n') + '\n'
+      if (argv[0] === 'docker' && argv[1] === 'run' && argv.includes('codex-probe') && answer.text === undefined) text = String(process.getuid!()) + '\n' + releaseLine + '\n'
+      if (isJob && argv.includes('/opt/cscb-ci/real-agent-codex-job.sh') && answer.text === undefined) text = codexLog()
       else if (isJob && answer.text === undefined) {
         text = resultsFor(jobForArgv(argv), options.env?.ANTHROPIC_MODEL, options.env?.REAL_AGENT_AI_MODEL).map(resultLine).join('\n') + '\n'
       }
@@ -615,7 +675,8 @@ describe('heavy execution with fake children', () => {
     for (const n of envNames) { if (oldEnv[n] === undefined) delete process.env[n]; else process.env[n] = oldEnv[n] }
     try {
       assertNoLeak({ stdout, stderr })
-      assertNoLeak(calls.map(c => c.argv))
+      expect(loginInChildEnv).toBe(false)
+      assertNoLeak(calls.map(({ argv, codexModel, hostConfigKeys }) => ({ argv, codexModel, hostConfigKeys })))
       if (existsSync(output)) assertNoLeak(readdirSync(output).map(n => writtenFile(join(output, n))))
       if (stage) expect(existsSync(stage)).toBe(false)
       expect(clock.pendingCount()).toBe(0)
@@ -623,10 +684,10 @@ describe('heavy execution with fake children', () => {
   })
 
   const run = (planOnly = false, codexOnly = false, keepGoing = false) => runMatrix({ repo, output, planOnly, codexOnly, keepGoing })
-  const jobsRun = () => calls.filter(c => c.argv[1] === 'run' && !c.argv.includes('id') && !c.argv.includes('/opt/cscb-ci/real-agent-codex-job.sh'))
+  const jobsRun = () => calls.filter(c => c.argv[1] === 'run' && !c.argv.includes('codex-probe') && !c.argv.includes('/opt/cscb-ci/real-agent-codex-job.sh'))
   const codexRuns = () => calls.filter(c => c.argv.includes('/opt/cscb-ci/real-agent-codex-job.sh'))
   test('b.61y keeps Claude debug/pane evidence before removing a failed job container', async () => {
-    response = argv => argv[1] === 'run' && !argv.includes('id') ? { code: 1 } : {}
+    response = argv => argv[1] === 'run' && !argv.includes('codex-probe') ? { code: 1 } : {}
     expect(await run()).toBe(false)
     const copy = calls.findIndex(c => c.argv[0] === 'docker' && c.argv[1] === 'cp')
     const removal = calls.findIndex(c => c.argv[0] === 'docker' && c.argv[1] === 'rm')
@@ -677,7 +738,7 @@ describe('heavy execution with fake children', () => {
     await capture!({ directory, stateDirs, shimLog }, { EVIDENCE_TEST_SECRET: secret })
     rmSync(scenario, { recursive: true, force: true })
     response = argv => {
-      if (argv[0] === 'docker' && argv[1] === 'run' && !argv.includes('id')) return { code: 1 }
+      if (argv[0] === 'docker' && argv[1] === 'run' && !argv.includes('codex-probe')) return { code: 1 }
       if (argv[0] === 'docker' && argv[1] === 'cp' && argv[2]?.endsWith(':/tmp/cscb-real-evidence/.')) {
         cpSync(evidence, argv[3]!, { recursive: true })
       }
@@ -835,7 +896,7 @@ describe('heavy execution with fake children', () => {
   })
 
   test.each(['claude', 'codex'])('failed %s job retains scrubbed scenario records after container and context cleanup', async agent => {
-    response = argv => (agent === 'codex' ? argv.includes('/opt/cscb-ci/real-agent-codex-job.sh') : argv[1] === 'run' && !argv.includes('id')) ? { code: 1,
+    response = argv => (agent === 'codex' ? argv.includes('/opt/cscb-ci/real-agent-codex-job.sh') : argv[1] === 'run' && !argv.includes('codex-probe')) ? { code: 1,
       text: AI_FAILURE_PREFIX + JSON.stringify({ agent, scenario: 'test-101-native', trial: '1', event: 'transcript',
         record: { type: 'assistant', agentId: process.env.CI_ANTHROPIC_API_KEY, message: { stop_reason: 'refusal' } } }) + '\n' } : {}
     expect(await run()).toBe(false)
@@ -879,17 +940,28 @@ describe('heavy execution with fake children', () => {
     expect(await run(false, true)).toBe(true)
     expect(fetches).toBe(0); expect(jobsRun()).toEqual([]); expect(codexRuns()).toHaveLength(1)
     const args = codexRuns()[0]!.argv, ext = codexExtension()
-    expect(args.slice(args.indexOf('/opt/cscb-ci/real-agent-codex-job.sh') + 1)).toEqual(ext.invocations.map(i => `${i.script}:${i.trial}`))
+    expect(args.slice(args.indexOf('/opt/cscb-ci/real-agent-codex-job.sh') + 1)).toEqual([codexNative.imageId, releaseLine, ...ext.invocations.map(i => `${i.script}:${i.trial}`)])
     expect(args.filter((_, i) => args[i - 1] === '--mount')).toEqual([`type=bind,source=${codex.auth},target=${CODEX_LOGIN_TARGET}`])
     expect(args.filter((_, i) => args[i - 1] === '--env')).toEqual(['CODEX_TEST_MODEL', 'CODEX_HOST_CONFIG_KEYS'])
     expect(lockHeld).toBe(true); expect(probeFlock(join(codex.home, 'codex-login.lock'))).toBe('free')
-    expect(calls.filter(c => c.argv.includes('id'))).toHaveLength(1)
+    const probes = calls.filter(c => c.argv.includes('codex-probe'))
+    expect(probes).toHaveLength(1)
+    const probe = probes[0]!.argv
+    const digest = createHash('sha256').update(readFileSync(join(repo, 'docker/install-real-codex.sh'))).digest('hex')
+    expect(probe.slice(-3)).toEqual(['codex-probe', digest, `/opt/codex/${CODEX_VERSION}/codex`])
+    expect(probe).toContain(codexNative.imageId)
+    expect(probe).not.toContain('--mount')
+    expect(probe).not.toContain('--env')
+    expect(args[args.indexOf('/opt/cscb-ci/real-agent-codex-job.sh') - 1]).toBe(codexNative.imageId)
+    expect(() => codexMatrixDockerArgs('test', 'mutable:latest', ext, codex.auth)).toThrow('Invalid local Codex job')
+    expect(stdout).toContain(`recorded: codex-image ${JSON.stringify(codexNative)}
+`)
     expect(calls.filter(c => c.argv[1] === 'container' && c.argv[2] === 'inspect')).toHaveLength(1)
     expect(calls.filter(c => c.argv[1] === 'rm')).toHaveLength(2)
     expect(calls.at(-1)!.argv.slice(0, 3)).toEqual(['docker', 'image', 'rm'])
     const p = JSON.parse(readFileSync(join(output, 'plan.json'), 'utf8'))
     expect(p).toMatchObject({ selection: 'codex-only', totalInvocations: 15, model: null, aiModel: null, codexModel, jobs: [], scheduler: null, localAgents: [ext] })
-    expect(JSON.parse(readFileSync(join(output, 'job-codex.json'), 'utf8'))).toMatchObject({ selection: 'codex-only', version: CODEX_VERSION, codexModel, results: codexResults() })
+    expect(JSON.parse(readFileSync(join(output, 'job-codex.json'), 'utf8'))).toMatchObject({ selection: 'codex-only', version: CODEX_VERSION, codexNative, codexModel, results: codexResults() })
     expect(stdout.at(-1)).toBe(`REAL-AGENT-CODEX-VERDICT PASS ${p.runId}\n`)
     expect(stdout.some(line => /^REAL-AGENT-VERDICT /.test(line))).toBe(false)
     expect(calls.every(call => ['bun', 'bash', 'docker'].includes(call.argv[0]!))).toBe(true)
@@ -920,7 +992,7 @@ describe('heavy execution with fake children', () => {
     expect(stdout).toContain('a'.repeat(64) + '\n')
     expect(stdout.some(line => line.includes('private inspect diagnostic'))).toBe(false)
     expect(calls.find(c => c.argv[1] === 'image' && c.argv[2] === 'inspect')!.argv)
-      .toEqual(['docker', 'image', 'inspect', 'cscb-ci-base:v19'])
+      .toEqual(['docker', 'image', 'inspect', 'cscb-ci-base:v20'])
     expect(calls.filter(c => c.argv[0] === 'bash')).toEqual([])
   })
 
@@ -954,7 +1026,7 @@ describe('heavy execution with fake children', () => {
 
   test.each(['nonzero exit', 'missing result', 'failed AI trial', 'unreported usage', 'malformed result'] as const)('job %s stops without a retry, removes container and image, and never writes a success report', async kind => {
     response = argv => {
-      if (argv[1] !== 'run' || argv.includes('id') || argv.includes('/opt/cscb-ci/real-agent-codex-job.sh')) return {}
+      if (argv[1] !== 'run' || argv.includes('codex-probe') || argv.includes('/opt/cscb-ci/real-agent-codex-job.sh')) return {}
       const job = jobForArgv(argv), rows = resultsFor(job)
       if (kind === 'failed AI trial' && !job.invocations.some(i => i.model === 'opus')) return {}
       if (kind === 'nonzero exit') return { code: 1 }
@@ -974,7 +1046,7 @@ describe('heavy execution with fake children', () => {
 
   test.each(['nonzero exit', 'missing result', 'failed AI trial', 'malformed result'] as const)('keep-going retains %s failures, executes subsequent versions and Codex once, and cannot pass', async kind => {
     response = argv => {
-      if (argv[1] !== 'run' || argv.includes('id') || argv.includes('/opt/cscb-ci/real-agent-codex-job.sh')) return {}
+      if (argv[1] !== 'run' || argv.includes('codex-probe') || argv.includes('/opt/cscb-ci/real-agent-codex-job.sh')) return {}
       const job = jobForArgv(argv)
       if (job.runtimeLatest) return {}
       const rows = resultsFor(job)
@@ -1111,7 +1183,7 @@ describe('heavy execution with fake children', () => {
 
   test.each(['tokens', 'duplicates', 'both'] as const)('missing %s keeps partial run accounting, explains incompleteness and fails without retry', async missing => {
     response = argv => {
-      if (argv[1] !== 'run' || argv.includes('id') || argv.includes('/opt/cscb-ci/real-agent-codex-job.sh')) return {}
+      if (argv[1] !== 'run' || argv.includes('codex-probe') || argv.includes('/opt/cscb-ci/real-agent-codex-job.sh')) return {}
       const rows = resultsFor(jobForArgv(argv))
       rows[1] = { ...rows[1]!, reported: false,
         ...(missing !== 'duplicates' ? { tokens: null } : {}),
@@ -1154,7 +1226,7 @@ describe('heavy execution with fake children', () => {
 
   test('a failing scenario still contributes its reported token use and duplicates to the run total', async () => {
     response = argv => {
-      if (argv[1] !== 'run' || argv.includes('id') || argv.includes('/opt/cscb-ci/real-agent-codex-job.sh')) return {}
+      if (argv[1] !== 'run' || argv.includes('codex-probe') || argv.includes('/opt/cscb-ci/real-agent-codex-job.sh')) return {}
       const rows = resultsFor(jobForArgv(argv)).slice(0, 2)
       rows[1]!.exit = 1
       return { code: 1, text: rows.map(resultLine).join('\n') }
@@ -1210,7 +1282,7 @@ describe('heavy execution with fake children', () => {
     const selected = 'aws/anthropic/bedrock-claude-opus-5-5'
     process.env.CI_ANTHROPIC_AI_MODEL = selected
     response = argv => {
-      if (argv[1] !== 'run' || argv.includes('id') || argv.includes('/opt/cscb-ci/real-agent-codex-job.sh')) return {}
+      if (argv[1] !== 'run' || argv.includes('codex-probe') || argv.includes('/opt/cscb-ci/real-agent-codex-job.sh')) return {}
       const job = jobForArgv(argv), rows = resultsFor(job, model, selected)
       const at = job.invocations.findIndex(i => (i.model === 'opus') === (kind === 'AI'))
       if (at < 0) return { text: rows.map(resultLine).join('\n') }
@@ -1254,6 +1326,38 @@ describe('heavy execution with fake children', () => {
     expect(stdout).toContain(`recorded: codex-model ${codexModel}\n`)
   })
 
+  test.each(['failure', 'missing', 'malformed', 'banner', 'stale', 'digest', 'selected'] as const)(
+    'Codex probe refuses %s before any mounted job', async kind => {
+      response = argv => {
+        if (!argv.includes('codex-probe')) return {}
+        const record = kind === 'missing' ? '' : kind === 'malformed' ? '{' : kind === 'banner' ? `codex-cli ${CODEX_VERSION}`
+          : JSON.stringify({ ...CODEX_RELEASE, ...(
+            kind === 'stale' ? { version: '0.0.1' } : kind === 'digest' ? { archiveSha256: '0'.repeat(64) }
+              : kind === 'selected' ? { executable: '/other/codex' } : {}) })
+        return { code: kind === 'failure' ? 1 : 0, text: `${process.getuid!()}\n${record}\n` }
+      }
+      expect(await run(false, true)).toBe(false)
+      expect(stdout.join('')).toContain('native install verification failed')
+      expect(codexRuns()).toHaveLength(0)
+      expect(calls.some(c => c.argv.includes('--mount'))).toBe(false)
+      expect(calls.some(c => c.argv[1] === 'rm' && c.argv.at(-1)?.endsWith('-uid'))).toBe(true)
+      expect(probeFlock(join(codex.home, 'codex-login.lock'))).toBe('free')
+    })
+
+  test.each(['absent', 'duplicate', 'foreign', 'unbound'] as const)(
+    'successful Codex trials with %s install evidence cannot establish PASS', async kind => {
+      const rows = codexResults()
+      if (kind === 'unbound') for (const row of rows) row.codexNative = { ...codexNative, imageId: 'sha256:' + 'f'.repeat(64) }
+      const log = codexLog(rows)
+      const text = kind === 'absent' ? log.replace(jobNative, '') : kind === 'duplicate' ? log.replace(trialNative, `${trialNative}\n${trialNative}`)
+        : kind === 'foreign' ? log.replace(trialNative, trialNative + 'x') : log
+      response = argv => argv.includes('/opt/cscb-ci/real-agent-codex-job.sh') ? { text } : {}
+      expect(await run(false, true)).toBe(false)
+      expect(codexRuns()).toHaveLength(1)
+      expect(existsSync(join(output, 'job-codex.json'))).toBe(false)
+      expect(stdout.join('')).toContain(kind === 'unbound' ? 'scenario/trial did not pass' : 'job or trial install evidence differs')
+    })
+
   test('invalid host-key projection refuses the heavy run before build, lock or launch', async () => {
     writeFileSync(codex.config, `model="${codexModel}"\nmodel="duplicate"\n`)
     expect(await run()).toBe(false)
@@ -1265,7 +1369,7 @@ describe('heavy execution with fake children', () => {
   test('Codex positive message-copy counts survive reports and contribute to totals without failing the matrix', async () => {
     const rows = codexResults().map((row, i) => ({ ...row, duplicates: i + 1 }))
     response = argv => argv.includes('/opt/cscb-ci/real-agent-codex-job.sh')
-      ? { text: rows.map(resultLine).join('\n') } : {}
+      ? { text: codexLog(rows) } : {}
     expect(await run()).toBe(true)
     expect(codexRuns()).toHaveLength(1)
     expect(JSON.parse(readFileSync(join(output, 'job-codex.json'), 'utf8')).results).toEqual(rows)
@@ -1295,7 +1399,7 @@ describe('heavy execution with fake children', () => {
       if (kind === 'missing-usage') row.tokens = null
       if (kind === 'malformed-usage') row.tokens!.input = -1
       if (kind === 'zero-usage') row.tokens = { input: 0, output: 0, cache_read: 0, cache_creation: 0 }
-      return { text: rows.map(resultLine).join('\n') }
+      return { text: codexLog(rows) }
     }
     expect(await run(false, codexOnly)).toBe(false)
     expect(jobsRun()).toHaveLength(codexOnly ? 0 : 3)
@@ -1311,7 +1415,7 @@ describe('heavy execution with fake children', () => {
       if (!argv.includes('/opt/cscb-ci/real-agent-codex-job.sh')) return {}
       codex.writeLogin('rotated')
       const secret = generation === 'original' ? codex.tokens.access : fakeToken('', 'codex-access-rotated')
-      return { text: `private diagnostic ${secret}\n` + codexResults().map(resultLine).join('\n') }
+      return { text: `private diagnostic ${secret}\n` + codexLog() }
     }
     expect(await run(false, codexOnly)).toBe(false)
     expect(readFileSync(join(output, 'codex-docker.log'), 'utf8')).toContain('private diagnostic <redacted>')
@@ -1332,16 +1436,16 @@ describe('heavy execution with fake children', () => {
     expect(existsSync(join(output, 'job-codex.json'))).toBe(false)
   })
 
-  test.each((['uid', 'uid-cleanup', 'codex-cleanup', 'inspect', 'inspect-exit', 'inspect-running', 'inspect-memory'] as const).flatMap(kind => [false, true].map(codexOnly => [kind, codexOnly] as const)))('Codex %s (codexOnly=%s) failure prevents PASS', async (kind, codexOnly) => {
+  test.each((['uid', 'uid-cleanup', 'codex-cleanup', 'inspect', 'inspect-image', 'inspect-exit', 'inspect-running', 'inspect-memory'] as const).flatMap(kind => [false, true].map(codexOnly => [kind, codexOnly] as const)))('Codex %s (codexOnly=%s) failure prevents PASS', async (kind, codexOnly) => {
     let cleanupFailures = 0
     response = argv => {
-      if (kind === 'uid' && argv.includes('id')) return { text: String(process.getuid!() + 1) }
+      if (kind === 'uid' && argv.includes('codex-probe')) return { text: String(process.getuid!() + 1) + '\n' + releaseLine + '\n' }
       if (kind === 'uid-cleanup' && argv[1] === 'rm' && argv.at(-1)?.endsWith('-uid')) return { code: 1 }
       if (kind === 'codex-cleanup' && argv[1] === 'rm' && argv.at(-1)?.endsWith('-codex') && cleanupFailures++ === 0) return { code: 1 }
       if (argv[1] === 'container' && argv[2] === 'inspect') {
         if (kind === 'inspect') return { text: 'not JSON' }
         const state = { Running: kind === 'inspect-running', OOMKilled: false, ExitCode: kind === 'inspect-exit' ? 7 : 0 }
-        const row = { Id: 'b'.repeat(64), Config: { Env: [] }, State: state,
+        const row = { Id: 'b'.repeat(64), Image: kind === 'inspect-image' ? 'sha256:' + 'f'.repeat(64) : codexNative.imageId, Config: { Env: [] }, State: state,
           Mounts: [{ Source: codex.auth, Destination: CODEX_LOGIN_TARGET, RW: true }],
           HostConfig: { Memory: kind === 'inspect-memory' ? 1 : Number(MATRIX_MEMORY) + CODEX_EXTRA_MEMORY_BYTES } }
         return { text: JSON.stringify([row]) }

@@ -57,13 +57,11 @@ Argument rules:
 - Run options come only from these arguments. No environment variable or
   file sets one.
 
-For the full check on this shared development box, use the
+For an authorized full check on this shared development box, use the
 [scheduler lanes kit](../../../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run)
-for one exclusive 5-CPU timing batch (test-1, 17 bursts ascending, test-31
-last) and commit-derived heavy Claude invocations, and its separate operator
-entry for test-41, test-78 and the 15 heavy Codex trials on gmahoney-test2. No login
-leaves its owning host, and no Codex work goes to the scheduler. The ordinary
-`/ci` runner below remains the local reference on gmahoney-test2.
+and its separate Collab1 operator entry as described under
+[Authorized integration evidence across two lanes](#authorized-integration-evidence-across-two-lanes).
+The ordinary `/ci` runner remains the local reference on gmahoney-test2.
 
 ### Testing a candidate agent-director dist
 
@@ -150,11 +148,11 @@ resolve transitive prerequisites before launching:
   ordinary work keeps moving. If the scheduler list is unavailable or invalid,
   continue with the same options and `--resume` once it recovers; already
   submitted jobs are preserved.
-- **Collab1:** the operator entry runs test-41 and test-78 in two dedicated
-  Codex shards, then the 15 heavy Codex trials, using gmahoney-test2's own login.
-  The main driver reads the returned evidence and never uses SSH. Missing or
-  failed evidence for either integration gate or the heavy trials fails the
-  combined verdict.
+- **Collab1** runs test-41 and test-78 in separate shards, then all 15 heavy
+  Codex trials, using gmahoney-test2's own login and configured `gpt-6.1-sol`
+  model. The main driver never uses SSH. It checks both gate logs against
+  the verified lane image and every trial against the verified heavy image.
+  Missing, failed or inconsistent evidence fails the combined verdict.
 
   Follow the [keyless operator environment contract](../../../docker/README.md#commands-and-evidence),
   including Claude/OpenAI-family and exact `GH_TOKEN` refusals. No login
@@ -186,9 +184,8 @@ for disabled behavior and the limited profiling scope.
 
 ## Outcomes and exit codes
 
-The verdict reader produces every row but the last, in this precedence. The
-last row, verdict reader failed, is this skill's own. This table is
-documentation only: the reader, not the skill, applies the mapping.
+Only the verdict reader judges the run. This table lists its outcomes in
+order of precedence. The skill handles the last row if the reader itself fails.
 
 | Outcome | Exit | Report |
 |---|---|---|
@@ -197,7 +194,8 @@ documentation only: the reader, not the skill, applies the mapping.
 | Any run with `--inject` | 4 | `INJECTED (not a gate result): <verdict line>`, then `results: <run dir>` |
 | Selective PASS | 3 | `SELECTIVE (not a gate result): PASS: <scripts>`, then the timing summary |
 | Selective FAIL | 1 | `SELECTIVE (not a gate result): <FAIL line>`, then `results: <run dir>` |
-| Full PASS | 0 | `✓ Integration tests passed.`, then the timing summary |
+| Full `PASS` with missing, stale or mismatched Test 41 evidence | 1 | `FAIL: full PASS lacks matching verified Test 41 results`, then `results: <run dir>`. The reader keeps the run directory. |
+| Verified full PASS | 0 | `✓ Integration tests passed.`, then the timing summary |
 | Full FAIL | 1 | `<verdict line>`, then `results: <run dir>` |
 | Verdict reader failed (the skill's own) | 1 | One of the two `verdict reader failed:` lines in [Unknown exits](#unknown-exits). No verdict is read |
 
@@ -208,9 +206,9 @@ documentation only: the reader, not the skill, applies the mapping.
   separated by single spaces, test-1 included.
 - A selective or injected invocation never gets `✓ Integration tests passed.`.
 - Only exit 0 with `✓ Integration tests passed.` is a gate PASS.
-- When a PASS's timing summary cannot be read, the report prints the PASS
-  line, then `timing summary could not be read from <run dir>/results.json`,
-  keeps the run directory and keeps the PASS exit code.
+- If the timing summary is unreadable for a verified full PASS or a selective
+  PASS, the reader keeps the exit code and run directory. It prints the PASS
+  line followed by `timing summary could not be read from <run dir>/results.json`.
 
 Run-level stops and image build failures are FAIL lines like any other. They
 appear inside the `SELECTIVE` prefix or the `INJECTED` wrapper where those
@@ -660,10 +658,10 @@ A refused run is not runnable: exit 2, `NOT RUN: <reason>`, then its
 detail lines. The runner validates arguments, scripts, isolation shard
 count and applicable credentials first, then performs Docker/build/admission
 checks and image read-back. Track B acquires and validates its login/model,
-checks survivors and checks the image testuser UID before its own shards
-start; Track A can already be running. A Track B admission error is then a
-run failure, not an early `NOT RUN`. Relay the reader's actual outcome;
-runtime postcheck and cleanup failures are failures too.
+checks for surviving containers and verifies the image's `testuser` UID
+and Codex install before starting its shards. Track A can already be running,
+so a Track B admission error fails the run. Relay the reader's actual
+outcome, including any postcheck or cleanup failure.
 
 | Refusal | What to do |
 |---|---|
@@ -671,16 +669,17 @@ runtime postcheck and cleanup failures are failures too.
 | A script file not named `test-<n>-<slug>.sh` (such as `test-5.sh` or `test-x-y.sh`), or a `test-*.sh` entry that is not a regular file | Rename or remove the named entry in `tests/integration` |
 | Two scripts with one number | Renumber one of the named files |
 | test-1 is missing | Restore `tests/integration`'s test-1 script |
+| `NOT RUN: A full gate requires test-41-fmk-real-codex.sh` (exit 2) | Restore the canonical Test 41 script in `tests/integration` before retrying |
 | A SCRIPT that matches no script | Use an existing number form or file name |
 | A `# ci-requires:` refusal: an unknown name, a line naming no script, a cycle, a prerequisite that sorts after its dependent, a second line, or a line outside the header comment block | Fix the named script's header as [`tests/README.md`](../../../tests/README.md#script-names-prerequisites-and-canonical-order) says |
 | A fault refusal: an unknown or out-of-run script, or a shard number outside 1 to the effective N | Name a script of the run, or a shard from 1 to the effective N |
 | A missing or bad credential | See [Credentials](#credentials) |
 | `NOT RUN: Codex login isolation requires at least <n> shards; requested --shards <r>` | Use at least the printed minimum, or choose a smaller script selection. A mixed ordinary/Codex run needs at least 2 shards on the current tree |
 | `Codex login scripts must have no prerequisites beyond test-1` | Correct the Codex script's prerequisite unit; do not combine another script with its login-bearing shard |
-| A missing or invalid Codex model, config-key projection or login | Relay the reason. Provision the existing host login and a valid top-level model through the supported host setup; never print the login, edit the host config, or change permissions yourself |
+| A missing or invalid Codex model, config-key projection or login | Relay the reason to the operator for host setup. Never print the login, edit the host config or change permissions yourself |
 | `Another run holds the Codex login; lock stayed busy for 30 minutes` | Wait for that run to retire its container and release the lease, then rerun; do not delete the lock |
 | `An earlier Codex login container remains; retire it before starting another run` or `Could not verify retirement of Codex login containers; admission refused` | Resolve the prior run's cleanup or the failed Docker check first. Inspect only through `bun scripts/safe-docker-inspect.ts docker container inspect NAME`; wrapper failure is final, with no raw inspection fallback |
-| `Codex image testuser UID does not match the runner UID` | Correct the test image/user mismatch before retrying; do not chmod or chown the login |
+| `Codex image testuser UID or native install verification failed` | Have the operator correct the UID mismatch or rebuild the stale or incomplete image from the pinned sources before retrying. Never change login permissions or retag an old image to bypass verification |
 | `NOT RUN: docker does not answer: <error>` | Start Docker, check that `docker info` answers, then re-run |
 | `NOT RUN: docker/Dockerfile.test could not be read (<error>): the base image is the one its FROM instruction names` | Restore `docker/Dockerfile.test`, or fix what the error names (its permissions, the volume), then re-run |
 | `NOT RUN: docker/Dockerfile.test has no FROM instruction: …` or `NOT RUN: docker/Dockerfile.test has <n> FROM instructions: …` | Give `docker/Dockerfile.test` exactly one `FROM` instruction, naming the base image, then re-run |
@@ -741,12 +740,10 @@ requires the existing host Codex login and model. It uses non-empty
 `CODEX_HOME`, otherwise `$HOME/.codex`, and reads the top-level `model`
 from that directory's `config.toml`. The model must be a non-empty string
 matching `[A-Za-z0-9._:/-]+`; a missing, unreadable, malformed or invalid
-model fails Track B before a login-bearing shard starts. The runner supplies this
-value as `CODEX_TEST_MODEL`; it is a plain, non-secret shard variable,
-not an independent model override. `results.json` records `codexModel`
-(null when no Codex login was admitted), and `summary.txt` records
-`recorded: codex-model <name>` when a model was admitted. The model is
-read from the host config for each run, not hard-coded in this skill.
+model fails Track B before a login-bearing shard starts. The runner sets
+the non-secret `CODEX_TEST_MODEL` from that file on each run. You cannot
+override it independently. `results.json` records `codexModel` (null without
+login admission). `summary.txt` records `recorded: codex-model <name>` on admission.
 The bounded scanner decodes only the top-level model value and lexically
 skips every other value. It also sends bounded key paths only as plain
 `CODEX_HOST_CONFIG_KEYS`, at most 128 KiB, by bare `--env` name alongside
@@ -761,14 +758,8 @@ runner UID. The runner reads the login privately for validation,
 redaction and secret scanning; never display, copy, hash, archive,
 chmod or chown it, copy its scratch home, put either in an image or
 repository, or use `docker cp` or `docker commit` on them. Never edit
-the host Codex config. If login provisioning is required, relay the
-runner’s instruction that host `codex login` provisioning is required;
-do not launch host Codex yourself. The read-write mount is intentional:
-Codex 0.166.0's public source is compatible with in-place refresh through
-the symlink; see the [pinned credential-save evidence](../../../docker/README.md#codex-admission-login-and-scratch-lifecycle).
-That source check establishes no native run verdict. A copy or read-only
-mount can leave the host with a consumed token.
-Recheck native save semantics before changing the Codex version.
+the host Codex config. Relay any `codex login` request to the operator
+because sign-in belongs in their terminal. Never launch Codex on the host.
 
 Only the dedicated Codex shard gets one additional read-write bind
 mount: the validated host login file at `/run/codex-login/auth.json`.
@@ -823,10 +814,12 @@ admitted model, three independent trials each; no stop or fallback counts as
 acceptance. All 15 field-readback cases run in every trial. Multipart delivery
 uses the deterministic 5,000-byte body, and duplicate-DM acceptance requires
 two actual identical DM take-ins before counting one.
-Report actual verdicts; completed native observation and synthetic controls
-are not final gate, full CI or heavy acceptance.
+Report the actual verdicts because observations, dry runs and synthetic
+controls alone cannot establish gate, full CI or heavy acceptance.
 
-The heavy leg's AI criteria run on the model set by CI_ANTHROPIC_AI_MODEL, which defaults to CI_ANTHROPIC_MODEL (release runs leave it unset); gate and other scripts use CI_ANTHROPIC_MODEL.
+For Claude, heavy AI criteria use `CI_ANTHROPIC_AI_MODEL`, which defaults to
+`CI_ANTHROPIC_MODEL`. Release runs leave the override unset. Claude gates
+and other Claude scripts use `CI_ANTHROPIC_MODEL`.
 
 Provision `CI_ANTHROPIC_API_KEY`, optional `CI_ANTHROPIC_BASE_URL` and
 `CI_ANTHROPIC_MODEL` in the runner and reader environment through the existing
@@ -849,8 +842,27 @@ input is set; this project's host invocation uses the CI family.
 
 ### The base image
 
-The test image is built `FROM` the base image `cscb-ci-base:v19`, the one
-`docker/Dockerfile.test`'s `FROM` line names. Every admission first checks the
+`docker/Dockerfile.test` uses `cscb-ci-base:v20` for the new native Codex install.
+CI and real-agent tests require Codex CLI `0.179.0` exactly. CSCB supports
+`0.179.0` or later at runtime without checking the Codex version.
+
+Before extraction, `docker/install-real-codex.sh` checks the published native
+release archive `codex-package-x86_64-unknown-linux-musl.tar.gz` against
+the repository's pinned SHA-256.
+Before mounting a login, `/ci` and the local heavy runner probe the exact
+image ID they will run. They compare the image verifier's digest with the
+checkout and use `--verify /opt/codex/0.179.0/codex` to check the selected
+executable and its companions. A version banner cannot prove that identity.
+
+In `results.json`, `codexNative` is null until verification succeeds.
+It then records the image ID, version, target, archive digest and resolved
+executable. Look for the same proof under `recorded: codex-image` in
+`runner.log` and `summary.txt`. The runner checks the install and model
+against Test 41's `codex-native` and `codex-model` records and Test 78's
+`codex-bot native=` record when selected. The heavy job verifies again
+inside its container and records `codexNative` in `job-codex.json` and each trial.
+
+For agent-director, every admission first checks the
 GitHub release by tag `v<AD_VERSION>` (pre-release allowed, draft refused)
 and npm `agent-director/<AD_CLIENT_VERSION>` metadata under any dist-tag,
 verifies release commit/digests and package/lock consistency, and validates
@@ -890,7 +902,8 @@ updates this file.
 
 ## The timing summary and the duration table
 
-After a full or selective PASS, the report prints the timing summary:
+The timing summary for a verified full PASS or a selective PASS follows
+this order.
 
 1. the shard-count line;
 2. the build time with its base-build part, each shard's time and the total:
@@ -966,10 +979,9 @@ Detail: [`docker/README.md`'s The per-shard memory cap and out-of-memory kills](
 - **Every outcome**, a refusal included, releases the run's reservation and
   removes its shard containers, its run-private image tags and its own
   untagged images. No image is removed by its ID, and no removal is forced.
-- **The run directory** is removed by the reader only after it prints a full
-  or selective PASS with its timing summary, or a refusal. Every other run
-  directory is kept: a FAIL, an injected run, a stopped run, a missing or
-  invalid verdict. The `results:` line names it.
+- **The run directory** stays unless the reader prints a refusal or prints
+  the timing summary for a verified full PASS or a selective PASS.
+  The `results:` line or timing warning names the kept directory.
 - **Kept directories** are removed by the operator, by hand, once inspected.
   The disk refusal lists them.
 - **A dead runner**, such as one killed at grace expiry or lost at a reboot,

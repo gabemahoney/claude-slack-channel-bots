@@ -4,8 +4,12 @@ set -euo pipefail
 [[ -e /etc/cscb-ci-image && -f /run/codex-login/auth.json ]] || exit 2
 [[ "${CODEX_TEST_MODEL:-}" =~ ^[A-Za-z0-9._:/-]+$ ]] || exit 64
 [[ -n "${CODEX_HOST_CONFIG_KEYS:-}" ]] || exit 64
-actual="$(/opt/codex/0.166.0/codex --version)"
-[[ "$actual" == 'codex-cli 0.166.0' ]] || exit 1
+# Cross-check the host's login-free probe in the actual job as the driver user.
+[[ "$#" == 17 && "$1" =~ ^sha256:[0-9a-f]{64}$ ]] || exit 64
+image_id=$1
+actual="$(gosu testuser bash /opt/cscb-ci/install-real-codex.sh --verify /opt/codex/0.179.0/codex)"
+[[ -n "$actual" && "$actual" == "$2" ]] || exit 1
+shift 2
 printf 'recorded: native Codex %s\nrecorded: codex-model %s\n' "$actual" "$CODEX_TEST_MODEL"
 [[ "$#" == 15 ]] || exit 64
 gosu testuser bun install /tmp/package.tgz > /tmp/real-agent-install.log 2>&1
@@ -28,9 +32,10 @@ for spec in "$@"; do
     gosu testuser env REAL_AGENT_TRIAL="$trial" bash "/tests/$script" > "$log" 2>&1 || rc=$?
     cat "$log"
     status=0
-    python3 - "$script" "$trial" "$CODEX_TEST_MODEL" "$rc" "$log" <<'PY' || status=$?
+    python3 - "$script" "$trial" "$CODEX_TEST_MODEL" "$rc" "$log" "$image_id" "$actual" <<'PY' || status=$?
 import json,sys
-script,trial,model,rc,path=sys.argv[1:]
+script,trial,model,rc,path,image_id,actual=sys.argv[1:]
+install=json.loads(actual)
 lines=open(path).read().splitlines()
 def unique(prefix):
     values=[line[len(prefix):].strip() for line in lines if line.startswith(prefix)]
@@ -45,13 +50,15 @@ try:
     usage=json.loads(unique('tokens:'))
     if not isinstance(usage,dict) or set(usage)!={'input','output','cache_read','cache_creation'}: raise ValueError()
     if any(type(n) is not int or n<0 for n in usage.values()) or usage['input']+usage['output']<=0: raise ValueError()
+    if [line for line in lines if line.startswith('recorded: codex-native')]!=['recorded: codex-native '+actual]: raise ValueError()
     if unique('recorded: codex-model ')!=model: raise ValueError()
     if unique('recorded: codex-completed ')!='true': raise ValueError()
     if unique('recorded: codex-auth-symlink ')!='true': raise ValueError()
     valid=True
 except (ValueError,TypeError):
     pass
-result={'agent':'codex','completed':valid,'script':script,'trial':int(trial),'version':'0.166.0','model':model,'exit':int(rc),
+result={'agent':'codex','completed':valid,'script':script,'trial':int(trial),'version':install['version'],
+        'codexNative':{'imageId':image_id,'install':install},'model':model,'exit':int(rc),
         'reported':valid,'duplicates':duplicate,'tokens':usage}
 print('real-agent-result: '+json.dumps(result,separators=(',',':')))
 if int(rc)!=0 or not valid: sys.exit(1)
