@@ -214,9 +214,11 @@ export function createThreadMemoryReporting(deps: ThreadMemoryReportingDeps) {
     if (!active(key)) return
     if (deps.episodes.begin(key, THREAD_MEMORY_CHANGED_WHILE_STOPPED) === 'closed') return
     const channels = deps.threadHybridChannels(key)
-    post(key, THREAD_MEMORY_CHANGED_WHILE_STOPPED,
+    if (deps.episodes.post(key, THREAD_MEMORY_CHANGED_WHILE_STOPPED,
       buildThreadMemoryChangedWhileStoppedNotice(ref(key), channels, finding.wording),
-      buildThreadMemoryChangedWhileStoppedLine(key, channels, finding.case, finding.wording))
+      undefined, finding.wording === 'unclean' ? { boxAdmin: true } : undefined)) {
+      log(buildThreadMemoryChangedWhileStoppedLine(key, channels, finding.case, finding.wording))
+    }
   }
   function threadMemoryEvent(event: ThreadMemoryEvent, outage?: ThreadMemoryOutage): void {
     const { key } = event

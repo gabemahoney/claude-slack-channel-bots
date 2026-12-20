@@ -1600,10 +1600,19 @@ status and termination, and records the actual start CLI PID/start identity
 in `cscb-processes`. Without its spool, ordinary shards and host starts keep
 the original start path, environment and cwd, with no harness tmux pre-start.
 
-A separate per-request signal FIFO relays TERM, INT and HUP exactly, before
-and after the client learns the CLI PID. The first interruption sets a 5 s
-broker deadline before KILL and reaping of an unresponsive CLI, and a 6 s
-client deadline bounds interrupted submission and output-reader cleanup.
+The client traps TERM, INT and HUP during request setup, queuing signals
+until the per-request signal FIFO opens and relaying them in delivery order
+across that handoff and before/after CLI PID discovery. Submission continues after
+an early interruption. The 6 s client deadline for interrupted submission
+and output-reader cleanup starts when the client handles the first
+interruption; a signal arriving during a foreground setup utility is handled
+when that utility returns, so the deadline does not bound a stalled utility.
+
+A request-setup failure removes the request and exits with the first handled
+interruption's status, or 70 without an interruption; invalid profile inputs
+exit 64. The broker's first relayed interruption starts its 5 s deadline
+before KILL and reaping of an unresponsive CLI.
+
 Both FIFO readers retain partial lines across read timeouts. The harness
 bounds the broker client to 90 s, relays TERM on expiry and allows 10 s
 before KILL; a timeout prints captured start output and a step-named FAIL.

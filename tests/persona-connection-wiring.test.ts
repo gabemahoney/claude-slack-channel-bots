@@ -1481,7 +1481,7 @@ describe('carry: reply file uploads go through the manager\'s long-lived client 
     const postSpy = spyOn(webA.chat, 'postMessage')
     const bBefore = slackCalls(h.stub(h.B))
 
-    const result = (await client.callTool({ name: 'reply', arguments: { chat_id: CA, text: 'attached', files: [file] } })) as {
+    const result = (await client.callTool({ name: 'reply', arguments: { reply_in: 'channel', chat_id: CA, text: 'attached', files: [file] } })) as {
       isError?: boolean
       content: Array<{ text: string }>
     }
@@ -1489,11 +1489,9 @@ describe('carry: reply file uploads go through the manager\'s long-lived client 
     expect(result.isError).toBeUndefined()
     expect(postSpy).toHaveBeenCalledTimes(1)
     expect(uploadSpy).toHaveBeenCalledTimes(1)
-    const posted = (await postSpy.mock.results[0]!.value) as { ts: string }
     expect(uploadSpy.mock.calls[0]![0]).toEqual({
       channel_id: CA,
       file_uploads: [{ file, filename: 'report.txt' }],
-      thread_ts: posted.ts,
     } as never)
     expect(h.stub(h.A).calls.filesUploadV2).toHaveLength(1)
     expect(slackCalls(h.stub(h.B))).toBe(bBefore)
@@ -1501,7 +1499,7 @@ describe('carry: reply file uploads go through the manager\'s long-lived client 
   })
 
   // Library integration: what the real WebClient's filesUploadV2 sends for the reply's arguments.
-  test('a reply with a mention and two files, on a real long-lived WebClient against a local Slack Web API: each upload URL is asked for under the file\'s own name, and one completion shares both files in the text\'s thread with the mention', async () => {
+  test('an explicit channel reply with a mention and two files, on a real long-lived WebClient against a local Slack Web API: each upload URL uses its file\'s name, and one completion shares both files top level with the mention', async () => {
     const h = harness()
     const mention = '<@U0WIREM01>'
     const postedTs = '1800000000.000001'
@@ -1549,7 +1547,7 @@ describe('carry: reply file uploads go through the manager\'s long-lived client 
 
       let result: unknown
       const output = await outputDuringAsync(async () => {
-        result = await client.callTool({ name: 'reply', arguments: { chat_id: CA, text: `${mention} here is the plan`, files } })
+        result = await client.callTool({ name: 'reply', arguments: { reply_in: 'channel', chat_id: CA, text: `${mention} here is the plan`, files } })
       })
 
       assertNoLeak({ result, calls, output })
@@ -1562,7 +1560,7 @@ describe('carry: reply file uploads go through the manager\'s long-lived client 
       expect(completions).toHaveLength(1)
       const completion = completions[0]!.params
       expect(completion['channel_id']).toBe(CA)
-      expect(completion['thread_ts']).toBe(postedTs)
+      expect(completion['thread_ts']).toBeUndefined()
       expect(completion['initial_comment']).toBe(mention)
       const shared = JSON.parse(completion['files']!) as Array<{ id: string; title: string }>
       expect(Object.fromEntries(shared.map(f => [f.id, f.title]))).toEqual(issuedNames)

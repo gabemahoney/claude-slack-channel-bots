@@ -171,7 +171,7 @@ describe('loading the delivery upgrade in the image', () => {
     // accidental eager credentials import fails on its real missing src edge.
     for (const rel of ['test-helpers', 'fixtures/agent-delivery-upgrade', 'fixtures/claude-covered-versions.ts',
       ...['agent-delivery-upgrade-case.ts', 'agent-delivery-switch.ts', 'transcript-receipts.ts',
-        'stub-submission-audit.ts', 'ended-life.ts', 'fmk-texts.ts'].map(f => `integration/fixtures/${f}`)]) {
+        'stub-submission-audit.ts', 'ad-read-retry.ts', 'ended-life.ts', 'fmk-texts.ts'].map(f => `integration/fixtures/${f}`)]) {
       const dest = join(tree, 'tests', rel)
       mkdirSync(dirname(dest), { recursive: true })
       cpSync(join(import.meta.dir, rel), dest, { recursive: true })

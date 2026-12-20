@@ -511,7 +511,9 @@ messages_waiting() {
     ts="$(scenario_ts)"; text="$(scenario_text "${key}-while-ended")"
     ack "$(push "${key}" "$2" "${ts}" "${text}")"
     wait_until "${EVENT_WAIT_S}" 'queued work while ended not accepted' queued "${key}" "$2" "${ts}" ''
-    slack_wait_messages_waiting "${LABEL[${key}]}" "$3" "${mark}" "${key}" "${key}" 1 > "${EVIDENCE}/${key}-messages-waiting.json"
+    local grace_s
+    grace_s="$(printed DEFAULT_MESSAGES_WAITING_GRACE_PERIOD)"
+    RECORD_WAIT_S="$(( grace_s + EVENT_WAIT_S ))" slack_wait_messages_waiting "${LABEL[${key}]}" "$3" "${mark}" "${key}" "${key}" 1 > "${EVIDENCE}/${key}-messages-waiting.json"
     shared_stub_notice resume "${WORK[${key}]}" "${key}" "${evidence}" > /dev/null
     MANUAL[${key}]=false
     drain "${key}"
@@ -903,6 +905,11 @@ inventory "${FA}" "${alpha_page[@]}"
 ack "$(slack_push_member_joined "${LABEL[${FA}]}" "${ABSENT}" "$(scenario_ts)")"
 wait_until "${EVENT_WAIT_S}" 'live join changed the chosen value' choice_is "${FA}" "${ABSENT}" all
 selected "${FA}" "${ABSENT}" receive_all "$(scenario_text absent-now-joined)"
+# A successful startup arms pending-row recovery independently of automatic
+# restarts. Let that owner stop while alpha is live before deliberately ending
+# it for the full-grace destination proof, as case D's longer setup already does.
+wait_for_log "$(printed unavailableRetryStoppedHead "${FA}")" \
+    "$(( $(printed UNAVAILABLE_RETRY_BASE_S) + EVENT_WAIT_S ))" 'alpha startup retry did not settle before notice setup'
 messages_waiting "${FA}" "${DEST_A}" "${DEST_A}"
 no_changed_report "${FA}" "${start_mark}" f-first-start -
 

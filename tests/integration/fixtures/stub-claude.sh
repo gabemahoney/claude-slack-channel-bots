@@ -242,6 +242,30 @@ stub_record_exit() {
         "${STUB_EXIT_CAUSE}" "$$" "${STUB_EXIT_HASH}" "${EPOCHREALTIME}"
     # Never read or use command substitution in EXIT: bash 5.1's still-armed
     # read -t alarm can longjmp out of the trap through any bash zread caller.
+    local barrier="${STUB_DIR}/stub-claude-exit-barrier.$$" lock_status
+    if [[ -f "${barrier}" && ! -L "${barrier}" ]]; then
+        # The pty signal control holds the journal through this real timeout,
+        # beyond the read alarm. Retry only after its unlock acknowledgement;
+        # no append deadline may race the driver's release. Other callers
+        # retain the single bounded attempt below.
+        { /usr/bin/flock -E 75 -w 0.2 -x 9; } 9>> "${file}" 2>/dev/null
+        lock_status=$?
+        (( lock_status == 75 )) || return 0
+        printf 'ready\n' > "${barrier}.ready" 2>/dev/null || return 0
+        # Outlast the driver's one-second signal-to-exit bound: only that
+        # bound may reject a late release. On failure the driver kills Bash;
+        # this read-only child also ends on its own if the driver disappears.
+        python3 -I -c 'import os, stat, sys, time
+deadline = time.monotonic() + 2
+while time.monotonic() < deadline:
+    try:
+        if stat.S_ISREG(os.lstat(sys.argv[1]).st_mode):
+            sys.exit(0)
+    except FileNotFoundError:
+        pass
+    time.sleep(0.002)
+sys.exit(1)' "${barrier}.released" 2>/dev/null || return 0
+    fi
     { /usr/bin/flock -w 0.2 -x 9 &&
         python3 -I -c 'import os, sys
 if os.fstat(9).st_size <= 65280:

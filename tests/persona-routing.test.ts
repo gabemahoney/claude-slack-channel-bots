@@ -19,7 +19,7 @@ import { createDeliveryReporting, MESSAGE_NOT_SAVED, buildMessageNotSavedNotice 
 import { createOriginalConversationPoster } from '../src/notice-correction.ts'
 import { renderPersonaRef } from '../src/persona-identity.ts'
 import { formatPersonaNotice } from '../src/persona-notifier.ts'
-import { buildThreadMemoryChangedWhileStoppedNotice } from '../src/thread-memory-reports.ts'
+import { buildThreadMemoryChangedWhileStoppedLine } from '../src/thread-memory-reports.ts'
 import { LIVENESS_READING_DEAD_ENDED } from '../src/liveness-reading.ts'
 import { sanitizeFilename } from '../src/lib.ts'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
@@ -41,7 +41,7 @@ import { OWN_ROOT_CLOCK_SKEW_MS, THREAD_REPLY_HOLD_MS } from '../src/delivery-co
 import { createChannelDeliveryStore } from '../src/channel-delivery.ts'
 import { configBytes, makeSharedAuthority, makeMembershipHarness, membershipPage, sharedRecoveryRequest } from './test-helpers/shared-channels.ts'
 import { makeReloadHarness } from './test-helpers/reload-harness.ts'
-import { formatPersonaDiagnostic, PERSONA_OPEN_CHANNEL, openChannelCause, PERSONA_THREAD_STAMP_UNDECIDED, threadStampUndecidedCause } from '../src/persona-diagnostics.ts'
+import { formatPersonaDiagnostic, PERSONA_OPEN_CHANNEL, openChannelCause, PERSONA_THREAD_STAMP_UNDECIDED, threadStampUndecidedCause, THREAD_MEMORY_CHANGED_WHILE_STOPPED } from '../src/persona-diagnostics.ts'
 import { createPersonaEpisodes } from '../src/persona-episodes.ts'
 import { makeMultiPersonaConfig, type PersonaSpec } from './test-helpers/persona-config.ts'
 import { makeQueue, withoutItemIds } from './test-helpers/delivery-queue.ts'
@@ -1274,7 +1274,7 @@ test.each(['strict', 'open'] as const)('%s staged restoration holds thread-depen
     assertNoLeak({ logs, captured: run.captured() })
     // Owned restoration is reviewed on the next start; it is never activated
     // by the running owner's ordinary detection tick.
-    // The recovery warning below requires an actual unclean stop. A refused
+    // The log-only unclean-stop report below requires an actual crash. A refused
     // review start now leaves durable state untouched and cannot dirty a seal.
     await preparation.stop(); await run.crash()
     const review = await h.start({ threadMemory: {} })
@@ -1303,12 +1303,10 @@ test.each(['strict', 'open'] as const)('%s staged restoration holds thread-depen
     expect(restart.launches).toEqual([])
     expect(['alpha', 'beta'].map(isRestartPendingOrActive)).toEqual([false, false])
     expect(notices).toEqual([])
-    expect(run.slackPosts()).toEqual([{ method: 'chat.postMessage', args: {
-      channel: CB,
-      text: formatPersonaNotice({ name: 'alpha', key: 'alpha' },
-        buildThreadMemoryChangedWhileStoppedNotice(renderPersonaRef('alpha', 'alpha'), [CA], 'unclean')),
-      metadata: SERVER_POST_METADATA,
-    } }])
+    expect(run.slackPosts()).toEqual([])
+    expect(run.logs.filter(line => line.startsWith(`[slack] ${THREAD_MEMORY_CHANGED_WHILE_STOPPED}:`))).toEqual([
+      buildThreadMemoryChangedWhileStoppedLine('alpha', [CA], 'unclean-stop', 'unclean'),
+    ])
     assertNoLeak({ logs, captured: run.captured() })
   } finally { await preparation?.stop(); await h.cleanup() }
 })
@@ -1704,7 +1702,7 @@ describe.each(['strict', 'open'] as const)('%s own-post joins through intake and
       const text = 'a new thread from CSCB'
       if (surface === 'notice') await h.notifier.notify('alpha', text)
       else {
-        await h.reply('alpha', { chat_id: CA, text })
+        await h.reply('alpha', { reply_in: 'channel', chat_id: CA, text })
         expect(h.replyResults).toEqual([{ content: [{ type: 'text', text: `Sent 1 message(s) to ${CA} [ts: ${THREAD_ROOTS.primary}]` }] }])
       }
       expect(stub.calls.postMessage).toHaveLength(1)
@@ -1756,7 +1754,7 @@ describe.each(['strict', 'open'] as const)('%s own-post joins through intake and
     // Strict mode refuses reply tools in off channels; server notices still
     // post to their configured destination and must never establish a join.
     if (target === 'off') await h.notifier.notify('alpha', 'posted outside thread following')
-    else await h.reply('alpha', { chat_id: channel, text: 'posted outside thread following' })
+    else await h.reply('alpha', { reply_in: 'channel', chat_id: channel, text: 'posted outside thread following' })
     expect(stub.calls.postMessage).toHaveLength(1)
     expect(stub.calls.postMessage[0]!.channel).toBe(channel)
     expect(t.memory.joins('alpha')).toEqual([])
@@ -2437,7 +2435,7 @@ describe.each(['strict', 'open'] as const)('%s Post Hold routing through real ow
     const stub = h.p(name).stub, answer = makeDeferredWebApiCall(), posted = stub.calls.postMessage.length
     stub.script.post.push(answer.outcome)
     const from = Date.now()
-    const call = h.reply(name, { chat_id: A, text: 'posted before Slack answers', ...args })
+    const call = h.reply(name, { reply_in: 'channel', chat_id: A, text: 'posted before Slack answers', ...args })
     for (let turn = 0; turn < 100 && stub.calls.postMessage.length === posted; turn++) await h.threads!.clock.flush()
     expect(stub.calls.postMessage).toHaveLength(posted + 1)
     const to = Date.now()
@@ -2463,7 +2461,7 @@ describe.each(['strict', 'open'] as const)('%s Post Hold routing through real ow
 
   test('SR-9.11: an unrelated thread decision runs while a Post Hold store fsync is unfinished', async () => {
     const { h, t, queueIo } = await postHarness({ threadMemory: { monotonicNow: () => 5_000, postHolds: 'record' } })
-    const post = await heldPost(h, { thread_ts: R }), store = holdStore(queueIo)
+    const post = await heldPost(h, { reply_in: 'thread', thread_ts: R }), store = holdStore(queueIo)
     const first = humanReply(), other = humanReply({ thread_ts: THREAD_ROOTS.secondary })
     const work = Promise.all([h.receive(first, ['alpha']), h.receive(other, ['alpha'])])
     try {
@@ -2481,7 +2479,7 @@ describe.each(['strict', 'open'] as const)('%s Post Hold routing through real ow
 
   test('SR-9.11: a Post Hold thread event waits for registration and holds the unrelated decision behind it', async () => {
     const { h, t, queueIo } = await postHarness({ threadMemory: { monotonicNow: () => 5_000, postHolds: 'record' } })
-    const post = await heldPost(h, { thread_ts: R }), store = holdStore(queueIo)
+    const post = await heldPost(h, { reply_in: 'thread', thread_ts: R }), store = holdStore(queueIo)
     const first = humanReply(), next = humanReply(), behind = humanReply({ thread_ts: THREAD_ROOTS.secondary })
     const atRead: number[][] = [], view = t.memory.view.bind(t.memory)
     t.memory.view = (key, channel, root) => {
@@ -2505,7 +2503,7 @@ describe.each(['strict', 'open'] as const)('%s Post Hold routing through real ow
 
   test('SR-9.11: a failed group fails every join and Post Hold store, applies no effect and preserves decisions made ahead of its fsync', async () => {
     const { h, t, queueIo, events } = await postHarness({ threadMemory: { monotonicNow: () => 5_000, postHolds: 'record' } })
-    const post = await heldPost(h, { thread_ts: R }), store = holdStore(queueIo)
+    const post = await heldPost(h, { reply_in: 'thread', thread_ts: R }), store = holdStore(queueIo)
     const roots = [THREAD_ROOTS.secondary, THREAD_ROOTS.third]
     const mentions = roots.map(ts => makeChannelMessage({ channel: A, ts, text: mentionText(h.p('alpha').stub.identity.botUserId) }))
     const held = humanReply(), dropped = humanReply({ thread_ts: '1700000000.000099' })
@@ -2535,7 +2533,7 @@ describe.each(['strict', 'open'] as const)('%s Post Hold routing through real ow
 
   test("a reply in P's thread before Slack answers P's post there is held for that post and acknowledged while the answer waits", async () => {
     const { h, t, received, settleFeedback } = await postHarness({ sessions: [] })
-    const post = await heldPost(h, { thread_ts: R })
+    const post = await heldPost(h, { reply_in: 'thread', thread_ts: R })
     try {
       expect(post.operation).toBeDefined()
       const stamp = t.fact({ channel: A }).stamp, before = t.memory.clock('alpha'), calls = h.p('alpha').stub.callLog.length
@@ -2609,7 +2607,7 @@ describe.each(['strict', 'open'] as const)('%s Post Hold routing through real ow
   test('with P\'s view unknown, a covering post stores a Post Hold with root_unknown', async () => {
     const { h, t, received } = await postHarness({ unreadable: true })
     expect(t.memory.view('alpha', A, R)).toBe('unknown')
-    const post = await heldPost(h, { thread_ts: R })
+    const post = await heldPost(h, { reply_in: 'thread', thread_ts: R })
     try {
       const stamp = t.fact({ channel: A }).stamp, calls = h.p('alpha').stub.callLog.length
       await h.receive(humanReply(), ['alpha'])
@@ -2625,7 +2623,7 @@ describe.each(['strict', 'open'] as const)('%s Post Hold routing through real ow
   test("a post-intent read back from the journal covers nothing while P's journal is unread, then covers once it is read", async () => {
     const shared = mkdtempSync(join(dir, 'authority-'))
     const first = await postHarness({ channelDelivery: { stateDir: shared } })
-    const post = await heldPost(first.h, { thread_ts: R })
+    const post = await heldPost(first.h, { reply_in: 'thread', thread_ts: R })
     // Stopped before Slack answers, as at a crash: the intent stays unresolved on disk.
     await first.t.crash(); await post.settle(); await first.h.queue.stop()
     expect(readThreads(dir).flatMap(r => r.kind === 'post-intent' ? [r.operationId] : [])).toEqual([post.operation!])
@@ -2645,7 +2643,7 @@ describe.each(['strict', 'open'] as const)('%s Post Hold routing through real ow
 
   test('a post whose stamp went stale through the authority\'s publication covers nothing', async () => {
     const { h, t } = await postHarness()
-    const post = await heldPost(h, { thread_ts: R })
+    const post = await heldPost(h, { reply_in: 'thread', thread_ts: R })
     try {
       expect(t.choose('mentions', 'alpha', A).kind).toBe('applied')
       expect(t.choose('thread_hybrid', 'alpha', A).kind).toBe('applied')
@@ -2662,7 +2660,7 @@ describe.each(['strict', 'open'] as const)('%s Post Hold routing through real ow
     await h.receive(makeChannelMessage({ channel: A, ts: joinedRoot, text: mentionText(botUserId) }), ['alpha'])
     expect(t.memory.view('alpha', A, joinedRoot)).toBe('joined')
     // One post covers R by root; a top-level one covers joinedRoot by issue time.
-    const inThread = await heldPost(h, { thread_ts: R }), topLevel = await heldPost(h)
+    const inThread = await heldPost(h, { reply_in: 'thread', thread_ts: R }), topLevel = await heldPost(h)
     try {
       const events = [
         { via: 'mention', event: humanReply({ text: mentionText(botUserId) }) },
@@ -2697,7 +2695,7 @@ describe.each(['strict', 'open'] as const)('%s Post Hold routing through real ow
       },
     })
     const { h, t, received } = await postHarness({ channelDelivery: { stateDir: dir, authority } })
-    const post = await heldPost(h, { thread_ts: R })
+    const post = await heldPost(h, { reply_in: 'thread', thread_ts: R })
     try {
       const stamp = t.fact({ channel: A }).stamp, calls = h.p('alpha').stub.callLog.length, event = humanReply()
       unsynced = true
@@ -2722,7 +2720,7 @@ describe.each(['strict', 'open'] as const)('%s Post Hold routing through real ow
 
   test('with no joins dependency a covered reply is never stored or acknowledged', async () => {
     const { h, received } = await postHarness({ threadMemory: { joins: false } })
-    const post = await heldPost(h, { thread_ts: R })
+    const post = await heldPost(h, { reply_in: 'thread', thread_ts: R })
     try {
       const calls = h.p('alpha').stub.callLog.length
       await h.receive(humanReply(), ['alpha'])
@@ -2736,7 +2734,7 @@ describe.each(['strict', 'open'] as const)('%s Post Hold routing through real ow
 
   test('a repeated Event for a Post Hold stores nothing more and gets no queued feedback or preparation', async () => {
     const { h, received, settleFeedback } = await postHarness()
-    const post = await heldPost(h, { thread_ts: R })
+    const post = await heldPost(h, { reply_in: 'thread', thread_ts: R })
     try {
       const calls = h.p('alpha').stub.callLog.length, event = humanReply()
       await h.receive(event, ['alpha'])
@@ -2752,7 +2750,7 @@ describe.each(['strict', 'open'] as const)('%s Post Hold routing through real ow
   test.each([['healthy', false], ['initially failing', true]] as const)('P held and Q accepted share one aggregate ack with a %s Q store', async (_label, failQ) => {
     const { h, t, received, queueIo, settleFeedback } = await postHarness()
     expect(t.choose('all', 'beta', A).kind).toBe('applied')
-    const post = await heldPost(h, { thread_ts: R })
+    const post = await heldPost(h, { reply_in: 'thread', thread_ts: R })
     try {
       const calls = h.p('alpha').stub.callLog.length, event = humanReply(), atAck: unknown[] = []
       if (failQ) queueIo.fail('writeSync', 'beta', { match: path => path === queuePath(dir, 'beta') })
@@ -2784,7 +2782,7 @@ describe.each(['strict', 'open'] as const)('%s Post Hold routing through real ow
     let release!: () => void
     const pending = new Promise<void>(done => { release = done })
     const { h, t, received } = await postHarness({ threadMemory: { onHoldStored: () => pending } })
-    const post = await heldPost(h, { thread_ts: R })
+    const post = await heldPost(h, { reply_in: 'thread', thread_ts: R })
     let pFinished = false, qFinished = false
     const p = h.receive(humanReply(), ['alpha']).then(() => { pFinished = true })
     const q = h.receive(makeChannelMessage({ channel: B }), ['beta']).then(() => { qFinished = true })
@@ -2801,7 +2799,7 @@ describe.each(['strict', 'open'] as const)('%s Post Hold routing through real ow
 
   test("another persona's pending post never covers P's reply", async () => {
     const { h, t } = await postHarness()
-    const post = await heldPost(h, { thread_ts: R }, 'beta')
+    const post = await heldPost(h, { reply_in: 'thread', thread_ts: R }, 'beta')
     try {
       await h.receive(humanReply(), ['alpha', 'beta'])
       expect(acks(h)).toHaveLength(1)
@@ -2830,7 +2828,7 @@ describe.each(['strict', 'open'] as const)('%s Post Hold routing through real ow
 
     test('a stored Post Hold registers once, in its store turn before the ack and onHoldStored, with its seq, posts, root and the receipt reading', async () => {
       const { h, t, receipt } = await registering()
-      const first = await heldPost(h, { thread_ts: R }), second = await heldPost(h, { thread_ts: R })
+      const first = await heldPost(h, { reply_in: 'thread', thread_ts: R }), second = await heldPost(h, { reply_in: 'thread', thread_ts: R })
       try {
         const stamp = t.fact({ channel: A }).stamp, operations = [first.operation!, second.operation!], kept = ['monotonic', 'archive:alpha', 'held:alpha', 'ack', 'hold-stored:alpha']
         await h.receive(humanReply(), ['alpha'])
@@ -2856,7 +2854,7 @@ describe.each(['strict', 'open'] as const)('%s Post Hold routing through real ow
       expect(h.queued('alpha')[0]!.hold).toMatchObject({ kind: 'memory', state: 'unresolved' })
       expect(h.holdStored).toEqual(['alpha'])
       expect(h.heldPostHolds).toEqual([])
-      const post = await heldPost(h, { thread_ts: R })
+      const post = await heldPost(h, { reply_in: 'thread', thread_ts: R })
       try {
         await receipt.advance(40)
         await h.receive(humanReply({ text: "a reply covered by P's post" }), ['alpha'])
@@ -2867,7 +2865,7 @@ describe.each(['strict', 'open'] as const)('%s Post Hold routing through real ow
 
     test('drops, accepted messages, a failed store and a duplicate register nothing; only the stored retry registers, with its own reading', async () => {
       const { h, receipt, queueIo } = await registering()
-      const post = await heldPost(h, { thread_ts: R })
+      const post = await heldPost(h, { reply_in: 'thread', thread_ts: R })
       try {
         const S = THREAD_ROOTS.secondary, botUserId = h.p('alpha').stub.identity.botUserId
         for (const event of [
@@ -2890,7 +2888,7 @@ describe.each(['strict', 'open'] as const)('%s Post Hold routing through real ow
 
     test('a hold decision skipped for want of the joins dependency registers nothing', async () => {
       const { h } = await registering({ threadMemory: { joins: false } })
-      const post = await heldPost(h, { thread_ts: R })
+      const post = await heldPost(h, { reply_in: 'thread', thread_ts: R })
       try {
         await h.receive(humanReply(), ['alpha'])
         expect(h.pendingOwnPostReads).toEqual([['alpha', A]])
@@ -2902,7 +2900,7 @@ describe.each(['strict', 'open'] as const)('%s Post Hold routing through real ow
 
     test.each(['record', 'throw'] as const)('a held that does not throw or throws (%s) leaves the stores, acks, hook calls and later intake unchanged', async variant => {
       const { h, events } = await registering({}, variant)
-      const post = await heldPost(h, { thread_ts: R })
+      const post = await heldPost(h, { reply_in: 'thread', thread_ts: R })
       try {
         await h.receive(humanReply(), ['alpha'])
         await h.receive(humanReply({ text: 'a second reply before Slack answers' }), ['alpha'])
@@ -2918,7 +2916,7 @@ describe.each(['strict', 'open'] as const)('%s Post Hold routing through real ow
 
     test('two recipients of one delivery share its reading; a redelivery after a sibling store fails reads again, and only stores that succeed register', async () => {
       const { h, receipt, queueIo } = await registering()
-      const alphaPost = await heldPost(h, { thread_ts: R }), betaPost = await heldPost(h, { thread_ts: R }, 'beta')
+      const alphaPost = await heldPost(h, { reply_in: 'thread', thread_ts: R }), betaPost = await heldPost(h, { reply_in: 'thread', thread_ts: R }, 'beta')
       try {
         const event = humanReply(), byKey = (calls: typeof h.heldPostHolds) => [...calls].sort((a, b) => a.key.localeCompare(b.key))
         queueIo.fail('writeSync', 'beta', { match: path => path === queuePath(dir, 'beta') })
@@ -2944,7 +2942,7 @@ describe.each(['strict', 'open'] as const)('%s Post Hold routing through real ow
 
     test.each(['record', 'throw'] as const)('a held that records (%s) leaves no outcome retained once intake returns', async variant => {
       const { h, queueIo } = await registering({}, variant)
-      const post = await heldPost(h, { thread_ts: R }), store = holdStore(queueIo)
+      const post = await heldPost(h, { reply_in: 'thread', thread_ts: R }), store = holdStore(queueIo)
       const intake = h.receive(humanReply(), ['alpha'])
       try {
         await store.reached
@@ -2960,7 +2958,7 @@ describe.each(['strict', 'open'] as const)('%s Post Hold routing through real ow
     test.each(['monotonicNow', 'postHolds'] as const)('with only %s, a Post Hold is stored and acknowledged as without both, and nothing registers', async only => {
       const receipt = createFakeClock({ start: RECEIPT_START })
       const { h } = await postHarness({ threadMemory: only === 'monotonicNow' ? { monotonicNow: receipt.now } : { postHolds: 'record' } })
-      const post = await heldPost(h, { thread_ts: R })
+      const post = await heldPost(h, { reply_in: 'thread', thread_ts: R })
       try {
         await h.receive(humanReply(), ['alpha'])
         expect(h.queued('alpha')[0]!.hold).toMatchObject({ kind: 'post', state: 'unresolved' })
@@ -2980,7 +2978,7 @@ describe.each(['strict', 'open'] as const)('%s Post Hold routing through real ow
 
     test('b.gkw preparation admission: a root burst leaves room for a reply and the 3000 ms Post Hold resolution before its tail fixation', async () => {
       const { h, t, queueIo } = await resolving(), holds = h.resolvers!
-      const post = await heldPost(h, { thread_ts: R })
+      const post = await heldPost(h, { reply_in: 'thread', thread_ts: R })
       await h.receive(humanReply(), ['alpha'])
       expect(h.heldPostHolds.map(call => [call.key, call.hold.seq, call.hold.receivedAt])).toEqual([['alpha', 1, 0]])
       expect(h.queue.item('alpha', 1)!.hold?.state).toBe('unresolved')
@@ -3036,7 +3034,7 @@ describe.each(['strict', 'open'] as const)('%s Post Hold routing through real ow
       "a post that %s while its reply's Post Hold store waits on disk resolves that hold durably as the store finishes, before THREAD_REPLY_HOLD_MS", async (_label, outcome, queued) => {
         const { h, t, queueIo, received, settleFeedback } = await resolving()
         setReactions(h, { alpha: { queued: queued === 'Off' ? false : 'alpha_queue' } })
-        const holds = h.resolvers!, post = await heldPost(h, { thread_ts: R }), event = humanReply()
+        const holds = h.resolvers!, post = await heldPost(h, { reply_in: 'thread', thread_ts: R }), event = humanReply()
         const calls = h.p('alpha').stub.callLog.length, store = holdStore(queueIo)
         const intake = h.receive(event, ['alpha'])
         try {
@@ -3081,7 +3079,7 @@ describe.each(['strict', 'open'] as const)('%s Post Hold routing through real ow
     test.each(['its store fails', 'the queue rejects after the decision', 'the resolver stops while the store waits'] as const)(
       'when %s, the outcome landing meanwhile is not retained once intake returns', async ending => {
         const { h, queueIo } = await resolving()
-        const holds = h.resolvers!, post = await heldPost(h, { thread_ts: R }), store = holdStore(queueIo)
+        const holds = h.resolvers!, post = await heldPost(h, { reply_in: 'thread', thread_ts: R }), store = holdStore(queueIo)
         if (ending === 'the queue rejects after the decision') {
           store.release()
           h.queue.acceptDecided = async (_key, _slackKey, decide) => {

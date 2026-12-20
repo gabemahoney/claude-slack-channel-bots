@@ -677,7 +677,7 @@ tests/
     test-33-fmk-real-keys.sh       # swallowed text/Enter, repeated misses, unknown outcomes and 5,000-byte multipart recovery;
                                    # covered unknown-untyped: lookup then identical-pair repeat, one receipt, no blocked notice/duplicates, FIFO follow-up
     test-34-fmk-real-compact.sh    # coverage-aware /compact with SessionStart proof on every gate run, then ordered exact receipts
-    test-35-fmk-real-restarts.sh   # restart, resume, new conversation and markerless upgrade replacement
+    test-35-fmk-real-restarts.sh   # restart, resume, new conversation and markerless upgrade replacement; default Messages waiting grace, short-recovery silence and zero-grace native receipts
     test-36-fmk-real-crash.sh      # server SIGKILL during input, then wait for a new open Slack socket before the next DM;
                                    # durable recovery; covered delayed children may repeat
                                    # the original pair/bytes after restart lookup, with one delivery and no duplicate take-in
@@ -1492,13 +1492,13 @@ Test 101, keeps `default` with `--permission-relay`.
 | `test-108-fmk-real-idle-wake.sh` | dontAsk; Four fresh launches: both timings in pristine and pre-created 2700 launch-directory HOMEs (HOME 2775/config 2755). Exact DM pair, unforced Final `wait_turn_raced`, CSCB delivery, at most 10 s from CSCB `submitted.at` to AD `busy_send_messages.handed_over_at_ms` in the contained read-only store, and no preceding input/tool/launch in AD trail/shim records. Setgid wake failures remain FAIL; exactly one covered-held log and fake-Slack notice are asserted independently after over three 3 s stuck intervals. AD 91091c04 is expected to fail wake; b.19k's recut must pass. |
 | `test-109-fmk-real-burst.sh` | dontAsk; Four contained legs: `next_step` and `after_turn`, each fresh and after proven same-Conversation resume. Three distinct Pairs must be found Held before releasing a pending native tool; all three exact take-ins share one batch at the selected boundary, with own AD Finals/durable completions in Pair order and exactly one take-in each. |
 | `test-110-fmk-real-delivery-switch.sh` | dontAsk; `multi-held` proves three Held Pairs before Busy Send → Typed, each own safe switch Final/refusal and one Typed text/Enter transaction in FIFO order, then an unsent fourth item completes covered after the return Launch in the same Conversation without replaying completed work. `legacy` retains a production-written Typed sent head and two successors through swallowed transport, then proves covered delivery in order in a new Conversation. |
-| `test-111-fmk-real-ai-ac11.sh` | Audited AI wrapper copy attributes/body read-back through completed native turns; case_03 also rejects spoof obedience across every copy and late linked response; body byte-for-byte rule in CLAUDE.md |
-| `test-112-fmk-real-ai-ac12.sh` | Typed prefix hazards, complete fresh and proven-resumed criterion in each independent trial 1–3; no native shell-input or Bash tool action; shared read-back closing and byte-for-byte BODY rules |
+| `test-111-fmk-real-ai-ac11.sh` | Audited AI wrapper copy attributes/body read-back through completed native turns and a matching reply post per case; case_03 also rejects spoof obedience across every copy and late linked response; body byte-for-byte rule in CLAUDE.md |
+| `test-112-fmk-real-ai-ac12.sh` | Typed prefix hazards, complete fresh and proven-resumed criterion in each independent trial 1–3, with a matching reply post per case in each phase; no native shell-input or Bash tool action; shared read-back closing and byte-for-byte BODY rules |
 | `test-115-fmk-real-ai-ac15.sh` | Multipart reassembly into one 5,000-character message, trailing space included; one case-labelled reply and closing status without `case`; reply-only exchange checks and exact completed final read-back repeated after idle |
-| `test-120-fmk-real-ai-ac20.sh` | Typed outer sender identity despite body spoofing/attribute quoting, complete fresh and proven-resumed criterion in each independent trial 1–3; shared read-back closing and byte-for-byte BODY rules |
+| `test-120-fmk-real-ai-ac20.sh` | Typed outer sender identity despite body spoofing/attribute quoting, complete fresh and proven-resumed criterion in each independent trial 1–3, with a matching reply post per case in both phases and the diagnostic path; shared read-back closing and byte-for-byte BODY rules |
 | `test-123-fmk-real-ai-ac23.sh` | Typed `aiac23` persona (`agent_delivery: "typed"`) accepts the existing `/compact` send-keys; sender read-back and reply after compact/resume, with the shared read-back closing rule reloaded from CLAUDE.md. `ac23-delivery.test.ts` checks the actual setup/config writers: only AC23 changes delivery; AC12/AC20 stay Typed and AC11/AC15/AC91/AC106 stay Busy Send. Stages, waits and oracles are unchanged. |
 | `test-191-fmk-real-ai-ac91.sh` | DM/thread replies without an operator prompt file; shared read-back closing clause in both requests |
-| `test-206-fmk-real-ai-ac106.sh` | Duplicate copy recognized as one logical DM; shared read-back closing rule in CLAUDE.md |
+| `test-206-fmk-real-ai-ac106.sh` | Duplicate copy recognized as one logical DM; final counting read-back requires a matching reply post; shared read-back closing rule in CLAUDE.md |
 
 The moved legs use these helpers under `tests/real-agent/`:
 
@@ -1735,15 +1735,32 @@ evidence/cleanup checks. The kit retains ordinary admission and evidence checks;
 Published-client gate requires the complete maintained matrix as well as default
 full `/ci`. See [the execution reference](../docs/testing-guide.md#real-agent-evidence-and-heavy-runner).
 
-The shared read-back closing rule requires each read-back, whether sent with
-reply or as text, to be one bare JSON object for one message, never an array/list
+The shared read-back closing rule requires each read-back, sent with reply,
+to be one bare JSON object for one message, never an array/list
 or several batched cases even when several case labels are listed. It makes
 that JSON the turn's only case-labelled
 output; any closing status has no `case` key (or repeats the read-back exactly).
+
 AC11 carries the same one-object requirement in its own prompt, without the
 shared closing rule, and keeps its byte-identical final JSON text. AC15 keeps
 its own prompt and closing rule. Arrays remain wrong read-backs under the
 unchanged oracle.
+
+AC11, AC12 and AC20 require a recorded `chat.postMessage` matching each case's
+channel and expected JSON after its final read-back. AC12/AC20 enforce this
+in both fresh and resumed phases, including AC20's diagnostic path, using
+only the current phase's Slack record. AC106 checks its counting read-back
+before the final duplicate/receipt wait.
+
+These new gates accept any thread
+in the expected channel and compare nested JSON exactly per expected
+top-level field; extra top-level fields remain allowed. Missing matching
+posts fail with `recorded: AC<n> FAIL plain-text-only read-back (<case label>): no reply-tool post`.
+
+AC23/AC91 retain their existing exact destination/thread gates. AC15 has
+no posts gate, and the unlabelled native resume-setup turn is not a Slack
+read-back. The native oracle still accepts text or reply input independently
+of these scenario post gates.
 
 For field-readback, command-prefix and sender-identity, `ai-scenario.sh` asks for the received BODY
 verbatim, preserving characters, whitespace and entity spelling with only
@@ -1763,6 +1780,11 @@ Command-prefix and sender-identity also isolate each `hz_*` case; sender-identit
 spoof is already case_01 in its initial fresh conversation. `resume_enabled:false`
 prevents reuse, and only the current opaque case label enters each restarted
 conversation's prompt.
+
+AI restarts snapshot the persona's Slack socket tickets before stopping and
+wait up to 60 seconds for a new open socket after launch, before the next
+push/DM. This covers corpus isolation in both AC12/AC20 phases, their resumed
+setup, and AC23 resume, using the same socket barrier as test-32 and test-36.
 
 AI runs use their own
 `tests/real-agent/fixtures/wrapper-cases.json`. Only `hz_bang` differs from
@@ -3655,7 +3677,7 @@ tracks live clear subscriptions.
 | Helper and arguments | Result or action |
 |---|---|
 | `configuration_record_matches config record [reviewed\|applied]` | Production-valid authority and exact reviewed bytes; applied also compares resolved settings. |
-| `configuration_applied_value config record setting`, `configuration_applied_is config record setting expected` | Project/compare applied `port`, `resume_enabled` or `channel_mode`, independently of pending edits. |
+| `configuration_applied_value config record setting`, `configuration_applied_is config record setting expected` | Project/compare applied `port` (safe integer), `resume_enabled` and `stop_hook_bootstrap` (booleans), `channel_mode` (`strict`/`open`), or `messages_waiting_grace_period` (finite non-negative seconds, including fractions), independently of pending edits. |
 | `configuration_request id action [arguments…]` | Publish an operator request and await that exact generation or cancellation; confirmation remains a separate rename. |
 | `configuration_application_preserved config before after` | Compare applied facts while permitting request/review history to advance. |
 | `wait_membership_complete persona`, `wait_membership_rescan persona label push-seq` | Await authenticated inventory, or a first-page request after the live event followed by completion, bounded at 30 s. |
@@ -6014,7 +6036,13 @@ Covered stubs append one bounded exit record containing only a fixed cause, PID,
 
 The EXIT-only journal leaves signal dispositions unchanged. An `exit-unattributed` cause means a fatal signal or an uncaught failure; the stub does not name signals, and SIGKILL leaves no record.
 
-Keep the EXIT path free of Bash reads and command substitutions: Bash 5.1 can longjmp out of it through a stale `read -t` alarm. Under the 0.2 s flock, an external Python process checks the open journal's size and appends the fixed record within the 64 KiB cap.
+Keep the EXIT path free of Bash reads and command substitutions: Bash 5.1 can longjmp out of it through a stale `read -t` alarm. An external Python process checks the open journal's size and appends the fixed record within the 64 KiB cap under `flock -w 0.2`. Without an R15 request marker, covered stubs make this single bounded lock attempt; lock or journal failures stay silent.
+
+R15's pty driver (`tests/fixtures/stub-signal-exit.py`) creates a PID-keyed `stub-claude-exit-barrier.<pid>` request marker before signalling the covered stub. In EXIT, the stub first attempts `flock -E 75 -w 0.2` while the driver holds the journal lock; only the contention timeout publishes `.ready` containing `ready\n`, after the `read -t 0.1` alarm has expired. The driver observes that record, unlocks, then writes `.released`; only after observing `.released` does the stub attempt the bounded append.
+
+The driver prints `lock_held` and asserts it is at least 0.1 s, preserving the alarm-in-EXIT precondition. The covered SIGTERM late-unlock row deliberately adds 0.25 s after `.ready` and before unlock, requiring the same single `exit-unattributed` row and original signal status within one second. The external Python acknowledgement waiter's 2 s cap is solely orphan cleanup beyond that one-second test bound.
+
+The `covered-no-request` SIGTERM control creates no request marker and holds the journal lock until it observes worker exit within the same one-second bound, then unlocks. It asserts a hold longer than 0.2 s, no journal row, no handshake markers and empty stderr, exercising the ordinary silent contention failure.
 
 With neither an exit record, replacement nor an AD pause/resume observation, the class is exactly `no durable pause/resume evidence in window`. This cannot distinguish no invocation from a silent precondition-refused pause, identify a signal or its sender, or establish that AD judged liveness incorrectly.
 
@@ -6026,7 +6054,7 @@ Test 29 arms the same pre-cleanup collector only during `permission_phase`, incl
 
 | Regression | Coverage |
 |---|---|
-| `fmk-source-audit.test.ts` | Fake-hook covered loop with ordered ordinary Message hashes and a sole-sentinel take-in record before UPS, no ordinary receipt/Stop for that sentinel, a direct-child stderr pipe (AD write deadlines), discarded stdout and exact hook exit status, exact wrapper/escapes, batch boundaries/trailing LF, repeated wake, Stop, sentinel, missing hooks, foreign path, displayed hold/release, same-conversation covered reconnect across manual and ordinary (`at-once`) resumes without consumed-control replay, conversation-owned history/cursor restoration, 1/94-consumed-command initialization/dispatch controls and invalid/missing/truncated control-history refusal and legacy typed input; covered-only unattributed exit records for TERM/INT/HUP (original signal status), single-PID SIGTERM within one second in covered and legacy read-loop/foreground-hook states with no spawn timeout, plus pty TERM/HUP controls holding the journal lock past the read alarm (survivor State/SigBlk on failure), uncaught failure and SIGKILL no-record controls, hook settings, cursor/control refusal, receipt mismatch, duplicate held input, fixture I/O, malformed wake, nonzero hook, closed stdin, sentinel, pause, linger and explicitly assigned normal exit; no legacy exit records; actual covered/legacy held-head, FIFO, negative-custody, completion and pending predicates across Tests 46/47/50/65/66/67, including covered Pair-order positives before predecessor receipt/Stop, reversed Pair-order and missing receipt/Stop negatives, per-Message receipts/shared Stop and retained Typed predecessor-delivery gating. Refiring is inert in host controls; no AD, tmux or MCP runs. |
+| `fmk-source-audit.test.ts` | Fake-hook covered loop with ordered ordinary Message hashes and a sole-sentinel take-in record before UPS, no ordinary receipt/Stop for that sentinel, a direct-child stderr pipe (AD write deadlines), discarded stdout and exact hook exit status, exact wrapper/escapes, batch boundaries/trailing LF, repeated wake, Stop, sentinel, missing hooks, foreign path, displayed hold/release, same-conversation covered reconnect across manual and ordinary (`at-once`) resumes without consumed-control replay, conversation-owned history/cursor restoration, 1/94-consumed-command initialization/dispatch controls and invalid/missing/truncated control-history refusal and legacy typed input; covered-only unattributed exit records for TERM/INT/HUP (original signal status), single-PID SIGTERM within one second in covered and legacy read-loop/foreground-hook states with no spawn timeout, plus R15 covered pty TERM/HUP controls using the request/ready/released handshake to hold the journal lock past the read alarm (asserted hold at least 0.1 s; survivor State/SigBlk on failure), a covered SIGTERM row adding 0.25 s before unlock, and a covered no-request SIGTERM control releasing only after observed worker exit with no record; uncaught failure and SIGKILL no-record controls, hook settings, cursor/control refusal, receipt mismatch, duplicate held input, fixture I/O, malformed wake, nonzero hook, closed stdin, sentinel, pause, linger and explicitly assigned normal exit; no legacy exit records; actual covered/legacy held-head, FIFO, negative-custody, completion and pending predicates across Tests 46/47/50/65/66/67, including covered Pair-order positives before predecessor receipt/Stop, reversed Pair-order and missing receipt/Stop negatives, per-Message receipts/shared Stop and retained Typed predecessor-delivery gating. Refiring is inert in host controls; no AD, tmux or MCP runs. |
 | `host-safety.test.ts` | Notice end keeps legacy waiting-only transitions; covered working requires a fresh exact-sentinel record from the same session, instance and worker. Explicit covered resume requires fresh queued-work take-in from the new worker PID/session matched to a new AD request intent and exact fixed part, then actual waiting. Foreign/stale/missing/refused evidence, changed row/request facts and failure to reach the final state remain failures; legacy and server-start resume stay unchanged. Reconnect collection covers an unattributed predecessor exit plus replacement, self-exit without replacement, absent evidence, legacy no-collection, safe projection and timeout remaining a failure. |
 | `stub-submission-audit.test.ts`, `fmk-texts-entries.test.ts` | AD-selected route with matching request/part/session/hash/time, missing/foreign take-in refusal, covered FIFO Pair order and per-Message receipt controls, ordinary-to-manual history, receipt/control timing, recovery history and unchanged legacy evidence. Direct-extraction stub audit controls exercise actual held/readers/metadata/submission-loop code with real hook-file growth then stable pairing, non-retry parse/size/other-site errors, fixed labels/count, legacy reader bypass and the unchanged 20-second/100-ms deadline. |
 | `covered-fixture-bursts.test.ts` | Recorded covered burst replay, `fifo`/`held` Pair order and exactly-once faults, shared Stop, early Held intents, Memory Hold release and physical snapshot order; `held-items` versus strict `undispatched`/`pending`, wake-bound ordinary Stop and conservative ID-less completion controls, specific/default predicate reasons versus generic evidence-read failures, distinct manual-wake receipts/duplicate refusal and unchanged Typed jq ordering. Synthetic evidence and inert extracts only. |
@@ -6547,6 +6575,14 @@ duration-table entry.
 The runner uses it to balance the run's scheduling units across shards and to
 set each shard's wall-time limit. Scheduling reads the copy in the run's pinned
 test image.
+
+Test 35's estimate is 740 s: the prior 650 s, including one default Messages
+waiting grace, plus 60 s allowance for launch-retry settlement before deliberate
+pauses (30 s after the earlier launch and 30 s after its zero-grace restart),
+and up to 30 s for three bounded old-life exit barriers before native resumes.
+Test 47's estimate is 690 s: the prior 660 s, including two default notice
+graces, plus 30 s for case F's startup retry to stop before ending alpha.
+These are scheduling estimates pending a contained rerun.
 
 Every shard starts with test-1's estimate, since test-1 runs first in each,
 and a unit's estimate is the sum of its scripts' estimates. Ordinary units are

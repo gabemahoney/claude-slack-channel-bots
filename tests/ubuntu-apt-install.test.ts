@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import ts from 'typescript'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import type { LiveSample } from './fixtures/apt-failover/live-progress.ts'
 
@@ -16,6 +17,9 @@ const bounds = {
 interface Activity {
   durationMs: number
   controlled?: boolean
+  // Controlled steps only: keep the released command running until the
+  // helper has sampled the spent plan once more (b.x2z regression).
+  holdForPostReleaseSample?: boolean
   bytes?: number
   burst?: number
   stopWritingMs?: number
@@ -90,10 +94,561 @@ const GROUP_CASE_BACKSTOP_MS = GROUP_CHILD_BACKSTOP_MS + 2_000
 const RESERVE_CHILD_BACKSTOP_MS = 22_000
 const RESERVE_CASE_BACKSTOP_MS = RESERVE_CHILD_BACKSTOP_MS + 2_000
 
-// Ordinary successful installs measured below 0.4 s here. Leave the existing
-// 4 s child hang limit plus 1 s for output/assertions in each new clock/fd case.
-const CLOCK_CHILD_BACKSTOP_MS = 4_000
-const CLOCK_CASE_BACKSTOP_MS = 5_000
+// Ordinary run() cases measured up to 0.83 s unloaded. Their production
+// 540 s total still needs TERM grace and exit verification, then 2 s for
+// output/assertions/teardown. Invalid totals retain this production floor.
+const CLOCK_CHILD_BACKSTOP_MS = Number(bounds.CSCB_APT_TOTAL_SECONDS) * 1_000 + TIMED_TERM_GRACE_MS + TIMED_EXIT_VERIFICATION_MS
+const CLOCK_CASE_BACKSTOP_MS = CLOCK_CHILD_BACKSTOP_MS + 2_000
+const CLOCK_TWO_RUN_CASE_BACKSTOP_MS = CLOCK_CHILD_BACKSTOP_MS * 2 + 2_000
+
+function childBackstopMs(total: string | number, floorMs: number, explicitMs?: number) {
+  const valid = /^[1-9]\d*$/.test(String(total)) && Number(total) <= 2147483647
+  const totalSeconds = valid ? Number(total) : Number(bounds.CSCB_APT_TOTAL_SECONDS)
+  const minimumMs = totalSeconds * 1_000 + TIMED_TERM_GRACE_MS + TIMED_EXIT_VERIFICATION_MS
+  const backstopMs = explicitMs ?? Math.max(floorMs, minimumMs)
+  if (!Number.isFinite(backstopMs) || backstopMs < minimumMs) {
+    throw new Error(`backstop must allow the effective ${totalSeconds} s total plus TERM grace and exit verification`)
+  }
+  return backstopMs
+}
+
+test.each([
+  ['540', CLOCK_CHILD_BACKSTOP_MS, 550_000],
+  ['1', CLOCK_CHILD_BACKSTOP_MS, 550_000],
+  ['600', CLOCK_CHILD_BACKSTOP_MS, 610_000],
+  ['20', TIMED_CHILD_BACKSTOP_MS, 30_000],
+  ['', CLOCK_CHILD_BACKSTOP_MS, 550_000],
+  ['nope', CLOCK_CHILD_BACKSTOP_MS, 550_000],
+  ['2147483648', CLOCK_CHILD_BACKSTOP_MS, 550_000],
+] as const)('child backstop for total %j retains the floor %i', (total, floor, expected) => {
+  expect(childBackstopMs(total, floor)).toBe(expected)
+  expect(childBackstopMs(total, floor, expected)).toBe(expected)
+})
+
+test.each(['540', '', 'nope', '0', '01', '2147483648'])('child backstop rejects an explicit limit below the minimum for %j', total => {
+  expect(() => childBackstopMs(total, CLOCK_CHILD_BACKSTOP_MS, 549_999)).toThrow('effective 540 s total')
+  expect(childBackstopMs(total, CLOCK_CHILD_BACKSTOP_MS, 550_000)).toBe(550_000)
+})
+
+test('child backstop guard follows an overridden effective total', () => {
+  expect(() => childBackstopMs('600', CLOCK_CHILD_BACKSTOP_MS, 609_999)).toThrow('effective 600 s total')
+  expect(() => childBackstopMs('20', TIMED_CHILD_BACKSTOP_MS, 29_999)).toThrow('effective 20 s total')
+  expect(() => childBackstopMs('20', TIMED_CHILD_BACKSTOP_MS, NaN)).toThrow('effective 20 s total')
+})
+
+function mirrorEnv(value: string) { return { CSCB_APT_MIRRORS: value } }
+function bashEnv(value: string) { return { BASH_ENV: value } }
+function stopEnv(reason: string): Record<string, string> {
+  if (reason === 'budget') return { CSCB_APT_TOTAL_SECONDS: '1', CSCB_APT_STALL_SECONDS: '10' }
+  if (reason === 'cap') return { CSCB_APT_UPDATE_SECONDS: '1', CSCB_APT_STALL_SECONDS: '10' }
+  return {}
+}
+function stallBoundEnv(name: string, value: string): Record<string, string> {
+  return name === 'CSCB_APT_STALL_SECONDS' ? { CSCB_APT_STALL_SECONDS: value } : { CSCB_APT_STALL_BYTES: value }
+}
+
+function auditCaseTimeouts(text: string) {
+  const source = ts.createSourceFile('ubuntu-apt-install.test.ts', text, ts.ScriptTarget.Latest, true)
+  type Scope = Map<string, { value: ts.Expression; scope: Scope; owner: ts.FunctionDeclaration; declaration: ts.ParameterDeclaration | ts.VariableDeclaration; immutable: boolean }>
+  const scenarioKeys = ['order', 'code', 'residual', 'missing', 'diagnostic', 'boundary', 'signal', 'eventFault', 'poisonClockAfterStop', 'fastCap', 'realExit', 'exitOwnership']
+  function bindings(fn: ts.FunctionDeclaration, call: ts.CallExpression, caller: Scope = new Map()): Scope {
+    const scope: Scope = new Map()
+    fn.parameters.forEach((parameter, index) => {
+      if (!ts.isIdentifier(parameter.name)) throw new Error('unsupported fixture parameter')
+      const value = call.arguments[index] ?? parameter.initializer
+      if (value) scope.set(parameter.name.text, { value, scope: call.arguments[index] ? caller : scope, owner: fn, declaration: parameter, immutable: true })
+    })
+    for (const statement of fn.body!.statements) {
+      if (!ts.isVariableStatement(statement)) continue
+      for (const declaration of statement.declarationList.declarations) {
+        if (ts.isIdentifier(declaration.name) && declaration.initializer) scope.set(declaration.name.text,
+          { value: declaration.initializer, scope, owner: fn, declaration, immutable: !!(statement.declarationList.flags & ts.NodeFlags.Const) })
+      }
+    }
+    return scope
+  }
+  function bound(name: string, scope: Scope, envBinding = false) {
+    const entry = scope.get(name)
+    if (!entry?.immutable) throw new Error(`unresolved or mutable fixture binding: ${name}`)
+    let mutated = false
+    let unsupported = false
+    function writes(node: ts.Node) {
+      if (ts.isIdentifier(node) && node.text === name) {
+        const parent = node.parent
+        if ((ts.isPropertyAssignment(parent) || ts.isPropertyAccessExpression(parent)) && parent.name === node) return
+        if ((ts.isVariableDeclaration(parent) || ts.isParameter(parent) || ts.isBindingElement(parent)
+          || ts.isFunctionDeclaration(parent) || ts.isFunctionExpression(parent) || ts.isClassDeclaration(parent))
+          && parent.name === node && node !== entry!.declaration.name) throw new Error(`shadowed fixture binding: ${name}`)
+        if ((envBinding || name === 'scenario') && node !== entry!.declaration.name) {
+          // Only the plain-object reads/composition used by these fixtures
+          // are supported. Containers, aliases and closures can hide writes.
+          let use: ts.Node = node
+          while (ts.isConditionalExpression(use.parent) && (use.parent.whenTrue === use || use.parent.whenFalse === use)) use = use.parent
+          const reader = use.parent
+          const readParent = reader.parent
+          const valueRead = ts.isBinaryExpression(readParent) || ts.isConditionalExpression(readParent) || ts.isTemplateSpan(readParent)
+            || ts.isVariableDeclaration(readParent) || ts.isReturnStatement(readParent) || ts.isPropertyAssignment(readParent)
+            || ts.isPrefixUnaryExpression(readParent) && readParent.operator === ts.SyntaxKind.ExclamationToken
+            || ts.isCallExpression(readParent) && readParent.arguments.includes(reader as ts.Expression)
+          if (!(name !== 'scenario' && ts.isReturnStatement(reader) && reader.expression === use
+            || name !== 'scenario' && ts.isSpreadAssignment(reader) && reader.expression === node && ts.isObjectLiteralExpression(reader.parent)
+            || ts.isPropertyAccessExpression(reader) && reader.expression === node && valueRead
+              && (name === 'scenario' ? scenarioKeys : ['BASH_ENV', 'TMPDIR']).includes(reader.name.text)
+            || ts.isCallExpression(reader) && reader.arguments[0] === node && ts.isIdentifier(reader.expression)
+              && reader.expression.text === (name === 'scenario' ? 'observeWaits' : 'observeExitOwnership'))) unsupported = true
+          for (let ancestor: ts.Node = node.parent; ancestor !== entry!.owner.body; ancestor = ancestor.parent) {
+            if (ts.isFunctionLike(ancestor) && name !== 'scenario') unsupported = true
+          }
+        }
+      }
+      // Do not infer immutability through an alias or an arbitrary mutator.
+      if (ts.isIdentifier(node) && node.text === name
+        && (ts.isVariableDeclaration(node.parent) && node.parent.initializer === node
+          || ts.isCallExpression(node.parent) && node.parent.arguments.includes(node)
+            && (!ts.isIdentifier(node.parent.expression) || !fixtures.has(node.parent.expression.text)))) mutated = true
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment
+        && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+        || (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+          && [ts.SyntaxKind.PlusPlusToken, ts.SyntaxKind.MinusMinusToken].includes(node.operator)) {
+        let target: ts.Node = ts.isBinaryExpression(node) ? node.left : node.operand
+        while (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) target = target.expression
+        if (ts.isIdentifier(target) && target.text === name) mutated = true
+      }
+      ts.forEachChild(node, writes)
+    }
+    writes(entry.owner.body!)
+    if (mutated) throw new Error(`mutated fixture binding: ${name}`)
+    if (unsupported) throw new Error(`unsupported fixture reference: ${name}`)
+    return entry
+  }
+  function fastCap(node: ts.Expression, scope: Scope): boolean {
+    if (!ts.isPropertyAccessExpression(node) || node.getText(source) !== 'scenario.fastCap') throw new Error('unresolved helper condition')
+    const scenario = bound('scenario', scope).value
+    if (!ts.isObjectLiteralExpression(scenario)) throw new Error('unresolved observedPhase scenario')
+    let value = false
+    for (const property of scenario.properties) {
+      if (!(ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property))
+        || ts.isComputedPropertyName(property.name) || !scenarioKeys.includes(propertyKey(property.name)!)) throw new Error('unresolved observedPhase scenario property')
+      if (propertyKey(property.name) !== 'fastCap') continue
+      if (!ts.isPropertyAssignment(property) || ![ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword].includes(property.initializer.kind)) throw new Error('unresolved fastCap')
+      value = property.initializer.kind === ts.SyntaxKind.TrueKeyword
+    }
+    return value
+  }
+  const constants = new Map<string, ts.Expression>()
+  for (const statement of source.statements) {
+    if (!ts.isVariableStatement(statement)) continue
+    for (const declaration of statement.declarationList.declarations) {
+      if (ts.isIdentifier(declaration.name) && declaration.initializer) constants.set(declaration.name.text, declaration.initializer)
+    }
+  }
+  function number(node: ts.Node | undefined, resolving = new Set<string>(), scope: Scope = new Map()): number {
+    if (!node) throw new Error('missing explicit case timeout or budget')
+    let value: number
+    if (ts.isNumericLiteral(node) || ts.isStringLiteral(node)) value = Number(node.text)
+    else if (ts.isIdentifier(node) && !resolving.has(node.text)) {
+      const entry = scope.has(node.text) ? bound(node.text, scope) : undefined
+      value = number(entry?.value ?? constants.get(node.text), new Set([...resolving, node.text]), entry?.scope)
+    } else if (ts.isCallExpression(node) && node.expression.getText(source) === 'Number'
+      && node.arguments[0]?.getText(source) === 'bounds.CSCB_APT_TOTAL_SECONDS') value = Number(bounds.CSCB_APT_TOTAL_SECONDS)
+    else if (ts.isConditionalExpression(node)) value = number(fastCap(node.condition, scope) ? node.whenTrue : node.whenFalse, resolving, scope)
+    else if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) value = number(node.left, resolving, scope) + number(node.right, resolving, scope)
+    else if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.AsteriskToken) value = number(node.left, resolving, scope) * number(node.right, resolving, scope)
+    else throw new Error(`unresolved audit number: ${node.getText(source)}`)
+    if (!Number.isFinite(value) || value <= 0) throw new Error(`non-finite or non-positive audit budget: ${node.getText(source)}`)
+    return value
+  }
+  function registration(expression: ts.Expression): boolean {
+    if (ts.isIdentifier(expression)) return expression.text === 'test'
+    return ts.isCallExpression(expression) && ts.isPropertyAccessExpression(expression.expression)
+      && ts.isIdentifier(expression.expression.expression) && expression.expression.expression.text === 'test'
+      && ['each', 'skipIf'].includes(expression.expression.name.text)
+  }
+  function propertyKey(name: ts.PropertyName) {
+    if (ts.isIdentifier(name) || ts.isStringLiteral(name)) return name.text
+    if (ts.isComputedPropertyName(name) && ts.isStringLiteral(name.expression)) return name.expression.text
+    return undefined
+  }
+  const fixtures = new Map<string, ts.FunctionDeclaration>()
+  const localNames = new Set<string>()
+  let observed: ts.FunctionDeclaration | undefined
+  function findFixtures(node: ts.Node) {
+    if ((ts.isVariableDeclaration(node) || ts.isParameter(node) || ts.isBindingElement(node)) && ts.isIdentifier(node.name)) localNames.add(node.name.text)
+    if (ts.isFunctionDeclaration(node) && node.name?.text === 'observedPhase') {
+      if (observed) throw new Error('duplicate observedPhase helper')
+      observed = node
+    }
+    if (ts.isFunctionDeclaration(node) && node.name && ['controlledWindow', 'controlledPhases', 'failClockRead', 'mirrorEnv', 'bashEnv', 'stopEnv', 'stallBoundEnv',
+      'livePhases', 'controlledProgressWindow', 'observeExitOwnership', 'observeWaits'].includes(node.name.text)) {
+      if (fixtures.has(node.name.text)) throw new Error('duplicate env fixture')
+      fixtures.set(node.name.text, node)
+    }
+    ts.forEachChild(node, findFixtures)
+  }
+  findFixtures(source)
+  function literalValues(node: ts.Expression, scope: Scope = new Map()): string[] {
+    if (ts.isStringLiteral(node) || ts.isNumericLiteral(node)) return [node.text]
+    if (ts.isConditionalExpression(node)) {
+      if (node.condition.getText(source) === 'scenario.fastCap') return literalValues(fastCap(node.condition, scope) ? node.whenTrue : node.whenFalse, scope)
+      return [...literalValues(node.whenTrue, scope), ...literalValues(node.whenFalse, scope)]
+    }
+    throw new Error(`unsupported env value: ${node.getText(source)}`)
+  }
+  function environment(node: ts.Expression, fixtureReturn = false, capped = false, scope: Scope = new Map(), resolving = new Set<ts.Node>()): (string | undefined)[] {
+    if (resolving.has(node)) throw new Error('cyclic env fixture')
+    resolving = new Set([...resolving, node])
+    if (ts.isParenthesizedExpression(node)) return environment(node.expression, fixtureReturn, capped, scope, resolving)
+    if (fixtureReturn && ts.isIdentifier(node)) {
+      const entry = bound(node.text, scope, true)
+      return environment(entry.value, true, capped, entry.scope, resolving)
+    }
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
+      const fn = fixtures.get(node.expression.text)
+      if (!fn?.body) throw new Error('unsupported env factory')
+      if (localNames.has(node.expression.text)) throw new Error('shadowed env fixture binding')
+      const returns: ts.Expression[] = []
+      function returned(child: ts.Node) {
+        if (ts.isFunctionLike(child)) return
+        if (ts.isReturnStatement(child)) {
+          // Top-level if/else returns (stopEnv) are unioned. Other scopes
+          // require lexical/data-flow analysis, which this audit refuses.
+          for (let parent = child.parent; parent !== fn!.body; parent = parent.parent) {
+            if (!ts.isIfStatement(parent)) throw new Error('nested fixture return')
+          }
+          if (child.expression) returns.push(child.expression)
+        }
+        ts.forEachChild(child, returned)
+      }
+      returned(fn.body)
+      const fixtureScope = bindings(fn, node, scope)
+      // observeWaits receives the same object whose fastCap selects the
+      // caller's budget; its non-env fields must not conceal a mutation.
+      if (fixtureScope.has('scenario')) bound('scenario', fixtureScope)
+      if (returns.length) return returns.flatMap(value => environment(value, true, capped, fixtureScope, resolving))
+    }
+    if (ts.isConditionalExpression(node)) return [...environment(node.whenTrue, fixtureReturn, capped, scope, resolving), ...environment(node.whenFalse, fixtureReturn, capped, scope, resolving)]
+    if (!ts.isObjectLiteralExpression(node)) throw new Error(`unsupported env shape: ${node.getText(source)}`)
+    let result: (string | undefined)[] = [undefined]
+    for (const property of node.properties) {
+      if (ts.isSpreadAssignment(property) && (fixtureReturn || ts.isCallExpression(property.expression) || ts.isParenthesizedExpression(property.expression))) {
+        const spread = environment(property.expression, fixtureReturn, capped, scope, resolving)
+        result = result.flatMap(previous => spread.map(value => value ?? previous))
+        continue
+      }
+      if (!ts.isPropertyAssignment(property) || ts.isComputedPropertyName(property.name) || !propertyKey(property.name)) {
+        if (!fixtureReturn && ts.isPropertyAssignment(property) && ts.isComputedPropertyName(property.name)) {
+          // Unknown keys require the production floor. For unknown values,
+          // require an explicit child cap: run() either uses it or throws
+          // before spawning, so no binding/generator interpretation is needed.
+          if (capped) result.push('540')
+          else result.push('540', ...literalValues(property.initializer, scope))
+          continue
+        }
+        throw new Error(`unsupported env property: ${property.getText(source)}`)
+      }
+      const key = propertyKey(property.name)
+      if (key === '__proto__') throw new Error('unsupported env prototype')
+      if (key === 'CSCB_APT_TOTAL_SECONDS') result = literalValues(property.initializer, scope)
+      else if (!fixtureReturn) literalValues(property.initializer, scope)
+    }
+    return result
+  }
+  function childBudget(call: ts.CallExpression, scope: Scope = new Map()) {
+    const kind = call.expression.getText(source)
+    const floor = kind === 'run' ? CLOCK_CHILD_BACKSTOP_MS : TIMED_CHILD_BACKSTOP_MS
+    const candidates: (string | number)[] = []
+    const options = call.arguments[1]
+    if (options && !ts.isObjectLiteralExpression(options)) throw new Error(`unresolved options: ${options.getText(source)}`)
+    let explicit: number | undefined
+    if (options && ts.isObjectLiteralExpression(options)) {
+      for (const property of options.properties) {
+        if (ts.isShorthandPropertyAssignment(property) && property.name.text === 'backstopMs') {
+          explicit = number(property.name, new Set(), scope)
+          continue
+        }
+        if (ts.isShorthandPropertyAssignment(property) && ['args', 'defaults', 'stallDefaults', 'stdinMode'].includes(property.name.text)) continue
+        if (!ts.isPropertyAssignment(property)) throw new Error(`unresolved option: ${property.getText(source)}`)
+        if (!propertyKey(property.name)) throw new Error(`unresolved option key: ${property.getText(source)}`)
+        if (propertyKey(property.name) === 'backstopMs') explicit = number(property.initializer, new Set(), scope)
+        if (propertyKey(property.name) === 'env') candidates.push(...environment(property.initializer, scope.size > 0, explicit !== undefined, scope).map(value =>
+          value ?? (kind === 'run' ? bounds.CSCB_APT_TOTAL_SECONDS : TIMED_TOTAL_SECONDS)))
+      }
+    }
+    // Use the runtime validation/fallback, including invalid TOTAL -> 540 s.
+    // Default only after absence has been proved by env shape resolution.
+    if (!candidates.length) candidates.push(kind === 'run' ? bounds.CSCB_APT_TOTAL_SECONDS : TIMED_TOTAL_SECONDS)
+    const budgets = candidates.map(total => childBackstopMs(total, floor, explicit))
+    const budget = Math.max(...budgets)
+    if (!Number.isFinite(budget) || budget <= 0) throw new Error('unresolved child budget')
+    return budget
+  }
+  function repetitions(call: ts.CallExpression, callback: ts.Node) {
+    let count = 1
+    for (let parent = call.parent; parent !== callback; parent = parent.parent) {
+      if (ts.isForOfStatement(parent) || ts.isForInStatement(parent) || ts.isWhileStatement(parent) || ts.isDoStatement(parent)) throw new Error('unsupported audit loop')
+      if (!ts.isForStatement(parent)) continue
+      const init = parent.initializer
+      if (!init || !ts.isVariableDeclarationList(init) || init.declarations[0]?.initializer?.getText(source) !== '0'
+        || !parent.condition || !ts.isBinaryExpression(parent.condition) || parent.condition.operatorToken.kind !== ts.SyntaxKind.LessThanToken
+        || !parent.incrementor || !ts.isPostfixUnaryExpression(parent.incrementor)
+        || parent.incrementor.operator !== ts.SyntaxKind.PlusPlusToken) throw new Error('unsupported audit loop')
+      const variable = init.declarations[0]!.name.getText(source)
+      const limit = number(parent.condition.right)
+      if (init.declarations.length !== 1 || parent.condition.left.getText(source) !== variable
+        || parent.incrementor.operand.getText(source) !== variable || !Number.isInteger(limit)) throw new Error('unsupported audit loop counter')
+      count *= limit
+    }
+    return count
+  }
+  // Inventory independently of registrations/callbacks: an unsupported owner
+  // cannot disappear just because other cases were successfully audited.
+  const calls: ts.CallExpression[] = []
+  const observedCalls: ts.CallExpression[] = []
+  const unsupportedObservedReferences: ts.Node[] = []
+  function inventory(node: ts.Node) {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && ['run', 'timed'].includes(node.expression.text)) calls.push(node)
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'observedPhase') observedCalls.push(node)
+    if (ts.isIdentifier(node) && node.text === 'observedPhase' && node !== observed?.name
+      && !(ts.isCallExpression(node.parent) && node.parent.expression === node)) unsupportedObservedReferences.push(node)
+    ts.forEachChild(node, inventory)
+  }
+  inventory(source)
+  const failures = unsupportedObservedReferences.map(node => `unsupported observedPhase reference at line ${source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1}`)
+  const cases = new Map<ts.CallExpression, { call: ts.CallExpression; invocation: ts.CallExpression; scope: Scope }[]>()
+  const shared = calls.filter(call => {
+    let parent: ts.Node | undefined = call.parent
+    while (parent && !ts.isFunctionLike(parent)) parent = parent.parent
+    return parent === observed
+  })
+  // Expand this one shared runner at every registered caller. Its actual
+  // timed() remains in the independent inventory and is accounted only if
+  // every invocation's scenario, budget and case trailer can be resolved.
+  const sharedAccounted = new Set<ts.CallExpression>()
+  let sharedFailed = unsupportedObservedReferences.length > 0
+  for (const call of [...calls.filter(call => !shared.includes(call)), ...observedCalls]) {
+    let callback: ts.Node | undefined = call.parent
+    while (callback && !ts.isFunctionLike(callback)) callback = callback.parent
+    const owner = callback?.parent
+    if (!callback || !owner || !ts.isCallExpression(owner) || owner.arguments[1] !== callback
+      || !(ts.isArrowFunction(callback) || ts.isFunctionExpression(callback)) || !registration(owner.expression)) {
+      failures.push(`unrecognized case/callback for ${call.getText(source)}`)
+      if (observedCalls.includes(call)) sharedFailed = true
+      continue
+    }
+    const group = cases.get(owner) ?? []
+    if (observedCalls.includes(call)) {
+      if (!observed?.body || shared.length !== 1 || shared[0]!.expression.getText(source) !== 'timed') {
+        failures.push('unsupported observedPhase runner')
+        sharedFailed = true
+        continue
+      }
+      group.push({ call: shared[0]!, invocation: call, scope: bindings(observed, call) })
+    } else group.push({ call, invocation: call, scope: new Map() })
+    cases.set(owner, group)
+  }
+  const accounted = new Set<ts.CallExpression>()
+  for (const [owner, ownedCalls] of cases) {
+    try {
+      const budget = ownedCalls.reduce((sum, entry) => sum + childBudget(entry.call, entry.scope)
+        * repetitions(entry.invocation, owner.arguments[1]!) * (entry.call === entry.invocation ? 1 : repetitions(entry.call, observed!)), 0)
+      if (!Number.isFinite(budget) || budget <= 0) throw new Error('unresolved combined budget')
+      if (!(number(owner.arguments[2]) > budget)) throw new Error(`case timeout must exceed ${budget} ms`)
+      ownedCalls.forEach(entry => (entry.call === entry.invocation ? accounted : sharedAccounted).add(entry.call))
+    } catch (error) {
+      if (ownedCalls.some(entry => entry.call !== entry.invocation)) sharedFailed = true
+      failures.push(`${owner.arguments[0]?.getText(source)}: ${(error as Error).message}`)
+    }
+  }
+  if (!sharedFailed) sharedAccounted.forEach(call => accounted.add(call))
+  for (const call of calls) {
+    if (!accounted.has(call)) failures.push(`unaudited ${call.getText(source)} at line ${source.getLineAndCharacterOfPosition(call.getStart(source)).line + 1}`)
+  }
+  if (!calls.length) failures.push('no direct run()/timed() calls found')
+  return { failures, calls: calls.length, auditedCalls: accounted.size, cases: cases.size }
+}
+
+test('every run()/timed() case timeout exceeds its child backstops', () => {
+  const result = auditCaseTimeouts(readFileSync(import.meta.path, 'utf8'))
+  expect(result.failures).toEqual([])
+  expect(result.calls).toBe(81)
+  expect(result.auditedCalls).toBe(result.calls)
+})
+
+test.each(['missing timeout', 'function callback', 'test.skipIf', 'invalid TOTAL nope', 'conditional TOTAL',
+  'unknown registration', 'unresolved TOTAL', 'unresolved backstop', 'non-finite timeout',
+  'env identifier', 'env spread', 'computed env key', 'reassigned env binding', 'mutated env binding'])(
+  'case-timeout audit rejects %s sensitivity control', mutation => {
+    const original = readFileSync(import.meta.path, 'utf8')
+    const source = ts.createSourceFile('control.ts', original, ts.ScriptTarget.Latest, true)
+    let target: ts.CallExpression | undefined
+    function find(node: ts.Node) {
+      if (ts.isCallExpression(node) && node.arguments[0] && ts.isStringLiteral(node.arguments[0])
+        && node.arguments[0].text === 'first mirror success stops immediately and leaves its sources/config in place') target = node
+      ts.forEachChild(node, find)
+    }
+    find(source)
+    if (!target) throw new Error('missing audit sensitivity target')
+    let changed = target.getText(source)
+    if (['missing timeout', 'function callback', 'test.skipIf', 'invalid TOTAL nope'].includes(mutation)) changed = changed.replace(', CLOCK_CASE_BACKSTOP_MS)', ')')
+    if (mutation === 'function callback') changed = changed.replace('() => {', 'function () {')
+    if (mutation === 'test.skipIf') changed = changed.replace('test(', 'test.skipIf(false)(')
+    if (mutation === 'invalid TOTAL nope') changed = changed.replace('run()', "run({}, { env: { CSCB_APT_TOTAL_SECONDS: 'nope' } })")
+    if (mutation === 'conditional TOTAL') changed = changed.replace('run()', "run({}, { env: { CSCB_APT_TOTAL_SECONDS: true ? '600' : '540' } })")
+    if (mutation === 'unknown registration') changed = changed.replace('test(', 'unknownRegistration(')
+    if (mutation === 'unresolved TOTAL') changed = changed.replace('run()', 'run({}, { env: { CSCB_APT_TOTAL_SECONDS: unknownTotal } })')
+    if (mutation === 'unresolved backstop') changed = changed.replace('run()', 'run({}, { backstopMs: unknownBackstop })')
+    if (mutation === 'non-finite timeout') changed = changed.replace('CLOCK_CASE_BACKSTOP_MS', "'Infinity'")
+    if (mutation === 'env identifier' || mutation === 'env spread') changed = changed.replace('const result = run()',
+      `const childEnv = { CSCB_APT_TOTAL_SECONDS: '600' }\n    const result = run({}, { env: ${mutation === 'env identifier' ? 'childEnv' : '{ ...childEnv }'} })`)
+    if (mutation === 'computed env key') changed = changed.replace('run()', "run({}, { env: { ['CSCB_APT_' + 'TOTAL_SECONDS']: '600' } })")
+    if (mutation === 'reassigned env binding') changed = changed.replace('const result = run()',
+      "let childEnv = { CSCB_APT_TOTAL_SECONDS: '540' }; childEnv = { CSCB_APT_TOTAL_SECONDS: '600' }; const result = run({}, { env: childEnv })")
+    if (mutation === 'mutated env binding') changed = changed.replace('const result = run()',
+      "const childEnv = { CSCB_APT_TOTAL_SECONDS: '540' }; childEnv.CSCB_APT_TOTAL_SECONDS = '600'; const result = run({}, { env: childEnv })")
+    expect(changed).not.toBe(target.getText(source))
+    const result = auditCaseTimeouts(original.slice(0, target.getStart(source)) + changed + original.slice(target.end))
+    expect(result.calls).toBe(81)
+    expect(result.failures.length).toBeGreaterThan(0)
+    expect(result.auditedCalls).toBeLessThan(result.calls)
+    if (mutation !== 'unknown registration') expect(result.failures.join('\n')).toContain('first mirror success')
+  },
+)
+
+test.each([
+  'livePhases return', 'controlledProgressWindow return', 'observeWaits conditional return',
+  'observeExitOwnership forwarded total', 'unknown forwarded total', 'mutated fixture binding',
+  'mutable fixture binding', 'aliased fixture binding', 'escaped fixture binding',
+  'block-local fixture return', 'nested fixture declaration', 'array fixture escape', 'object fixture escape', 'prototype fixture return', 'method fixture escape',
+  'scenario array escape', 'scenario factory escape', 'scenario closure escape',
+  'scenario method escape', 'scenario prototype', 'scenario getter',
+  'conditional spread', 'observedPhase missing timeout', 'observedPhase fastCap timeout',
+  'observedPhase unknown fastCap', 'observedPhase unresolved backstop', 'observedPhase unknown caller',
+  'observedPhase inner loop', 'observedPhase alias', 'shadowed fixture factory',
+])('case-timeout audit rejects %s merged sensitivity control', mutation => {
+  let changed = readFileSync(import.meta.path, 'utf8')
+  const original = changed
+  function edit(select: (node: ts.Node) => boolean, change: (text: string) => string) {
+    const source = ts.createSourceFile('control.ts', changed, ts.ScriptTarget.Latest, true)
+    let target: ts.Node | undefined
+    function find(node: ts.Node) {
+      if (select(node)) target = node
+      ts.forEachChild(node, find)
+    }
+    find(source)
+    if (!target) throw new Error(`missing merged sensitivity target: ${mutation}`)
+    const replacement = change(target.getText(source))
+    expect(replacement).not.toBe(target.getText(source))
+    changed = changed.slice(0, target.getStart(source)) + replacement + changed.slice(target.end)
+  }
+  const fixture = (name: string, change: (text: string) => string) => edit(
+    node => ts.isFunctionDeclaration(node) && node.name?.text === name, change)
+  const first = (expression: string) => edit(node => ts.isCallExpression(node) && !!node.arguments[0]
+    && ts.isStringLiteral(node.arguments[0]) && node.arguments[0].text === 'first mirror success stops immediately and leaves its sources/config in place',
+  text => text.replace('run()', `run({}, { env: ${expression} })`))
+  let expected = 'case timeout must exceed 610000 ms'
+  if (mutation === 'livePhases return' || mutation === 'controlledProgressWindow return') {
+    const name = mutation.split(' ')[0]!
+    fixture(name, text => text.replace('return env', "return { ...env, CSCB_APT_TOTAL_SECONDS: '600' }"))
+    first(name === 'livePhases' ? 'livePhases()' : "controlledProgressWindow([], 'update')")
+  }
+  if (mutation === 'observeWaits conditional return') {
+    fixture('observeWaits', text => text.replace('const env = { BASH_ENV:', "const env = { CSCB_APT_TOTAL_SECONDS: '600', BASH_ENV:"))
+    first("observeWaits({ order: 'phase-first' })")
+  }
+  if (mutation === 'observeExitOwnership forwarded total') first("observeExitOwnership({ CSCB_APT_TOTAL_SECONDS: '600' })")
+  if (mutation === 'unknown forwarded total') {
+    first('observeExitOwnership({ CSCB_APT_TOTAL_SECONDS: unknownTotal })')
+    expected = 'unsupported env value: unknownTotal'
+  }
+  if (mutation === 'mutated fixture binding') {
+    fixture('livePhases', text => text.replace('return env', "env.CSCB_APT_TOTAL_SECONDS = '600'; return env"))
+    first('livePhases()')
+    expected = 'mutated fixture binding: env'
+  }
+  if (['mutable fixture binding', 'aliased fixture binding', 'escaped fixture binding'].includes(mutation)) {
+    fixture('livePhases', text => mutation === 'mutable fixture binding' ? text.replace('const env =', 'let env =')
+      : text.replace('return env', mutation === 'aliased fixture binding' ? 'const alias = env; return env' : 'unknownMutator(env); return env'))
+    first('livePhases()')
+    expected = mutation === 'mutable fixture binding' ? 'unresolved or mutable fixture binding: env' : 'mutated fixture binding: env'
+  }
+  if (['block-local fixture return', 'nested fixture declaration', 'array fixture escape', 'object fixture escape', 'prototype fixture return'].includes(mutation)) {
+    const replacement = mutation === 'block-local fixture return' ? "{ const env = { CSCB_APT_TOTAL_SECONDS: '600' }; return env }"
+      : mutation === 'nested fixture declaration' ? "{ const env = {}; } return env"
+        : mutation === 'array fixture escape' ? "const refs = [env]; Object.assign(refs[0], { CSCB_APT_TOTAL_SECONDS: '600' }); return env"
+          : mutation === 'object fixture escape' ? "const box = { env }; Object.assign(box.env, { CSCB_APT_TOTAL_SECONDS: '600' }); return env"
+            : "return { __proto__: { CSCB_APT_TOTAL_SECONDS: '600' }, ...env }"
+    fixture('livePhases', text => text.replace('return env', replacement))
+    first('livePhases()')
+    expected = mutation === 'block-local fixture return' ? 'nested fixture return'
+      : mutation === 'nested fixture declaration' ? 'shadowed fixture binding: env'
+        : mutation === 'prototype fixture return' ? 'unsupported env prototype' : 'unsupported fixture reference: env'
+  }
+  if (mutation === 'method fixture escape') {
+    fixture('livePhases', text => text.replace('return env', 'env.BASH_ENV(); return env'))
+    first('livePhases()')
+    expected = 'unsupported fixture reference: env'
+  }
+  if (['scenario array escape', 'scenario factory escape', 'scenario method escape', 'scenario closure escape'].includes(mutation)) {
+    fixture(mutation === 'scenario array escape' ? 'observedPhase' : 'observeWaits', text => text.replace('{\n',
+      mutation === 'scenario method escape' ? "{\n    const refs = [scenario.valueOf()]; Object.assign(refs[0], { fastCap: true });\n"
+        : mutation === 'scenario closure escape' ? "{\n    const get = () => { return scenario }; Object.assign(get(), { fastCap: true });\n"
+        : "{\n    const refs = [scenario]; Object.assign(refs[0], { fastCap: true });\n"))
+    expected = 'unsupported fixture reference: scenario'
+  }
+  if (mutation === 'scenario prototype' || mutation === 'scenario getter') {
+    edit(node => ts.isCallExpression(node) && !!node.arguments[0] && ts.isStringLiteral(node.arguments[0])
+      && node.arguments[0].text.startsWith('b.zj9 phase-first completion'), text => text.replace("order: 'phase-first', code, residual: true",
+      mutation === 'scenario prototype' ? "order: 'phase-first', code, residual: true, __proto__: { fastCap: true }"
+        : "get order() { this.fastCap = true; return 'phase-first' }, code, residual: true"))
+    expected = 'unresolved observedPhase scenario property'
+  }
+  if (mutation === 'conditional spread') first("{ ...(unknownCondition ? { CSCB_APT_TOTAL_SECONDS: '600' } : {}) }")
+  if (mutation === 'observedPhase missing timeout') {
+    edit(node => ts.isCallExpression(node) && !!node.arguments[0] && ts.isStringLiteral(node.arguments[0])
+      && node.arguments[0].text.startsWith('b.zj9 phase-first completion'), text => text.replace(', GROUP_CASE_BACKSTOP_MS)', ')'))
+    expected = 'missing explicit case timeout or budget'
+  }
+  if (mutation === 'observedPhase fastCap timeout' || mutation === 'observedPhase unknown fastCap') {
+    edit(node => ts.isCallExpression(node) && !!node.arguments[0] && ts.isStringLiteral(node.arguments[0])
+      && node.arguments[0].text === 'b.zj9 a real KILL status at a hard cap is reported as timeout 124 and rotates normally',
+    text => mutation === 'observedPhase fastCap timeout'
+      ? text.replace('TIMED_PRODUCTION_CASE_BACKSTOP_MS', 'GROUP_CASE_BACKSTOP_MS')
+      : text.replace('fastCap: true', 'fastCap: unknownFastCap'))
+    expected = mutation === 'observedPhase fastCap timeout' ? 'case timeout must exceed 550000 ms' : 'unresolved fastCap'
+  }
+  if (mutation === 'observedPhase unresolved backstop') {
+    fixture('observedPhase', text => text.replace("scenario.fastCap ? TIMED_PRODUCTION_CHILD_BACKSTOP_MS : GROUP_CHILD_BACKSTOP_MS", 'unknownBackstop'))
+    expected = 'missing explicit case timeout or budget'
+  }
+  if (mutation === 'observedPhase unknown caller') {
+    edit(node => ts.isCallExpression(node) && !!node.arguments[0] && ts.isStringLiteral(node.arguments[0])
+      && node.arguments[0].text.startsWith('b.zj9 phase-first completion'), text => text.replace('test.each(', 'unknownRegistration.each('))
+    expected = 'unrecognized case/callback for observedPhase('
+  }
+  if (mutation === 'observedPhase inner loop') {
+    fixture('observedPhase', text => text.replace('const work = timed(', 'for (let repeat = 0; repeat < 2; repeat++) { const work = timed(')
+      .replace('.finally(() => { finished = true })', '.finally(() => { finished = true }) }'))
+    expected = 'case timeout must exceed 140000 ms'
+  }
+  if (mutation === 'observedPhase alias') {
+    edit(node => ts.isCallExpression(node) && !!node.arguments[0] && ts.isStringLiteral(node.arguments[0])
+      && node.arguments[0].text.startsWith('b.zj9 phase-first completion'),
+    text => text.replace('const result = await observedPhase(', 'const runner = observedPhase; const result = await runner('))
+    expected = 'unsupported observedPhase reference'
+  }
+  if (mutation === 'shadowed fixture factory') {
+    first('livePhases()')
+    edit(node => ts.isCallExpression(node) && !!node.arguments[0] && ts.isStringLiteral(node.arguments[0])
+      && node.arguments[0].text === 'first mirror success stops immediately and leaves its sources/config in place',
+    text => text.replace('const result = run(', 'const livePhases = unknownFactory; const result = run('))
+    expected = 'shadowed env fixture binding'
+  }
+  expect(changed).not.toBe(original)
+  const result = auditCaseTimeouts(changed)
+  expect(result.calls).toBe(81)
+  expect(result.failures.join('\n')).toContain(expected)
+  expect(result.auditedCalls).toBeLessThan(result.calls)
+})
 
 // The pinned 1000 Hz rate deliberately differs from centiseconds. Field 2
 // contains spaces and ')' so a clock parser must find the closing comm, rather
@@ -192,6 +747,9 @@ if (typeof step === 'object') {
     rmSync(join(dir, 'window-release'), { force: true })
     writeFileSync(join(dir, 'window-ready'), 'ready')
     while (!existsSync(join(dir, 'window-release'))) await Bun.sleep(1)
+    if (step.holdForPostReleaseSample) {
+      while (!existsSync(join(dir, 'window-post-release-sample'))) await Bun.sleep(1)
+    }
   }
   if (step.stubbornGrandchild) {
     process.on('SIGTERM', () => {})
@@ -329,6 +887,7 @@ describe('bounded Ubuntu apt helper with inert command boundaries', () => {
   interface RunOptions { args?: string[]; env?: Record<string, string>; defaults?: boolean; stallDefaults?: boolean; backstopMs?: number; stdinMode?: 'closed' | 'unreadable' | 'null' }
 
   function run(plan: Plan = {}, options: RunOptions = {}) {
+    const backstopMs = childBackstopMs(options.env?.CSCB_APT_TOTAL_SECONDS ?? bounds.CSCB_APT_TOTAL_SECONDS, CLOCK_CHILD_BACKSTOP_MS, options.backstopMs)
     expect(existsSync(helper), `missing bounded apt helper: ${helper}`).toBe(true)
     writeFileSync(join(scratch, 'plan.json'), JSON.stringify(plan))
     // Instant fixtures have no descendants that outlive their command.
@@ -349,7 +908,7 @@ exec "$@"
 `
     const child = Bun.spawnSync([join(bin, 'setsid'), ...(options.stdinMode
       ? [join(bin, 'bash'), '-c', setupStdin, 'stdin-fixture', options.stdinMode, ...command] : command)], {
-      cwd: scratch, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', timeout: options.backstopMs ?? CLOCK_CHILD_BACKSTOP_MS,
+      cwd: scratch, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', timeout: backstopMs, killSignal: 'SIGKILL',
       env: hostSafeChildEnv(join(scratch, 'home'), { tools: [], pathDirs: [bin], extras: {
         SLACK_STATE_DIR: join(scratch, 'home/state'), APT_TEST_DIR: scratch, CSCB_APT_ROOT: root,
         ...(options.defaults ? {} : { CSCB_APT_MIRRORS: mirrors.join(' '), ...bounds }),
@@ -362,12 +921,7 @@ exec "$@"
   }
 
   async function timed(plan: Plan, options: RunOptions = {}) {
-    const totalSeconds = Number(options.env?.CSCB_APT_TOTAL_SECONDS ?? TIMED_TOTAL_SECONDS)
-    const minimumBackstopMs = totalSeconds * 1_000 + TIMED_TERM_GRACE_MS + TIMED_EXIT_VERIFICATION_MS
-    const backstopMs = options.backstopMs ?? Math.max(TIMED_CHILD_BACKSTOP_MS, minimumBackstopMs)
-    if (!Number.isFinite(minimumBackstopMs) || backstopMs < minimumBackstopMs) {
-      throw new Error(`timed() backstop must allow the effective ${totalSeconds} s total plus TERM grace and exit verification`)
-    }
+    const backstopMs = childBackstopMs(options.env?.CSCB_APT_TOTAL_SECONDS ?? TIMED_TOTAL_SECONDS, TIMED_CHILD_BACKSTOP_MS, options.backstopMs)
     writeFileSync(join(scratch, 'plan.json'), JSON.stringify(plan))
     const start = performance.now()
     const child = Bun.spawn([join(bin, 'setsid'), join(bin, 'bash'), helper, ...(options.args ?? ['install', 'python3'])], {
@@ -469,7 +1023,17 @@ if (existsSync(join(dir, 'window-ready')) && !existsSync(join(dir, 'window-stopp
   const count = existsSync(trace) ? readFileSync(trace, 'utf8').trim().split('\n').length : 0
   const plan = JSON.parse(readFileSync(join(dir, 'window-plan.json'), 'utf8'))
   const sample = plan[count]
-  if (!sample) throw new Error('unexpected extra sample')
+  if (!sample) {
+    // A release sample ends the plan, but the released command can still be
+    // exiting when the helper's next tick samples again (b.x2z). Publish
+    // nothing: the clock and files stay frozen at the release sample. A plan
+    // that runs out before release is still a fixture error.
+    if (existsSync(join(dir, 'window-release'))) {
+      appendFileSync(join(dir, 'window-post-release-sample'), 'sample\n')
+      process.exit(0)
+    }
+    throw new Error('unexpected extra sample')
+  }
   const archives = join(process.env.CSCB_APT_ROOT, 'var/cache/apt/archives/partial')
   let growth = join(archives, 'controlled-growth')
   if (growthPhase) {
@@ -1085,7 +1649,7 @@ fi
       update: phases.map(([, update]) => acquisition(update)),
       install: phases.map(([, , install]) => acquisition(install)),
     }, { args: first[0] ? ['nodesource-20'] : undefined, stallDefaults: true,
-      env: { ...livePhases(), CSCB_APT_TOTAL_SECONDS: '540', CSCB_APT_LOCAL_SECONDS: '240', CSCB_APT_MIRRORS: mirrors.slice(0, count).join(' ') } })
+      env: { ...livePhases(), CSCB_APT_TOTAL_SECONDS: '540', CSCB_APT_LOCAL_SECONDS: '240', ...mirrorEnv(mirrors.slice(0, count).join(' ')) } })
     expect(result.code, result.output).toBe(0)
     expectAttempts(result.output, 1, mirrors.slice(0, count))
     expect(readFileSync(join(scratch, 'phase-clock'), 'utf8')).toBe((100 + first.reduce((a: number, b) => a + b, 0)).toFixed(2) + '\n')
@@ -1099,7 +1663,7 @@ fi
 
   test.each(['update', 'install'] as const)('b.ief progressing %s extends once in the same apt process', async phase => {
     const result = await timed({ [phase]: [acquisition(330)] }, { stallDefaults: true,
-      env: { ...livePhases(), CSCB_APT_TOTAL_SECONDS: '540', CSCB_APT_MIRRORS: mirrors.slice(0, 2).join(' ') } })
+      env: { ...livePhases(), CSCB_APT_TOTAL_SECONDS: '540', ...mirrorEnv(mirrors.slice(0, 2).join(' ')) } })
     expect(result.code, result.output).toBe(0)
     expectExtension(result.output, phase)
     const commands = aptCalls().filter(call => call.phase === phase)
@@ -1122,7 +1686,7 @@ fi
   test('b.ief a 50 KiB/s mirror with an unfit ETA rotates at its share and retains reusable indexes', async () => {
     writeFileSync(join(root, 'etc/apt/sources.list.d/nodesource.list'), 'deb https://deb.nodesource.com/node_20.x nodistro main\n')
     const result = await timed({ update: [acquisition(330, { estimate: 1100, bytesPerSecond: 51200 }), 0], saveArchives: true }, {
-      stallDefaults: true, env: { ...livePhases(), CSCB_APT_TOTAL_SECONDS: '540', CSCB_APT_MIRRORS: mirrors.slice(0, 2).join(' ') },
+      stallDefaults: true, env: { ...livePhases(), CSCB_APT_TOTAL_SECONDS: '540', ...mirrorEnv(mirrors.slice(0, 2).join(' ')) },
     })
     expect(result.code, result.output).toBe(0)
     expect(result.output).toContain(`next=${mirrors[1]} reason=share`)
@@ -1142,7 +1706,7 @@ fi
 
   test('b.ief download share retains completed and partial archives and indexes for strict refresh', async () => {
     const result = await timed({ install: [acquisition(330, { estimate: 1100 }), 0] }, { stallDefaults: true,
-      env: { ...livePhases(), CSCB_APT_TOTAL_SECONDS: '540', CSCB_APT_MIRRORS: mirrors.slice(0, 2).join(' ') } })
+      env: { ...livePhases(), CSCB_APT_TOTAL_SECONDS: '540', ...mirrorEnv(mirrors.slice(0, 2).join(' ')) } })
     expect(result.code, result.output).toBe(0)
     expect(result.output).toContain(`next=${mirrors[1]} reason=share`)
     const next = aptCalls().filter(call => call.phase === 'update')[1]!
@@ -1169,7 +1733,7 @@ fi
     ['shell text', () => 'dlstatus:1:$(touch "$APT_TEST_DIR/status-evaluated"):Retrieving file 1 of 1\n'],
   ] as const)('b.ief %s acquisition status never earns an extension', async (_name, status) => {
     const result = await timed({ update: [acquisition(330, { status }), 0] }, { stallDefaults: true,
-      env: { ...livePhases(), CSCB_APT_TOTAL_SECONDS: '540', CSCB_APT_MIRRORS: mirrors.slice(0, 2).join(' ') } })
+      env: { ...livePhases(), CSCB_APT_TOTAL_SECONDS: '540', ...mirrorEnv(mirrors.slice(0, 2).join(' ')) } })
     expect(result.code, result.output).toBe(0)
     expect(result.output).not.toContain('result=share-extended')
     expect(result.output).toContain('phase=update result=share-ended share=270.00 elapsed=270.00')
@@ -1183,7 +1747,7 @@ fi
     const status = (elapsed: number, fraction: number) => elapsed % 30 === 0
       ? `dlstatus:1:${(80 * fraction).toFixed(4)}` : ':Retrieving file 1 of 1\n'
     const result = await timed({ update: [acquisition(330, { status })] }, { stallDefaults: true,
-      env: { ...livePhases(), CSCB_APT_TOTAL_SECONDS: '540', CSCB_APT_MIRRORS: mirrors.slice(0, 2).join(' ') } })
+      env: { ...livePhases(), CSCB_APT_TOTAL_SECONDS: '540', ...mirrorEnv(mirrors.slice(0, 2).join(' ')) } })
     expect(result.code, result.output).toBe(0)
     expectExtension(result.output, 'update')
     expect(aptCalls().filter(call => call.phase === 'update')).toHaveLength(1)
@@ -1195,7 +1759,7 @@ fi
       .map(elapsed => ({ elapsed, bytes: outcome === 'stall' ? 270 * 16384 : elapsed * 16384,
         status: `dlstatus:1:${(outcome === 'stall' ? 65.4545 : 65.4545 + (elapsed - 270) / 1000).toFixed(4)}:Retrieving file 1 of 1\n` }))
     const result = await timed({ update: [{ durationMs: 0, live: [...initial, ...later] }, 0] }, { stallDefaults: true,
-      env: { ...livePhases(), CSCB_APT_TOTAL_SECONDS: '540', CSCB_APT_MIRRORS: mirrors.slice(0, 2).join(' ') } })
+      env: { ...livePhases(), CSCB_APT_TOTAL_SECONDS: '540', ...mirrorEnv(mirrors.slice(0, 2).join(' ')) } })
     expect(result.code, result.output).toBe(0)
     expectExtension(result.output, 'update')
     expect(result.output).toContain(`next=${mirrors[1]} reason=${outcome === 'stall' ? 'stalled' : 'share'}`)
@@ -1212,7 +1776,7 @@ fi
       : outcome === 'stalled' ? { durationMs: 0, live: live.map(sample => ({ ...sample, bytes: 0, complete: false })) }
         : { durationMs: 0, live }
     const result = await timed({ update: [step, 0] }, { stallDefaults: true,
-      env: { ...livePhases(), CSCB_APT_TOTAL_SECONDS: '540', CSCB_APT_MIRRORS: mirrors.slice(0, 2).join(' '),
+      env: { ...livePhases(), CSCB_APT_TOTAL_SECONDS: '540', ...mirrorEnv(mirrors.slice(0, 2).join(' ')),
         ...(outcome === 'explicit cap' ? { CSCB_APT_UPDATE_SECONDS: '60' } : {}) } })
     expect(result.code, result.output).toBe(0)
     expect(aptCalls().filter(call => call.phase === 'update')[1]!.lists).toEqual({})
@@ -1239,7 +1803,7 @@ fi
     const result = await timed({ update: [acquisition(330, {
       status: elapsed => `dlstatus:1:${(80 * (1 - (499 + excess - elapsed) / 1000)).toFixed(4)}:Retrieving file 1 of 1\n`,
     }), 0] }, { stallDefaults: true,
-      env: { ...livePhases(), CSCB_APT_TOTAL_SECONDS: '540', CSCB_APT_MIRRORS: mirrors.slice(0, 2).join(' ') } })
+      env: { ...livePhases(), CSCB_APT_TOTAL_SECONDS: '540', ...mirrorEnv(mirrors.slice(0, 2).join(' ')) } })
     expect(result.code, result.output).toBe(0)
     if (excess === 0) {
       expectExtension(result.output, 'update')
@@ -1255,7 +1819,7 @@ fi
   test('b.ief setup has no whole-pipeline estimate despite nearly complete nested apt work', async () => {
     const result = await timed({ curl: [acquisition(330, { status: () => 'dlstatus:1:79.9999:Retrieving file 1 of 1\n' }), 0] }, {
       args: ['nodesource-20'], stallDefaults: true,
-      env: { ...livePhases(), CSCB_APT_TOTAL_SECONDS: '540', CSCB_APT_MIRRORS: mirrors.slice(0, 2).join(' ') },
+      env: { ...livePhases(), CSCB_APT_TOTAL_SECONDS: '540', ...mirrorEnv(mirrors.slice(0, 2).join(' ')) },
     })
     expect(result.code, result.output).toBe(0)
     expect(result.output).not.toContain('result=share-extended')
@@ -1277,7 +1841,7 @@ fi
     const result = await timed({ update: [acquisition(330, {
       status: elapsed => `dlstatus:1:${(80 * (Math.min(elapsed, 225) + Math.max(0, elapsed - 225) / 10) / 330).toFixed(4)}:Retrieving file 1 of 1\n`,
     }), 0] }, { stallDefaults: true,
-      env: { ...livePhases(), CSCB_APT_TOTAL_SECONDS: '540', CSCB_APT_MIRRORS: mirrors.slice(0, 2).join(' ') } })
+      env: { ...livePhases(), CSCB_APT_TOTAL_SECONDS: '540', ...mirrorEnv(mirrors.slice(0, 2).join(' ')) } })
     expect(result.code, result.output).toBe(0)
     expect(result.output).not.toContain('result=share-extended')
     expect(result.output).toContain(`next=${mirrors[1]} reason=share`)
@@ -1308,7 +1872,7 @@ fi
       return fault === 'flood' && elapsed === 270 ? record.repeat(65) : record
     }
     const result = await timed({ update: [acquisition(330, { status }), 0] }, { stallDefaults: true,
-      env: { ...livePhases(), CSCB_APT_TOTAL_SECONDS: '540', CSCB_APT_MIRRORS: mirrors.slice(0, 2).join(' ') } })
+      env: { ...livePhases(), CSCB_APT_TOTAL_SECONDS: '540', ...mirrorEnv(mirrors.slice(0, 2).join(' ')) } })
     expect(result.code, result.output).toBe(0)
     expect(result.output).not.toContain('result=share-extended')
     expect(result.output).toContain('phase=update result=share-ended share=270.00 elapsed=270.00')
@@ -1328,7 +1892,7 @@ fi
       : elapsed === 15 ? ')\n'
         : `dlstatus:1:${(80 * (0.531 + (elapsed - 30) / 1000)).toFixed(4)}:Retrieving file 1 of 1\n`
     const result = await timed({ update: [acquisition(330, { status })] }, { stallDefaults: true,
-      env: { ...livePhases(), CSCB_APT_TOTAL_SECONDS: '540', CSCB_APT_MIRRORS: mirrors.slice(0, 2).join(' ') } })
+      env: { ...livePhases(), CSCB_APT_TOTAL_SECONDS: '540', ...mirrorEnv(mirrors.slice(0, 2).join(' ')) } })
     expect(result.code, result.output).toBe(0)
     expectExtension(result.output, 'update')
     expect(result.output).toContain('eta=229.00 remaining=229.00')
@@ -1342,7 +1906,7 @@ fi
     const activity = acquisition(600, { estimate: 330 })
     const configured = mirrors.slice(0, population === 'single' ? 1 : 2)
     const result = await timed({ update: population === 'single' ? [activity] : [100, activity] }, { stallDefaults: true,
-      env: { ...livePhases(), CSCB_APT_TOTAL_SECONDS: '540', CSCB_APT_MIRRORS: configured.join(' ') } })
+      env: { ...livePhases(), CSCB_APT_TOTAL_SECONDS: '540', ...mirrorEnv(configured.join(' ')) } })
     expect(result.code, result.output).toBe(1)
     expect(result.output).not.toContain('result=share-extended')
     expect(result.output).not.toContain('result=share-ended')
@@ -1369,7 +1933,7 @@ fi
 `))
     }
     const result = await timed({ update: outcome === 'signal' ? [acquisition(330)] : outcome === 'failure' ? [100] : [0] }, {
-      stallDefaults: true, env: { ...observeExitOwnership({ ...env, TMPDIR: statusRoot }), CSCB_APT_TOTAL_SECONDS: '540', CSCB_APT_MIRRORS: mirrors[0]! },
+      stallDefaults: true, env: { ...observeExitOwnership({ ...bashEnv(env.BASH_ENV), TMPDIR: statusRoot }), CSCB_APT_TOTAL_SECONDS: '540', ...mirrorEnv(mirrors[0]!) },
     })
     expect(result.code, result.output).toBe(outcome === 'success' ? 0 : outcome === 'failure' ? 1 : 143)
     const targets = calls().filter(call => call.kind === 'apt-get' && call.statusTarget !== null).map(call => call.statusTarget!)
@@ -1389,7 +1953,7 @@ fi
   test('b.ief coverage: reserve consumed at phase start retains lists and schedules a deferred retry', async () => {
     const result = await timed({ update: [{ durationMs: 0, clockSeconds: 269 }, 100, 0],
       configure: [{ durationMs: 0, clockSeconds: 230 }] }, { stallDefaults: true,
-      env: { ...controlledPhases(), CSCB_APT_TOTAL_SECONDS: '540', CSCB_APT_LOCAL_SECONDS: '240', CSCB_APT_MIRRORS: mirrors.slice(0, 2).join(' ') } })
+      env: { ...controlledPhases(), CSCB_APT_TOTAL_SECONDS: '540', CSCB_APT_LOCAL_SECONDS: '240', ...mirrorEnv(mirrors.slice(0, 2).join(' ')) } })
     expect(result.code, result.output).toBe(0)
     const updates = aptCalls().filter(call => call.phase === 'update')
     expect(updates.map(call => mirrorOrder(call)[0])).toEqual([mirrors[0]!, mirrors[1]!, mirrors[0]!])
@@ -1480,7 +2044,7 @@ writeFileSync(path, time.toFixed(2) + '\n')
     const configured = mirrors.slice(0, edge === 'soft' ? 2 : 1)
     const activity = edge === 'soft' ? acquisition(330, { estimate: 1100 }) : acquisition(600, { estimate: 330 })
     const result = await timed({ update: [{ ...activity, stubbornGrandchild: true }, 0] }, { stallDefaults: true,
-      env: { ...env, CSCB_APT_TOTAL_SECONDS: '540', CSCB_APT_MIRRORS: configured.join(' ') } })
+      env: { ...bashEnv(env.BASH_ENV), CSCB_APT_TOTAL_SECONDS: '540', ...mirrorEnv(configured.join(' ')) } })
     const [termAt, group] = readFileSync(join(scratch, 'grace-term'), 'utf8').trim().split(' ')
     const killAt = Number(readFileSync(join(scratch, 'grace-kill'), 'utf8'))
     expect(readFileSync(join(scratch, 'grace-terms'), 'utf8').trim().split('\n').filter(line => line.endsWith(` ${group}`))).toEqual([`${termAt} ${group}`])
@@ -1519,7 +2083,7 @@ writeFileSync(path, time.toFixed(2) + '\n')
     const env = controlledGrace()
     const result = await timed({ update: [{ ...acquisition(0.5, { complete: false }), stubbornGrandchild: true }, 0] }, {
       backstopMs: RESERVE_CHILD_BACKSTOP_MS,
-      env: { ...env, CSCB_APT_TOTAL_SECONDS: '12', CSCB_APT_MIRRORS: mirrors.slice(0, 2).join(' ') },
+      env: { ...bashEnv(env.BASH_ENV), CSCB_APT_TOTAL_SECONDS: '12', ...mirrorEnv(mirrors.slice(0, 2).join(' ')) },
     })
     const updates = aptCalls().filter(call => call.phase === 'update')
     expect(updates, result.output).toHaveLength(2)
@@ -1550,7 +2114,7 @@ writeFileSync(path, time.toFixed(2) + '\n')
       configure: [{ durationMs: 0, clockSeconds: 230 }],
       install: [{ durationMs: 0, clockSeconds: 50 }],
       local: [{ durationMs: 0, clockSeconds: 61 }],
-    }, { stallDefaults: true, env: { ...controlledPhases(), CSCB_APT_TOTAL_SECONDS: '540', CSCB_APT_LOCAL_SECONDS: '240', CSCB_APT_MIRRORS: mirrors.slice(0, 2).join(' ') } })
+    }, { stallDefaults: true, env: { ...controlledPhases(), CSCB_APT_TOTAL_SECONDS: '540', CSCB_APT_LOCAL_SECONDS: '240', ...mirrorEnv(mirrors.slice(0, 2).join(' ')) } })
     expect(aptCalls().filter(call => call.phase === 'update').map(call => mirrorOrder(call)[0])).toEqual(mirrors.slice(0, 2))
     expect(result.code, result.output).toBe(0)
     expect(result.output).toContain('phase=install-local result=share-ended')
@@ -1565,7 +2129,7 @@ writeFileSync(path, time.toFixed(2) + '\n')
       curl: [{ durationMs: 0, clockSeconds: 125 }],
       update: [{ durationMs: 0, clockSeconds: 125 }],
       install: [{ durationMs: 0, clockSeconds: 75 }],
-    }, { args: ['nodesource-20'], stallDefaults: true, env: { ...controlledPhases(), CSCB_APT_TOTAL_SECONDS: '540', CSCB_APT_LOCAL_SECONDS: '240', CSCB_APT_MIRRORS: mirrors.slice(0, 2).join(' ') } })
+    }, { args: ['nodesource-20'], stallDefaults: true, env: { ...controlledPhases(), CSCB_APT_TOTAL_SECONDS: '540', CSCB_APT_LOCAL_SECONDS: '240', ...mirrorEnv(mirrors.slice(0, 2).join(' ')) } })
     expect(result.code, result.output).toBe(0)
     expectAttempts(result.output, 1, mirrors.slice(0, 2))
     expect(result.output).not.toContain('share-ended')
@@ -1575,8 +2139,8 @@ writeFileSync(path, time.toFixed(2) + '\n')
   }, TIMED_PRODUCTION_CASE_BACKSTOP_MS)
 
   test('b.89g reserve: baseline sampling cannot start a command on time reserved for the next mirror', async () => {
-    const env = controlledPhases()
-    writeFileSync(env.BASH_ENV, readFileSync(env.BASH_ENV, 'utf8') + String.raw`
+    const hook = controlledPhases().BASH_ENV
+    writeFileSync(hook, readFileSync(hook, 'utf8') + String.raw`
 find() {
   if [[ $phase == install && ! -e "$APT_TEST_DIR/reserve-baseline-sampled" ]]; then
     builtin printf '599.00\n' > "$APT_TEST_DIR/phase-clock"
@@ -1588,7 +2152,7 @@ find() {
     const result = await timed({
       update: [{ durationMs: 0, clockSeconds: 200 }, 0],
       configure: [{ durationMs: 0, clockSeconds: 230 }],
-    }, { stallDefaults: true, env: { ...env, CSCB_APT_TOTAL_SECONDS: '540', CSCB_APT_LOCAL_SECONDS: '240', CSCB_APT_MIRRORS: mirrors.slice(0, 2).join(' ') } })
+    }, { stallDefaults: true, env: { ...bashEnv(hook), CSCB_APT_TOTAL_SECONDS: '540', CSCB_APT_LOCAL_SECONDS: '240', ...mirrorEnv(mirrors.slice(0, 2).join(' ')) } })
     expect(result.code, result.output).toBe(0)
     expectAttempts(result.output, 2, mirrors.slice(0, 2))
     expect(aptCalls().filter(call => mirrorOrder(call)[0] === mirrors[0]).map(call => call.phase)).toEqual(['update'])
@@ -1602,7 +2166,7 @@ find() {
       update: [{ durationMs: 0, clockSeconds: 125 }],
       configure: [0, { durationMs: 0, clockSeconds: 230 }],
       install: [{ durationMs: 0, clockSeconds: 19 }],
-    }, { args: ['nodesource-20'], stallDefaults: true, env: { ...controlledPhases(), CSCB_APT_TOTAL_SECONDS: '540', CSCB_APT_LOCAL_SECONDS: '240', CSCB_APT_MIRRORS: mirrors.slice(0, 2).join(' ') } })
+    }, { args: ['nodesource-20'], stallDefaults: true, env: { ...controlledPhases(), CSCB_APT_TOTAL_SECONDS: '540', CSCB_APT_LOCAL_SECONDS: '240', ...mirrorEnv(mirrors.slice(0, 2).join(' ')) } })
     expect(result.code, result.output).toBe(0)
     expectAttempts(result.output, 2, mirrors.slice(0, 2))
     expect(calls().filter(call => call.kind !== 'timeout' && mirrorOrder(call)[0] === mirrors[0]).map(call => call.phase)).toEqual(['configure', 'setup', 'update', 'configure', 'install'])
@@ -1709,6 +2273,40 @@ find() {
     expect(windowSamples()).toEqual(samples)
   }, TIMED_WINDOW_CASE_BACKSTOP_MS)
 
+  test('b.x2z: samples taken while a released command exits change nothing', async () => {
+    const samples = [
+      { time: '100.50', bytes: 8192 },
+      { time: '101.00', bytes: 0, completed: { path: 'var/lib/apt/lists/index', text: 'a' } },
+      { time: '102.00', bytes: 10, completed: { path: 'var/lib/apt/lists/index', text: 'b' } },
+      { time: '102.50', bytes: 20, release: true },
+    ]
+    // The released command stays alive until the helper has sampled the spent
+    // plan, so the post-release sample always happens.
+    const result = await timed({ curl: [{ controlled: true, holdForPostReleaseSample: true, durationMs: 0 }] }, {
+      args: ['nodesource-20'], env: { ...controlledWindow(samples), CSCB_APT_TOTAL_SECONDS: '100' },
+    })
+    expect(result.code, result.output).toBe(0)
+    expect(existsSync(join(scratch, 'window-post-release-sample'))).toBe(true)
+    expectAttempts(result.output, 1)
+    expect(result.output).not.toContain('result=stalled')
+    expect(result.output).not.toContain('progress-read-failed')
+    expect(windowSamples()).toEqual(samples)
+  }, TIMED_WINDOW_CASE_BACKSTOP_MS)
+
+  test('b.x2z: a plan that runs out before release still fails the sample', async () => {
+    const samples = [
+      { time: '100.50', bytes: 8192 },
+      { time: '101.00', bytes: 8192 },
+    ]
+    const result = await timed({ curl: [{ controlled: true, durationMs: 0 }] }, {
+      args: ['nodesource-20'], env: { ...controlledWindow(samples), CSCB_APT_TOTAL_SECONDS: '100' },
+    })
+    expect(result.code, result.output).toBe(2)
+    expect(result.output).toContain('unexpected extra sample')
+    expect(result.stderr).toContain('CSCB-APT result=invalid reason=progress-read-failed')
+    expect(windowSamples()).toEqual(samples)
+  }, TIMED_WINDOW_CASE_BACKSTOP_MS)
+
   test('b.89g: completed-file activity expires and a trickling partial still stalls', async () => {
     const samples = [
       { time: '100.50', bytes: 8192 },
@@ -1807,7 +2405,7 @@ find() {
     expect(wins).toHaveLength(1)
     expect(wins[0]).toContain(`mirror=${mirrors[2]}`)
     expectSources(persistedSources(), mirrors[2]!)
-  })
+  }, CLOCK_CASE_BACKSTOP_MS)
 
   test('install 100 and 124 refresh sources and clear failed-attempt lists before retry; argv survives', () => {
     const packages = ['--no-install-recommends', 'python3', 'libexample=1.2.3', 'package:amd64']
@@ -1819,7 +2417,7 @@ find() {
     for (const call of apt.filter(call => call.phase === 'install')) expect(call.argv).toEqual(['install', '-y', '--download-only', ...packages])
     expect(apt.filter(call => call.phase === 'local').map(call => call.argv)).toEqual([['install', '-y', '--no-download', ...packages]])
     expectPhaseArgv(packages)
-  })
+  }, CLOCK_CASE_BACKSTOP_MS)
 
   test('first mirror success stops immediately and leaves its sources/config in place', () => {
     const result = run()
@@ -1834,7 +2432,7 @@ find() {
     expect(config).toMatch(/Acquire::https::Timeout\s+"7"\s*;/)
     expect(config).toMatch(/Dpkg::Use-Pty\s+"0"\s*;/)
     expectSources(persistedSources(), mirrors[0]!)
-  })
+  }, CLOCK_CASE_BACKSTOP_MS)
 
   test.each(['update', 'install'] as const)('all three %s attempts fail before exit 1', phase => {
     const result = run({ [phase]: [100, 124, 137] })
@@ -1844,7 +2442,7 @@ find() {
     expectAttempts(result.output, 3)
     expect(result.output).toMatch(/CSCB-APT result=exhausted attempts=3\b/)
     expectPhaseArgv()
-  })
+  }, CLOCK_CASE_BACKSTOP_MS)
 
   test.each(['update', 'install'] as const)('kill-after 137 at %s advances to the next mirror', phase => {
     const result = run({ [phase]: [137, 0] })
@@ -1853,11 +2451,11 @@ find() {
       : [[1, 'update'], [1, 'install'], [2, 'update'], [2, 'install']])
     expectAttempts(result.output, 2)
     expectPhaseArgv()
-  })
+  }, CLOCK_CASE_BACKSTOP_MS)
 
   test.each([1, 2, 4])('attempt count follows %i configured mirrors, with full priority rotation', count => {
     const configured = [...mirrors, 'http://fourth.invalid/ubuntu'].slice(0, count)
-    const result = run({ update: Array(count).fill(100) }, { env: { CSCB_APT_MIRRORS: configured.join(' ') } })
+    const result = run({ update: Array(count).fill(100) }, { env: { ...mirrorEnv(configured.join(' ')) } })
     expect(result.code, result.output).toBe(1)
     expect(aptCalls()).toHaveLength(count)
     aptCalls().forEach((call, index) => {
@@ -1868,7 +2466,7 @@ find() {
     expectAttempts(result.output, count, configured)
     expect(result.output).toContain(`result=exhausted attempts=${count}`)
     expectPhaseArgv()
-  })
+  }, CLOCK_CASE_BACKSTOP_MS)
 
   test('dpkg recovery failure advances without install; next attempt recovers before installing', () => {
     const result = run({ configure: [100, 0] })
@@ -1877,7 +2475,7 @@ find() {
     expect(calls().filter(call => call.kind === 'dpkg')).toHaveLength(2)
     expectAttempts(result.output, 2)
     expectPhaseArgv()
-  })
+  }, CLOCK_CASE_BACKSTOP_MS)
 
   test('noble deb822 stock source is removed; third-party list survives a second call', () => {
     writeFileSync(join(root, 'etc/os-release'), 'ID="ubuntu"\nVERSION_CODENAME=noble\n')
@@ -1897,7 +2495,7 @@ find() {
       if (call.phase === 'update') expect(call.lists).toEqual({})
     }
     expect(readFileSync(join(root, 'etc/apt/sources.list.d/nodesource.list'), 'utf8')).toBe(nodeSource)
-  })
+  }, CLOCK_TWO_RUN_CASE_BACKSTOP_MS)
 
   test.each([
     ['curl failure', { curl: [22, 0] }],
@@ -1918,7 +2516,7 @@ find() {
     expect(aptCalls().at(-1)!.argv).toEqual(['install', '-y', '--no-download', 'nodejs'])
     expectPhaseArgv(['nodejs'])
     for (const call of calls().filter(call => call.kind === 'curl')) expect(call.argv).toEqual(['-fsSL', 'https://deb.nodesource.com/setup_20.x'])
-  })
+  }, CLOCK_CASE_BACKSTOP_MS)
 
   test('interrupted nodejs install recovers inside the next setup bound before prerequisite apt', () => {
     const result = run({ interruptNodejs: true }, { args: ['nodesource-20'] })
@@ -1936,7 +2534,7 @@ find() {
     expect(existsSync(join(scratch, 'interrupted-once'))).toBe(true)
     expect(existsSync(join(scratch, 'dpkg-interrupted'))).toBe(false)
     expectPhaseArgv(['nodejs'])
-  })
+  }, CLOCK_CASE_BACKSTOP_MS)
 
   test('defaults try MIT, kernel.org, then Ubuntu over http, with bounded phases and HTTP bounds', () => {
     const result = run({ update: [100, 124, 0] }, { defaults: true })
@@ -1961,7 +2559,7 @@ find() {
     const https = /Acquire::https::Timeout\s+"([1-9]\d*)"\s*;/.exec(config)
     expect(https?.[1]).toBe(http![1])
     expectPhaseArgv()
-  })
+  }, CLOCK_CASE_BACKSTOP_MS)
 
   test.each(['install', 'nodesource-20'])('%s production defaults share the network budget and retain local ceilings, with optional caps absent', mode => {
     const result = run({}, { defaults: true, args: mode === 'install' ? ['install', 'python3'] : ['nodesource-20'] })
@@ -1987,7 +2585,7 @@ find() {
     const config = Object.values(aptCalls()[0]!.config).join('\n')
     for (const protocol of ['http', 'https']) expect(config).toContain(`Acquire::${protocol}::Timeout "10";`)
     expectPhaseArgv(mode === 'install' ? ['python3'] : ['nodejs'])
-  })
+  }, CLOCK_CASE_BACKSTOP_MS)
 
   test.each([0, 262143, 262144])('production stall defaults apply a full 30-second window and 262144-byte floor: growth=%i', async growth => {
     const samples = [
@@ -1997,7 +2595,7 @@ find() {
     ]
     const result = await timed({ update: [{ durationMs: 0, controlled: true }] }, {
       stallDefaults: true,
-      env: { ...controlledWindow(samples), CSCB_APT_TOTAL_SECONDS: '100', CSCB_APT_MIRRORS: mirrors[0]! },
+      env: { ...controlledWindow(samples), CSCB_APT_TOTAL_SECONDS: '100', ...mirrorEnv(mirrors[0]!) },
     })
     expect(calls().filter(call => call.kind !== 'timeout').map(call => call.stallOverrides)).not.toHaveLength(0)
     for (const call of calls()) expect(call.stallOverrides).toEqual({ seconds: null, bytes: null })
@@ -2026,7 +2624,7 @@ find() {
     expect(result.output.split('\n').filter(line => /mirror=.* phase=/.test(line)).map(line => /phase=([a-z-]+)/.exec(line)![1])).toEqual(['update', 'configure', 'install', 'install-local'])
     expectPhaseArgv(packages)
     expect(result.output).not.toContain('--ignore-missing')
-  })
+  }, CLOCK_CASE_BACKSTOP_MS)
 
   test('b.ief nodesource-20 keeps successful setup lists for strict update, then installs nodejs locally', () => {
     const result = run({ interruptNodejs: false }, { args: ['nodesource-20'] })
@@ -2036,7 +2634,7 @@ find() {
     expect(aptCalls()[0]!.argv).toEqual(['--error-on=any', 'update'])
     expect(aptCalls()[0]!.lists).toEqual({ 'partial/setup-stale': 'setup-index' })
     expectPhaseArgv(['nodejs'])
-  })
+  }, CLOCK_CASE_BACKSTOP_MS)
 
   test.each([
     ['install', { update: [100, 0] }, 'update'],
@@ -2054,7 +2652,7 @@ find() {
     if (mode.endsWith('configure refusal')) {
       expect(calls().filter(call => call.kind !== 'timeout' && mirrorOrder(call)[0] === mirrors[0]).map(call => call.kind)).toEqual(['dpkg'])
     }
-  })
+  }, CLOCK_CASE_BACKSTOP_MS)
 
   test('budget expires during baseline sampling before any phase command launches', () => {
     const hook = join(scratch, 'baseline-clock.sh')
@@ -2079,12 +2677,12 @@ read() {
     const find = Bun.which('find')!
     rmSync(join(bin, 'find'))
     writeFileSync(join(bin, 'find'), `#!${join(bin, 'bash')}\nprintf sampled > "$APT_TEST_DIR/baseline-sampled"\nexec "${find}" "$@"\n`, { mode: 0o700 })
-    const result = run({}, { env: { BASH_ENV: hook, CSCB_APT_TOTAL_SECONDS: '1' } })
+    const result = run({}, { env: { ...bashEnv(hook), CSCB_APT_TOTAL_SECONDS: '1' } })
     expect(result.code, result.output).toBe(1)
     expect(existsSync(join(scratch, 'baseline-sampled'))).toBe(true)
     expect(calls()).toEqual([])
     expect(result.output).toBe('CSCB-APT result=exhausted reason=budget elapsed=2\n')
-  })
+  }, CLOCK_CASE_BACKSTOP_MS)
 
   test('failed downloads clear only lists; completed and partial archives survive rotation', () => {
     const result = run({ install: [100, 0], saveArchives: true })
@@ -2095,7 +2693,7 @@ read() {
     expect(second.archives).toEqual({ 'saved.deb': 'completed download', 'partial/saved.deb': 'partial download' })
     expect(aptCalls().filter(call => call.phase === 'local')).toHaveLength(1)
     expectPhaseArgv()
-  })
+  }, CLOCK_CASE_BACKSTOP_MS)
 
   test.each(['update', 'install', 'setup'] as const)('%s with sustained progress lasts beyond S without an optional wall cap', async phase => {
     const activity = { durationMs: 2200, bytes: 8192, archive: phase === 'install' }
@@ -2209,7 +2807,7 @@ read() {
     ]
     const result = await timed({ [phase === 'setup' ? 'curl' : phase]: [{ durationMs: 0, controlled: true, archive: phase === 'install' }] }, {
       args: phase === 'setup' ? ['nodesource-20'] : undefined,
-      env: { ...controlledProgressWindow(samples, phase), CSCB_APT_TOTAL_SECONDS: '2', CSCB_APT_MIRRORS: mirrors[0]! },
+      env: { ...controlledProgressWindow(samples, phase), CSCB_APT_TOTAL_SECONDS: '2', ...mirrorEnv(mirrors[0]!) },
     })
     expectBudget(result, 2, { controlledElapsed: 2 })
     expectAttempts(result.output, 1, mirrors.slice(0, 1))
@@ -2221,7 +2819,7 @@ read() {
   }, TIMED_CASE_BACKSTOP_MS)
 
   test('total clock spans attempts instead of resetting on rotation', async () => {
-    const result = await timed({ update: [{ durationMs: 1100, bytes: 8192, code: 100 }, { durationMs: 1800, bytes: 8192 }] }, { env: { CSCB_APT_TOTAL_SECONDS: '2', CSCB_APT_MIRRORS: mirrors.slice(0, 2).join(' ') } })
+    const result = await timed({ update: [{ durationMs: 1100, bytes: 8192, code: 100 }, { durationMs: 1800, bytes: 8192 }] }, { env: { CSCB_APT_TOTAL_SECONDS: '2', ...mirrorEnv(mirrors.slice(0, 2).join(' ')) } })
     expectBudget(result, 2)
     expectAttempts(result.output, 2, mirrors.slice(0, 2))
     expect(aptCalls().filter(call => call.phase === 'update')).toHaveLength(2)
@@ -2229,7 +2827,7 @@ read() {
   }, TIMED_CASE_BACKSTOP_MS)
 
   test.each(['configure', 'local'] as const)('total clock spans network and %s local work', async phase => {
-    const result = await timed({ update: [{ durationMs: 1100, bytes: 8192 }], [phase]: [{ durationMs: 1800 }] }, { env: { CSCB_APT_TOTAL_SECONDS: '2', CSCB_APT_MIRRORS: mirrors[0]! } })
+    const result = await timed({ update: [{ durationMs: 1100, bytes: 8192 }], [phase]: [{ durationMs: 1800 }] }, { env: { CSCB_APT_TOTAL_SECONDS: '2', ...mirrorEnv(mirrors[0]!) } })
     expectBudget(result, 2)
     expectAttempts(result.output, 1, mirrors.slice(0, 1))
     expect(calls().filter(call => call.kind !== 'timeout').map(call => call.phase)).toContain(phase)
@@ -2267,10 +2865,10 @@ read() {
     const first = calls().find(call => call.kind === (phase === 'setup' ? 'curl' : 'apt-get') && call.phase === phase)!
     expect(completedActivities()).not.toContain(first.pid)
     expectPhaseArgv(phase === 'setup' ? ['nodejs'] : ['python3'])
-  }, TIMED_CASE_BACKSTOP_MS)
+  }, TIMED_PRODUCTION_CASE_BACKSTOP_MS)
 
   test('all mirrors stalled exhausts the attempt count with exit 1', async () => {
-    const result = await timed({ update: [{ durationMs: 2300 }, { durationMs: 2300 }] }, { env: { CSCB_APT_MIRRORS: mirrors.slice(0, 2).join(' ') } })
+    const result = await timed({ update: [{ durationMs: 2300 }, { durationMs: 2300 }] }, { env: { ...mirrorEnv(mirrors.slice(0, 2).join(' ')) } })
     expect(result.code, result.output).toBe(1)
     expectAttempts(result.output, 2, mirrors.slice(0, 2))
     expect(result.output.match(/result=stalled bytes_window=0 seconds=1/g)).toHaveLength(2)
@@ -2282,9 +2880,8 @@ read() {
       backstopMs: GROUP_CHILD_BACKSTOP_MS,
       env: {
         ...failClockRead('stat', { stopCaller: reason === 'budget' ? 'budget' : 'watch_phase', afterKill: true, failures: 2 }),
-        CSCB_APT_MIRRORS: mirrors.slice(0, 2).join(' '),
-        ...(reason === 'budget' ? { CSCB_APT_TOTAL_SECONDS: '1', CSCB_APT_STALL_SECONDS: '10' }
-          : reason === 'cap' ? { CSCB_APT_UPDATE_SECONDS: '1', CSCB_APT_STALL_SECONDS: '10' } : {}),
+        ...mirrorEnv(mirrors.slice(0, 2).join(' ')),
+        ...stopEnv(reason),
       },
     })
     expect(existsSync(join(scratch, 'grandchild-ready')), result.output).toBe(true)
@@ -2353,7 +2950,7 @@ kill() {
     let finished = false, releasedAt: number | undefined, releaseDelayMs: number | undefined
     const work = timed({ update: [{ durationMs: 20000, stubbornGrandchild: true }, 0] }, {
       backstopMs: GROUP_CHILD_BACKSTOP_MS,
-      env: { BASH_ENV: hook, CSCB_APT_TOTAL_SECONDS: '60', CSCB_APT_MIRRORS: mirrors.slice(0, 2).join(' ') },
+      env: { ...bashEnv(hook), CSCB_APT_TOTAL_SECONDS: '60', ...mirrorEnv(mirrors.slice(0, 2).join(' ')) },
     }).finally(() => { finished = true })
     // The fixture owns the delayed signal: no background shell can outlive a
     // failing helper and later signal a recycled PGID. Keep real clock/sleep
@@ -2447,11 +3044,11 @@ kill() {
     ['http://mirror.invalid/ubuntu;false', 'shell metacharacter'], ['http://mirror.invalid/$(false)', 'shell substitution'],
     ['http://mirror.invalid/ubuntu\u0001', 'control character'],
   ])('rejects mirror config %j (%s) before apt or source changes', (value) => {
-    const result = run({}, { env: { CSCB_APT_MIRRORS: value } })
+    const result = run({}, { env: { ...mirrorEnv(value) } })
     expect(result.code, result.output).toBe(2)
     expect(calls()).toEqual([])
     expect(readFileSync(join(root, 'etc/apt/sources.list'), 'utf8')).toBe('deb http://stock.invalid/ubuntu jammy main\n')
-  })
+  }, CLOCK_CASE_BACKSTOP_MS)
 
   const invalidBounds = Object.keys(bounds).flatMap(name => ['', '0', '-1', '01', '1.5', '12s', 'nope', '999999999999999999999999999999999999999'].map(value => [name, value]))
   function rootSnapshot(base = root): Record<string, string | null> {
@@ -2597,7 +3194,7 @@ kill() {
 
   test.each(['success', 'exhaustion', 'budget'] as const)('cleanup preserves finished %s when clock reads would fail persistently', async outcome => {
     const result = await timed(outcome === 'success' ? {} : { update: outcome === 'budget' ? [{ durationMs: 3200, bytes: 8192 }] : [100] }, {
-      env: { ...failClockRead('stat', { context: 'cleanup' }), ...(outcome === 'budget' ? { CSCB_APT_TOTAL_SECONDS: '1', CSCB_APT_STALL_SECONDS: '10' } : {}) },
+      env: { ...failClockRead('stat', { context: 'cleanup' }), ...stopEnv(outcome === 'budget' ? 'budget' : 'stall') },
     })
     expect(result.code, result.output).toBe(outcome === 'success' ? 0 : 1)
     if (outcome === 'success') expectPlainInstall(result)
@@ -2627,7 +3224,7 @@ kill() {
   }, TIMED_CASE_BACKSTOP_MS)
 
   test.each(['closed', 'unreadable', 'null'] as const)('plain install succeeds with %s stdin', stdinMode => {
-    const result = run({}, { stdinMode, env: { CSCB_APT_MIRRORS: mirrors[0]! } })
+    const result = run({}, { stdinMode, env: { ...mirrorEnv(mirrors[0]!) } })
     expect(readFileSync(join(scratch, 'stdin-mode'), 'utf8')).toBe(`${stdinMode}\n`)
     const probeError = readFileSync(join(scratch, 'stdin-probe-error'), 'utf8')
     if (stdinMode === 'null') expect(probeError).toBe('')
@@ -2637,32 +3234,32 @@ kill() {
 
   test.each(invalidBounds)('rejects %s=%j before apt', (name, value) => {
     const before = rootSnapshot()
-    const result = run({}, { env: { [name!]: value! } })
+    const result = run({}, { backstopMs: CLOCK_CHILD_BACKSTOP_MS, env: { [name!]: value! } })
     expect(result.code, result.output).toBe(2)
     expect(calls()).toEqual([])
     expect(rootSnapshot()).toEqual(before)
-  })
+  }, CLOCK_CASE_BACKSTOP_MS)
 
   test.each(['CSCB_APT_STALL_SECONDS', 'CSCB_APT_STALL_BYTES'])('%s accepts the maximum bound 2147483647', name => {
-    const result = run({}, { env: { [name]: '2147483647' } })
+    const result = run({}, { env: stallBoundEnv(name, '2147483647') })
     expect(result.code, result.output).toBe(0)
     expectAttempts(result.output, 1)
     expectPhaseArgv()
-  })
+  }, CLOCK_CASE_BACKSTOP_MS)
 
   test.each(['CSCB_APT_STALL_SECONDS', 'CSCB_APT_STALL_BYTES'])('%s rejects 2147483648 before any mutation', name => {
     const before = rootSnapshot()
-    const result = run({}, { env: { [name]: '2147483648' } })
+    const result = run({}, { env: stallBoundEnv(name, '2147483648') })
     expect(result.code, result.output).toBe(2)
     expect(result.output).toBe('CSCB-APT result=invalid reason=invalid-bound\n')
     expect(calls()).toEqual([])
     expect(rootSnapshot()).toEqual(before)
-  })
+  }, CLOCK_CASE_BACKSTOP_MS)
 
   test('rejects a non-Ubuntu os-release before apt', () => {
     writeFileSync(join(root, 'etc/os-release'), 'ID=debian\nVERSION_CODENAME=bookworm\n')
     const result = run()
     expect(result.code, result.output).toBe(2)
     expect(calls()).toEqual([])
-  })
+  }, CLOCK_CASE_BACKSTOP_MS)
 })
