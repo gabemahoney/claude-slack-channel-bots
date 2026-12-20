@@ -7102,6 +7102,8 @@ persona in configuration order.
 | `UNCLASSIFIED` | An answer the teardown doesn't handle. | An `ErrInternal`; a store agent-director can't open (`ErrSchemaMismatch`, `ErrSchemaMigrationRequired`, `ErrStoreOpen`), never retried; any other error name agent-director reports. | Report the line to the operator as written; take no action on it. |
 | `STATE`, `DIRECTORY`, `LAUNCH_FAILURE` | An answer to the force-kill, or to a read of the instance, that does not fit it. | Not known from the line. | Report the line to the operator as written; take no action on it. |
 
+**Busy instance reads.** The initial read retries `ErrStoreBusy` up to 3 calls, 2 s apart, because the fresh row supplies pause coverage and launch identity. Exhausted tries fail the persona. During the exit wait, a busy read supplies no answer: polling keeps its existing schedule and `exit_timeout` deadline, then follows the usual timeout path. Other read errors still fail at once.
+
 **How the pause and the force-kill decide.** Both commands share this one
 bot teardown, and the other personas are still torn down when one fails.
 
@@ -7173,14 +7175,15 @@ bot teardown, and the other personas are still torn down when one fails.
   recorded start, the force-kill ends no session.
 
 **How long a teardown can take.** Personas are torn down in parallel. Each
-persona's teardown takes at most the sum of the read of its instance, the
+persona's teardown takes at most the sum of its initial instance read (up to
+3 calls with two 2 s waits), the
 pause (up to 3 shared conditional/plain calls and two 2 s waits; the
 uncovered transition skips its wait), the wait for the bot to exit (up to
 `exit_timeout` seconds, then one last read) and the force-kill (up to 3
 tries, 2 s apart, with one read before each further try). Each
 agent-director call takes at most `agent_director_call_timeout_ms` (see
 [The call timeout](#the-call-timeout)). The pause remains bounded by
-`3C + 4 s`, and teardown by `10C + E + 8 s`, where C is the call timeout
+`3C + 4 s`, and teardown by `12C + E + 12 s`, where C is the call timeout
 and E is `exit_timeout`, both in seconds; neither bound is extended by fallback.
 
 Only some steps print lines of their own: the force-kill's try, read and

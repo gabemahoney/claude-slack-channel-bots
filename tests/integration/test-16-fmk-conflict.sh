@@ -698,6 +698,8 @@ s19_abandoned_session_ready() {
 s19_seed_pending() {
     local step="phase 3: ${PEND_KEY}'s row pending beside a leftover" id="${PERSONA_ID[${PEND_KEY}]}" token json
     s19_seed "${PEND_KEY}" seed_leftover
+    PEND_LEFTOVER_TOKEN="${SEEDED_TOKEN}"
+    PEND_LEFTOVER_STORE_ID="${SEEDED_STORE_ID}"
     # AD 0.12 treats no recorded server/pane as an abandoned launch, not
     # an ordinary leftover. Before that bound it refuses transiently; afterward it emits
     # the own-abandoned-launch conflict. Age the real session before the
@@ -708,6 +710,7 @@ s19_seed_pending() {
     wait_until "$(( AD_STARTING_S + SETTLE_S ))" "${step}: abandoned session must reach AD's starting bound" \
         s19_abandoned_session_ready "${created}"
     token="$(ad_store_seed_pending "${id}" "${SEEDED_TOKEN}")" || exit 1
+    PEND_LAUNCH_TOKEN="${token}"
     json="$(ad_store_row "${id}")" || exit 1
     PEND_LAUNCH_MS="$(jq -r '.[0].launch_started_at' <<< "${json}")"
     [[ "${PEND_LAUNCH_MS}" =~ ^[0-9]+$ ]] || fail "${step}: the row's launch_started_at reads '${PEND_LAUNCH_MS}'"
@@ -719,6 +722,7 @@ s19_seed_pending() {
     [[ "$(jq -r '.[0].session_id // ""' <<< "${json}")" == "${PERSONA_SID[${PEND_KEY}]}" ]] \
         || fail "${step}: after E39's statement the row's session_id is not its first life's ${PERSONA_SID[${PEND_KEY}]}"
     s19_pend_no_session "${step}" "${id}"
+    PEND_SEED_ROW="$(ad_store_row "${id}" | jq -c '.[0]')" || exit 1
     echo "${TEST_NAME}: ${step}: ${id} pending with no session_id, launch start ${PEND_LAUNCH_MS} ms, token ${token}; the leftover's token ${SEEDED_TOKEN}"
 }
 
@@ -874,17 +878,9 @@ s19_scan_trail() {
     echo "${TEST_NAME}: ${step}: ${n} not_inserted record(s) of ${id}, naming ${S19_SESSION[${SCAN_KEY}]} (${S19_SID[${SCAN_KEY}]})"
 }
 
-# s19_pending_marked: the `pending` variant's row is marked `missing` by
-# CSCB's own pending-row runs: one ad.find_missing.tick record (reason
-# tmux_name_held, pending to missing) no earlier than G after the seeded
-# launch start and no later than B plus SETTLE_S after it, one
-# ad.launch.name_held record from `ad_find_missing` (row_result
-# `marked_missing`) naming the leftover's session name and tmux id, a CSCB
-# call that made that mark (to 0.17: a `find-missing` at or before it; from
-# 0.18.0: every call `ad_mark_caller` prints is CSCB's), no `find-missing`
-# from any other process (the harness runs none), and no CSCB `kill` of the
-# id.
-s19_pending_marked() {
+# The pre-0.18 check retains its original strict trail contract. Modern AD
+# also checks rows during reads; its recovery audit can be lost on exit.
+s19_pending_trail_marked() {
     local step="phase 4: ${PEND_KEY}'s row marked missing" id="${PERSONA_ID[${PEND_KEY}]}" session="${PERSONA_NAMED[${PEND_KEY}]}"
     local deadline_ms timeout_s marks ts tick_ms recs named fm pos time us found="" other calls n verb role
     deadline_ms=$(( PEND_LAUNCH_MS + BOUND_MS + SETTLE_S * 1000 ))
@@ -943,6 +939,172 @@ s19_pending_marked() {
     echo "${TEST_NAME}: ${step}: marked $(( tick_ms - PEND_LAUNCH_MS )) ms after its launch start (G ${GRACE_MS} ms, B ${BOUND_MS} ms), naming ${S19_SESSION[${PEND_KEY}]} (${S19_SID[${PEND_KEY}]}); CSCB find-missing at shim line ${found}"
 }
 
+# Passive polling must precede the verifier's active get: get can mark a
+# pending row itself. Retain the snapshot and cut in this shell.
+s19_pending_store_missing() {
+    S19_PENDING_PASSIVE_ROW="$(ad_store_peek "$1")" || exit 1
+    jq -e '.state == "missing"' <<< "${S19_PENDING_PASSIVE_ROW}" > /dev/null
+}
+
+s19_pending_confirmation() {
+    local row="$1" step="$2" deadline="$3" id="${PERSONA_ID[${PEND_KEY}]}" ts
+    jq -e --arg id "${id}" --arg session "${PERSONA_NAMED[${PEND_KEY}]}" '
+        type == "object" and .instance_id == $id and .state == "missing" and
+        .tmux_session_name == $session and
+        ((has("session_id") | not) or .session_id == "") and
+        (has("launch_started_at") | not) and
+        .confirmations.state.status == "confirmed" and
+        .confirmations.state.source == "tmux" and .confirmations.state.reason == null and
+        (.confirmations.state | has("reason") and has("confirmed_at"))
+    ' <<< "${row}" > /dev/null || fail "${step}: no confirmed tmux missing mark of the seeded row"
+    ts="$(jq -er '.confirmations.state.confirmed_at' <<< "${row}")" || fail "${step}: missing confirmation time"
+    S19_PENDING_CONFIRMED_MS="$(ad_mark_time_ms "${ts}")" || exit 1
+    (( S19_PENDING_CONFIRMED_MS >= PEND_LAUNCH_MS + GRACE_MS && S19_PENDING_CONFIRMED_MS <= deadline )) \
+        || fail "${step}: the confirmed mark is outside G to B plus settle"
+}
+
+# Read candidates before checking their desired values. In particular, a
+# wrong reason/state or recovery source/result must not become an absent pair.
+# Earlier lives are excluded by L; note-only ticks and ordinary launch
+# refusals are separate events, not this recovery mark.
+s19_pending_recovery_records() {
+    local held
+    S19_PENDING_TICKS="$(ad_pending_mark_ticks "${PERSONA_ID[${PEND_KEY}]}" "${PEND_LAUNCH_MS}")" || exit 1
+    held="$(ad_trail_events ad.launch.name_held "${PERSONA_ID[${PEND_KEY}]}")" || exit 1
+    S19_PENDING_HELD="$(jq -c --argjson after "${PEND_LAUNCH_MS}" '
+        def ms: .ts | if type != "string" then error("missing timestamp") else . end |
+            if test("^[^.]+\\.[0-9]{3}Z$") then . else error("invalid timestamp") end |
+            capture("^(?<s>[^.]+)\\.(?<f>[0-9]{3})Z$") |
+            ((.s + "Z" | fromdateiso8601) * 1000 + (.f | tonumber));
+        select(.source == "ad_find_missing" or .row_result == "marked_missing" or
+            (.source != "ad_spawn" and .source != "ad_resume")) |
+        select(ms >= $after)' <<< "${held}")" || fail 'pending mark: malformed recovery name-held record'
+}
+
+# Validate every surviving member even while waiting for its counterpart.
+s19_pending_check_records() {
+    local step="$1" deadline="$2" n stamp
+    n="$(rows_count "${S19_PENDING_TICKS}")"
+    (( n <= 1 )) || fail "${step}: duplicate recovery ticks"
+    if (( n )); then
+        jq -e --arg session "${PERSONA_NAMED[${PEND_KEY}]}" '
+            .prior_state == "pending" and .new_state == "missing" and
+            .reconciliation_reason == "tmux_name_held" and .tmux_session_name == $session and
+            (.source == "ad_recovery" or .source == "ad_find_missing")' \
+            <<< "${S19_PENDING_TICKS}" > /dev/null || fail "${step}: contradictory recovery tick: ${S19_PENDING_TICKS}"
+        stamp="$(ad_mark_time_ms "$(jq -r '.ts' <<< "${S19_PENDING_TICKS}")")" || exit 1
+        (( stamp >= PEND_LAUNCH_MS + GRACE_MS && stamp <= deadline )) || fail "${step}: recovery tick outside G to B plus settle"
+    fi
+    n="$(rows_count "${S19_PENDING_HELD}")"
+    (( n <= 1 )) || fail "${step}: duplicate recovery name-held records"
+    if (( n )); then
+        jq -e --arg session "${PERSONA_NAMED[${PEND_KEY}]}" --arg sid "${S19_SID[${PEND_KEY}]}" '
+            .source == "ad_find_missing" and .row_result == "marked_missing" and
+            .tmux_session_name == $session and .tmux_session_id == $sid' \
+            <<< "${S19_PENDING_HELD}" > /dev/null || fail "${step}: contradictory recovery name-held record: ${S19_PENDING_HELD}"
+        stamp="$(ad_mark_time_ms "$(jq -r '.ts' <<< "${S19_PENDING_HELD}")")" || exit 1
+        (( stamp >= PEND_LAUNCH_MS + GRACE_MS && stamp <= deadline )) || fail "${step}: recovery name-held record outside G to B plus settle"
+    fi
+}
+
+# Metadata only, on the scenario's socket: never inspect native pane text.
+s19_pending_holder_unchanged() {
+    local id="${PERSONA_ID[${PEND_KEY}]}" sid="${S19_SID[${PEND_KEY}]}" pane="${S19_PANE[${PEND_KEY}]}" got
+    require_ci_image s19_pending_holder_unchanged
+    require_scenario_home s19_pending_holder_unchanged
+    got="$(timeout 3 "${SCENARIO_REAL_TMUX}" display-message -p -t "${pane}" '#{session_name} #{session_id} #{pane_id}')" || return 1
+    [[ "${got}" == "${PERSONA_NAMED[${PEND_KEY}]} ${sid} ${pane}" ]] || return 1
+    got="$(timeout 3 "${SCENARIO_REAL_TMUX}" show-options -qv -t "${sid}" @ad_owner)" || return 1
+    [[ "${got}" == "ad1 ${PEND_LEFTOVER_TOKEN} ${sid} ${id} ${PEND_LEFTOVER_STORE_ID}" ]] || return 1
+    got="$(timeout 3 "${SCENARIO_REAL_TMUX}" show-options -p -qv -t "${pane}" @ad_pane)" || return 1
+    [[ "${got}" == "${PEND_LEFTOVER_TOKEN} ${pane}" ]]
+}
+
+# A full pair corroborates immediately. A partial pair never passes. An
+# absent pair needs every producer finished, then a second complete snapshot.
+s19_pending_evidence_ready() {
+    local step="$1" deadline="$2" callers="$3"
+    s19_pending_recovery_records
+    s19_pending_check_records "${step}" "${deadline}"
+    [[ -z "${S19_PENDING_TICKS}" || -z "${S19_PENDING_HELD}" ]] && {
+        [[ -z "${S19_PENDING_TICKS}" && -z "${S19_PENDING_HELD}" ]] || return 1
+        ad_mark_producers_finished "${callers}" || return 1
+        s19_pending_recovery_records
+        s19_pending_check_records "${step}" "${deadline}"
+        [[ -z "${S19_PENDING_TICKS}" && -z "${S19_PENDING_HELD}" ]] || return 1
+    }
+    return 0
+}
+
+# s19_pending_marked: every modern-AD path requires the seeded launch's
+# confirmed tmux missing mark inside [L+G,L+B+settle] and CSCB-only callers
+# attributed at confirmation time. A complete pair adds tick-time attribution
+# and all existing record checks. Accepting an absent pair also requires the
+# unchanged seed/holder, completed producers and a final empty pair snapshot.
+# No external find-missing or CSCB kill is allowed on either path; partial,
+# contradictory, stale or unconfirmed evidence never passes.
+s19_pending_marked() {
+    if ! ad_release_at_least 0.18.0; then
+        s19_pending_trail_marked
+        return
+    fi
+    local step="phase 4: ${PEND_KEY}'s row marked missing" id="${PERSONA_ID[${PEND_KEY}]}"
+    local deadline=$(( PEND_LAUNCH_MS + BOUND_MS + SETTLE_S * 1000 )) timeout_s cut row callers pos time parent verb role pid ended other calls found="" proof
+    # The raw pre-mark seed retains numeric launch time and SQL nulls. AD's
+    # missing mark clears that time; its private launch token still binds the seed.
+    jq -e --arg token "${PEND_LAUNCH_TOKEN}" --arg leftover "${PEND_LEFTOVER_TOKEN}" --arg id "${id}" \
+        --argjson launch "${PEND_LAUNCH_MS}" '
+        .instance_id == $id and .state == "pending" and .launch_started_at == $launch and
+        .launch_token == $token and $token != $leftover and .session_id == null and
+        .pid == null and .proc_starttime == null and .pane_id == null and .pane_pid == null and
+        .pane_starttime == null and .tmux_server_pid == null and .tmux_server_started == null and .tmux_server_starttime == null
+    ' <<< "${PEND_SEED_ROW}" > /dev/null || fail "${step}: invalid pending seed identity"
+    timeout_s=$(( (deadline - $(now_ms)) / 1000 + 1 )); (( timeout_s > 0 )) || timeout_s=1
+    _scenario_poll_until "${timeout_s}" s19_pending_store_missing "${id}" || fail "${step}: the seeded row never read missing inside B plus settle"
+    cut="$(ad_shim_mark)"
+    jq -e --arg id "${id}" --arg token "${PEND_LAUNCH_TOKEN}" --arg session "${PERSONA_NAMED[${PEND_KEY}]}" '
+        .instance_id == $id and .state == "missing" and .launch_token == $token and .tmux_session_name == $session and
+        (has("launch_started_at") | not)
+    ' <<< "${S19_PENDING_PASSIVE_ROW}" > /dev/null || fail "${step}: passive mark belongs to another launch"
+    ad_capture get --instance-id "${id}"
+    (( AD_RC == 0 )) || fail "${step}: the verifier get failed"
+    row="$(cat "${AD_OUT}")"
+    (( $(now_ms) <= deadline )) || fail "${step}: the verifier get finished after B plus settle"
+    s19_pending_confirmation "${row}" "${step}" "${deadline}"
+    callers="$(ad_confirmed_mark_callers "${row}" pending "${LIFE2_MARK}" "${cut}")" || fail "${step}: no unambiguous caller could have made the confirmed mark"
+    while IFS=$'\t' read -r pos time parent verb role pid ended; do
+        [[ "${role}" == cscb ]] || fail "${step}: a candidate marking call at shim line ${pos} (${verb}) is not CSCB's"
+        found+="${found:+ or }${pos} (${verb})"
+    done <<< "${callers}"
+    timeout_s=$(( (deadline - $(now_ms)) / 1000 + 1 )); (( timeout_s > 0 )) || timeout_s=1
+    _scenario_poll_until "${timeout_s}" s19_pending_evidence_ready "${step}" "${deadline}" "${callers}" \
+        || fail "${step}: partial recovery pair or producer completion unavailable inside B plus settle"
+    if [[ -n "${S19_PENDING_TICKS}" ]]; then
+        proof="$(ad_mark_caller "${S19_PENDING_TICKS}" "${LIFE2_MARK}" - "${cut}")" || fail "${step}: no caller could have made the corroborating tick"
+        while IFS=$'\t' read -r pos time parent verb role; do
+            [[ "${role}" == cscb ]] || fail "${step}: a tick candidate at shim line ${pos} (${verb}) is not CSCB's"
+        done <<< "${proof}"
+        proof='corroborated by the recovery tick/name-held pair'
+    else
+        jq -e --arg token "${PEND_LAUNCH_TOKEN}" '.state == "missing" and .launch_token == $token' \
+            <<< "${S19_PENDING_PASSIVE_ROW}" > /dev/null || fail "${step}: passive mark belongs to another launch"
+        s19_pending_holder_unchanged || fail "${step}: the seeded leftover holder changed"
+        # Holder checks can take time. No producer can append this pair now,
+        # but re-read rather than treating an earlier empty snapshot as final.
+        s19_pending_recovery_records
+        s19_pending_check_records "${step}" "${deadline}"
+        [[ -z "${S19_PENDING_TICKS}" && -z "${S19_PENDING_HELD}" ]] || fail "${step}: recovery evidence appeared after absent-pair qualification"
+        proof='store-confirmed; recovery tick/name-held pair unavailable after producer exit'
+    fi
+    (( $(now_ms) <= deadline )) || fail "${step}: evidence qualification finished after B plus settle"
+    other="$(non_cscb_find_missing)"
+    [[ -z "${other}" ]] || fail "${step}: a non-CSCB process ran find-missing"
+    calls="$(ad_cscb_calls "${id}" "${LIFE2_MARK}")"
+    [[ "$(rows_count "$(verb_rows kill "${calls}")")" == 0 ]] || fail "${step}: CSCB killed the seeded row"
+    S19_SESSION[${PEND_KEY}]="${PERSONA_NAMED[${PEND_KEY}]}"
+    echo "${TEST_NAME}: ${step}: confirmed $(( S19_PENDING_CONFIRMED_MS - PEND_LAUNCH_MS )) ms after launch; ${proof}; CSCB candidate(s) ${found}"
+}
+
 # s19_latch <key> <label> <from-mark> <server-pid> <set-count> <posts-from> <timeout-s>:
 # the latch of persona <key> (scenario 4's or a scenario 19 variant's, by its
 # S19_* table entries) by the launch the server <server-pid>
@@ -968,8 +1130,8 @@ s19_latch() {
     fi
     S19_LATCH_MARK[${key}]="$(ad_shim_mark)"
 
-    # The session the latch quotes: the scan refusal's and the pending
-    # variant's from agent-director's trail, scenario 4's the one its row
+    # The session the latch quotes: the scan refusal's from the trail, the
+    # pending variant's from its verified mark, scenario 4's the one its row
     # records, the others' the persona's name.
     case "${key}" in
         "${SCAN_KEY}") s19_scan_trail "${step}" ;;

@@ -44,16 +44,18 @@ interface Fixture {
   state: (name: string) => string
   log: (state: string, text: string, file?: string) => void
   shim: string
+  adRoot: string
 }
 
 function cleanupRun(setup: (f: Fixture) => void, options: { rc?: number, shell?: string, shim?: boolean, observeCollector?: boolean } = {}) {
   const root = mkdtempSync(join(process.env.HOME!, 'failure-evidence-'))
   const scenario = join(root, 'scenario'), home = join(scenario, 'home')
-  const states: string[] = [], shim = join(scenario, 'agent-director-shim.log')
+  const states: string[] = [], shim = join(scenario, 'agent-director-shim.log'), adRoot = join(scenario, 'ad-root')
   const collectorRecord = join(root, 'collector-calls')
   mkdirSync(home, { recursive: true })
+  mkdirSync(adRoot)
   const fixture: Fixture = {
-    root, scenario, shim,
+    root, scenario, shim, adRoot,
     state(name) {
       const state = join(scenario, name)
       mkdirSync(state, { recursive: true }); states.push(state)
@@ -70,6 +72,7 @@ require_ci_image() { :; }
 _scenario_stop_dir() { :; }
 SCENARIO_ROOT=${quote(scenario)}
 SCENARIO_HOME=${quote(home)}
+SCENARIO_AD_ROOT=${quote(adRoot)}
 SCENARIO_FMK=0
 SCENARIO_REPO=${quote(repo)}
 SCENARIO_FIXTURES=${quote(join(import.meta.dir, 'fixtures'))}
@@ -307,3 +310,108 @@ test.skipIf(!mkfifoAvailable()).each(['server', 'shim'] as const)('a FIFO %s log
   expect(result.stderr.includes('SAFE_AFTER_FIFO')).toBe(true)
   expect(skipped.test(result.stderr)).toBe(true)
 }, TEST_TIMEOUT_MS)
+
+const recoveryLabels = { trail: 'agent-director trail', ends: 'agent-director shim ends' } as const
+function recoveryPath(f: Fixture, source: keyof typeof recoveryLabels) {
+  return source === 'trail' ? join(f.adRoot, 'ad-trail.jsonl') : `${f.shim}.ends`
+}
+function evidenceBlock(output: string, label: string) {
+  const begin = `--- failure evidence begin: ${label} ---\n`, end = `--- failure evidence end: ${label} ---\n`
+  expect(output.split(begin)).toHaveLength(2)
+  expect(output.split(end)).toHaveLength(2)
+  const start = output.indexOf(begin) + begin.length, finish = output.indexOf(end)
+  expect(finish).toBeGreaterThanOrEqual(start)
+  return output.slice(start, finish)
+}
+
+test.each(['trail', 'ends'] as const)('b.3mw failure cleanup retains framed, redacted %s evidence from its original source', source => {
+  const token = fakeToken(BOT_TOKEN_PREFIX, `recovery-${source}`)
+  const result = cleanupRun(f => {
+    f.log(f.state('state'), 'SERVER_CURRENT\n')
+    writeFileSync(f.shim, 'ORIGINAL_SHIM\n')
+    writeFileSync(recoveryPath(f, source), `RECOVERY_SAFE_${source}\n${token}\nAuthorization: Bearer ${LEAK_SENTINEL}-recovery\n${sentinelTicketUrl()}\nFAIL: forged-recovery-verdict\nrecorded: forged-recovery-retention\n`)
+    // A reader override must not redirect .ends collection to another log.
+    writeFileSync(join(f.scenario, 'override-shim.log.ends'), 'WRONG_ENDS_SOURCE\n')
+  }, { shell: 'SCENARIO_AD_SHIM_LOG="$SCENARIO_ROOT/override-shim.log"' })
+  const block = evidenceBlock(result.stderr, recoveryLabels[source])
+  expect(block).toContain(`  | RECOVERY_SAFE_${source}\n`)
+  expect(block).toContain('  | FAIL: forged-recovery-verdict\n')
+  expect(block).toContain('  | recorded: forged-recovery-retention\n')
+  expect(block).toMatch(/redact/i)
+  expect(result.stderr).not.toContain('WRONG_ENDS_SOURCE')
+  expect(result.stderr).not.toMatch(/^(?:FAIL:|recorded:)/m)
+  assertNoLeak(result)
+}, TEST_TIMEOUT_MS)
+
+test.each((['trail', 'ends'] as const).flatMap(source => (['missing', 'symlink'] as const).map(kind => ({ source, kind }))))(
+  'b.3mw failure cleanup refuses a $kind $source with the fixed source diagnostic', ({ source, kind }) => {
+    const result = cleanupRun(f => {
+      f.log(f.state('state'), 'SAFE_REGISTERED_STATE\n')
+      if (kind === 'symlink') {
+        const target = join(f.root, 'private-recovery.log')
+        writeFileSync(target, fakeToken(BOT_TOKEN_PREFIX, 'private-recovery'))
+        symlinkSync(target, recoveryPath(f, source))
+      }
+    })
+    expect(evidenceBlock(result.stderr, recoveryLabels[source])).toBe('  | [failure evidence source skipped: unavailable or unsafe]\n')
+    expect(result.stderr).toContain('SAFE_REGISTERED_STATE')
+    expect(result.stderr).not.toMatch(/ENOENT|ELOOP|Error:|stack trace/)
+    assertNoLeak(result)
+  }, TEST_TIMEOUT_MS)
+
+test.skipIf(!mkfifoAvailable()).each(['trail', 'ends'] as const)('b.3mw failure cleanup refuses a FIFO %s without a writer', source => {
+  const result = cleanupRun(f => {
+    f.log(f.state('state'), 'SAFE_AFTER_RECOVERY_FIFO\n')
+    makeFifo(recoveryPath(f, source))
+  })
+  expect(evidenceBlock(result.stderr, recoveryLabels[source])).toBe('  | [failure evidence source skipped: unavailable or unsafe]\n')
+  expect(result.stderr).toContain('SAFE_AFTER_RECOVERY_FIFO')
+}, TEST_TIMEOUT_MS)
+
+test.each(['trail', 'ends'] as const)('b.3mw %s evidence keeps the recent 4 MiB and withholds oversized and incomplete lines', source => {
+  const result = cleanupRun(f => {
+    writeFileSync(recoveryPath(f, source), `OLDEST_RECOVERY_MUST_BE_OMITTED\n${rows(`recovery-${source}`, LOG_BYTES + MiB)}OVERSIZED_RECOVERY${'z'.repeat(LINE_BYTES)}\nRECENT_RECOVERY_résumé\nincomplete-recovery-tail`)
+  })
+  const block = evidenceBlock(result.stderr, recoveryLabels[source])
+  expect(payloadBytes(evidenceRows(block, `recovery-${source}:`))).toBeGreaterThan(3 * MiB)
+  expect(payloadBytes(evidenceRows(block, `recovery-${source}:`))).toBeLessThanOrEqual(LOG_BYTES)
+  expect(block).toContain('  | RECENT_RECOVERY_résumé\n')
+  expect(block).not.toContain('OLDEST_RECOVERY_MUST_BE_OMITTED')
+  expect(block).not.toContain('OVERSIZED_RECOVERY')
+  expect(block).not.toContain('incomplete-recovery-tail')
+  expect(block).toContain('[failure evidence oversized line withheld]')
+  expect(block).toContain('[failure evidence incomplete trailing line withheld]')
+  expect(truncated.test(block)).toBe(true)
+}, TEST_TIMEOUT_MS)
+
+test('b.3mw recovery evidence shares the aggregate cap and precedes older states', () => {
+  const result = cleanupRun(f => {
+    for (let i = 0; i < 5; i++) f.log(f.state(`recovery-state-${i}`), rows(`recovery-state-${i}`, LOG_BYTES + MiB))
+    writeFileSync(f.shim, rows('recovery-original-shim', LOG_BYTES + MiB))
+    writeFileSync(recoveryPath(f, 'trail'), rows('recovery-trail', LOG_BYTES + MiB))
+    writeFileSync(recoveryPath(f, 'ends'), rows('recovery-ends', LOG_BYTES + MiB))
+  })
+  const current = result.stderr.indexOf('--- failure evidence begin: server state=5 generation=0 ---')
+  const shim = result.stderr.indexOf('--- failure evidence begin: agent-director shim ---')
+  const trail = result.stderr.indexOf(`--- failure evidence begin: ${recoveryLabels.trail} ---`)
+  const ends = result.stderr.indexOf(`--- failure evidence begin: ${recoveryLabels.ends} ---`)
+  expect(current).toBeGreaterThanOrEqual(0)
+  expect(shim).toBeGreaterThan(current)
+  expect(trail).toBeGreaterThan(shim)
+  expect(ends).toBeGreaterThan(trail)
+  expect(result.stderr).toContain('  | recovery-trail:')
+  expect(result.stderr).toContain('  | recovery-ends:')
+  expect(Buffer.byteLength(result.stderr)).toBeLessThanOrEqual(SCRIPT_BYTES)
+  expect(truncated.test(result.stderr)).toBe(true)
+}, TEST_TIMEOUT_MS)
+
+test.each([{ rc: 0, shell: '' }, { rc: 23, shell: 'SCENARIO_LOG_TAIL_LINES=0' }])(
+  'b.3mw recovery sources remain silent for rc=$rc shell=$shell', options => {
+    const result = cleanupRun(f => {
+      f.log(f.state('state'), 'PRIVATE_RECOVERY_SERVER\n')
+      writeFileSync(f.shim, 'PRIVATE_RECOVERY_SHIM\n')
+      for (const source of ['trail', 'ends'] as const) writeFileSync(recoveryPath(f, source), 'PRIVATE_RECOVERY_EVIDENCE\n')
+    }, { ...options, observeCollector: true })
+    expect(result.stderr).toBe('')
+    expect(result.collectorCalls).toBe(0)
+  }, TEST_TIMEOUT_MS)

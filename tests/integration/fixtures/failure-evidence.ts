@@ -17,6 +17,7 @@ interface FailureEvidenceOptions {
   stateDirs: readonly string[]
   currentState: string
   shimLog: string
+  adRoot?: string
 }
 
 /** Descriptor-relative traversal pins ancestors and never follows a link within root. */
@@ -137,15 +138,26 @@ export function collectFailureEvidence(options: FailureEvidenceOptions, env: Rec
         inDirectory(root, rootFd, dirname(options.shimLog), fd => keepLog(out, fd, 'agent-director-shim.log', { remaining: LOG_BYTES }, 'agent-director shim'))
       } catch { out.marker('shim skipped: unavailable or unsafe') }
     }
+    if (!out.full && options.adRoot) {
+      try {
+        inDirectory(root, rootFd, options.adRoot, fd => keepLog(out, fd, 'ad-trail.jsonl', { remaining: LOG_BYTES }, 'agent-director trail'))
+      } catch { out.marker('trail skipped: unavailable or unsafe') }
+    }
+    if (!out.full && options.shimLog) {
+      try {
+        if (basename(options.shimLog) !== 'agent-director-shim.log') throw new Error('Unexpected shim log')
+        inDirectory(root, rootFd, dirname(options.shimLog), fd => keepLog(out, fd, 'agent-director-shim.log.ends', { remaining: LOG_BYTES }, 'agent-director shim ends'))
+      } catch { out.marker('shim ends skipped: unavailable or unsafe') }
+    }
     for (const path of ordered.slice(1)) { if (out.full) break; state(path) }
   } catch { out.marker('incomplete: scenario logs unavailable') }
   finally { if (rootFd !== undefined) closeSync(rootFd) }
 }
 
 if (import.meta.main) {
-  const [, , root, shimLog, currentState, ...stateDirs] = process.argv
+  const [, , root, shimLog, currentState, adRoot, ...stateDirs] = process.argv
   try {
-    collectFailureEvidence({ root, shimLog, currentState, stateDirs }, process.env, text => { writeFileSync(1, text) })
+    collectFailureEvidence({ root, shimLog, currentState, adRoot, stateDirs }, process.env, text => { writeFileSync(1, text) })
   } catch {
     // The shell redirects only this safe stdout to its stderr; Bun's stderr is withheld.
     process.exitCode = 1
