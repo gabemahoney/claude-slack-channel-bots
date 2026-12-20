@@ -930,8 +930,11 @@ fi
 
   test('b.zj9 a real KILL status at a hard cap is reported as timeout 124 and rotates normally', async () => {
     // Advance virtual time past a ten-second cap plus its grace while both
-    // children are gated. The real timeout's ten-second timer remains intact;
-    // the production child backstop keeps its independent expiry later.
+    // children are gated. The real timeout's ten-second timer stays armed and
+    // is not ordered after that transition: the readiness loop and the
+    // production child backstop only bound how long the case waits. A host
+    // stall past ten seconds lets the real timer fire first, which fails the
+    // single 137 collection below rather than passing it.
     const result = await observedPhase({ order: 'stop', fastCap: true })
     expect(result.liveAtExit, result.output).toEqual([])
     expect(result.code, result.output).toBe(0)
