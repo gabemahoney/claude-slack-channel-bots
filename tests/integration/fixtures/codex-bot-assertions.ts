@@ -278,6 +278,8 @@ async function main() {
     if (command === 'prepare') {
       const install = verifyNative()
       guard.configureScratchCodex(paths.root, paths.home, selectorPath)
+      const run = { id: randomBytes(12).toString('hex'), began: Date.now(), install }
+      writeFileSync(join(paths.root, 'bot-first-run.json'), JSON.stringify(run), { mode: 0o600, flag: 'wx' })
       const nonce = randomBytes(12).toString('hex')
       const shared = `SHARED-${nonce}`, own = `OWN-${nonce}`, agent = `AGENT-${nonce}`
       const common = 'Use the Slack reply tool for every Slack message unless it explicitly asks for silence. Copy chat_id and message_id exactly; use the incoming message_id as thread_ts unless explicitly asked for a top-level channel post. Never ask a question in the terminal. Do not inspect credentials or settings. Follow safe explicit tool requests. For cron/interject inputs, complete the requested task without a Slack reply unless a destination is given.\n'
@@ -289,6 +291,7 @@ async function main() {
       save('instructions.json', { shared, own, agent }); save('bindings.json', []); save('inputs.json', []); save('outputs.json', [])
       writeFileSync(join(dir, 'legs.jsonl'), '', { mode: 0o600 })
       console.log(`recorded: codex-bot native=${JSON.stringify(install.release)} model=${paths.model}`)
+      console.log(proof.firstRunLine(run))
       const versionRow = await ad('version')
       const packageJson = JSON.parse(readFileSync(join(pkg, 'package.json'), 'utf8'))
       console.log(`recorded: codex-bot package=${packageJson.version} client=${packageJson.dependencies['agent-director']} runtime=${versionRow.version}`)
@@ -298,8 +301,9 @@ async function main() {
       const install = verifyNative()
       if (!(args.length === 1 && args[0] === '--version')) {
         const launch = proof.verifyLaunchArguments(args, key)
+        const run = json(join(paths.root, 'bot-first-run.json'))
         const selector = proof.botSelector({ at: Date.now(), instance, ...launch, session: launch.resume ? args[1] : null })
-        appendFileSync(transitionFiles.selectors, JSON.stringify(selector) + '\n', { mode: 0o600 })
+        appendFileSync(transitionFiles.selectors, JSON.stringify(proof.verifiedBotSelector(run, install, selector)) + '\n', { mode: 0o600 })
       }
       process.stdout.write(install.selected)
     } else if (command === 'watch-launch') {
@@ -386,7 +390,25 @@ async function main() {
       }
       proof.requireEvidence(fixed?.parts.length > 0, 'peer-fixed-parts-missing')
     } else if (command === 'check') {
-      const { value } = await observe(); proof.requireEvidence(value.state === 'waiting', 'native-not-idle')
+      const observed = await observe()
+      proof.requireEvidence(observed.value.state === 'waiting', 'native-not-idle')
+      if (args.length) {
+        const [kind, ts, file] = args
+        proof.requireEvidence(args.length === 3 && proof.botStarts().some(s => s.kind === kind && s.leg === process.env.BOT_DIAGNOSTIC_LEG),
+          'first-delivery-launch-invalid')
+        const before = json(join(dir, kind === 'spawn' ? 'initial-row.json'
+          : kind === 'resume' ? 'before-clean.json' : 'queued-before-switch-codex.json'))
+        const files = { ...transitionFiles, exits: transitionFiles.shim + '.send-exits' }
+        const suffix = (name: keyof typeof files) => proof.transitionSuffix(read(files[name]),
+          kind === 'spawn' ? proof.transitionMark(Buffer.alloc(0)) : before.marks[name])
+        const calls = proof.markedCalls(suffix('shim'), read(file).toString('utf8'), text => receipts.shimCommand(receipts.shimWords(text)))
+        console.log(proof.botFirstDeliveryLine({ ...observed, after: observed.value, before, kind, ts, calls,
+          run: json(join(paths.root, 'bot-first-run.json')), inputs: json(join(dir, 'inputs.json')),
+          leg: process.env.BOT_DIAGNOSTIC_LEG, serverPid: serverIdentity().pid,
+          switched: kind === 'reuse' ? json(join(dir, 'switch-codex-delivery.json')) : undefined,
+          selectors: suffix('selectors').map(s => JSON.parse(s)), trail: suffix('trail').map(s => JSON.parse(s)),
+          server: suffix('server'), exits: receipts.shimSendExits(suffix('exits').join('\n') + '\n'), observedAt: Date.now() }))
+      }
     } else if (command === 'receipt' || command === 'reply' || command === 'instruction') {
       const { value, journal, result, bindings } = await observe(), item = target(journal, args[0])
       proof.requireEvidence(value.state === 'waiting' && result.completions.some(c => c.seq === item.seq), 'native-completion-missing')
@@ -429,7 +451,9 @@ async function main() {
     } else if (command === 'transition-mark') {
       const value = await row(); remember(value)
       proof.requireEvidence(value.state === 'waiting' && value.session_id, 'transition-before-missing')
-      save(args[0], { ...value, ...proof.transitionBoundary(transitionFiles, read), observedAt: Date.now() })
+      const files = { ...transitionFiles, exits: transitionFiles.shim + '.send-exits' }
+      save(args[0], { ...value, ...proof.transitionBoundary(files, read),
+        inputCount: json(join(dir, 'inputs.json')).length, observedAt: Date.now() })
     } else if (command === 'edit-instructions') {
       const value = await row(), before = json(join(dir, 'before-instruction-edits.json'))
       proof.requireEvidence(value.agent === 'codex' && value.state === 'waiting' && value.session_id
@@ -695,6 +719,13 @@ async function main() {
     } else if (command === 'leg') {
       const result = proof.safeLegResult(args[0], args[1] === '0')
       if (result.verdict === 'FAIL') {
+        const start = proof.botStarts().find(s => s.leg === result.leg)
+        if (start) {
+          let log = ''
+          try { log = read(join(paths.root, 'bot-output.log')).toString('utf8') } catch { /* keep original verdict */ }
+          const failed = proof.missingFirstFailure(start, log)
+          if (failed) console.log(failed)
+        }
         let reasons = ''
         try { reasons = read(join(paths.root, `bot-reasons-${result.leg}.log`)).toString('utf8') } catch { /* shell-only failure */ }
         console.error(`FAIL: codex-bot ${result.leg} ${proof.recentReasons(reasons).reason}`)
@@ -703,12 +734,16 @@ async function main() {
       console.log(`recorded: codex-bot ${result.leg} ${result.verdict}`)
     } else if (command === 'final') {
       proof.verifyLegs(lines(join(dir, 'legs.jsonl')))
-      const { result, value } = await observe()
+      const observed = await observe(), { result, value } = observed
       proof.requireEvidence(value.agent === 'codex' && value.state === 'ended', 'stop-start-bots-not-stopped')
       await check('terminal')
       checkRouting()
       const launches = lines(join(dir, 'launches.jsonl'))
       proof.requireEvidence(launches.some(r => r.resume) && launches.filter(r => !r.resume).length >= 2, 'spawn-and-resume-evidence-missing')
+      const run = json(join(paths.root, 'bot-first-run.json'))
+      const summary = proof.verifyBotFirstDeliveries(read(join(paths.root, 'bot-output.log')).toString('utf8'),
+        verifyNative().release, run.began, Date.now())
+      proof.recheckBotFirstDeliveries(summary, run, observed, launches)
       console.log(`duplicates: ${result.duplicates}`)
     } else if (command === 'usage') {
       const totals = { input: 0, output: 0, cache_read: 0, cache_creation: 0 }

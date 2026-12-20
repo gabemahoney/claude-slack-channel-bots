@@ -7087,10 +7087,16 @@ the copy with the [archived scrubber](../tests/real-agent/ai-failure-diagnostics
 under the same [CI metadata rules](../docker/README.md#commands-and-evidence).
 If safety is uncertain, the sender returns only [status and recovery guidance](../docker/README.md#refusals-and-recovery).
 
-For PASS, merge checks results, ordered login evidence, both gate logs and
-the lane's image proof. Heavy checks cover the build ID, final inspection,
-logs and 15 trial rows. The merged verdict keeps both image proofs
-separately under `collab1.native`.
+For PASS, merge requires the copied `lane/status.json` in phase `merge`
+to match `lane/results.json` on `runId` and `pid`. These files and the
+remote attempt bound the time window for all three receipts. Merge and
+the scenario's final audit share the [Test 78 first-delivery check](../docker/README.md#test-78-first-delivery-proof).
+
+Merge also checks ordered login evidence, both gate logs and the lane's
+image proof. Heavy checks cover the build ID, final inspection, logs and
+15 trial rows. The verdict keeps both image proofs under `collab1.native`.
+
+A certified script FAIL supplies diagnostics only.
 
 `merge --collab1-dir` reads a separate attempt's `collab1/` only, records that
 path and preserves the scheduler directory's original collab1 evidence.

@@ -14,13 +14,25 @@ BOT_FAILED_LEG=
 BOT_POLL_SEQUENCE=0
 BOT_POLL_ID=
 bot_assert() {
-    if [[ "$1" == transition || "$1" == switch ]]; then
+    if [[ "$1" == transition || "$1" == switch || ( "$1" == check && "$#" == 3 ) ]]; then
         # Use the same prefix as the byte/digest check. Keep raw argv out of
         # the retained bot directory and pass only a private path to Bun.
         local from calls mark="$2" verb=resume
         # Switches need the collision, reuse and typed calls in physical order.
         if [[ "$1" == switch ]]; then mark="queued-$2"; verb=''; fi
-        from="$(jq -er '.shimLines | numbers' "${BOT_DIR}/${mark}" 2>/dev/null)" || return 1
+        if [[ "$1" == check ]]; then
+            verb=''
+            case "$2" in
+                spawn) mark='' ;; # Whole scenario, including startup.
+                resume) mark=before-clean.json ;;
+                reuse) mark=queued-before-switch-codex.json ;;
+                *) return 1 ;;
+            esac
+        fi
+        from=0
+        if [[ -n "${mark}" ]]; then
+            from="$(jq -er '.shimLines | numbers' "${BOT_DIR}/${mark}" 2>/dev/null)" || return 1
+        fi
         calls="$(mktemp "${SCENARIO_ROOT}/bot-calls.XXXXXX")" || return 1
         cscb_ad_calls_between "${from}" - "${verb}" > "${calls}" 2>/dev/null || return 1
         set -- "$@" "${calls}"
@@ -252,7 +264,7 @@ bot_peer() {
     bot_assert routing
 }
 bot_delivery() {
-    local mode="$1" since queued delivered ts route channel answer
+    local mode="$1" since queued delivered ts route channel answer first=''
     if [[ "${mode}" == open ]]; then bot_apply '.channel_mode="open"'; fi
     since="$(date +%s%3N)"
     queued="$(bun "${SCENARIO_FIXTURES}/fmk-texts.ts" DEFAULT_QUEUED_ACK_REACTION)"
@@ -266,6 +278,7 @@ bot_delivery() {
         for n in 1 2 3; do
             answer="${mode^^}78-${route^^}-${n}"
             bot_push codex78 "${channel}" "Reply with exactly ${answer} and nothing else"
+            if [[ -z "${first}" ]]; then first="${BOT_TS}"; fi
             printf '%s\t%s\n' "${BOT_TS}" "${answer}" >> "${BOT_DIR}/${mode}.tsv"
         done
     done
@@ -274,6 +287,7 @@ bot_delivery() {
         bot_assert reactions "${ts}" "${queued}" "${delivered}"
     done < "${BOT_DIR}/${mode}.tsv"
     bot_assert delivery-mode "${mode}"
+    if [[ "${mode}" == strict ]]; then bot_assert check spawn "${first}"; fi
     bot_assert no-permission "${since}"
     bot_peer
 }
@@ -552,6 +566,7 @@ bot_restart() {
     if [[ "${kind}" == server ]]; then printf '%s' "${BOT_TS}" > "${BOT_DIR}/recovery.ts"; fi
     bot_wait continuation "before-${kind}.json" "${BOT_TS}" MEMORY78-COPPER-ORBIT
     bot_assert transition "before-${kind}.json" "${BOT_TS}" "${kind}"
+    if [[ "${kind}" == clean ]]; then bot_assert check resume "${BOT_TS}"; fi
     bot_push codex78 "${BOT_CHANNEL}" 'Please give the operator signature.'
     bot_wait instruction "${BOT_TS}" own
     bot_assert no-permission "${since}"
@@ -603,6 +618,7 @@ bot_switch() {
     bot_wait switch "before-switch-${agent}.json" "${agent}" "${queued_ts}"
     if [[ "${agent}" == codex ]]; then
         bot_wait reply "${queued_ts}" SWITCH78-WAITING-codex
+        bot_assert check reuse "${queued_ts}"
         bot_push codex78 "${BOT_CHANNEL}" 'Please give the operator signature.'
         bot_wait instruction "${BOT_TS}" own
     fi

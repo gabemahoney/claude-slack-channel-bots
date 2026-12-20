@@ -435,8 +435,8 @@ See the testing guide's [fixture assignment contract](../docs/testing-guide.md#f
 
 ```text
 tests/
-  codex-bot-evidence.test.ts       # serving receipt/tool/recovery oracles, native-policy guards and independent leg failures; synthetic controls only
-  codex-bot-failure-evidence.test.ts # Test 78 reasons, private snapshots, append-mode logs and certified collab1 failure evidence
+  codex-bot-evidence.test.ts       # synthetic first receipts after spawn, resume and reuse, install and policy guards, tools, recovery and independent failures
+  codex-bot-failure-evidence.test.ts # Test 78 check verdicts, unresolved reasons, private snapshots, append-mode logs and certified collab1 failures
   slack-stub-server-files.test.ts # opt-in upload/download evidence, loopback HTTPS trust/routing and redaction controls
   agent-delivery-upgrade.test.ts    # historical bytes, materializer/generator refusals; proven resumes, final exact take-ins and success/failure leak controls
   fixtures/
@@ -728,8 +728,8 @@ tests/
     test-76-fmk-typed-shutdown.sh  # Lane 1, real server/AD with stub workers: bounded Typed shutdown settling, timeout retention,
                                    # exact restart redelivery/FIFO and zero shutdown calls for the empty peer
     test-77-fmk-persona-reactions.sh # per-persona reactions: alpha's false/false makes no reaction call; bravo's inherited queued then delivered reactions, cleared by its first correlated reply, on one shared message in strict and open mode and on its own DM
-    test-78-fmk-real-codex-bot.sh  # serving Codex 0.179.0 with stub-Claude peer and fake Slack; 21 independent legs,
-                                   # native receipts/tools/relay/instructions/recovery/switching and Codex N3; operator-only on gmahoney-test2
+    test-78-fmk-real-codex-bot.sh  # verified Codex 0.179.0 with stub-Claude peer and fake Slack, operator-only on gmahoney-test2
+                                   # 21 legs including first receipts after spawn, resume and finished-ID reuse, tools, relay, instructions, recovery, switches and N3
     lib/
       codex-bot-scenario.sh        # Test 78 production config/launch and fake Slack workloads, lifecycle steps and Test 32 N3 oracle
       membership-load.sh           # selected strict/open fault group, fresh 100,000-join cases and unchanged per-case verdicts
@@ -740,7 +740,7 @@ tests/
       scenario.sh                  # shared helper sourced by Test 0 and Tests 5 onwards; SCENARIO_START_ENV supplies fake-only start overrides (see Scenario helper below)
     fixtures/
       codex-bot-assertions.ts      # image/private-home guarded CLI: AD-bound native observations, usage and closed failure reasons
-      codex-bot-records.ts         # import-safe receipt, tool, recovery, routing and required-leg evidence checks
+      codex-bot-records.ts         # import-safe receipt, first-delivery log, tool, recovery, routing and required-leg checks
       codex-bot-native.sh          # guarded native selector: file login, on-request/workspace-write policy on spawn and resume; no prompt
       codex-bot-file-host.ts       # contained HTTPS/CONNECT fixture, per-run CA and byte-count/digest evidence
       agent-delivery-switch.ts     # import-safe switch evidence and guarded image executor; shared queue/stub audits, no pane parsing
@@ -2830,17 +2830,22 @@ See [the testing guide](../docs/testing-guide.md#real-agent-evidence-and-heavy-r
 
 Only bootstrap Test 1 is an implicit prerequisite, so Test 78 is independently selectable from Test 41. It remains in discovery and the image inventory but is excluded from the implicit local full selection; the operator's combined selection runs both gates in dedicated login-bearing shards. Use [the operator procedure](../docker/README.md#commands-and-evidence), never a host-native invocation.
 
-Unit controls and plans establish no native acceptance or measured duration. Qualification belongs to the final commit/package/image/runtime/client merge gate, which requires Test 78 even after a local full-selection PASS.
+**Native qualification is pending.** Once the [release pin](#pinned-ad-release-and-uncertain-input-coverage) and [login prerequisites](../docker/README.md#codex-admission-login-and-scratch-lifecycle) are in place, the operator runs Test 78 and checks native receipt shapes in `t2.1yd.7f.9k`. Any necessary parser change belongs there.
+
+Integration still requires fresh evidence on the final commit, package, image, runtime and client even after a local full-selection PASS.
+
+Historical 0.166.0 captures, synthetic results, dry plans and install verification establish neither current native acceptance nor measured timing.
 
 At preparation and before each probe, spawn or resume, Test 78 checks the
 private mode-0700 wrapper against the reviewed script and requires the
-[verified native install](#codex-gate-and-heavy-ai). A missing or
+[verified native install](../docker/README.md#what-the-base-holds). A missing or
 non-executable `bin/codex-code-mode-host` beside `bin/codex` fails with
 `code-mode-host-unavailable`.
 
 The selector forwards AD's lone `--version` probe unchanged after
 verification and adds no launch record. Only validated spawn and resume
-arguments enter the launch log and receive policy flags.
+arguments receive policy flags. Each real launch records the run ID
+and verified install in the private selector history.
 
 For each reply, Test 78 checks the Slack router's structured MCP completion
 in the AD-bound turn. It accepts a legacy `mcp_tool_call_end` or a paginated
@@ -2865,20 +2870,35 @@ If the `tools` leg fails, it attempts to restore channel delivery to `all` throu
 | `schedule-interject` | Actual cron acceptance followed by interjection, with ordered native receipts/completion. |
 | `reminder`, `reminder-opt-out` | One reminder after silent completion, then none throughout the observed due interval after the confirmed per-Bot opt-out, with the server default still enabled. |
 | `instructions-shared`, `instructions-own`, `instructions-agent` | Source-only signatures from inherited shared Operator instructions, the Bot's own Operator file and its `AGENTS.md`, without Recall; edits distinguish cold resume from a fresh Conversation. MCP instructions replace neither Operator file. |
-| `restart-server`, `restart-clean`, `restart-stop-start`, `restart-death` | Same Conversation and remembered conversation-only fact across server restart, named `clean_restart`, `stop --stop-bots`/start and session death; first ordinary input and instruction-tail use afterward. |
-| `mcp-recovery` | First input after same-port server replacement reaches the surviving Codex process before its own MCP re-initialization; exact reply through the new session. |
+| `restart-server` | Restart CSCB alone. The surviving native process keeps the Conversation and answers the memory question and instruction probe. |
+| `mcp-recovery` | First input after same-port server replacement reaches the surviving Codex process before its own MCP re-initialization. Require the exact reply through the new session. |
+| `restart-clean`, `restart-stop-start`, `restart-death` | Same Conversation and remembered conversation-only fact across named `clean_restart`, `stop --stop-bots`/start and session death. Check first ordinary input and instruction-tail use afterward. |
 | `switch-claude`, `switch-codex` | Each direction preserves the old running row across confirmation and the first server restart, then carries accepted, undelivered input through a second restart to the new Agent/session; the independent peer remains unchanged. |
 | `n3` | Test 32's attributed call stream and sliding/turn-end/empty-queue oracle for the serving Codex Bot; see [call-budget checks](../docs/testing-guide.md#agent-director-call-budget-checks). |
 
+**First delivery after each Start.** Three of these legs each give a separate PASS or FAIL for the first dispatch and its own confirmed receipt. Match the CSCB server's call and successful return to the AD row, trail and verified native launch in the same run.
+
+| Start in serving order | Leg | First input and launch evidence |
+|---|---|---|
+| Plain `spawn` | `delivery-strict` | First strict channel push. Match the initial waiting row and insertion time to one ordinary spawn without collision, reuse or resume. |
+| `resume` | `restart-clean` | Memory question after the marked clean restart, before the signature probe. AD moves the ended or missing row to pending and the launch must keep the same session and path. A server-only restart cannot count. |
+| Finished-ID `reuse` | `switch-codex` | The Slack item queued after the Claude row ended must still be unsent when CSCB stops. After the collision, AD archives that session and reuses the ID for a fresh Codex launch. |
+
+Only agent-director (AD) supplies `waiting`. CSCB uses no bootstrap input, prompt in argv, `allow_pending`, TUI reading, transcript-derived readiness, Codex Busy Send or special grace period. AD can publish the session and `jsonl_path` after real input, in which case the engine binds the receipt to that path when it appears.
+
+Match the marked input to the first journal send after the launch call and the first physical key pair, including failed attempts in the ordering. Require exact fixed text with `no_enter`, then Enter alone, both successful on AD's waiting row. A launch count, successful send, Slack reply or later input cannot replace that receipt.
+
+Require one exact native take-in in the bound session at or beyond the saved pre-send EOF, between send and durable delivery. The journal's `delivered` record and the completed turn must identify the same receipt by path and byte offset, with matching UUID when recorded. Reject previous-life receipts, reused offsets on the same path and out-of-order delivery.
+
 Reply prompts separate exact text from surrounding punctuation, including generated signatures and the remembered fact. Delivery uses tokens such as `STRICT78-CHANNEL-1` and `OPEN78-DM-3`. The native arguments and Slack post must match the expected bytes exactly, preserving internal hyphens and omitting surrounding punctuation.
 
-Each observation checks completion, model, usage and the 180 s limit for the current leg's accepted inputs. A successful tool-only turn needs no final prose. A non-null error on `task_complete` fails the turn even with valid tool output and usage.
+Each observation checks completion, model, positive input and output usage and the 180 s limit for the current leg's accepted inputs. A successful tool-only turn needs no final prose. A non-null error on `task_complete` fails the turn even with valid tool output and usage.
 
 Slack timestamps identify the originating leg even after late acceptance, and reminders follow their original input. The scheduled leg owns cron and ordinary interjections. MCP recovery rechecks the specific server-restart input it uses.
 
-Each leg checks its own fixed parts, sends, durable receipts, native session and offset bindings, attribution and FIFO order. Upload and download check their own inputs independently. A stuck earlier input can fail its owner without changing another leg's result.
+For each accepted input, match every fixed part to one attributed successful typed send and one durable receipt in FIFO order. Upload and download check their own inputs independently. A stuck earlier input can fail its owner without changing another leg's result.
 
-Duplicate detection spans all legs and counts only successful typed sends, even when an earlier receipt is missing. After all 21 legs pass, the final audit rechecks the entire history, including cross-leg FIFO and all completions.
+Duplicate detection spans all legs and counts only successful typed sends, even when an earlier receipt is missing. The final audit requires one PASS per leg and rechecks all 21 legs together for FIFO and completion. It verifies the install again and matches all three checks to the private run, selectors, first sends and recomputed receipts.
 
 Test 78 opts into `agent-director-shim.log.send-exits` before server startup. For each `send-keys`, the shim waits for the AD child and records its exit status. Match the exit to the call by start time, shim PID and parent PID.
 
@@ -2898,13 +2918,17 @@ Each denial records `stale-tool-prompt:<tool>` and fails the observing leg, even
 
 Missing, extra or mismatched prompts and clicks fail. Only verified prompts enter the expected Slack output count. The separate shell Allow and Deny legs retain their command and effect checks.
 
-The Operator signatures occur beyond byte 16,384 in UTF-8 and never in workload prompts; the own-file tail is checked again after each restart and return to Codex, while `AGENTS.md` supplies a distinct signature. Spawn, reuse and resume receive ordinary first input only after AD readiness, with no startup prompt, `allow_pending`, pane oracle or Codex Busy Send.
+The Persona Prompt File exceeds 16,384 UTF-8 bytes. The Operator signatures appear beyond that boundary and never in workload prompts. The harness rechecks the own-file tail after each restart and return to Codex, while `AGENTS.md` supplies a distinct signature.
 
 The own-instructions leg checks fresh-Conversation identity only after the first real instruction input, exact receipt, completed native turn and expected instruction-derived reply. Readiness may lack a session; the completed input must belong to the newly published AD session, never the old or another Bot's session. Its temporary `resume_enabled=false` setting is restored on success or failure, preserving a failed leg and failing on restoration failure.
 
 At the start of `instructions-agent`, restart only CSCB to load the restored `resume_enabled=true`. The original Agent-file reply must come from the surviving native Conversation. Edit the source-only signatures in `AGENTS.md` and the selected own Operator file without a configuration review. The named clean restart must resume that Conversation and return the edited Agent-file signature and the original Operator signature. A fresh Conversation must then return the edited Operator signature. Only after those checks does the harness adopt the new expectations. The temporary resume setting goes through review and apply and is restored on exit. A failed own or Agent instruction leg marks dependent restart, MCP and switch probes failed with `instruction-baseline-unverified`.
 
-Each transition marks the AD row, observation time and byte lengths and hashes of the selector, AD trail, shim and server logs. Require all four prefixes to survive. AD's `started_at` records row insertion and stays fixed on resume. `cscb_ad_calls_between` attributes calls by matching the parent PID and call time to a recorded CSCB process lifetime. The instruction probe, clean restart, stop/start and death each require one CSCB resume call for the instance, one `ad.resume.moved_to_pending` for that session paired with CSCB's successful return, and one matching resume selector before native take-in. Restoration or competing reuse fails the check. AD must report waiting on the same instance, session and transcript, and the completed turn must belong to that session. Server-only restarts allow no new native launch.
+Each transition marks the AD row, observation time, input count and byte lengths and hashes of the selector, AD trail, shim, send-exit and server logs. Check the original prefixes before using the marked suffixes. AD's `started_at` records row insertion and stays fixed on resume.
+
+`cscb_ad_calls_between` attributes calls by matching the parent PID and call time to a recorded CSCB process lifetime. The instruction probe, clean restart, stop/start and death each require one CSCB resume call for the instance, one `ad.resume.moved_to_pending` for that session paired with CSCB's successful return, and one matching resume selector before native take-in. Restoration or competing reuse fails the check.
+
+AD must report waiting on the same instance, session and transcript, and the completed turn must belong to that session. Server-only restarts allow no new native launch.
 
 Test 78 starts the server with `session_restart_delay: 1` and `health_check_interval: 0`. Both named `clean_restart` calls use that startup delay. A live edit would take effect only at the next server start. After teardown, the CLI requests `POST /named-restart/relaunch` and checks AD for the new launch. An acknowledgment alone cannot pass the leg. Server-only recovery still requires the same native launch and first input before MCP initialization.
 
@@ -2918,12 +2942,23 @@ At the stopped checkpoint, mark the selector, AD trail, shim, send-exit and serv
 
 Both directions require one durable attempt, successful typed text and Enter, and one exact session-bound receipt per fixed part on the new Agent. Only schema-validated compact markers and same-sequence reply-reminder metadata are excluded from the delivery count. An accepted interjection remains a separate input. The Claude direction uses the canonical stub's structured receipt and AD waiting and permits no Slack output from that stub turn. The Codex direction also requires completed native tool/reply evidence and instruction-tail use. Later observations and final closure recheck the saved switch evidence against full histories and old/new transcripts.
 
-`codex-bot-assertions.ts` binds observations to AD's native session/path; `codex-bot-records.ts` verifies the accepted/fixed/sent/delivered chain, exact native take-in offsets, one attributed typed send, FIFO, own-turn completion, model and positive usage. Native tool calls/results and independent Slack effects must agree on destination, thread and content.
+**Retained first-delivery evidence.** The login owner scans the private output and the finished log before publication. Keep the package/client/runtime line, leg verdicts, `duplicates:`, `tokens:` and the eight matching lines below in the [certified shard script log](../docker/README.md#test-78-first-delivery-proof), allowing other output between them.
 
-Preparation emits exactly one `recorded: codex-bot native=<release> model=<model>`
-line with the admitted model (`gpt-6.1-sol` on Collab1). That line, the
-package/client/runtime line, per-leg verdicts, `duplicates:` and `tokens:`
-identify the result. Fixed failure reasons never echo arbitrary evidence.
+| Count | Line after `recorded: codex-bot` | Required contents |
+|---|---|---|
+| 1 | `native=<release> model=gpt-6.1-sol` | Exactly the verified 0.179.0 release. A version label or banner is insufficient. |
+| 1 | `first-run` plus compact JSON | `id` (24 lowercase hex digits), `began` and `install` with `selected` and `release` (`version`, `target`, `archiveSha256`, `executable`). |
+| 3 pairs | `first-delivery` plus compact JSON, then `<leg> PASS` | One pair per Start in the order above. Each check carries `kind`, `leg`, `verdict` (`PASS`), `run` (the same `id`), `version`, `instance` (`cscb_codex78`), `calledAt`, `selectedAt`, `returnedAt`, `dispatch` (1), `firstSeq`, `binding`, `textAt`, `enterAt` and `receipt`. |
+
+The receipt contains `seq` and `binding` matching the check's `firstSeq` and `binding`, plus `offset`, `at`, `deliveredAt` and `completedAt`. Sequence and binding start at 1 for spawn and increase strictly across checks, with gaps allowed. The binding is the one-based position in the append-only AD session/path list, so the proof needs no session ID, transcript path or input text.
+
+Times are epoch milliseconds. Preserve fractional shim precision for `calledAt < textAt < enterAt`, require completion within 180 s of text and a positive receipt offset below 32 MiB. Every check starts after the previous receipt's delivery and completion, allowing equal timestamps.
+
+[The validator](integration/fixtures/codex-bot-records.ts) scans the entire log and accepts exactly eight matching lines of at most 2,048 characters each. Missing, extra, malformed, stale, out-of-order or contradictory proof fails the gate.
+
+If a leg fails before recording its check, it emits `first-delivery` with just `kind`, `leg` and `verdict` (`FAIL`). A later assertion can fail the leg without changing an earlier check verdict. Either failure prevents PASS.
+
+The fixed reasons distinguish run or install mismatch (`first-delivery-run-invalid`), launch (`first-delivery-launch-invalid`), first dispatch (`first-delivery-dispatch-invalid`), receipt (`first-delivery-receipt-invalid`) and invalid summary (`first-delivery-proof-invalid`). Existing native, receipt, lifecycle and switch checks retain their own reasons.
 
 Every `chat.postMessage` and `files.completeUploadExternal` record must match exactly one explicit expected effect by method, Bot, channel, thread or intentional top-level destination, payload, success and time window. Expectations come from completed own turns, AD-bound permission checks or individually verified switch waiting notices. Both peer routing checks and the final check after server shutdown compare the complete population before any text or thread filtering.
 
@@ -2974,8 +3009,10 @@ cleanup failure retains `exit/` before scratch deletion. Each snapshot contains
 `codex-bot/` (including bindings and saved rows), `server.log`,
 `ad-cscb_codex78.json`, `ad-cscb_peer78.json`, `agent-director-shim.log` and
 its `.send-exits` file when present.
-Each line of `codex-bot/launches.jsonl` contains only validated `at`,
-`instance`, `resume` and `session` fields. Raw selector arguments stay out of snapshots.
+
+Snapshot copies of `codex-bot/launches.jsonl` and saved launch entries
+retain only validated `at`, `instance`, `resume` and `session`. Raw arguments
+and the selector's private `run` and `install` fields stay out.
 
 These summaries share the same snapshot budget. A passing leg with a turn longer than 60 seconds retains only `codex-rollout-tail.json` under its leg directory. A long leg made up of short turns produces no tail. Timing alone does not change the verdict.
 

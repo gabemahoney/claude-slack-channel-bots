@@ -134,12 +134,13 @@ function setup() {
 test('selector JSONL and saved marks project launch identity without escaped URLs or raw arguments', async () => {
   const f = setup(), fields = { at: 1000, instance: 'cscb_codex78', resume: false, session: null }
   const rows = [fields, { ...fields, at: 2000, resume: true, session: 'own-session' }]
-  const launches = rows.map(row => ({ ...row, argv: ['--config=url="https://private.invalid/path"', 'private-argument'] }))
+  const launches = rows.map(row => ({ ...row, run: LEAK_SENTINEL, install: { selected: LEAK_SENTINEL },
+    argv: ['--config=url="https://private.invalid/path"', 'private-argument'] }))
   writeFileSync(join(f.bot, 'launches.jsonl'), jsonLines(launches))
   writeFileSync(join(f.bot, 'before-clean.json'), JSON.stringify({ launches }))
   const result = await captureBotFailureEvidence(f.options, {})
   const kept = tree(f.options.directory)
-  assertNoLeak(kept)
+  assertNoLeak({ kept, result, calls: f.calls, files: writtenFile(f.options.directory) })
   expect(result.incomplete).toBe(false)
   expect(kept['codex-bot/launches.jsonl'].trimEnd().split('\n').map(line => JSON.parse(line))).toEqual(rows)
   expect(JSON.parse(kept['codex-bot/before-clean.json']).launches).toEqual(rows)
@@ -207,6 +208,20 @@ try { checkRouting() } catch (error) { return { error, journal: observedJournal 
 }
 
 describe('private bounded failure snapshots', () => {
+  test('a one-shot first delivery failure keeps the exact switch journal after later poll success', async () => {
+    const f = setup(), reason = 'first-delivery-receipt-invalid'
+    const journal = [{ kind: 'sent', seq: 7, part: 1, send_kind: 'text', transcript_path: LEAK_SENTINEL }]
+    const failure = await observerOutcome(f, { command: 'check', journal, reason })
+    expect(failure.processControl.exitCode).toBe(1)
+    expect(failure.output).toEqual([`FAIL: codex-bot ${reason}`])
+    await observerOutcome(f, { poll: '9-1', reason: 'ad-not-ready', journal: [] })
+    await observerOutcome(f, { poll: '9-1' })
+    const result = await captureBotFailureEvidence(f.options, {})
+    const kept = tree(f.options.directory)
+    expect(JSON.parse(kept['reasons.json']).reason).toBe(reason)
+    expect(JSON.parse(kept['journal-summary.json'])).toEqual([{ kind: 'sent', seq: 7, part: 1, send_kind: 'text' }])
+    assertNoLeak({ result, kept, calls: f.calls, files: writtenFile(f.options.directory) })
+  })
   test.each([
     { name: 'current executable', value: 'executable_unavailable', expected: 'executable_unavailable' },
     { name: 'current goal', value: 'resume_goal', expected: 'resume_goal' },
@@ -900,6 +915,24 @@ bot_pause_for_switch before.json
     expect(ownership(f).length).toBeGreaterThan(0)
     await expectCredentialSafeRefusal(() => assertExportableEvidence(f.output), 'credential path refused in evidence')
   })
+})
+
+test.each([...proof.botStarts()])('a failed $leg reports a missing $kind check once without changing its headline', start => {
+  const body = readFileSync(join(fixtures, 'codex-bot-assertions.ts'), 'utf8')
+    .split("} else if (command === 'leg') {")[1].split("} else if (command === 'final')")[0]
+  const leg = new Function('args', 'proof', 'read', 'join', 'dir', 'paths', 'appendFileSync', 'console',
+    new Bun.Transpiler({ loader: 'ts' }).transformSync(body))
+  const header = 'recorded: codex-bot first-delivery '
+  for (const passed of [false, true]) {
+    const output: string[] = [], writes: string[] = [], reason = 'first-delivery-dispatch-invalid'
+    const previous = passed ? header + JSON.stringify({ ...start, verdict: 'PASS' }) : LEAK_SENTINEL
+    leg([start.leg, '47'], proof, (path: string) => Buffer.from(path.endsWith('bot-output.log') ? previous : reason + '\n'),
+      join, '.', { root: '.' }, (_: string, text: string) => writes.push(text), { log: (s: string) => output.push(s), error: (s: string) => output.push(s) })
+    assertNoLeak({ writes, output })
+    expect(output).toEqual([...(passed ? [] : [header + JSON.stringify({ ...start, verdict: 'FAIL' })]),
+      `FAIL: codex-bot ${start.leg} ${reason}`, `recorded: codex-bot ${start.leg} FAIL`])
+    expect(writes.map(line => JSON.parse(line))).toEqual([{ leg: start.leg, verdict: 'FAIL' }])
+  }
 })
 
 test('CI headline is the first failed leg and its unresolved reason, never a transient poll or later cascade', () => {

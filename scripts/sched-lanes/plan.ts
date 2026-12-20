@@ -105,6 +105,7 @@ export const AI_SELECTION_REFUSALS = {
   unknown: 'Unknown AI criterion selection',
   planner: 'Commit lacks compatible AI-criteria selection',
 } as const
+export const COLLAB_FIRST_DELIVERY_REFUSAL = 'collab1 test-78 first-delivery evidence invalid'
 export const COLLAB_RECOVERY_REFUSALS = {
   unlaunched: 'collab1 never launched; use a new empty sibling output directory, then merge --collab1-dir',
   orphanUpload: 'collab1-upload exists without collab1-state.json; use a new empty sibling output directory',
@@ -168,6 +169,7 @@ const planningRefusals = () => [
   'Existing collab1 evidence differs; never overlay it', 'collab1 SCP evidence failed', 'Incomplete collab1 evidence transfer',
   'Unsafe collab1 evidence entry', 'collab1 proof scheduler commit differs', 'collab1 identity/model differs', 'collab1 times invalid',
   'collab1 evidence missing or changed', 'collab1 lane results malformed', 'collab1 test-1/test-41/test-78 incomplete',
+  COLLAB_FIRST_DELIVERY_REFUSAL,
   'collab1 requires verified Codex 0.179.0', 'collab1 gate native identity differs', 'collab1 heavy native identity differs',
   'Invalid Codex installer', 'Codex installer differs from archive',
   'collab1 lane verdict failed', 'collab1 heavy metadata differs', 'collab1 heavy log/results differ', 'collab1 heavy verdict missing or failed',

@@ -1,6 +1,6 @@
 import { expectRejection, expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from 'bun:test'
-import { chmodSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -20,8 +20,9 @@ import { type CollabEvidence, type CollabManifest, CODEX_CI_ARGS, collectCollab,
 import { COLLAB_PROOF_PATHS } from '../scripts/sched-lanes/collab-proof.ts'
 import { assertExportableEvidence, buildBase, remoteFailureReason, requireKeylessEnvironment, remoteChildEnvironment, verifyModel } from '../scripts/sched-lanes/collab1-remote.ts'
 import { runCollabPart } from '../scripts/sched-lanes/collab1-part.ts'
-import { makeFakeCodexHome, fakeAuthLines, fakeCodexGrant, makeResults } from './test-helpers/ci-run.ts'
+import { makeFakeCodexHome, fakeAuthLines, fakeCodexGrant, makeResults, makeStatus, writeStatus } from './test-helpers/ci-run.ts'
 import { withLoginReadSpies } from './test-helpers/login-read-spies.ts'
+import { botStarts, firstRunLine } from './integration/fixtures/codex-bot-records.ts'
 import { adJson, makeAdLatestFixture, AD_FIXTURE_OTHER_VERSION } from './test-helpers/ad-latest.ts'
 import { AI_FAILURE_PREFIX, scrubDiagnosticText } from './real-agent/ai-failure-diagnostics.ts'
 import { BOT, BURST_HOSTS, BURST_HOST_MUTEX, BURST_ISOLATION, BURST_PARALLEL_LIMIT, CODEX_HOST, CODEX_MODEL, PARTS, type BurstIsolation } from '../scripts/sched-lanes/settings.ts'
@@ -172,6 +173,8 @@ afterAll(() => {
 }, FIXTURE_SEED_CLEANUP_TIMEOUT_MS)
 // Synthetic image IDs deliberately differ. No login, agent or native run.
 const laneImage = 'sha256:' + 'd'.repeat(64), heavyImage = 'sha256:' + 'e'.repeat(64)
+const collabStartedAt = '2026-12-06T00:00:00Z'
+const collabLaneSeconds = 12
 const loginWithheld = 'Codex evidence withheld. Check the runner and run codex login --device-auth on the host if refresh is uncertain.'
 const failedGate = { outcome: 'FAIL', reason: 'Codex lane test failed', laneExit: 0, reportExit: 1, heavyExit: null } as const
 const noCollab = { problems: [], results: [] }
@@ -183,7 +186,7 @@ function syntheticCollab(p: Plan, install = ci.CODEX_RELEASE) {
     tokens: { input: 1, output: 1, cache_read: 0, cache_creation: 0 },
   }))
   const manifest: CollabManifest = { version: 1, commit: p.commit, hostname: CODEX_HOST, model: CODEX_MODEL,
-    startedAt: '2026-12-06T00:00:00Z', endedAt: '2026-12-06T01:00:00Z', laneExit: 0, reportExit: 3, heavyExit: 0,
+    startedAt: collabStartedAt, endedAt: '2026-12-06T01:00:00Z', laneExit: 0, reportExit: 3, heavyExit: 0,
     outcome: 'PASS', reason: 'passed', exportHash: 'a'.repeat(64) }
   return { problems: [], results, native, manifest }
 }
@@ -2163,27 +2166,40 @@ describe('clean commit and collab1 operator boundary', () => {
     ['forbidden reuse', 'credential path refused in evidence'],
     ['forbidden copy', 'credential path refused in evidence'],
     ['added directory', 'Incomplete collab1 evidence transfer'],
+    ...['oversized status', 'oversized script log'].flatMap(input =>
+      ['copy', 'reuse'].map(branch => [`${input} ${branch}`, 'collab1 test-78 first-delivery evidence invalid'])),
   ])('collab1 checks the received tree and manifest: %s', async (kind, reason) => {
     const root = scratch(), p = plan(), { files, m } = collabFixture(scratch(), p)
     const remote = remoteDirectory(sha, '1234567890abcdef'), calls: string[][] = []
     const dest = join(root, 'collab1'), path = join(dest, 'manifest.json'), received = join(dest, 'evidence')
     if (kind.startsWith('forbidden')) mkdirSync(join(files, '.codex'))
     const manifest = { ...m, reason: 'all Codex runners passed', exportHash: treeDigest(files) }
-    if (kind === 'forbidden reuse') cpSync(files, received, { recursive: true })
+    // Damage only the received copy. Size refusal must precede the stale digest error.
+    const receive = (target: string) => {
+      cpSync(files, target, { recursive: true })
+      const dir = join(target, 'lane')
+      if (kind.startsWith('oversized status')) writeStatus(dir, ci.readStatusFile(dir)!,
+        { kind: 'edit', what: kind, edit: text => text.padEnd(64 * 1024 + 1) })
+      if (kind.startsWith('oversized script log')) {
+        const log = ci.shardScriptLogPath(join(dir, ci.SHARD_DIR_PREFIX + '1'), 'test-78-fmk-real-codex-bot.sh')
+        truncateSync(log, 32 * 1024 * 1024 + 1)
+      }
+    }
+    if (kind.endsWith(' reuse')) receive(received)
     const login = makeFakeCodexHome(kind === 'login in output' ? root : scratch()), old = process.env.CODEX_HOME
     try {
       process.env.CODEX_HOME = login.home
       const error = await expectRejection(collectCollab({ async call(argv) {
         calls.push(argv)
         if (argv[0] === 'scp') {
-          cpSync(files, argv.at(-1)!, { recursive: true })
+          receive(argv.at(-1)!)
           if (kind === 'added directory') mkdirSync(join(received, 'unexpected'))
         }
         return { code: 0, text: JSON.stringify(manifest) }
       } }, remote, root))
       assertNoLeak({ error, calls })
       expect(error).toMatchObject({ message: reason })
-      const copied = kind === 'forbidden copy' || kind === 'added directory'
+      const copied = kind.endsWith(' copy') || kind === 'added directory'
       expect(calls.map(call => call[0])).toEqual(copied ? ['ssh', 'scp'] : ['ssh'])
       expect(readFileSync(login.auth).equals(fakeCodexGrant().bytes)).toBe(true)
       expect(existsSync(path)).toBe(copied)
@@ -2268,12 +2284,32 @@ describe('clean commit and collab1 operator boundary', () => {
 function laneFrom(root: string) { return JSON.parse(readFileSync(join(root, 'collab1/evidence/lane/results.json'), 'utf8')) as ci.Results }
 const gateFailureLine = 'FAIL: codex-bot switch-queued-input-lost'
 const imageRecord = (proof: ci.CodexImageProof) => `recorded: codex-image ${JSON.stringify(proof)}\n`
+const botRecordsFile = 'tests/integration/fixtures/codex-bot-records.ts'
+const firstCheck = 'recorded: codex-bot first-delivery '
+
+// Synthetic Test 78 summary only. Move the producer fixture's three Starts
+// into the remote interval together, leaving ordinals and byte offsets intact.
+function syntheticFirstDeliveries(release: ci.CodexImageProof['install'], epoch = Date.parse(collabStartedAt) + 2000, reuseDelayMs = 0) {
+  const id = 'a'.repeat(24), install = { selected: `/opt/codex/${release.version}/codex`, release }
+  const run = firstRunLine({ id, began: epoch + 100, install })
+  const checks = botStarts().flatMap(({ kind, leg }, i) => {
+    const seq = i + 1, base = epoch + 3000 * i + (kind === 'reuse' ? reuseDelayMs : 0)
+    const check = { kind, leg, verdict: 'PASS', run: id, version: release.version, instance: 'cscb_codex78',
+      calledAt: base + 600, selectedAt: base + 650, returnedAt: base + 700, dispatch: 1,
+      firstSeq: seq, binding: seq, textAt: base + 1001, enterAt: base + 1002,
+      receipt: { seq, binding: seq, offset: 260, at: base + 1030, deliveredAt: base + 1040, completedAt: base + 1070 } }
+    return [firstCheck + JSON.stringify(check), `recorded: codex-bot ${leg} PASS`]
+  })
+  return [run, ...checks, ''].join('\n')
+}
+
 function writeCollabLane(files: string, p: Plan, proof: ci.CodexImageProof, failure?: string) {
     mkdirSync(join(files, 'lane'), { recursive: true })
     // ci-run's fr20 lane assigns the longer bot gate to shard 1.
     const laneJobs = ['test-78', 'test-41'].map(key => p.jobs.find(j => j.key === key)!)
     const line = 'SELECTIVE (test-1 test-41 test-78): ' + (failure ?? 'PASS')
     const owner = { runId: '20261206t000000z-slcodex1', pid: 1234 }
+    writeStatus(join(files, 'lane'), makeStatus({ ...owner, startMs: Date.parse(collabStartedAt), deadlineMinutes: 60, phase: 'merge' }))
     const root = resolve(files, '..')
     const runs = laneJobs.map((job, i) => ci.shardRunPlan({
       owner, runDir: join(root, 'run'), shard: i + 1, assigned: job.scripts, canary: String(i + 1).repeat(ci.CANARY_LENGTH),
@@ -2282,16 +2318,17 @@ function writeCollabLane(files: string, p: Plan, proof: ci.CodexImageProof, fail
       env: { CODEX_TEST_MODEL: CODEX_MODEL, CODEX_HOST_CONFIG_KEYS: '' },
     }))
     const lane = makeResults({ ...owner, codexModel: CODEX_MODEL, codexNative: proof,
+      timing: { buildSeconds: 1, baseBuildSeconds: 0, totalSeconds: collabLaneSeconds },
       images: { pinned: laneImage, drift: null, retag: null, retagMoved: false },
       invocation: { args: CODEX_CI_ARGS, selective: true, faults: [] }, verdict: line,
       failures: failure ? [{ line: failure, shard: 1 }] : [],
       scripts: laneJobs.flatMap((job, i) => job.scripts.map(script => {
-        const failLine = script.startsWith('test-78-') ? failure ?? null : null
-        return { script, shard: i + 1, result: failLine ? 'fail' as const : 'pass' as const, seconds: 1, failLine }
+        const bot = script.startsWith('test-78-'), failLine = bot ? failure ?? null : null
+        return { script, shard: i + 1, result: failLine ? 'fail' as const : 'pass' as const, seconds: bot ? 8 : 1, failLine }
       })),
       shardCount: { requested: 2, effective: 2, admitted: 2, started: 2, reasons: [] },
       shards: laneJobs.map((job, i) => ({ shard: i + 1, assigned: job.scripts, expectedSeconds: job.expectedSeconds, limitMinutes: job.timeoutMinutes,
-        endedNormally: true, end: 'normal', seconds: 2, anonPeak: { bytes: 1, pageCacheBytes: 0, mark: null }, peakPids: 1,
+        endedNormally: true, end: 'normal', seconds: i === 0 ? 10 : 2, anonPeak: { bytes: 1, pageCacheBytes: 0, mark: null }, peakPids: 1,
         final: { oomKilled: false, oomKillCount: 0 }, failedReadings: 0,
         packageSha256: 'b'.repeat(64), dependencyFingerprint: 'c'.repeat(64), imageId: laneImage,
         inspection: { codexTmpfs: ci.CODEX_TMPFS, name: runs[i]!.name, imageId: laneImage, mounts: runs[i]!.mounts, networkMode: 'bridge', pidMode: '', ipcMode: 'private',
@@ -2306,7 +2343,7 @@ function writeCollabLane(files: string, p: Plan, proof: ci.CodexImageProof, fail
       const dir = join(files, 'lane', `${ci.SHARD_DIR_PREFIX}${gate.shard}`)
       mkdirSync(dir)
       writeFileSync(ci.shardScriptLogPath(dir, gate.script), fakeAuthLines(gate.script).join('\n') + '\n' + (gate.script.endsWith('-codex-bot.sh')
-        ? `recorded: codex-bot native=${release} model=${CODEX_MODEL}\n`
+        ? `recorded: codex-bot native=${release} model=${CODEX_MODEL}\n` + syntheticFirstDeliveries(proof.install)
         : `recorded: codex-native ${release}\nrecorded: codex-model ${CODEX_MODEL}\n`) + (gate.failLine ? gate.failLine + '\n' : ''))
     }
 }
@@ -2336,6 +2373,59 @@ function collabFixture(root: string, p: Plan, install = ci.CODEX_RELEASE) {
     const write = () => writeFileSync(join(base, 'manifest.json'), JSON.stringify(m))
     write()
     return { files, rows, m, write, writeHeavy }
+}
+
+// Check the clean export before changing just the proof under test. Every
+// refusal must survive a fresh digest and be the sole cause of a failed merge.
+async function copiedBotFixture() {
+  const root = scratch(), p = plan(), { files, m, write, rows } = collabFixture(root, p)
+  const gate = laneFrom(root).scripts.find(row => row.script === 'test-78-fmk-real-codex-bot.sh')!
+  const path = ci.shardScriptLogPath(join(files, 'lane', ci.SHARD_DIR_PREFIX + gate.shard), gate.script)
+  const log = readFileSync(path, 'utf8'), jobs = evidence(p, root)
+  async function accept() {
+    m.exportHash = treeDigest(files); write()
+    const collab = await readCollabEvidence(root, p, modules, repo)
+    const verdict = mergeVerdict(root, p, jobs, modules, collab, identity(p))
+    assertNoLeak({ collab, verdict, files: writtenFile(join(root, 'collab1')) })
+    expect(collab.manifest).toBeDefined()
+    expect(collab.results).toEqual(rows)
+    expect(collab.results).toHaveLength(15)
+    expect(verdict.outcome).toBe('PASS')
+    return collab
+  }
+  const before = await accept()
+
+  function changeLog(changed: string) {
+    expect(changed === log).toBe(false)
+    writeFileSync(path, changed)
+  }
+  async function refuse(reason = 'collab1 test-78 first-delivery evidence invalid', tree = repo) {
+    m.exportHash = treeDigest(files); write()
+    const messages: unknown[][] = []
+    const sinks = (['log', 'warn', 'error'] as const).map(method =>
+      spyOn(console, method).mockImplementation((...args) => { messages.push(args) }))
+    let collab: CollabEvidence
+    try { collab = await readCollabEvidence(root, p, modules, tree) }
+    catch (error) { assertNoLeak(error); throw error }
+    finally { for (const sink of sinks) sink.mockRestore() }
+    const verdict = mergeVerdict(root, p, jobs, modules, collab, identity(p))
+    const problem = `collab1 part missing or invalid: ${reason}`
+    assertNoLeak({ messages, collab, verdict, manifest: writtenFile(join(root, 'collab1/manifest.json')) })
+    expect(messages).toEqual([])
+    expect(collab.manifest).toEqual({ ...before.manifest!, exportHash: m.exportHash })
+    expect(collab.problems).toEqual([problem])
+    expect(collab.native).toBeUndefined()
+    expect(collab.results).toEqual([])
+    expect(verdict.reasons).toEqual([problem])
+    expect([verdict.parts.codex, verdict.heavy, verdict.outcome]).toEqual(['FAIL', 'FAIL', 'FAIL'])
+    const stdout = await checkedWriteVerdict(root, tree, p, verdict, jobs, identity(p).packageSha256, collab)
+    const report = readFileSync(join(root, 'report.md'), 'utf8'), saved = readFileSync(join(root, 'verdict.json'), 'utf8')
+    expect(JSON.parse(saved).collab1.problems).toEqual([problem])
+    expect(stdout).toContain(problem)
+    expect(report).toContain(problem)
+    expect(stdout + report + saved).not.toMatch(/recorded: codex-bot|first-delivery-(run|proof)-invalid/)
+  }
+  return { log, changeLog, accept, refuse, files, m, path, root }
 }
 
 describe('retained evidence adapters', () => {
@@ -2436,8 +2526,8 @@ describe('retained evidence adapters', () => {
       }
       if (damage === 'old-verdict') writeFileSync(join(fixture.files, 'lane/verdict.txt'), 'SELECTIVE (test-1 test-41): PASS\n')
       const botLog = ci.shardScriptLogPath(join(fixture.files, 'lane', `${ci.SHARD_DIR_PREFIX}${gate.shard}`), gate.script)
-      if (damage === 'bot-version') writeFileSync(botLog, fakeAuthLines(gate.script).join('\n') + '\n' + `recorded: codex-bot native=${JSON.stringify({ ...ci.CODEX_RELEASE, version: '0.0.1' })} model=${CODEX_MODEL}\n`)
-      if (damage === 'bot-model') writeFileSync(botLog, fakeAuthLines(gate.script).join('\n') + '\n' + `recorded: codex-bot native=${JSON.stringify(ci.CODEX_RELEASE)} model=wrong\n`)
+      if (damage === 'bot-version') writeFileSync(botLog, readFileSync(botLog, 'utf8').replace(ci.CODEX_RELEASE.version, '0.0.1'))
+      if (damage === 'bot-model') writeFileSync(botLog, readFileSync(botLog, 'utf8').replace(`model=${CODEX_MODEL}`, 'model=wrong'))
       if (damage === 'bot-identity-duplicate') writeFileSync(botLog, readFileSync(botLog, 'utf8') + `recorded: codex-bot native=${JSON.stringify(ci.CODEX_RELEASE)} model=${CODEX_MODEL}\n`)
       if (damage === 'bot-log-missing') rmSync(botLog)
       if (damage === 'json-verdict') changed.verdict = 'SELECTIVE (test-1 test-41): PASS'
@@ -2446,10 +2536,214 @@ describe('retained evidence adapters', () => {
       fixture.m.exportHash = treeDigest(fixture.files); fixture.write()
       const collab = await readCollabEvidence(root, p, modules, repo)
       expect(collab.problems.length).toBeGreaterThan(0)
+      if (damage.startsWith('bot-')) expect(collab.problems).toEqual(['collab1 part missing or invalid: collab1 gate native identity differs'])
       expect(collab.native).toBeUndefined()
       const verdict = mergeVerdict(root, p, evidence(p, root), modules, collab, identity(p))
       expect(verdict.parts.codex).toBe('FAIL'); expect(verdict.heavy).toBe('FAIL'); expect(verdict.outcome).toBe('FAIL')
       assertNoLeak({ collab, verdict, files: writtenFile(join(root, 'collab1')) })
+    })
+
+  test.each((['spawn', 'resume', 'reuse'] as const).flatMap(kind =>
+    (['absent', 'failed', 'duplicate', 'malformed', 'stale Start', 'wrong kind', 'wrong leg', 'failed leg',
+      'different run', 'later dispatch', 'missing receipt', 'wrong receipt sequence', 'wrong receipt binding',
+      'absent version', 'wrong version'] as const).map(damage => [kind, damage] as const)))(
+    'copied Test 78 refuses %s proof (%s) despite script PASS', async (kind, damage) => {
+      const { log, changeLog, refuse, m } = await copiedBotFixture()
+      const line = log.split('\n').find(s => s.startsWith(firstCheck) && JSON.parse(s.slice(firstCheck.length)).kind === kind)!
+      const check = JSON.parse(line.slice(firstCheck.length))
+      let changed: string
+      switch (damage) {
+        case 'absent': changed = log.replace(line + '\n', ''); break
+        case 'duplicate': changed = log.replace(line, line + '\n' + line); break
+        // Keep the deliberately contaminated input separate from all written verdicts.
+        case 'malformed': changed = log.replace(line, line + fakeToken('', 'malformed-proof')); break
+        case 'failed leg': changed = log.replace(`${check.leg} PASS`, `${check.leg} FAIL`); break
+        default:
+          if (damage === 'failed') check.verdict = 'FAIL'
+          if (damage === 'stale Start') check.calledAt = Date.parse(m.startedAt)
+          if (damage === 'wrong kind') check.kind = kind === 'spawn' ? 'resume' : 'spawn'
+          if (damage === 'wrong leg') check.leg = 'restart-server'
+          if (damage === 'different run') check.run = 'b'.repeat(24)
+          if (damage === 'later dispatch') check.dispatch = 2
+          if (damage === 'missing receipt') delete check.receipt
+          if (damage === 'wrong receipt sequence') check.receipt.seq++
+          if (damage === 'wrong receipt binding') check.receipt.binding++
+          if (damage === 'absent version') delete check.version
+          if (damage === 'wrong version') check.version = '0.0.1'
+          changed = log.replace(line, firstCheck + JSON.stringify(check))
+      }
+      changeLog(changed)
+      await refuse()
+    })
+
+  test('copied Test 78 accepts gaps between increasing Start sequences and bindings', async () => {
+    const { log, changeLog, accept } = await copiedBotFixture()
+    // Other sends and session registrations can occur between the three Starts.
+    changeLog(log.split('\n').map(line => {
+      if (!line.startsWith(firstCheck)) return line
+      const check = JSON.parse(line.slice(firstCheck.length))
+      if (check.kind === 'resume') { check.firstSeq = check.receipt.seq = 7; check.binding = check.receipt.binding = 3 }
+      if (check.kind === 'reuse') { check.firstSeq = check.receipt.seq = 11; check.binding = check.receipt.binding = 5 }
+      return firstCheck + JSON.stringify(check)
+    }).join('\n'))
+    await accept()
+  })
+
+  test.each([
+    ['resume', 'sequence'], ['reuse', 'sequence'], ['resume', 'binding'], ['reuse', 'binding'],
+  ] as const)('copied Test 78 refuses %s repeating the preceding Start’s %s', async (kind, field) => {
+    const { log, changeLog, refuse } = await copiedBotFixture()
+    const lines = log.split('\n').filter(line => line.startsWith(firstCheck))
+    const checks = lines.map(line => JSON.parse(line.slice(firstCheck.length)))
+    const i = checks.findIndex(check => check.kind === kind), check = checks[i], previous = checks[i - 1]
+    // Each receipt still agrees with its own row. Only the cross-Start order is wrong.
+    if (field === 'sequence') check.firstSeq = check.receipt.seq = previous.firstSeq
+    else check.binding = check.receipt.binding = previous.binding
+    changeLog(log.replace(lines[i]!, firstCheck + JSON.stringify(check)))
+    await refuse()
+  })
+
+  test.each(['native only', 'missing run', 'duplicate run', 'stale block', 'proof alone at minute 30', 'late receipt',
+    'fractional Enter past lane end', 'receipt past capture limit', 'wrong selector',
+    'wrong release digest', 'missing install', 'historical summary', 'historical native', 'absent native', 'unverified image'] as const)(
+    'copied Test 78 refuses %s with complete heavy evidence', async damage => {
+      const { log, changeLog, accept, refuse, files, m } = await copiedBotFixture()
+      const run = log.split('\n').find(s => s.startsWith('recorded: codex-bot first-run '))!
+      const summary = log.slice(log.indexOf(run))
+      const nativeReason = 'collab1 gate native identity differs'
+      if (damage === 'unverified image') {
+        const runner = join(files, 'lane', ci.RUNNER_LOG_FILE_NAME), text = readFileSync(runner, 'utf8')
+        const changed = text.replace(imageRecord({ imageId: laneImage, install: ci.CODEX_RELEASE }), '')
+        expect(changed === text).toBe(false)
+        writeFileSync(runner, changed)
+        return refuse(nativeReason)
+      }
+      if (damage === 'absent native') {
+        changeLog(log.replace(/^recorded: codex-bot native=.*\n/m, ''))
+        return refuse(nativeReason)
+      }
+      if (damage === 'historical native' || damage === 'historical summary') {
+        const old = JSON.parse(readFileSync(join(import.meta.dir, 'fixtures/codex-0.166.0/provenance.json'), 'utf8')).native
+        const source = damage === 'historical native' ? log : summary
+        changeLog(log.replace(source, source.replaceAll(JSON.stringify(ci.CODEX_RELEASE), JSON.stringify(old))
+          .replaceAll(ci.CODEX_RELEASE.version, old.version)))
+        return refuse(damage === 'historical native' ? nativeReason : undefined)
+      }
+      if (damage === 'native only') changeLog(log.replace(summary, ''))
+      if (damage === 'missing run') changeLog(log.replace(run + '\n', ''))
+      if (damage === 'duplicate run') changeLog(log.replace(run, run + '\n' + run))
+      if (damage === 'stale block') changeLog(log.replace(summary, syntheticFirstDeliveries(ci.CODEX_RELEASE, Date.parse(m.startedAt) - 60_000)))
+      // Only the proof moves. Minute 30 is inside the remote attempt, long after the lane ended.
+      if (damage === 'proof alone at minute 30') changeLog(log.replace(summary, syntheticFirstDeliveries(ci.CODEX_RELEASE, Date.parse(m.startedAt) + 30 * 60_000)))
+      if (damage === 'late receipt' || damage === 'fractional Enter past lane end' || damage === 'receipt past capture limit') {
+        // First prove the very last possible millisecond still fits the script and lane.
+        const end = Date.parse(m.startedAt) + collabLaneSeconds * 1000 + 999
+        const atLimit = log.replace(summary, syntheticFirstDeliveries(ci.CODEX_RELEASE, end - 7070))
+        changeLog(atLimit)
+        await accept()
+        const last = atLimit.split('\n').filter(s => s.startsWith(firstCheck)).at(-1)!
+        const check = JSON.parse(last.slice(firstCheck.length))
+        if (damage === 'late receipt') check.receipt.completedAt = end + 1
+        if (damage === 'fractional Enter past lane end') {
+          check.enterAt = end + 0.25
+          check.receipt = { ...check.receipt, at: end, deliveredAt: end, completedAt: end }
+        }
+        if (damage === 'receipt past capture limit') check.receipt.offset = 32 * 1024 * 1024
+        changeLog(atLimit.replace(last, firstCheck + JSON.stringify(check)))
+      }
+      if (damage === 'wrong selector') changeLog(log.replace(`/opt/codex/${ci.CODEX_RELEASE.version}/codex`, '/other/codex'))
+      if (damage === 'wrong release digest') changeLog(log.replace(run, run.replace(ci.CODEX_RELEASE.archiveSha256, '0'.repeat(64))))
+      if (damage === 'missing install') changeLog(log.replace(run, run.replace(/,"install":.*$/, '}')))
+      await refuse()
+    })
+
+  test.each(['missing status', 'malformed status', 'different run ID', 'different PID', 'unfinished lane', 'zero duration',
+    'status after proof', 'lane beyond manifest', 'inconsistent build duration', 'submillisecond duration',
+    'passing row with failLine', 'passing row with notrunReason', 'leg failure', 'scenario failure', 'unterminated generic failure',
+    'oversized status', 'oversized script log'] as const)(
+    'copied Test 78 refuses %s despite lane PASS', async damage => {
+      const { files, m, log, path, root, changeLog, refuse } = await copiedBotFixture()
+      const dir = join(files, 'lane'), statusPath = join(dir, ci.STATUS_FILE_NAME)
+      const status = ci.readStatusFile(dir)!, lane = laneFrom(root)
+      if (damage === 'missing status') rmSync(statusPath)
+      if (damage === 'malformed status') writeStatus(dir, status, { kind: 'unparseable' })
+      if (damage === 'different run ID') writeStatus(dir, { ...status, runId: '20261206t000000z-slcodex2' })
+      if (damage === 'different PID') writeStatus(dir, status, { kind: 'pid', pid: lane.pid + 1 })
+      if (damage === 'unfinished lane') writeStatus(dir, status, { kind: 'set-key', key: 'phase', value: 'shards' })
+      if (damage === 'status after proof') writeStatus(dir, makeStatus({ runId: lane.runId, pid: lane.pid, phase: 'merge',
+        startMs: Date.parse(m.startedAt) + 30_000, deadlineMinutes: 60 }))
+      if (damage === 'zero duration' || damage === 'lane beyond manifest' || damage === 'inconsistent build duration' || damage === 'submillisecond duration') {
+        const timing = { ...lane.timing }
+        if (damage === 'zero duration') timing.buildSeconds = timing.totalSeconds = 0
+        if (damage === 'lane beyond manifest') timing.totalSeconds = (Date.parse(m.endedAt) - Date.parse(m.startedAt)) / 1000 + 1
+        if (damage === 'inconsistent build duration') timing.baseBuildSeconds = timing.buildSeconds + 1
+        if (damage === 'submillisecond duration') timing.totalSeconds += 0.0001
+        writeFileSync(join(dir, 'results.json'), ci.serializeResults({ ...lane, timing }))
+      }
+      if (damage === 'passing row with failLine' || damage === 'passing row with notrunReason') {
+        const patch = damage === 'passing row with failLine' ? { failLine: gateFailureLine } : { notrunReason: 'fail-fast' }
+        const scripts = lane.scripts.map(row => row.script.startsWith('test-78-') ? { ...row, ...patch } : row)
+        writeFileSync(join(dir, 'results.json'), ci.serializeResults({ ...lane, scripts }))
+      }
+      if (damage === 'leg failure') changeLog(log + 'FAIL: codex-bot restart-clean first-delivery-receipt-invalid\n')
+      if (damage === 'scenario failure') changeLog(log + 'FAIL: codex-bot scenario failed\n')
+      if (damage === 'unterminated generic failure') changeLog(log + 'FAIL: cleanup failed')
+      if (damage === 'oversized status') writeStatus(dir, status, { kind: 'edit', what: damage, edit: text => text.padEnd(64 * 1024 + 1) })
+      if (damage === 'oversized script log') truncateSync(path, 32 * 1024 * 1024 + 1)
+      await refuse()
+    })
+
+  test.each(['proof during build', '604.9 s proof in a 600 s script', 'unmeasured script', 'build and script exceed lane'] as const)(
+    'copied Test 78 refuses %s after a matching positive control', async damage => {
+      const { log, changeLog, accept, refuse, m, root, files } = await copiedBotFixture()
+      const lane = laneFrom(root), start = Date.parse(m.startedAt)
+      const buildSeconds = damage === 'build and script exceed lane' ? 900 : 300
+      const writeTiming = (seconds: number | null, totalSeconds = 1200) => {
+        const scripts = lane.scripts.map(row => row.script.startsWith('test-78-') ? { ...row, seconds } : row)
+        const shards = lane.shards.map(row => row.shard === 1 ? { ...row, seconds: 610 } : row)
+        const timing = { ...lane.timing, buildSeconds, totalSeconds }
+        writeFileSync(join(files, 'lane/results.json'), ci.serializeResults({ ...lane, timing, scripts, shards }))
+      }
+      const writeProof = (seconds: number, delay = 0) => changeLog(log.replace(syntheticFirstDeliveries(ci.CODEX_RELEASE),
+        syntheticFirstDeliveries(ci.CODEX_RELEASE, start + seconds * 1000, delay)))
+      // The first run starts at +100 ms and the last receipt ends at +7070 ms.
+      // Delay only reuse so all three individual completion windows stay valid.
+      const longProof = damage === '604.9 s proof in a 600 s script'
+      writeProof(buildSeconds + 10, longProof ? 604_900 - (7070 - 100) : 0)
+      writeTiming(longProof ? 606 : 600, buildSeconds === 900 ? 1600 : 1200)
+      await accept()
+      if (damage === 'proof during build') writeProof(60)
+      else writeTiming(damage === 'unmeasured script' ? null : 600)
+      await refuse()
+    })
+
+  test.each(['is missing', 'returns no checks', 'returns a mismatched receipt', 'throws hostile text', 'throws another reviewed reason'] as const)(
+    'copied Test 78 fails safely when the archived validator %s', async damage => {
+      const { refuse, log, m } = await copiedBotFixture()
+      const tree = archiveFixtureCopy(collabSource.repo, collabSource.commit, scratch())
+      const file = join(tree, botRecordsFile)
+      if (damage === 'is missing') {
+        rmSync(file)
+        return refuse(undefined, tree)
+      }
+      const records: typeof import('./integration/fixtures/codex-bot-records.ts') = await import(file)
+      const validate = records.verifyBotFirstDeliveries
+      const verify = spyOn(records, 'verifyBotFirstDeliveries').mockImplementation((...args) => {
+        if (damage === 'returns no checks') return { ...validate(...args), checks: [] }
+        if (damage === 'returns a mismatched receipt') {
+          const summary = validate(...args)
+          summary.checks[2]!.receipt.seq++
+          return summary
+        }
+        throw new Error(damage === 'throws hostile text' ? fakeToken('', 'archived-error') : 'collab1 lane verdict failed')
+      })
+      try {
+        await refuse(undefined, tree)
+        assertNoLeak({ calls: verify.mock.calls })
+        // CI status floors the start to a whole second. The manifest spans an hour.
+        const start = Date.parse(m.startedAt)
+        expect(verify.mock.calls).toEqual([[log, ci.CODEX_RELEASE, start, start + collabLaneSeconds * 1000 + 999]])
+      } finally { verify.mockRestore() }
     })
 
   test.each(['absent', 'duplicate', 'old', 'foreign', 'unverified', 'inspected', 'lane image', 'repeated image'] as const)(
@@ -3023,6 +3317,7 @@ const diagnosticImports = [
 // Positive runs need a commit containing the runners under test, including
 // before their first commit. Keep all fixed historical archives unmodified.
 const RUNNER_INPUTS = ['scripts/ci-run.ts', 'scripts/codex-login.ts', 'scripts/real-agent-matrix.ts',
+  botRecordsFile, 'tests/real-agent/codex-evidence.ts', 'tests/real-agent/codex-guards.ts',
   ...loginHelpers, 'ci-live/lib/redact.ts', strictNames, authProof, diagnosticReader, 'scripts/codex-trial-frame.ts', 'tests/runner.sh', 'docker/entrypoint.sh',
   ...['context', 'collab-proof', 'settings', 'plan', 'collab1', 'collab1-remote', 'collab1-scan'].map(file => `scripts/sched-lanes/${file}.ts`),
   'docker/Dockerfile.test.candidate', ...['test.base', 'test', 'test.candidate', 'real-agent'].map(name => `docker/Dockerfile.${name}.dockerignore`),
@@ -5162,6 +5457,7 @@ describe('kit refusal literal reporting', () => {
     "collab1 test-1/test-41/test-78 incomplete",
     `collab1 requires verified Codex ${codex.CODEX_VERSION}`,
     "collab1 gate native identity differs",
+    "collab1 test-78 first-delivery evidence invalid",
     "collab1 heavy native identity differs",
     "Invalid Codex installer",
     "Codex installer differs from archive",

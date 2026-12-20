@@ -4138,7 +4138,13 @@ bun scripts/sched-lanes/collab1-part.ts FULL_40_HEX_COMMIT --output /absolute/ru
 bun scripts/sched-lanes/sched-lanes.ts merge /absolute/run-dir
 ```
 
-The operator entry selects `--shards 2 test-41-fmk-real-codex.sh test-78-fmk-real-codex-bot.sh` in the archived `ci-run.ts`. Its canonical script list is test-1/test-41/test-78, with test-1 first in each dedicated shard: four physical script executions. Require the exact lane verdict `SELECTIVE (test-1 test-41 test-78): PASS` and reader exit 3; this is combined-gate evidence, never a standalone full-suite PASS.
+After collection, `collab1-part.ts` can report
+`runner or setup failed (see collab1 manifest)` even when the manifest
+says PASS. Check the merge report (`report.md`) for the specific refusal.
+
+The operator entry selects `--shards 2 test-41-fmk-real-codex.sh test-78-fmk-real-codex-bot.sh` in the archived `ci-run.ts`. Its canonical script list is test-1/test-41/test-78, with test-1 first in each dedicated shard, for four physical script executions.
+
+Require `SELECTIVE (test-1 test-41 test-78): PASS`, reader exit 3 and the [Test 78 first-delivery proof](#test-78-first-delivery-proof). This selective result contributes to the combined gate and cannot establish a full-suite PASS on its own.
 
 The main driver never uses SSH. The operator command uses plain
 `ssh gmahoney-test2` and `scp`, with no host-key options, and streams a clean
@@ -4291,6 +4297,54 @@ Keep logins and masking sets off the network and out of kits and scheduler jobs.
 
 For Docker registry/API timeouts, ask the sysadmin about mtu=1460.
 Test containers retain the default bridge.
+
+#### Test 78 first-delivery proof
+
+For a combined PASS, keep the complete certified log at
+`collab1/evidence/lane/shard-N/test-78-fmk-real-codex-bot.sh.log`.
+The [copied evidence reader](../scripts/sched-lanes/collab1.ts) checks eight
+matching lines in order, alongside the existing [login and cleanup proof](#codex-admission-login-and-scratch-lifecycle).
+
+1. One `recorded: codex-bot native=<release> model=gpt-6.1-sol` must match the independently [verified 0.179.0 image](#what-the-base-holds).
+2. One `recorded: codex-bot first-run` must bind `id` and `began` to `install.selected` and `install.release` with the same `version`, `target`, `archiveSha256` and `executable`.
+3. Require three `recorded: codex-bot first-delivery` checks with `verdict` equal to `PASS`, each followed by its own `recorded: codex-bot <leg> PASS`. The `kind` and `leg` pairs are plain `spawn` / `delivery-strict`, `resume` / `restart-clean` and finished-ID `reuse` / `switch-codex`.
+
+Each check's `run` must equal the `first-run` ID and its `version` must match the
+release. Require `dispatch` equal to 1, `receipt.seq` equal to `firstSeq` and
+`receipt.binding` equal to `binding`.
+
+See [Test 78](../tests/README.md#serving-codex-bot-test-78) for the exact fields,
+offset and time bounds. Keep this proof in the log without a sidecar,
+raw rollouts, pane text or login material.
+
+For PASS, the whole log is limited to 32 MiB and `lane/status.json` to
+64 KiB. Status must have `phase` equal to `merge` and match `lane/results.json`
+on `runId` and `pid`. Test 78 needs `failLine: null`, no `notrunReason`,
+no recorded leg failure and no line beginning with `FAIL:`.
+
+The measured lane must fit the remote attempt and deadline, allowing up to
+999 ms for the whole-second status start. Test 78 needs a positive duration
+in whole milliseconds that fits after the image build. All proof times must
+fall within the lane bounds, with `began` no earlier than the first possible
+build finish.
+
+From `began` through the latest `enterAt`, `receipt.deliveredAt` or
+`receipt.completedAt`, allow less than 1 ms beyond the measured script
+duration for truncation. Preserve fractional Enter times. Delivery and
+completion must also fit within one lane duration minus build time from `began`.
+
+A native line alone, an old PASS log, historical 0.166.0 proof or inconsistent
+checks cannot qualify. If first-delivery validation fails, merge reports
+`collab1 part missing or invalid: collab1 test-78 first-delivery evidence invalid`
+in `report.md` and withholds both native proofs and all 15 heavy results.
+
+During collection or `--resume`, an oversized Test 78 log or lane status
+in a PASS export makes `collab1-part.ts` report
+`collab1 test-78 first-delivery evidence invalid` before comparing digests.
+Earlier identity, integrity and scan failures keep their own reasons.
+
+A certified failed lane still supplies diagnostics without this PASS proof.
+The 15 heavy trials remain a separate requirement for a combined PASS.
 
 ### Candidate agent-director dist
 
@@ -4816,8 +4870,8 @@ skipped checks, integrity failures or cleanup failures. The retained verdict and
 JSON verdict must agree on `SELECTIVE (test-1 test-41 test-78): PASS`, with
 report exit 3. Under `collab1/evidence/lane/`, merge checks the image proof
 in `runner.log` against `results.json` and requires both shard logs' exact
-[driver records](#codex-admission-login-and-scratch-lifecycle), including
-`recorded: codex-bot native=<release> model=gpt-6.1-sol` for Test 78.
+[driver records](#codex-admission-login-and-scratch-lifecycle) and the complete
+[Test 78 first-delivery proof](#test-78-first-delivery-proof).
 
 Under `collab1/evidence/heavy/`, `job-codex.json` must agree with
 `codex-image.id`, the successful stopped inspection in `codex-final.json`

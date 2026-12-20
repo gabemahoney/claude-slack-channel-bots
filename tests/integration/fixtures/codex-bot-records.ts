@@ -4,6 +4,8 @@ import { isDeepStrictEqual } from 'node:util'
 import { accessSync, lstatSync, appendFileSync, closeSync, constants, fstatSync, openSync } from 'node:fs'
 import { join } from 'node:path'
 import { projectCodexRollout, type CodexRollout, type CodexWindow } from '../../real-agent/codex-evidence.ts'
+import { MAX_ROLLOUT_BYTES } from '../../real-agent/codex-failure.ts'
+import { CODEX_NATIVE, type verifyCodexInstall } from '../../real-agent/codex-guards.ts'
 
 export const BOT_LEGS = [
   'delivery-strict', 'delivery-open', 'tools', 'files', 'relay-allow', 'relay-deny', 'question',
@@ -39,6 +41,8 @@ export function verifyLaunchArguments(args: readonly string[], key: string) {
   return { resume }
 }
 
+export const BOT_COMPLETION_MS = 180_000
+
 /** Serving turns can end after a Slack tool result without terminal prose.
  * Require the own started/context/receipt/completion chain and real usage;
  * never manufacture an assistant answer to fit the D1 readback oracle. */
@@ -57,7 +61,7 @@ export function completedServingTurn(rollout: CodexRollout, window: CodexWindow)
   const completed = turn.filter(r => r.type === 'event_msg' && r.kind === 'task_complete')
   requireEvidence(start.turn && start.at! >= window.sentAt && contexts.length > 0 && contexts.every(r => r.model === window.model && r.at! >= window.sentAt)
     && completed.length === 1 && !completed[0].completionError && completed[0].turn === start.turn && completed[0].offset > receipt.offset
-    && completed[0].at! >= receipt.at! && completed[0].at! <= window.sentAt + 180000
+    && completed[0].at! >= receipt.at! && completed[0].at! <= window.sentAt + BOT_COMPLETION_MS
     && turn.every(r => r.turn === undefined || r.turn === start.turn) && !turn.some(r => r.failed), 'completion-chain-invalid')
   const terminal = turn.filter(r => r.offset > receipt.offset && r.offset < completed[0].offset)
   requireEvidence(terminal.every(r => Number.isFinite(r.at) && r.at! >= receipt.at! && r.at! <= completed[0].at!), 'completion-time-invalid')
@@ -549,6 +553,20 @@ export function markedCalls(shim: string[], calls: string, decode: (text: string
   })
 }
 
+function launchOutcomes(server: string[]) {
+  const id = 'cscb_codex78', ref = '"codex78" (key=codex78)'
+  return server.flatMap(line => {
+    const m = /^\[([^\]]+)\] \[slack\] (.*)$/.exec(line)
+    if (!m) return []
+    const body = m[2], at = Date.parse(m[1])
+    if (body === `spawnForPersona: spawned ${ref} instanceId=${id}`) return [{ kind: 'spawn', at }]
+    if (body === `spawnForPersona: resumed ${ref}`) return [{ kind: 'resume', at }]
+    if (body.startsWith(`reuseSpawnForPersona: reuse-spawned ${ref} instanceId=${id} — `)) return [{ kind: 'reuse', at }]
+    if (body === `spawnForPersona: ErrInstanceIdCollision for ${ref} — fetching current state`) return [{ kind: 'collision', at }]
+    return []
+  })
+}
+
 /** One startup collision on the ended row, then the selected same-ID reuse.
  * AD emits reused even on a later failure, so require CSCB's post-return
  * success as well. Only times, never the shim argv, survive in the proof. */
@@ -557,7 +575,7 @@ export function verifySwitchLaunch(input: {
   server: string[]; trail: any[]; selectors: any[]; exits: Map<string, number>
 }) {
   const { before, agent, queued, serverPid, server, trail, selectors, exits } = input
-  const id = before.instance_id, ref = '"codex78" (key=codex78)'
+  const id = before.instance_id
   const calls = input.calls.filter(c => ['spawn', 'resume', 'send-keys'].includes(c.verb ?? '') && c.option('--instance-id') === id)
   const [initial, reuse, ...sends] = calls
   requireEvidence(id === 'cscb_codex78' && Number.isSafeInteger(serverPid) && serverPid > 0
@@ -566,15 +584,7 @@ export function verifySwitchLaunch(input: {
     && reuse?.verb === 'spawn' && reuse.option('--agent') === agent && reuse.flag('--reuse-finished')
     && sends.length > 0 && sends.length % 2 === 0 && sends.every(c => c.verb === 'send-keys' && exits.get(c.exitId) === 0),
     'switch-launch-invalid')
-  const outcomes = server.flatMap(line => {
-    const m = /^\[([^\]]+)\] \[slack\] (.*)$/.exec(line)
-    if (!m) return []
-    const body = m[2], at = Date.parse(m[1])
-    if (body === `spawnForPersona: ErrInstanceIdCollision for ${ref} — fetching current state`) return [{ kind: 'collision', at }]
-    if (body.startsWith(`reuseSpawnForPersona: reuse-spawned ${ref} instanceId=${id} — `)) return [{ kind: 'reuse', at }]
-    if (body === `spawnForPersona: resumed ${ref}` || body === `spawnForPersona: spawned ${ref} instanceId=${id}`) return [{ kind: 'other', at }]
-    return []
-  })
+  const outcomes = launchOutcomes(server)
   const changes = trail.filter(r => r.instance_id === id &&
     ['ad.resume.moved_to_pending', 'ad.resume.restored', 'ad.spawn.reused', 'ad.spawn.reuse_restored', 'ad.spawn.created'].includes(r.event))
   const move = changes[0], calledAt = reuse.at, returnedAt = outcomes[1]?.at
@@ -627,6 +637,238 @@ export function verifyLifecycleTransition(input: {
     'transition-resume-missing')
 }
 
+// In serving order. Only these three leg/input pairs earn Start credit.
+export function botStarts() {
+  return [
+    { kind: 'spawn', leg: 'delivery-strict' },
+    { kind: 'resume', leg: 'restart-clean' },
+    { kind: 'reuse', leg: 'switch-codex' },
+  ] as const
+}
+type BotStart = ReturnType<typeof botStarts>[number]
+type Install = NonNullable<ReturnType<typeof verifyCodexInstall>>
+type FirstRun = { id: string; began: number; install: Install }
+type Observation = {
+  journal: readonly any[]
+  bindings: readonly NativeBinding[]
+  result: ReturnType<typeof verifyBotReceipts>
+}
+const FIRST_RUN = 'recorded: codex-bot first-run '
+const FIRST_CHECK = 'recorded: codex-bot first-delivery '
+
+/** A leg can fail before its check runs, or on a later independent
+ * assertion. Preserve the first check's verdict in the latter case. */
+export function missingFirstFailure(start: BotStart, log: string) {
+  const prefix = FIRST_CHECK + JSON.stringify(start).slice(0, -1) + ','
+  if (!log.startsWith(prefix) && !log.includes('\n' + prefix)) return FIRST_CHECK + JSON.stringify({ ...start, verdict: 'FAIL' })
+}
+
+/** The expected release must come from the independent install check (on the
+ * host, the CI image proof). Never infer it from this log or a banner. */
+function checkRun(run: FirstRun, release: Install['release']) {
+  requireEvidence(typeof run?.id === 'string' && /^[a-f0-9]{24}$/.test(run.id)
+    && Number.isSafeInteger(run.began) && run.began > 0
+    && typeof release?.version === 'string' && CODEX_NATIVE === `/opt/codex/${release.version}/codex`
+    && isDeepStrictEqual(run, { id: run.id, began: run.began, install: { selected: CODEX_NATIVE, release } }),
+    'first-delivery-run-invalid')
+}
+
+export function firstRunLine(run: FirstRun) {
+  checkRun(run, run.install.release)
+  return FIRST_RUN + JSON.stringify(run)
+}
+
+export function verifiedBotSelector(run: FirstRun, install: Install, selector: ReturnType<typeof botSelector>) {
+  checkRun(run, install.release)
+  requireEvidence(install.selected === CODEX_NATIVE && selector.at >= run.began, 'first-delivery-run-invalid')
+  return { ...selector, run: run.id, install }
+}
+
+/** Use the binding's position in the append-only AD registry, never a
+ * session, path, native ID, input or derivative of private content. */
+function firstReceipt({ journal, bindings, result }: Observation, seq: number) {
+  const completed = result.completions.filter(c => c.seq === seq)
+  const delivered = journal.filter(r => r.kind === 'delivered' && r.seq === seq)
+  const c = completed[0], d = delivered[0]
+  const binding = bindings.findIndex(b => b.session === c?.session && b.path === d?.receipt?.path)
+  requireEvidence(completed.length === 1 && delivered.length === 1 && d.part === 1 && binding >= 0
+    && d.receipt.offset === c.startOffset && d.at >= c.receiptAt, 'first-delivery-receipt-invalid')
+  return { seq: c.seq, binding: binding + 1, offset: c.startOffset, at: c.receiptAt, deliveredAt: d.at, completedAt: c.at }
+}
+
+/** This is also the copied-log schema. Reconstruct every field, keeping
+ * unrelated strings and unknown keys out of the result and diagnostics. */
+function checkedFirst(row: any, start: BotStart, run: FirstRun, previous: number, until: number) {
+  const receipt = row?.receipt
+  requireEvidence(receipt && [row.calledAt, row.selectedAt, row.returnedAt, row.textAt, row.enterAt,
+    receipt.at, receipt.deliveredAt, receipt.completedAt].every(t => Number.isFinite(t) && previous <= t && t <= until)
+    && [row.firstSeq, row.binding, receipt.offset, row.selectedAt, row.returnedAt,
+      receipt.at, receipt.deliveredAt, receipt.completedAt].every(n => Number.isSafeInteger(n) && n > 0)
+    // Only the shim retains fractional milliseconds. Never round two shim calls.
+    && row.calledAt < row.textAt && row.textAt < row.enterAt
+    && Math.floor(row.calledAt) <= row.selectedAt && Math.floor(row.calledAt) <= row.returnedAt
+    && row.selectedAt <= row.textAt && row.returnedAt < row.textAt
+    && Math.floor(row.enterAt) <= receipt.at && receipt.at <= receipt.deliveredAt && receipt.at <= receipt.completedAt
+    && receipt.completedAt <= row.textAt + BOT_COMPLETION_MS && receipt.offset < MAX_ROLLOUT_BYTES,
+    'first-delivery-proof-invalid')
+  const safe = { ...start, verdict: 'PASS', run: run.id, version: run.install.release.version,
+    instance: 'cscb_codex78', calledAt: row.calledAt, selectedAt: row.selectedAt, returnedAt: row.returnedAt,
+    dispatch: 1, firstSeq: row.firstSeq as number, binding: row.binding as number, textAt: row.textAt, enterAt: row.enterAt,
+    receipt: { seq: row.firstSeq as number, binding: row.binding as number, offset: receipt.offset as number,
+      at: receipt.at as number, deliveredAt: receipt.deliveredAt as number, completedAt: receipt.completedAt as number } }
+  requireEvidence(isDeepStrictEqual(row, safe), 'first-delivery-proof-invalid')
+  return safe
+}
+
+/** Scan by position so irrelevant lines allocate no copies. Keep scanning
+ * after the last required verdict for failures or conflicting evidence. */
+function firstDeliveryRecords(log: string, starts: readonly BotStart[]) {
+  const evidence: string[] = [], count = 2 + 2 * starts.length
+  const required = ['recorded: codex-bot first', 'recorded: codex-bot native',
+    ...starts.map(s => `recorded: codex-bot ${s.leg} `)]
+  const failed = BOT_LEGS.map(leg => `recorded: codex-bot ${leg} FAIL`)
+  for (let pos = 0; pos < log.length;) {
+    const newline = log.indexOf('\n', pos), end = newline < 0 ? log.length : newline
+    // Poll diagnostics start with "recorded: codex-bot poll" and may resolve.
+    requireEvidence(!log.startsWith('FAIL: codex-bot', pos), 'first-delivery-proof-invalid')
+    if (log.startsWith('recorded: codex-bot ', pos)) {
+      requireEvidence(!failed.some(prefix => log.startsWith(prefix, pos)), 'first-delivery-proof-invalid')
+      if (required.some(prefix => log.startsWith(prefix, pos))) {
+        requireEvidence(evidence.length < count && end - pos <= 2048, 'first-delivery-proof-invalid')
+        evidence.push(log.slice(pos, end))
+      }
+    }
+    pos = end + 1
+  }
+  requireEvidence(evidence.length === count, 'first-delivery-proof-invalid')
+  return evidence
+}
+
+/** Validate the same closed, ordered, single-run population on both sides
+ * of export. Canonical lines reject duplicate JSON keys and trailing bytes. */
+export function verifyBotFirstDeliveries(log: string, verifiedRelease: Install['release'], from: number, until: number) {
+  const starts = botStarts()
+  const evidence = firstDeliveryRecords(log, starts)
+  const decode = (line: string, prefix: string) => {
+    requireEvidence(line?.startsWith(prefix), 'first-delivery-proof-invalid')
+    try {
+      const value = JSON.parse(line.slice(prefix.length))
+      if (line === prefix + JSON.stringify(value)) return value
+    } catch { /* remote bytes never become diagnostics */ }
+    throw new Error('first-delivery-proof-invalid')
+  }
+  const run: FirstRun = decode(evidence[1], FIRST_RUN)
+  checkRun(run, verifiedRelease)
+  requireEvidence(evidence[0] === `recorded: codex-bot native=${JSON.stringify(verifiedRelease)} model=gpt-6.1-sol`
+    && Number.isSafeInteger(from) && Number.isSafeInteger(until) && from <= run.began && run.began <= until,
+    'first-delivery-run-invalid')
+  let previous = run.began, seq = 0, binding = 0
+  const checks = starts.map((start, i) => {
+    const check = checkedFirst(decode(evidence[2 + 2 * i], FIRST_CHECK), start, run, previous, until)
+    requireEvidence(evidence[3 + 2 * i] === `recorded: codex-bot ${start.leg} PASS` && check.firstSeq > seq && check.binding > binding
+      && (i > 0 || (check.firstSeq === 1 && check.binding === 1)), 'first-delivery-proof-invalid')
+    previous = Math.max(check.receipt.deliveredAt, check.receipt.completedAt)
+    seq = check.firstSeq
+    binding = check.binding
+    return check
+  })
+  return { run, checks }
+}
+
+export function recheckBotFirstDeliveries(summary: ReturnType<typeof verifyBotFirstDeliveries>, run: FirstRun,
+    observed: Observation, launches: readonly any[]) {
+  requireEvidence(isDeepStrictEqual(summary.run, run), 'first-delivery-run-invalid')
+  for (const check of summary.checks) {
+    const own = launches.filter(s => s.at === check.selectedAt)
+    requireEvidence(own.length === 1 && own[0].run === run.id && isDeepStrictEqual(own[0].install, run.install)
+      && botSelector(own[0]).resume === (check.kind === 'resume'), 'first-delivery-launch-invalid')
+    const first = observed.journal.find(r => r.kind === 'sent' && r.at >= check.calledAt)
+    requireEvidence(first?.seq === check.firstSeq && first.part === 1 && check.returnedAt <= first.at && first.at <= check.textAt
+      && isDeepStrictEqual(firstReceipt(observed, check.firstSeq), check.receipt), 'first-delivery-receipt-invalid')
+  }
+}
+
+/** The marked window starts before the launch (before the initial collision
+ * on reuse). Keep physical call order, including unsuccessful attempts. */
+export function botFirstDeliveryLine(input: Observation & {
+  kind: string; leg?: string; ts: string; inputs: readonly any[]; run: FirstRun; before: any; after: any
+  calls: ReturnType<typeof markedCalls>; serverPid: number; server: string[]; trail: any[]; selectors: any[]
+  exits: Map<string, number>; switched?: any; observedAt: number
+}) {
+  const { run, kind, before, after, selectors, serverPid, trail, server, exits, journal, switched } = input
+  const start = botStarts().find(s => s.kind === kind && s.leg === input.leg)
+  const id = 'cscb_codex78'
+  const selector = selectors[0]
+  requireEvidence(start && selectors.length === 1 && selector.run === run.id
+    && selector.install && isDeepStrictEqual(selector.install, run.install), 'first-delivery-run-invalid')
+  checkRun(run, selector.install.release)
+  const launch = botSelector(selector)
+  const own = input.calls.filter(c => ['spawn', 'resume', 'send-keys'].includes(c.verb ?? '') && c.option('--instance-id') === id)
+  const index = own.findIndex(c => c.verb === 'send-keys')
+  const starts = own.slice(0, index), call = starts.at(-1), text = own[index], enter = own[index + 1]
+  requireEvidence(index > 0 && call && text && enter?.verb === 'send-keys'
+    && own.slice(index).every(c => c.verb === 'send-keys') && Number.isSafeInteger(serverPid) && serverPid > 0
+    && own.every(c => c.parent === serverPid && c.at >= run.began)
+    && after.instance_id === id && after.agent === 'codex' && after.state === 'waiting'
+    && after.session_id && after.jsonl_path && launch.resume === (kind === 'resume'), 'first-delivery-launch-invalid')
+  const calledAt = call.at
+  const outcomes = launchOutcomes(server)
+  requireEvidence(outcomes.length === starts.length && outcomes.at(-1)?.kind === kind
+    && (index === 1 || (index === 2 && starts[0].verb === 'spawn' && starts[0].option('--agent') === 'codex'
+      && !starts[0].flag('--reuse-finished') && outcomes[0].kind === 'collision'
+      && starts[0].at < outcomes[0].at + 1 && outcomes[0].at <= calledAt)), 'first-delivery-launch-invalid')
+  const returnedAt = outcomes.at(-1)!.at
+  const first = journal.find(r => r.kind === 'sent' && r.at >= calledAt)
+  const items = journal.filter(r => r.kind === 'accepted' && !r.compact && r.ts === input.ts)
+  const item = items[0]
+  const expected = input.inputs.slice(kind === 'resume' ? before.inputCount : 0)
+    .find(i => i.key === 'codex78' && i.leg === start.leg && i.accepted)
+  requireEvidence(items.length === 1 && expected?.ts === input.ts && item.channel === 'C0CODEX78'
+    && item.source === 'slack' && first?.seq === item.seq && first.part === 1 && first.at >= returnedAt,
+    'first-delivery-dispatch-invalid')
+  const receipt = firstReceipt(input, item.seq), binding = input.bindings[receipt.binding - 1]
+  requireEvidence(binding.instance === id && binding.session === after.session_id && binding.path === after.jsonl_path,
+    'first-delivery-receipt-invalid')
+  if (kind === 'reuse') {
+    // observe() already rechecked the queued item and switched receipt against
+    // the full history. Require the same launch again in this call window.
+    const reuse = verifySwitchLaunch({ ...input, before: switched.before, queued: before, agent: 'codex', selectors: [launch] })
+    requireEvidence(isDeepStrictEqual(switched.launch, reuse) && isDeepStrictEqual(switched.queued, before)
+      && before.item.seq === item.seq && before.item.ts === input.ts && switched.after.started_at === after.started_at
+      && switched.after.session_id === after.session_id && switched.after.jsonl_path === after.jsonl_path,
+      'first-delivery-launch-invalid')
+  } else if (kind === 'resume') {
+    requireEvidence(call.verb === 'resume' && Number.isSafeInteger(before.inputCount) && before.inputCount > 0
+      && item.received_at >= returnedAt, 'first-delivery-launch-invalid')
+    verifyLifecycleTransition({ before, after, since: before.observedAt, until: receipt.completedAt, takeAt: receipt.at,
+      kind: 'clean', completedSession: binding.session, launches: [launch], trail, resumeCalls: [calledAt], successes: [returnedAt] })
+  } else {
+    // AD has no plain-spawn success event. Pair CSCB's post-return line with
+    // the inserted row and selector, excluding any reuse or resume.
+    const inserted = Date.parse(after.started_at)
+    requireEvidence(index === 1 && call.verb === 'spawn' && call.option('--agent') === 'codex' && !call.flag('--reuse-finished')
+      && before.instance_id === id && before.agent === 'codex' && before.state === 'waiting' && before.started_at === after.started_at
+      && (!before.session_id || before.session_id === after.session_id) && (!before.jsonl_path || before.jsonl_path === after.jsonl_path)
+      && calledAt < inserted + 1000 && inserted <= returnedAt && item.received_at >= returnedAt && item.seq === 1
+      && !trail.some(r => r.instance_id === id && ['ad.spawn.reused', 'ad.spawn.reuse_restored',
+        'ad.resume.moved_to_pending', 'ad.resume.restored'].includes(r.event)), 'first-delivery-launch-invalid')
+  }
+  const fixed = journal.find(r => r.kind === 'fixed' && r.seq === item.seq)
+  const keys = trail.filter(r => r.event === 'ad.send_keys.called' && r.instance_id === id)
+  const sends = own.slice(index)
+  requireEvidence(text.option('--text') === fixed?.parts[0] && text.flag('--no-enter') && !text.option('--key')
+    && enter.option('--key') === 'Enter' && !enter.option('--text') && !enter.flag('--no-enter')
+    && text.at >= first.at && keys.length === sends.length && [text, enter].every((c, i) => {
+      const key = keys[i]
+      return !c.flag('--allow-pending') && exits.get(c.exitId) === 0 && key.source === 'ad_send_keys'
+        && key.allow_pending === false && key.outcome === 'ok' && key.row_state === 'waiting'
+        && c.at < Date.parse(key.ts) + 1 && Date.parse(key.ts) <= (sends[i + 1]?.at ?? input.observedAt)
+    }), 'first-delivery-dispatch-invalid')
+  return FIRST_CHECK + JSON.stringify(checkedFirst({ ...start, verdict: 'PASS', run: run.id, version: run.install.release.version,
+    instance: id, calledAt, selectedAt: launch.at, returnedAt, dispatch: 1, firstSeq: first.seq,
+    binding: receipt.binding, textAt: text.at, enterAt: enter.at, receipt }, start, run, run.began, input.observedAt))
+}
+
 /** Reviewed assertion/exception literals only. New reasons need review here. */
 export const BOT_EVIDENCE_FAILURE_REASONS = [
   'aborted-after-failed-leg',
@@ -674,6 +916,11 @@ export const BOT_EVIDENCE_FAILURE_REASONS = [
   'evidence-unavailable-or-rejected',
   'exact-input-missing',
   'file-transfer-evidence-invalid',
+  'first-delivery-dispatch-invalid',
+  'first-delivery-launch-invalid',
+  'first-delivery-proof-invalid',
+  'first-delivery-receipt-invalid',
+  'first-delivery-run-invalid',
   'fixed-parts-missing',
   'fresh-conversation-missing',
   'history-content-missing',

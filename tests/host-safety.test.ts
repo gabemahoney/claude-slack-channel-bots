@@ -1832,7 +1832,9 @@ const CODEX_IMPORT_GRAPH: Record<string, readonly string[]> = {
   'tests/integration/fixtures/transcript-receipts.ts': ['../../fixtures/claude-covered-versions.ts'],
   'tests/integration/fixtures/downgrade-set-aside.ts': [],
   'tests/integration/fixtures/downgrade-covered-limit.ts': [],
-  'tests/integration/fixtures/codex-bot-records.ts': ['../../real-agent/codex-evidence.ts'],
+  'tests/integration/fixtures/codex-bot-records.ts': [
+    '../../real-agent/codex-evidence.ts', '../../real-agent/codex-failure.ts', '../../real-agent/codex-guards.ts',
+  ],
   'tests/fixtures/claude-covered-versions.ts': [],
   'src/codex-config-keys.ts': [],
 }
@@ -3795,11 +3797,14 @@ describe('Codex executable inventory and import safety', () => {
         "proof.requireEvidence(install, 'native-version-mismatch')", 'return install',
         "if (command === 'prepare') { const install = verifyNative()", 'guard.configureScratchCodex(paths.root, paths.home, selectorPath)',
         'console.log(`recorded: codex-bot native=${JSON.stringify(install.release)} model=${paths.model}`)',
+        'console.log(proof.firstRunLine(run))',
         "else if (command === 'selector') {", 'const install = verifyNative()',
         "if (!(args.length === 1 && args[0] === '--version')) {", 'proof.verifyLaunchArguments(args, key)',
-         'appendFileSync(transitionFiles.selectors,', 'process.stdout.write(install.selected)',
+        'appendFileSync(transitionFiles.selectors,', 'proof.verifiedBotSelector(run, install, selector)', 'process.stdout.write(install.selected)',
         "else if (command === 'watch-launch')", "writeFileSync(join(dir, 'launch-armed')", "value.state === 'waiting'",
-        "await check('launched')", "else if (command === 'final')", "value.state === 'ended'", "await check('terminal')"]) {
+        "await check('launched')", "else if (command === 'check')", 'proof.botFirstDeliveryLine(',
+        "else if (command === 'final')", "value.state === 'ended'", "await check('terminal')",
+        'proof.verifyBotFirstDeliveries(', 'verifyNative().release', 'proof.recheckBotFirstDeliveries(']) {
         const at = body.indexOf(step, offset)
         if (at < 0) { failures.push(`observation CLI missing or delayed: ${step}`); break }
         offset = at + step.length
@@ -3824,6 +3829,9 @@ describe('Codex executable inventory and import safety', () => {
       source.replace("proof.requireEvidence(install, 'native-version-mismatch')", ''),
       source.replace('process.stdout.write(install.selected)', 'process.stdout.write(guard.CODEX_NATIVE)'),
       source.replace('JSON.stringify(install.release)', 'JSON.stringify(expected)'),
+      source.replace('proof.verifiedBotSelector(run, install, selector)', 'selector'),
+      source.replace('verifyNative().release', 'run.install.release'),
+      source.replace('proof.recheckBotFirstDeliveries(', 'unchecked('),
       source.replace('const verifyNative = () => {', "const verifyNative = () => { Bun.spawn(['codex'])"),
       source.replace("env: { PATH: '/usr/bin:/bin' }", 'env: process.env'),
       "import './unreviewed.ts'\n" + source,

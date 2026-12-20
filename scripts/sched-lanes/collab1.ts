@@ -1,15 +1,17 @@
 /** Operator transport and copied-back Codex evidence; never imported for SSH side effects. */
 import { lstatSync, mkdirSync, writeFileSync } from 'node:fs'
 import { evidenceFlagged } from './collab1-scan.ts'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import type { CodexImageProof } from '../ci-run.ts'
-import { BASE_SCRIPTS, baseDockerfile, checkBaseInputs, command, copyCheckedFile, preparationEnv, readBaseRecipe, readCheckedFile,
+import { isDeepStrictEqual } from 'node:util'
+import { readCodexConfig as readBoundedText } from '../../ci-live/lib/codex-auth.ts'
+import type { CodexImageProof, Results } from '../ci-run.ts'
+import { BASE_SCRIPTS, baseDockerfile, checkBaseInputs, command, copyCheckedFile, inventory, preparationEnv, readBaseRecipe, readCheckedFile,
   requireInputFiles, requireOwnedDirectory, requireSeparateInputs, stageCodexInstaller, stageUbuntuAptHelper, treeDigest } from './context.ts'
 import { saveJson } from './scheduler.ts'
 import { CODEX_HOST, CODEX_MODEL, CODEX_CI_ARGS, CODEX_GATE_SCRIPTS } from './settings.ts'
 import { assertExportableEvidence, checkedManifest, readManifest, requireRefreshableCodex, type CollabManifest } from './collab1-remote.ts'
-import { COLLAB_RECOVERY_REFUSALS, fullCommit, planningRefusalReason, type Modules, type Plan } from './plan.ts'
+import { COLLAB_FIRST_DELIVERY_REFUSAL, COLLAB_RECOVERY_REFUSALS, fullCommit, planningRefusalReason, type Modules, type Plan } from './plan.ts'
 
 export { CODEX_CI_ARGS } from './settings.ts'
 export type { CollabManifest } from './collab1-remote.ts'
@@ -125,6 +127,24 @@ async function collectionCommand(remote: string): Promise<string> {
     if test "$i" -ge 8 && ! test -f ${shellWord(remote + '/started')} && ! test -e ${manifest} && ! test -L ${manifest}; then exit 125; fi
   done; exit 124`
 }
+
+const BOT_GATE = 'test-78-fmk-real-codex-bot.sh'
+const BOT_LOG_LIMIT = 32 * 1024 * 1024
+const STATUS_LIMIT = 64 * 1024
+
+/** Hashing and scanning read whole files too. Reject oversized PASS inputs
+ * before the first content read, including when resuming collection. */
+function copiedEvidenceDigest(root: string, manifest: CollabManifest): string {
+  assertExportableEvidence(root)
+  if (manifest.outcome === 'PASS') {
+    for (const { rel, stat } of inventory(root)) {
+      if ((rel.startsWith('lane/') && rel.endsWith(`/${BOT_GATE}.log`) && stat.size > BOT_LOG_LIMIT)
+        || (rel === 'lane/status.json' && stat.size > STATUS_LIMIT)) throw new Error(COLLAB_FIRST_DELIVERY_REFUSAL)
+    }
+  }
+  return treeDigest(root)
+}
+
 export async function collectCollab(transfer: Transfer, remote: string, output: string): Promise<CollabManifest> {
   const response = await transfer.call(sshArgs(await collectionCommand(remote)))
   if (response.code === 125) throw new Error(COLLAB_RECOVERY_REFUSALS.neverStarted)
@@ -140,14 +160,12 @@ export async function collectCollab(transfer: Transfer, remote: string, output: 
   const existing = lstatSync(destination, { throwIfNoEntry: false })
   if (existing) {
     requireOwnedDirectory(destination)
-    assertExportableEvidence(destination)
-    if (treeDigest(destination) !== manifest.exportHash) throw new Error('Existing collab1 evidence differs; never overlay it')
+    if (copiedEvidenceDigest(destination, manifest) !== manifest.exportHash) throw new Error('Existing collab1 evidence differs; never overlay it')
   }
   saveJson(path, manifest)
   if (manifest.exportHash !== null && !existing) {
     if ((await transfer.call(['scp', '-r', '-p', `${CODEX_HOST}:${remote}/evidence`, destination])).code !== 0) throw new Error('collab1 SCP evidence failed')
-    assertExportableEvidence(destination)
-    if (treeDigest(destination) !== manifest.exportHash) throw new Error('Incomplete collab1 evidence transfer')
+    if (copiedEvidenceDigest(destination, manifest) !== manifest.exportHash) throw new Error('Incomplete collab1 evidence transfer')
   }
   return manifest
 }
@@ -163,7 +181,64 @@ function hasImageRecord(log: string, proof: CodexImageProof): boolean {
   return lines.length === 1 && lines[0] === `recorded: codex-image ${JSON.stringify(proof)}`
 }
 
-async function checkCollabLane(files: string, plan: Plan, modules: Modules, tree: string): Promise<CodexImageProof> {
+function readLaneText(path: string, limit: number): string {
+  // The bounded reader protects the open file but allows aliases in its parent.
+  requireOwnedDirectory(dirname(path))
+  return readBoundedText(path, limit)
+}
+
+/** CI serializes measured durations as whole milliseconds divided by 1,000. */
+function durationMs(seconds: number | null): number {
+  if (seconds === null) throw new Error()
+  const ms = Math.round(seconds * 1000)
+  if (!Number.isSafeInteger(ms) || ms < 0 || ms / 1000 !== seconds) throw new Error()
+  return ms
+}
+
+function laneInterval(files: string, ci: Modules['ci'], results: Results, from: number, until: number, scriptSeconds: number | null) {
+  const status = ci.parseStatus(readLaneText(join(files, 'lane', ci.STATUS_FILE_NAME), STATUS_LIMIT))
+  if (!status.ok || status.value.phase !== 'merge' || status.value.runId !== results.runId || status.value.pid !== results.pid) throw new Error()
+  const start = ci.parseUtcTimeMs(status.value.startedAt), issued = ci.runIdTimeMs(results.runId)
+  const { totalSeconds, buildSeconds, baseBuildSeconds } = results.timing
+  const elapsed = durationMs(totalSeconds), build = durationMs(buildSeconds), script = durationMs(scriptSeconds)
+  const remaining = elapsed - build
+  if (start === null || issued === null || issued > start || baseBuildSeconds > buildSeconds
+    || script === 0 || script > remaining) throw new Error()
+  // Status floors the start to a whole second. At least one possible start
+  // must fit the entire millisecond duration inside the remote attempt.
+  const earliest = Math.max(from, start)
+  const latest = Math.min(start + 999, until - elapsed, status.value.deadline.epochSeconds * 1000 + 999 - elapsed)
+  if (latest < earliest) throw new Error()
+  return { from: earliest, until: latest + elapsed, builtAt: earliest + build, remaining, script }
+}
+
+async function checkFirstDeliveries(tree: string, path: string, install: CodexImageProof['install'], interval: ReturnType<typeof laneInterval>) {
+  const log = readLaneText(path, BOT_LOG_LIMIT)
+  if (log.startsWith('FAIL:') || log.includes('\nFAIL:')) throw new Error()
+  const records: typeof import('../../tests/integration/fixtures/codex-bot-records.ts') =
+    await import(pathToFileURL(join(tree, 'tests/integration/fixtures/codex-bot-records.ts')).href)
+  const { run, checks } = await records.verifyBotFirstDeliveries(log, install, interval.from, interval.until)
+  const starts = records.botStarts()
+  if (!Array.isArray(checks) || checks.length !== 3 || starts.length !== checks.length
+    || !isDeepStrictEqual(run.install.release, install) || typeof run.id !== 'string' || !run.id
+    || !Number.isSafeInteger(run.began) || run.began < interval.builtAt || run.began > interval.until) throw new Error()
+  // Even the latest possible lane start must leave time for the image build.
+  const end = Math.min(interval.until, run.began + interval.remaining)
+  for (const [i, start] of starts.entries()) {
+    const check = checks[i]
+    if (!check || check.kind !== start.kind || check.leg !== start.leg || check.verdict !== 'PASS'
+      || check.run !== run.id || check.version !== install.version || check.dispatch !== 1
+      || !Number.isSafeInteger(check.firstSeq) || check.receipt.seq !== check.firstSeq
+      || !Number.isSafeInteger(check.binding) || check.receipt.binding !== check.binding
+      || ![check.receipt.completedAt, check.receipt.deliveredAt].every(t => Number.isSafeInteger(t) && run.began <= t && t <= end)) throw new Error()
+    // runner.sh truncates the script's microseconds to whole milliseconds.
+    const last = Math.max(check.enterAt, check.receipt.deliveredAt, check.receipt.completedAt)
+    if (!Number.isFinite(check.enterAt) || last - run.began >= interval.script + 1) throw new Error()
+  }
+}
+
+async function checkCollabLane(files: string, plan: Plan, modules: Modules, tree: string,
+    from: number, until: number): Promise<CodexImageProof> {
   const lane = modules.ci.parseResults(readCheckedFile(join(files, 'lane/results.json')).toString())
   const jobs = CODEX_GATE_SCRIPTS.map(script => plan.jobs.find(j => j.executor === 'collab1' && !j.codex && j.scripts[1] === script))
   if (!lane.ok) throw new Error('collab1 lane results malformed')
@@ -197,6 +272,13 @@ async function checkCollabLane(files: string, plan: Plan, modules: Modules, tree
     const gate = r.scripts.find(s => s.script === script)!
     const dir = join(files, 'lane', `${modules.ci.SHARD_DIR_PREFIX}${gate.shard}`)
     if (!modules.ci.hasCodexGateEvidence(dir, script, CODEX_MODEL)) throw new Error('collab1 gate native identity differs')
+    if (script === BOT_GATE) {
+      try {
+        if (gate.failLine !== null || gate.notrunReason !== undefined) throw new Error()
+        const interval = laneInterval(files, modules.ci, r, from, until, gate.seconds)
+        await checkFirstDeliveries(tree, modules.ci.shardScriptLogPath(dir, gate.script), r.codexNative.install, interval)
+      } catch { throw new Error(COLLAB_FIRST_DELIVERY_REFUSAL) }
+    }
   }
   return r.codexNative
 }
@@ -232,11 +314,11 @@ export async function readCollabEvidence(output: string, plan: Plan, modules: Mo
     evidence.manifest = m
     if (proof && proof.schedulerCommit !== plan.commit) throw new Error('collab1 proof scheduler commit differs')
     if (m.version !== 1 || m.commit !== (proof?.collab1Commit ?? plan.commit) || m.hostname !== CODEX_HOST || m.model !== CODEX_MODEL) throw new Error('collab1 identity/model differs')
-    if (!Number.isFinite(Date.parse(m.startedAt)) || !Number.isFinite(Date.parse(m.endedAt)) || Date.parse(m.endedAt) < Date.parse(m.startedAt)) throw new Error('collab1 times invalid')
+    const from = Date.parse(m.startedAt), until = Date.parse(m.endedAt)
+    if (!Number.isFinite(from) || !Number.isFinite(until) || until < from) throw new Error('collab1 times invalid')
     if (m.outcome !== 'PASS' || m.laneExit !== 0 || m.reportExit !== 3 || m.heavyExit !== 0) evidence.problems.push('collab1 runner/report failed or not run')
     if (!m.exportHash) throw new Error('collab1 evidence missing or changed')
-    assertExportableEvidence(files)
-    if (treeDigest(files) !== m.exportHash) throw new Error('collab1 evidence missing or changed')
+    if (copiedEvidenceDigest(files, m) !== m.exportHash) throw new Error('collab1 evidence missing or changed')
     const diagnostics: typeof import('../../tests/real-agent/ai-failure-diagnostics.ts') = await import(pathToFileURL(join(tree, 'tests/real-agent/ai-failure-diagnostics.ts')).href)
     if (scanCopiedFiles(files, diagnostics.scrubDiagnosticText)) {
       evidence.problems.push('collab1 copied evidence failed existing secret scanner')
@@ -245,7 +327,7 @@ export async function readCollabEvidence(output: string, plan: Plan, modules: Mo
     requireRefreshableCodex(modules)
     // A certified failed lane retains diagnostics only. No heavy job ran.
     if (m.outcome === 'FAIL') return evidence
-    const lane = await checkCollabLane(files, plan, modules, tree)
+    const lane = await checkCollabLane(files, plan, modules, tree, from, until)
     const heavy = checkCollabHeavy(files, plan, modules)
     evidence.results = heavy.results
     if (!evidence.problems.length) evidence.native = { lane, heavy: heavy.proof }
