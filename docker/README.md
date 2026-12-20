@@ -342,6 +342,10 @@ The `share` field is the effective network or reserve allowance. A reserved
 phase that cannot start logs `share=0.00 elapsed=0.00`; its mirror is eligible
 for a deferred retry, and the following switch uses `reason=share`.
 
+Only the original helper process runs EXIT cleanup. Excluding forked tick and
+phase children, which can receive TERM before exec, prevents child-side stale
+waits and cleanup of the parent's phase group or status storage.
+
 A finished result keeps its exit status through EXIT cleanup, which needs no
 clock once its phase has stopped. Terminal cleanup discards outstanding shell
 job notifications while retaining the phase's process-group identity for real

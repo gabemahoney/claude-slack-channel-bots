@@ -143,11 +143,38 @@ exact stderr, selected refusal/signal exits and stopped writers; the KILL
 cases retain at least five seconds of real grace, with ordinary TERM and
 pending native-tick cancellation controls.
 
-Local runs, including those with a PID-namespace/host-`/proc` mismatch, do not
-replace scheduler cleanup evidence or the required uninstrumented Ubuntu
-22.04 Bash 5.1 regression proof: at least 300 runs per condition, plain and
-loaded, with zero failures. The native `wait_for: No record of process`
-warning's emitter remains subject to the separate pinning job.
+[`exit-ownership.sh`](fixtures/apt-failover/exit-ownership.sh) observes cleanup
+and resource-cleanup entry without wrapping those functions or changing their
+status capture. Three rows re-arm the helper's inherited EXIT action in real
+tick, update (with fd 3) and configure (without fd 3) children, then exit them.
+
+Those rows assert parent-only cleanup and group signalling, status-directory
+ownership/removal, exact stderr and final success, ordinary phase-failure
+rotation and no repeated waits. They cover shell-level inherited actions;
+they do not deliver TERM in Bash's fork-to-first-command window or reproduce
+the native warning.
+
+Strengthened success, exhaustion, missing-phase-status, group-stop-refusal and
+TERM/INT rows preserve the parent's selected status, resource ownership and
+removal, terminal-record uniqueness and no repeated waits. Group-stop refusal
+disables EXIT and checks one direct parent resource cleanup with no EXIT
+cleanup entry; the other traced outcomes check one of each.
+
+The pinning job was inconclusive, and the uninstrumented Bash 5.1.16 proof at
+`2b891cc5` failed. Bash source analysis and a deterministic native experiment
+identify the production mechanism: a just-forked async helper child receives
+TERM before exec, enters inherited EXIT cleanup and emits the native
+`wait_for: No record of process` warning from an implicit stale wait. That
+experiment identifies its child emitter; the earlier uninstrumented occurrence
+has no emitter PID.
+
+The candidate still requires a native fork-gate scheduler result and a new
+uninstrumented Ubuntu 22.04 Bash 5.1.16 proof of at least 300 plain plus 300
+loaded runs with zero failures, tied to its revision and helper hash. The
+native kit holds a real child between fork and exec and delivers TERM there;
+neither candidate result exists yet. Local runs, including those with a
+PID-namespace/host-`/proc` mismatch, do not replace these proofs or scheduler
+cleanup evidence.
 
 Historical evidence: the Main Agent ran job `j20261214194247-f9f1bd` successfully with helper
 SHA-256 `f73c2def1a7d4ce690425420e7864d7d0ecf0e0062567dac65f6a8b80e4ccff0`:

@@ -299,7 +299,7 @@ cleanup() {
     cleanup_status_files || :
     exit "$cleanup_status"
 }
-trap cleanup EXIT
+trap 'case "$BASHPID" in "$$") cleanup ;; esac' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 

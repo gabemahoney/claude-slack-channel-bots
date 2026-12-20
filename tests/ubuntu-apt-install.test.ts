@@ -575,6 +575,105 @@ read() {
     expect(Number(eta)).toBeLessThanOrEqual(Number(remaining))
   }
 
+  interface ExitTrace { kind: string; pid: number; rootPid: number; status: number; dir: string; existed: boolean }
+
+  function exitTrace(): ExitTrace[] {
+    const path = join(scratch, 'exit-ownership-trace')
+    return existsSync(path) ? readFileSync(path, 'utf8').trim().split('\n').filter(Boolean).map(line => {
+      const [kind, pid, rootPid, status, dir, existed] = line.split('\t')
+      return { kind: kind!, pid: Number(pid), rootPid: Number(rootPid), status: Number(status), dir: dir!, existed: existed === 'yes' }
+    }) : []
+  }
+
+  function observeExitOwnership(env: Record<string, string> = {}, child: '' | 'tick' | 'update' | 'configure' = '') {
+    const source = readFileSync(helper, 'utf8').split('\n')
+    const definitionLine = (name: string) => {
+      const line = source.findIndex(text => text === `${name}() {`) + 1
+      if (!line) throw new Error(`missing helper function for EXIT observation: ${name}`)
+      return String(line)
+    }
+    const hook = join(scratch, 'exit-ownership.sh')
+    writeFileSync(hook, (env.BASH_ENV ? readFileSync(env.BASH_ENV, 'utf8') : '') + '\n'
+      + readFileSync(resolve(import.meta.dir, 'fixtures/apt-failover/exit-ownership.sh'), 'utf8'))
+    const statusRoot = env.TMPDIR ?? join(scratch, 'exit-status')
+    mkdirSync(statusRoot, { recursive: true })
+    return { ...env, BASH_ENV: hook, TMPDIR: statusRoot, TW_EXIT_CHILD: child,
+      TW_EXIT_CLEANUP_LINE: definitionLine('cleanup'), TW_EXIT_FILES_LINE: definitionLine('cleanup_status_files'),
+      TW_EXIT_WAITS: 'yes', TW_EXIT_SLEEP: Bun.which('sleep')!, TW_EXIT_SETSID: Bun.which('setsid')! }
+  }
+
+  function expectOwnedExit(status: number, cleanupCalls = 1) {
+    const trace = exitTrace()
+    expect(trace.filter(row => row.pid !== row.rootPid), JSON.stringify(trace)).toEqual([])
+    const cleanups = trace.filter(row => row.kind === 'cleanup')
+    expect(cleanups, JSON.stringify(trace)).toHaveLength(cleanupCalls)
+    for (const entry of cleanups) {
+      expect(entry.status, JSON.stringify(trace)).toBe(status)
+      expect(entry.existed, JSON.stringify(trace)).toBe(true)
+    }
+    const resources = trace.filter(row => row.kind === 'cleanup_status_files')
+    expect(resources, JSON.stringify(trace)).toHaveLength(1)
+    expect(resources[0]!.existed, JSON.stringify(trace)).toBe(true)
+    expect(resources[0]!.dir).not.toBe('-')
+    if (cleanupCalls) expect(resources[0]!.dir).toBe(cleanups[0]!.dir)
+    expect(existsSync(resources[0]!.dir)).toBe(false)
+    expectNoRewait()
+  }
+
+  function expectStdoutTerminal(stdout: string, terminal?: string) {
+    const terminals = stdout.split('\n').filter(line => /^CSCB-APT .*result=(?:success|exhausted|invalid)(?: |$)/.test(line))
+    expect(terminals, stdout).toEqual(terminal ? [terminal] : [])
+    if (terminal) expect(stdout.endsWith(terminal + '\n'), stdout).toBe(true)
+  }
+
+  test.each(['tick', 'update', 'configure'] as const)(
+    'b.zj9 inherited EXIT in a forked %s child leaves cleanup to the parent', async child => {
+      let finished = false
+      const work = timed(child === 'tick' ? { update: [{ durationMs: 0, gate: 'ownership-phase' }] } : {}, {
+        env: { ...observeExitOwnership({}, child), CSCB_APT_TOTAL_SECONDS: '60', CSCB_APT_STALL_SECONDS: '30' },
+        backstopMs: GROUP_CHILD_BACKSTOP_MS,
+      }).finally(() => { finished = true })
+      const release = (async () => {
+        if (child !== 'tick') return
+        const until = performance.now() + GROUP_CHILD_BACKSTOP_MS - 1_000
+        while (!finished && performance.now() < until) {
+          const path = join(scratch, 'exit-child-ready')
+          if (existsSync(path)) {
+            const [, hostPid, start] = readFileSync(path, 'utf8').trim().split('\t')
+            const state = processState(Number(hostPid))
+            if (!state || state.start !== start || state.state === 'Z') {
+              // The child has finished its EXIT action while the real phase
+              // is still gated. Only now let the parent's update complete.
+              writeFileSync(join(scratch, 'ownership-phase-release'), 'release')
+              return
+            }
+          }
+          await Bun.sleep(1)
+        }
+        if (finished) return // Preserve the actual old-helper ownership failure.
+        cleanup()
+        throw new Error('EXIT fixture child did not finish before its readiness budget')
+      })()
+      let result: Awaited<ReturnType<typeof timed>>
+      try { result = (await Promise.all([work, release]))[0] }
+      finally { await Promise.allSettled([work, release]) }
+      expect(existsSync(join(scratch, 'exit-child-ready')), result.output).toBe(true)
+      const [pid, , , rootPid, dir] = readFileSync(join(scratch, 'exit-child-ready'), 'utf8').trim().split('\t')
+      expect(Number(pid)).not.toBe(Number(rootPid))
+      expect(readFileSync(join(scratch, 'exit-child-action'), 'utf8')).toMatch(/^trap -- '.+' EXIT\n$/)
+      if (child !== 'tick') expect(readFileSync(join(scratch, 'exit-child-fd'), 'utf8')).toBe(child === 'update' ? 'status\n' : 'statusless\n')
+      // The old helper concretely fails here: its real child entered cleanup.
+      expect(exitTrace().filter(row => row.pid !== row.rootPid), JSON.stringify({ trace: exitTrace(), code: result.code, stdout: result.stdout, stderr: result.stderr })).toEqual([])
+      expect(existsSync(join(scratch, 'exit-child-group-signals')), result.output).toBe(false)
+      expectOwnedExit(0)
+      expect(exitTrace().find(row => row.kind === 'cleanup')!.dir).toBe(dir!)
+      expect(result.code, result.output).toBe(0)
+      expect(result.stderr).toBe('')
+      expectStdoutTerminal(result.stdout, `CSCB-APT attempt=${child === 'tick' ? 1 : 2} mirror=${mirrors[child === 'tick' ? 0 : 1]} result=success`)
+      expect(result.liveAtExit, result.output).toEqual([])
+      if (child !== 'tick') expect(result.stdout).toContain(`CSCB-APT attempt=1 phase=${child} result=failed exit=100\n`)
+    }, GROUP_CASE_BACKSTOP_MS)
+
   type WaitOrder = 'phase-first' | 'tick-first' | 'before-registration' | 'sampling' | 'stop'
   interface WaitScenario {
     order: WaitOrder
@@ -588,6 +687,7 @@ read() {
     poisonClockAfterStop?: boolean
     fastCap?: boolean
     realExit?: 'kill-refusal' | 'kill-signal' | 'term-signal' | 'tick-signal'
+    exitOwnership?: boolean
   }
 
   interface WaitRecord { kind: string; pid: number; rc: number }
@@ -621,10 +721,11 @@ if [[ $1 == 1 && ! -e "$APT_TEST_DIR/wait-tick-started" ]]; then
 fi
 ` + `exec "${sleep}" "$@"\n`, { mode: 0o700 })
     }
-    return { BASH_ENV: hook, TW_ORDER: scenario.order, TW_MISSING: scenario.missing ?? '',
+    const env = { BASH_ENV: hook, TW_ORDER: scenario.order, TW_MISSING: scenario.missing ?? '',
       TW_DIAGNOSTIC: scenario.diagnostic ? 'yes' : '', TW_BOUNDARY: scenario.boundary ?? '', TW_SIGNAL: scenario.signal ?? '',
       TW_EVENT_FAULT: scenario.eventFault ?? '', TW_POISON_AFTER_STOP: scenario.poisonClockAfterStop ? 'yes' : '',
       TW_FAST_CAP: scenario.fastCap ? 'yes' : '', TW_REAL_EXIT: scenario.realExit ?? '', TW_REAL_SLEEP: sleep }
+    return scenario.exitOwnership ? observeExitOwnership(env) : env
   }
 
   async function observedPhase(scenario: WaitScenario) {
@@ -637,42 +738,57 @@ fi
       backstopMs: GROUP_CHILD_BACKSTOP_MS,
     }).finally(() => { finished = true })
     const drive = (async () => {
-      const until = performance.now() + 4000
+      // Share the child's allowance, leaving 1 s for an abort before its
+      // backstop and the existing case margin for output/finally cleanup.
+      const until = performance.now() + GROUP_CHILD_BACKSTOP_MS - 1_000
       const ready = scenario.boundary === 'cancel-tick' ? 'wait-cancel-ready' : 'wait-event-ready'
       let eventReleased = false
+      let unmet = 'event wait record'
       while (!finished && performance.now() < until) {
-        if (existsSync(join(scratch, 'wait-event-ready')) && existsSync(join(scratch, 'wait-phase-ready'))) {
-          const [pid, hostPid] = readFileSync(join(scratch, 'wait-event-ready'), 'utf8').trim().split('\t').map(Number)
-          let blocked = false
-          try { blocked = readFileSync(`/proc/${hostPid}/wchan`, 'utf8').trim() === 'do_wait' } catch {}
-          // Both children are file-gated. do_wait after the observer's marker
-          // therefore identifies the real builtin wait, not a timed guess.
-          if (!eventReleased && blocked) {
-            if (scenario.boundary === 'blocked-event') {
+        if (!eventReleased) {
+          unmet = 'event wait record (wait-event-ready)'
+          if (existsSync(join(scratch, 'wait-event-ready'))) {
+            unmet = 'command record (wait-phase-ready)'
+            if (existsSync(join(scratch, 'wait-phase-ready'))) {
+              const [pid, hostPid] = readFileSync(join(scratch, 'wait-event-ready'), 'utf8').trim().split('\t').map(Number)
+              let blocked = false
+              unmet = 'wchan=do_wait (event wait)'
+              try { blocked = readFileSync(`/proc/${hostPid}/wchan`, 'utf8').trim() === 'do_wait' } catch {}
+              // Both children are file-gated. do_wait after the observer's marker
+              // therefore identifies the real builtin wait, not a timed guess.
+              if (blocked) {
+                if (scenario.boundary === 'blocked-event') {
+                  writeFileSync(join(scratch, 'wait-signal-boundary'), ready)
+                  process.kill(pid!, `SIG${scenario.signal}` as NodeJS.Signals)
+                  return
+                }
+                const release = ['tick-first', 'sampling', 'before-registration', 'stop'].includes(scenario.order)
+                  ? 'wait-tick-release' : 'wait-phase-release'
+                writeFileSync(join(scratch, release), 'release')
+                eventReleased = true
+              }
+            }
+          }
+        }
+        if (eventReleased && scenario.boundary === 'cancel-tick') {
+          unmet = `tick cancellation record (${ready})`
+          if (existsSync(join(scratch, ready))) {
+            const [pid, hostPid] = readFileSync(join(scratch, ready), 'utf8').trim().split('\t').map(Number)
+            let blocked = false
+            unmet = 'wchan=do_wait (tick cancellation)'
+            try { blocked = readFileSync(`/proc/${hostPid}/wchan`, 'utf8').trim() === 'do_wait' } catch {}
+            if (blocked) {
               writeFileSync(join(scratch, 'wait-signal-boundary'), ready)
               process.kill(pid!, `SIG${scenario.signal}` as NodeJS.Signals)
               return
             }
-            const release = ['tick-first', 'sampling', 'before-registration', 'stop'].includes(scenario.order)
-              ? 'wait-tick-release' : 'wait-phase-release'
-            writeFileSync(join(scratch, release), 'release')
-            eventReleased = true
-          }
-        }
-        if (scenario.boundary === 'cancel-tick' && existsSync(join(scratch, ready))) {
-          const [pid, hostPid] = readFileSync(join(scratch, ready), 'utf8').trim().split('\t').map(Number)
-          let blocked = false
-          try { blocked = readFileSync(`/proc/${hostPid}/wchan`, 'utf8').trim() === 'do_wait' } catch {}
-          if (blocked) {
-            writeFileSync(join(scratch, 'wait-signal-boundary'), ready)
-            process.kill(pid!, `SIG${scenario.signal}` as NodeJS.Signals)
-            return
           }
         }
         if (eventReleased && scenario.boundary !== 'cancel-tick') return
         await Bun.sleep(1)
       }
-      if (!finished) throw new Error(`wait fixture did not reach ${ready}`)
+      cleanup()
+      throw new Error(`wait fixture did not reach ${ready}: unmet ${unmet}; ${finished ? 'helper finished' : 'readiness budget expired'}`)
     })()
     try {
       return (await Promise.all([work, drive]))[0]
@@ -707,6 +823,7 @@ fi
     expect(result.stderr).toBe('phase stderr sentinel\nCSCB-APT result=invalid reason=phase-wait-failed\n')
     expect(result.code, result.output).toBe(2)
     expect(aptCalls().map(call => call.phase)).toEqual(['update'])
+    expectStdoutTerminal(result.stdout)
   }
 
   test.each([0, 100])('b.zj9 phase-first completion %i is authoritative and consumed once', async code => {
@@ -765,9 +882,10 @@ fi
   test.each([
     ['event', 'phase-first'], ['pid', 'before-registration'], ['stop', 'stop'],
   ] as const)('b.zj9 injected missing phase status on %s collection refuses and stops writers', async (missing, order) => {
-    const result = await observedPhase({ order, missing })
+    const result = await observedPhase({ order, missing, exitOwnership: true })
     expect(waitRecords().some(row => row.kind === `injected-${missing}`), JSON.stringify(waitRecords())).toBe(true)
     expectWaitInvalid(result)
+    expectOwnedExit(2)
   }, GROUP_CASE_BACKSTOP_MS)
 
   test.each(['before-registration', 'sampling'] as const)(
@@ -825,7 +943,7 @@ fi
   test.each((['TERM', 'INT'] as const).flatMap(signal =>
     (['event-publication', 'pid-publication', 'blocked-event', 'cancel-tick', 'tick-publication'] as const).map(boundary => [signal, boundary] as const)))(
     'b.zj9 %s at %s preserves signal exit and stops the real group without rewaiting a consumed status', async (signal, boundary) => {
-      const result = await observedPhase({ order: boundary === 'pid-publication' ? 'before-registration' : 'phase-first', signal, boundary, residual: true })
+      const result = await observedPhase({ order: boundary === 'pid-publication' ? 'before-registration' : 'phase-first', signal, boundary, residual: true, exitOwnership: true })
       expect(result.liveAtExit, result.output).toEqual([])
       expect(result.code, result.output).toBe(signal === 'TERM' ? 143 : 130)
       expect(result.stderr).toBe('phase stderr sentinel\n')
@@ -840,6 +958,8 @@ fi
         expect(waitRecords().some(row => row.kind === 'exit-tick-signal'), JSON.stringify(waitRecords())).toBe(true)
       }
       expectNoRewait()
+      expectStdoutTerminal(result.stdout)
+      expectOwnedExit(signal === 'TERM' ? 143 : 130)
     }, GROUP_CASE_BACKSTOP_MS)
 
   test.each(['kill-refusal', 'kill-signal', 'term-signal', 'tick-signal'] as const)(
@@ -853,12 +973,18 @@ fi
       }).finally(() => { finished = true })
       const signal = (async () => {
         if (realExit !== 'tick-signal') return
-        const until = performance.now() + 4000
+        // Keep readiness inside the child's backstop, with 1 s to abort and
+        // the existing case margin still available for output/teardown.
+        const until = performance.now() + GROUP_CHILD_BACKSTOP_MS - 1_000
+        let unmet = 'tick record'
         while (!finished && performance.now() < until) {
           try {
+            unmet = 'tick record (exit-tick-ready)'
             const tick: { pid: number; hostPid: number; helperPid: number; phasePid: number } =
               JSON.parse(readFileSync(join(scratch, 'exit-tick-ready'), 'utf8'))
+            unmet = 'command record (exit-command-ready)'
             const command: OwnedProcess = JSON.parse(readFileSync(join(scratch, 'exit-command-ready'), 'utf8'))
+            unmet = 'process identity'
             const parent = ownedProcesses().find(entry => entry.pid === tick.helperPid)
             const tickOwner = ownedProcesses().find(entry => entry.pid === tick.pid)
             // The tick has exec'd the real sleep, both children remain live,
@@ -867,17 +993,23 @@ fi
             if (parent && tickOwner && command.pgid === tick.phasePid
               && processState(parent.hostPid)?.start === parent.start
               && processState(tick.hostPid)?.start === tickOwner.start
-              && processState(command.hostPid)?.start === command.start
-              && readFileSync(`/proc/${tick.hostPid}/comm`, 'utf8').trim() === 'sleep'
-              && readFileSync(`/proc/${parent.hostPid}/wchan`, 'utf8').trim() === 'do_wait') {
-              writeFileSync(join(scratch, 'exit-requested'), String(tick.phasePid))
-              process.kill(parent.pid, 'SIGTERM')
-              return
+              && processState(command.hostPid)?.start === command.start) {
+              unmet = 'comm=sleep'
+              if (readFileSync(`/proc/${tick.hostPid}/comm`, 'utf8').trim() === 'sleep') {
+                unmet = 'wchan=do_wait'
+                if (readFileSync(`/proc/${parent.hostPid}/wchan`, 'utf8').trim() === 'do_wait') {
+                  unmet = 'signal delivery'
+                  writeFileSync(join(scratch, 'exit-requested'), String(tick.phasePid))
+                  process.kill(parent.pid, 'SIGTERM')
+                  return
+                }
+              }
             }
           } catch { /* Wait for complete readiness records or process state. */ }
           await Bun.sleep(1)
         }
-        if (!finished) throw new Error('real EXIT fixture did not reach a blocked native wait')
+        cleanup()
+        throw new Error(`real EXIT fixture did not reach a blocked native wait: unmet ${unmet}; ${finished ? 'helper finished' : 'readiness budget expired'}`)
       })()
       let result: Awaited<ReturnType<typeof timed>>
       try {
@@ -1212,7 +1344,7 @@ fi
 `))
     }
     const result = await timed({ update: outcome === 'signal' ? [acquisition(330)] : outcome === 'failure' ? [100] : [0] }, {
-      stallDefaults: true, env: { ...env, TMPDIR: statusRoot, CSCB_APT_TOTAL_SECONDS: '540', CSCB_APT_MIRRORS: mirrors[0]! },
+      stallDefaults: true, env: { ...observeExitOwnership({ ...env, TMPDIR: statusRoot }), CSCB_APT_TOTAL_SECONDS: '540', CSCB_APT_MIRRORS: mirrors[0]! },
     })
     expect(result.code, result.output).toBe(outcome === 'success' ? 0 : outcome === 'failure' ? 1 : 143)
     const targets = calls().filter(call => call.kind === 'apt-get' && call.statusTarget !== null).map(call => call.statusTarget!)
@@ -1224,6 +1356,9 @@ fi
     expect(readdirSync(statusRoot)).toEqual([])
     if (outcome === 'signal') expect(existsSync(join(scratch, 'temp-signal-requested'))).toBe(true)
     expect(result.liveAtExit).toEqual([])
+    expect(result.stderr).toBe(outcome === 'failure' ? 'CSCB-APT result=exhausted attempts=1\n' : '')
+    expectStdoutTerminal(result.stdout, outcome === 'success' ? `CSCB-APT attempt=1 mirror=${mirrors[0]} result=success` : undefined)
+    expectOwnedExit(outcome === 'success' ? 0 : outcome === 'failure' ? 1 : 143)
   }, TIMED_PRODUCTION_CASE_BACKSTOP_MS)
 
   test('b.ief coverage: reserve consumed at phase start retains lists and schedules a deferred retry', async () => {
@@ -2187,7 +2322,7 @@ kill() {
     const result = await timed({ update: [{ durationMs: 20000, stubbornGrandchild: true }, 0] }, {
       // Leave each mirror's fair share above S + TERM grace + verification;
       // an independent share timeout must not hide the withheld KILL.
-      backstopMs: GROUP_CHILD_BACKSTOP_MS, env: { BASH_ENV: hook, TMPDIR: statusRoot, CSCB_APT_TOTAL_SECONDS: '60' },
+      backstopMs: GROUP_CHILD_BACKSTOP_MS, env: observeExitOwnership({ BASH_ENV: hook, TMPDIR: statusRoot, CSCB_APT_TOTAL_SECONDS: '60' }),
     })
     expect(result.code, result.output).toBe(2)
     expect(result.stderr).toBe('CSCB-APT result=invalid reason=phase-stop-failed\n')
@@ -2203,6 +2338,10 @@ kill() {
       expect(dirname(dirname(target))).toBe(statusRoot)
       expect(existsSync(dirname(target))).toBe(false)
     }
+    expectStdoutTerminal(result.stdout)
+    // This refusal explicitly disables EXIT before its one resource cleanup.
+    // D1 preserves that path; it cannot add a cleanup() call to it.
+    expectOwnedExit(2, 0)
   }, GROUP_CASE_BACKSTOP_MS)
 
   test.each([
