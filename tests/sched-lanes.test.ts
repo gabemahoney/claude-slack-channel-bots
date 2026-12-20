@@ -1419,6 +1419,8 @@ describe('scheduler evidence collection', () => {
     })
     test(`${collector} rejects a mode still unsafe after normalization`, () => {
       const { source, copied, run } = fixture(collector)
+      // Keep the parent safe when this case disables the collector's chmod.
+      mkdirSync(resolve(copied, '..'), { recursive: true, mode: 0o755 })
       chmodSync(source, 0o3700)
       const result = run('chmod() { return 0; }')
       expect(result.exitCode).toBe(1)
@@ -3131,7 +3133,14 @@ async function proofCommitFixture(): Promise<ProofFixture> {
     configureFixtureGit(tree, home)
     fixtureGit(tree, home, 'commit', '--quiet', '--allow-empty', '-m', 'sched-lanes proof fixture\n\nCo-authored-by: Codex <noreply@openai.com>')
     // execute() resolves its proof repository relative to its own kit location.
-    cpSync(join(repo, 'scripts/sched-lanes'), join(tree, 'scripts/sched-lanes'), { recursive: true })
+    const runnerKit = join(repo, 'scripts/sched-lanes'), proofKit = join(tree, 'scripts/sched-lanes')
+    cpSync(runnerKit, proofKit, { recursive: true })
+    // cpSync keeps existing checkout modes, which depend on the launch umask.
+    // Restore the root as well as every file and directory hashed by treeDigest.
+    for (const path of ['', ...readdirSync(runnerKit, { recursive: true, encoding: 'utf8' })]) {
+      chmodSync(join(proofKit, path), statSync(join(runnerKit, path)).mode & 0o777)
+    }
+    expect(treeDigest(proofKit), 'proofCommitFixture kit differs from runner kit').toBe(treeDigest(runnerKit))
   })
   const root = scratch(); copyFixtureSeed(seed, root)
   const tree = join(root, 'repo'), home = join(root, 'git-home')
@@ -3601,6 +3610,8 @@ describe('AD candidate overlay regression', () => {
       // exact file only; all other context bytes remain independently pinned.
       expect(readFileSync(join(after, image, 'kit/entry-lane.sh'))).toEqual(readFileSync(join(repo, 'scripts/sched-lanes/template/entry-lane.sh')))
       writeFileSync(join(before, image, 'kit/entry-lane.sh'), readFileSync(join(repo, 'scripts/sched-lanes/template/entry-lane.sh')))
+      // Account for current staging's 0644 pin instead of the historical archive mode.
+      chmodSync(join(before, image, CODEX_INSTALLER), 0o644)
       expect(actual[image]).toBe(treeDigest(join(before, image)))
       expect(existsSync(join(after, image, APT_HELPER))).toBe(false)
     }
