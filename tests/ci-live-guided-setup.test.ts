@@ -1,3 +1,4 @@
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { afterEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, chmodSync, rmSync, readFileSync, statSync, readdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -1141,7 +1142,7 @@ describe('contained Guided Setup policy through injected AD', () => {
       : fault === 'foreign' ? [{ instance_id: 'other' }] : [{}]
     const h = agent(rows, fault === 'error' ? new Error('uncertain submission') : fault === 'uncertain'
       ? { outcome: 'submission_unconfirmed' } : fault === 'held' ? { class: 'held' } : {})
-    await expect(h.io.submit('wizard', 'nonsecret answer', h.deadline)).rejects.toThrow()
+    await expectRejectionToThrow(h.io.submit('wizard', 'nonsecret answer', h.deadline))
     expect(h.calls.filter(c => c[0] === 'send-keys').length).toBeLessThanOrEqual(1)
     expect(h.calls.flat().some(c => /allow.pending|read-pane/.test(c))).toBe(false)
     assertNoLeak(h.calls)
@@ -1151,7 +1152,7 @@ describe('contained Guided Setup policy through injected AD', () => {
     await gone.io.retire('wizard')
     expect(gone.calls.map(c => c[0])).toEqual(['get'])
     const unknown = agent([{ state: 'missing', process_liveness: 'unknown' }])
-    await expect(unknown.io.retire('wizard')).rejects.toThrow()
+    await expectRejectionToThrow(unknown.io.retire('wizard'))
     expect(unknown.calls.map(c => c[0])).toEqual(['get'])
     const live = agent([{}, { state: 'ended', process_liveness: 'exited' }])
     await live.io.retire('wizard')

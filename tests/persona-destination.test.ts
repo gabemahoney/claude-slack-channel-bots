@@ -1,4 +1,5 @@
 import { requireSupportedPersona, makeMultiPersonaConfig, type PersonaSpec } from './test-helpers/persona-config.ts'
+import { expectResolution } from './test-helpers/promise-assertions.ts'
 /**
  * persona-destination.test.ts — Where a persona's permission prompts and
  * notices go, and the post there.
@@ -890,7 +891,7 @@ describe('never rejects', () => {
 
     // Twice: the failed open is not cached, so the second post tries again and fails the same way.
     for (const text of ['x', 'y']) {
-      await expect(d.post(A, client(A), { text })).resolves.toMatchObject({ outcome: 'failed', step: 'conversations.open', code: 'network_error' })
+      expect(await expectResolution(d.post(A, client(A), { text }))).toMatchObject({ outcome: 'failed', step: 'conversations.open', code: 'network_error' })
     }
     expect(posts(A)).toEqual([])
   })
@@ -905,7 +906,7 @@ describe('never rejects', () => {
       throw new Error('sync post failure')
     }) as typeof web.chat.postMessage
 
-    await expect(d.post(p, client(p), { text: 'x' })).resolves.toMatchObject({ outcome: 'unknown', step: 'chat.postMessage', code: 'outcome_unknown' })
+    expect(await expectResolution(d.post(p, client(p), { text: 'x' }))).toMatchObject({ outcome: 'unknown', step: 'chat.postMessage', code: 'outcome_unknown' })
   })
 })
 

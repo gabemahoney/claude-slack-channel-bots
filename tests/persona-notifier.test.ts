@@ -1,5 +1,6 @@
 import { isRefusedPersona, DM_DESTINATION, type Persona } from '../src/config.ts'
 import { requireSupportedPersona, makeMultiPersonaConfig, makeStandInPersonaConfig } from './test-helpers/persona-config.ts'
+import { expectResolution } from './test-helpers/promise-assertions.ts'
 /**
  * persona-notifier.test.ts — Per-persona server notices.
  *
@@ -454,7 +455,7 @@ describe('dm-destination notices', () => {
       h.stub(f.D.key).script.open.push(outcome)
       const failures: DestinationFailure[] = []
 
-      await expect(h.notifier.notify(f.D.key, 'x', { onPostFailure: (err) => failures.push(err) })).resolves.toBeUndefined()
+      expect(await expectResolution(h.notifier.notify(f.D.key, 'x', { onPostFailure: (err) => failures.push(err) }))).toBeUndefined()
       await h.notifier.notify(f.D.key, 'y')
 
       expect(methods(f.D)).toEqual(['conversations.open'])
@@ -612,8 +613,8 @@ describe('notices that are logged, not posted', () => {
   test('an unknown key posts nothing, logs once and does not throw', async () => {
     for (const p of h.personas) h.validate(p.key)
 
-    await expect(h.notifier.notify('no_such_persona', 'hello')).resolves.toBeUndefined()
-    await expect(h.notifier.flush('no_such_persona')).resolves.toBeUndefined()
+    expect(await expectResolution(h.notifier.notify('no_such_persona', 'hello'))).toBeUndefined()
+    expect(await expectResolution(h.notifier.flush('no_such_persona'))).toBeUndefined()
 
     expect(h.totalPosts()).toBe(0)
     expect(h.logs).toHaveLength(1)
@@ -971,9 +972,7 @@ describe('failed posts and the failure callback (spawn-failure-post class)', () 
       h.stub(f.A.key).script.post.push(outcome)
       const failures: DestinationFailure[] = []
 
-      await expect(
-        h.notifier.notify(f.A.key, 'Spawn failure', { onPostFailure: (failure) => failures.push(failure) }),
-      ).resolves.toBeUndefined()
+      expect(await expectResolution(h.notifier.notify(f.A.key, 'Spawn failure', { onPostFailure: (failure) => failures.push(failure) }))).toBeUndefined()
 
       expect(h.posts(f.A.key)).toHaveLength(1)
       expect(failures).toHaveLength(1)
@@ -995,7 +994,7 @@ describe('failed posts and the failure callback (spawn-failure-post class)', () 
     await h.notifier.notify(f.A.key, 'succeeds', { onPostFailure: (err) => successes.push(err) })
     h.stub(f.A.key).script.post.push({ kind: 'platform', error: 'not_in_channel' })
 
-    await expect(validateAndFlush(f.A)).resolves.toBeUndefined()
+    expect(await expectResolution(validateAndFlush(f.A))).toBeUndefined()
 
     // Both flushed posts were issued together; only the first failed.
     expect(failures).toHaveLength(1)
@@ -1017,13 +1016,11 @@ describe('failed posts and the failure callback (spawn-failure-post class)', () 
     h.validate(f.A.key)
     failAlways(h.stub(f.A.key).script.post, { kind: 'platform', error: 'not_in_channel' })
 
-    await expect(
-      h.notifier.notify(f.A.key, 'x', {
+    expect(await expectResolution(h.notifier.notify(f.A.key, 'x', {
         onPostFailure: () => {
           throw new Error('callback broke')
         },
-      }),
-    ).resolves.toBeUndefined()
+      }))).toBeUndefined()
     await h.clock.runNext()
 
     expect(h.logs).toHaveLength(2)
@@ -1050,9 +1047,7 @@ describe('failed posts and the failure callback (spawn-failure-post class)', () 
     }) as typeof web.chat.postMessage
     const failures: DestinationFailure[] = []
 
-    await expect(
-      h.notifier.notify(f.A.key, 'x', { onPostFailure: (failure) => failures.push(failure) }),
-    ).resolves.toBeUndefined()
+    expect(await expectResolution(h.notifier.notify(f.A.key, 'x', { onPostFailure: (failure) => failures.push(failure) }))).toBeUndefined()
     await h.clock.runNext()
 
     expect(calls).toBe(1)
@@ -1201,7 +1196,7 @@ describe('the persona teardown window: every notice for the key is a log line an
     const text = 'Spawn failure:\n  Error: boom'
 
     await h.duringTeardown(p, async () => {
-      await expect(h.notifier.notify(p.key, text)).resolves.toBeUndefined()
+      expect(await expectResolution(h.notifier.notify(p.key, text))).toBeUndefined()
       // A flush in the window posts nothing.
       await h.notifier.flush(p.key)
     })
@@ -1395,7 +1390,7 @@ describe('the persona teardown window: every notice for the key is a log line an
     const [p] = s.personas as [Persona]
 
     try {
-      await expect(s.duringTeardown(p, () => s.notifier.notify(p.key, 'notice\n  detail'))).resolves.toBeUndefined()
+      expect(await expectResolution(s.duringTeardown(p, () => s.notifier.notify(p.key, 'notice\n  detail')))).toBeUndefined()
 
       expect(s.logs).toEqual([
         `[slack] persona-notifier: notice for ${ref(p)} raised during its teardown — not posted, and its startup-errors entry was not written: ${reason}: notice`,

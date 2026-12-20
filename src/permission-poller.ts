@@ -165,7 +165,16 @@ import {
 import { ErrSpawnNotFound, ErrSystemInstallDisappeared } from './agent-director-errors.ts'
 import { withOutageDetection } from './outage-state.ts'
 import { encodePermissionActionId } from './permission-action-id.ts'
-import { RELAY_FALLEN_BACK_TEXT } from './permission-notices.ts'
+import {
+  buildPermissionStatusMessage,
+  permissionRequestSectionFromBlocks,
+  PERMISSION_REQUEST_SECTION_PREFIX,
+  PERMISSION_REQUEST_SECTION_UNAVAILABLE_LINE,
+  SLACK_SECTION_TEXT_MAX,
+  type PermissionRequestSnapshot,
+  type PermissionStatus,
+} from './permission-message.ts'
+export { SLACK_SECTION_TEXT_MAX } from './permission-message.ts'
 import {
   describeSlackCallFailure,
   describeThrownValue,
@@ -214,7 +223,7 @@ type ListedPermissionRow = ListRow & StateChangedAtWire
 // ---------------------------------------------------------------------------
 
 /** State CSCB tracks for one logical request and its known Slack copies. */
-export interface LivePermission {
+export interface LivePermission extends PermissionRequestSnapshot {
   /** A complete click revealed a Slack copy; keep failed copy rendering for reconciliation. */
   reconcileCopies?: boolean
   /** Whether the fallback notice has already replaced this prompt. */
@@ -545,7 +554,7 @@ export function getLivePermission(
   return livePermissions.get(makeCompositeKey(instanceId, requestToken))
 }
 
-export interface PermissionPromptCopy {
+export interface PermissionPromptCopy extends PermissionRequestSnapshot {
   channelId: string
   messageTs: string
   handled: boolean
@@ -573,7 +582,8 @@ export function permissionPromptCopies(entry: LivePermission): PermissionPromptC
   let copies = promptCopies.get(entry)
   if (!copies) {
     copies = [{ channelId: entry.channelId, messageTs: entry.messageTs, handled: entry.handled,
-      relayFallbackShown: entry.relayFallbackShown }]
+      relayFallbackShown: entry.relayFallbackShown, requestSection: entry.requestSection,
+      requestSectionUnavailableLogged: entry.requestSectionUnavailableLogged }]
     promptCopies.set(entry, copies)
   }
   return copies
@@ -581,7 +591,7 @@ export function permissionPromptCopies(entry: LivePermission): PermissionPromptC
 
 /** A trusted click or late confirmed post supplies another copy's exact place. */
 export function rememberPermissionPromptCopy(instanceId: string, requestToken: string, personaKey: string,
-  target: { channelId: string; messageTs: string }): LivePermission {
+  target: { channelId: string; messageTs: string } & PermissionRequestSnapshot): LivePermission {
   const key = makeCompositeKey(instanceId, requestToken)
   let entry = livePermissions.get(key)
   if (!entry) {
@@ -591,7 +601,16 @@ export function rememberPermissionPromptCopy(instanceId: string, requestToken: s
   }
   entry.reconcileCopies = true
   const copies = permissionPromptCopies(entry)
-  if (!copies.some(copy => copy.channelId === target.channelId && copy.messageTs === target.messageTs)) {
+  const known = copies.find(copy => copy.channelId === target.channelId && copy.messageTs === target.messageTs)
+  if (known) {
+    // A click can fill a missing source, but never replace a posted snapshot.
+    known.requestSection ??= target.requestSection
+    if (target.requestSectionUnavailableLogged) known.requestSectionUnavailableLogged = true
+    if (entry.channelId === target.channelId && entry.messageTs === target.messageTs) {
+      entry.requestSection ??= known.requestSection
+      if (known.requestSectionUnavailableLogged) entry.requestSectionUnavailableLogged = true
+    }
+  } else {
     copies.push({ ...target, handled: false })
     entry.handled = false
     entry.relayFallbackShown = false
@@ -694,9 +713,6 @@ export function _resetPollerState(): void {
 // Block Kit builder
 // ---------------------------------------------------------------------------
 
-/** Slack's limit on a section block's text, in characters. */
-export const SLACK_SECTION_TEXT_MAX = 3000
-
 /** The longest tool name a prompt shows (its header and its `text`); a longer one is cut, ending `…`. */
 export const PROMPT_TOOL_NAME_MAX = 200
 
@@ -737,7 +753,7 @@ function truncationMarker(shown: number, total: number): string {
  * marker (`truncationMarker`) follows the closing backtick. Pure.
  */
 function promptSectionText(toolName: string, content: string, max: number): string {
-  const head = `🤖🛠️ *${promptToolName(toolName)}*\n`
+  const head = `${PERMISSION_REQUEST_SECTION_PREFIX}${promptToolName(toolName)}*\n`
   const whole = `${head}\`${content}\``
   if (content.length <= max && whole.length <= SLACK_SECTION_TEXT_MAX) return whole
   // The marker at its widest (both counts as wide as the total), so the real one fits too.
@@ -786,7 +802,7 @@ export function buildFallbackPermissionBlocks(
   instanceId: string,
   requestToken: string,
 ): unknown[] {
-  const section = `🤖🛠️ *${promptToolName(toolName)}*\n` +
+  const section = `${PERMISSION_REQUEST_SECTION_PREFIX}${promptToolName(toolName)}*\n` +
     `_The tool input is not shown: Slack rejected the full prompt (${safeFailureCode(code)})._`
   return permissionPromptBlocks(section, instanceId, requestToken)
 }
@@ -1763,22 +1779,18 @@ function promptText(toolName: string): string {
   return `🤖🛠️ permission request: ${promptToolName(toolName)}`
 }
 
+/** A discovered request may need a notice rather than actionable buttons. */
+function promptNoticeStatus(permission: PermissionRequestRow): 'relay_fallen_back' | 'verdict_recorded' | undefined {
+  if (permission.delivery === 'fallen_back') return 'relay_fallen_back'
+  if (permission.delivery === 'not_confirmed' && permission.decision !== null) return 'verdict_recorded'
+  return undefined
+}
+
 /**
- * Build the prompt's text and Block Kit blocks. Throws when the builder
- * rejects the row (e.g. an instance ID without the `cscb_` prefix or an empty
- * request token). Logs nothing: an unparseable `tool_input` is reported by
- * the caller only when an attempt is made, so a held persona's rows log
- * nothing per tick.
+ * Build the request plus actions or delivery notice. Invalid action identity
+ * throws; raw tool-input fallback is logged only if a post is attempted.
  */
 function buildPromptMessage(row: ListRow, permission: PermissionRequestRow): PromptMessage {
-  if (permission.delivery === 'fallen_back') {
-    const { text, blocks } = buildVerdictRendering('relay_fallen_back')
-    return { text, blocks, toolInputUnparsed: false, fallback: false }
-  }
-  if (permission.delivery === 'not_confirmed' && permission.decision !== null) {
-    const text = '*Permission* — verdict recorded; waiting for agent delivery confirmation'
-    return { text, blocks: [{ type: 'section', text: { type: 'mrkdwn', text } }], toolInputUnparsed: false, fallback: false }
-  }
   // tool_input is a raw JSON string per the typed contract; parse for the
   // Block Kit builder, fall back to the raw string + warning on parse fail.
   let toolInput: Record<string, unknown>
@@ -1798,7 +1810,11 @@ function buildPromptMessage(row: ListRow, permission: PermissionRequestRow): Pro
     row.instance_id,
     permission.request_token,
   )
-  return { text: promptText(permission.tool_name), blocks, toolInputUnparsed, fallback: false }
+  const status = promptNoticeStatus(permission)
+  const message = status
+    ? buildPermissionStatusMessage(permissionRequestSectionFromBlocks(blocks), status)
+    : { text: promptText(permission.tool_name), blocks }
+  return { ...message, toolInputUnparsed, fallback: false }
 }
 
 /**
@@ -1808,18 +1824,19 @@ function buildPromptMessage(row: ListRow, permission: PermissionRequestRow): Pro
  * does; logs nothing.
  */
 function buildFallbackPromptMessage(row: ListRow, permission: PermissionRequestRow, code: string): PromptMessage {
-  // Payload retries must retain the delivery notice, never recreate buttons
-  // for a request whose relay has ended or already recorded a verdict.
-  if (permission.delivery === 'fallen_back' || (permission.delivery === 'not_confirmed' && permission.decision !== null)) {
-    return { ...buildPromptMessage(row, permission), fallback: true }
-  }
+  // Keep the short request even when delivery changed after rejection. Never
+  // resend the rejected full payload or recreate buttons on a notice retry.
   const blocks = buildFallbackPermissionBlocks(
     permission.tool_name,
     code,
     row.instance_id,
     permission.request_token,
   )
-  return { text: promptText(permission.tool_name), blocks, toolInputUnparsed: false, fallback: true }
+  const status = promptNoticeStatus(permission)
+  const message = status
+    ? buildPermissionStatusMessage(permissionRequestSectionFromBlocks(blocks), status)
+    : { text: promptText(permission.tool_name), blocks }
+  return { ...message, toolInputUnparsed: false, fallback: true }
 }
 
 /**
@@ -1849,6 +1866,7 @@ async function postPermissionPrompt(
   prompt: PromptMessage,
 ): Promise<void> {
   const { text, blocks } = prompt
+  const requestSection = permissionRequestSectionFromBlocks(blocks)
   const emit = deps.emitTrail ?? defaultEmitTrail
   const compositeKey = makeCompositeKey(row.instance_id, permission.request_token)
   // A configuration swap alone retains the legacy returned singleton;
@@ -1866,13 +1884,14 @@ async function postPermissionPrompt(
         // A click may have registered the lost original while this post was
         // in flight. Preserve its copy/render/delivery state and add this ts.
         rememberPermissionPromptCopy(row.instance_id, permission.request_token, persona.key,
-          { channelId: posted.channelId, messageTs: posted.ts })
+          { channelId: posted.channelId, messageTs: posted.ts, requestSection })
       } else livePermissions.set(compositeKey, {
         instanceId: row.instance_id,
         requestToken: permission.request_token,
         personaKey: persona.key,
         channelId: posted.channelId,
         messageTs: posted.ts,
+        requestSection,
         requestId: permission.request_id,
         handled: false,
         relayFallbackShown: permission.delivery === 'fallen_back',
@@ -1975,50 +1994,35 @@ export function classifyVerdict(info: GetPermissionResult): VerdictTag {
 }
 
 /**
- * Block Kit body + text for a closure verdict. Each tag yields a visually
- * distinct text so operators can tell from the message why the prompt closed
- * The `not_found` and `unknown` tags share the generic-deny
- * rendering (not-found path and fail-closed path).
- *
- * The poller-side `operator_allow` / `operator_deny` renderings stand in for
- * the case where the click handler's chat.update did not land (e.g. failure,
- * or the click came in too late and AD already had the row closed). The
- * click handler's "by X" rendering is still authoritative for the
- * happy path; the verdict surface only carries the closure state since the
- * operator identity is unknown to the poller.
+ * Map AD's classified verdict to the shared request-plus-status rendering.
+ * Clicks and reconciliation use the same display builder, preserving each
+ * copy's posted request with identical Allowed/Denied text. Unknown and
+ * not-found outcomes keep their existing generic-deny rendering.
  */
-function buildVerdictRendering(tag: VerdictTag): { text: string; blocks: unknown[] } {
-  let text: string
+function buildVerdictRendering(tag: VerdictTag, requestSection: PermissionRequestSnapshot['requestSection']): { text: string; blocks: unknown[] } {
+  let status: PermissionStatus
   switch (tag) {
     case 'relay_fallen_back':
-      text = RELAY_FALLEN_BACK_TEXT
+      status = 'relay_fallen_back'
       break
     case 'operator_allow':
-      text = '*Permission* — Allowed'
+      status = 'allowed'
       break
     case 'operator_deny':
-      text = '*Permission* — Denied by operator'
+      status = 'denied_by_operator'
       break
     case 'timeout':
-      text = '⏱ *Permission* — Timed out'
+      status = 'timed_out'
       break
     case 'find_missing':
-      text = '🪦 *Permission* — Session ended'
+      status = 'session_ended'
       break
     case 'unknown':
     case 'not_found':
-      text = '*Permission* — Denied (closed)'
+      status = 'closed'
       break
   }
-  return {
-    text,
-    blocks: [
-      {
-        type: 'section',
-        text: { type: 'mrkdwn', text },
-      },
-    ],
-  }
+  return buildPermissionStatusMessage(requestSection, status)
 }
 
 /** A forgotten/replaced entry cannot render or drop a later life's state. */
@@ -2047,7 +2051,7 @@ async function renderClosureUpdate(
     if (!isCurrentPermission(deps, entry)) return false
     if (tag === 'relay_fallen_back' && copy.relayFallbackShown) continue
     if (tag !== 'relay_fallen_back' && entry.reconcileCopies && copy.handled) continue
-    const ok = await renderClosureCopy(deps, { ...entry, ...copy }, tag)
+    const ok = await renderClosureCopy(deps, entry, copy, tag)
     if (!isCurrentPermission(deps, entry)) return false
     if (ok) {
       if (tag === 'relay_fallen_back') copy.relayFallbackShown = true
@@ -2063,6 +2067,7 @@ async function renderClosureUpdate(
 async function renderClosureCopy(
   deps: PollerDeps,
   entry: LivePermission,
+  copy: PermissionPromptCopy,
   tag: VerdictTag,
 ): Promise<boolean> {
   const web = deps.clientFor(entry.personaKey)
@@ -2076,14 +2081,18 @@ async function renderClosureCopy(
     )
     return false
   }
-  const { text, blocks } = buildVerdictRendering(tag)
+  if (!copy.requestSection && !copy.requestSectionUnavailableLogged) {
+    copy.requestSectionUnavailableLogged = true
+    logViaDeps(deps, PERMISSION_REQUEST_SECTION_UNAVAILABLE_LINE)
+  }
+  const { text, blocks } = buildVerdictRendering(tag, copy.requestSection)
   const emit = deps.emitTrail ?? defaultEmitTrail
   const envelope = {
     event: 'cscb.chat_update.attempted',
     instance_id: entry.instanceId,
     request_token: entry.requestToken,
-    channel: entry.channelId,
-    message_ts: entry.messageTs,
+    channel: copy.channelId,
+    message_ts: copy.messageTs,
     text,
     blocks,
     verdict_tag: tag as ClosureVerdictTag,
@@ -2091,8 +2100,8 @@ async function renderClosureCopy(
   }
   try {
     await web.chat.update({
-      channel: entry.channelId,
-      ts: entry.messageTs,
+      channel: copy.channelId,
+      ts: copy.messageTs,
       text,
       blocks: blocks as never,
     })

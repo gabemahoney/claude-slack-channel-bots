@@ -19,8 +19,7 @@ A successful durable application shares the [order of confirmed operator assignm
 
 Pending, proven not-applied and unresolved outcomes differ, and an unknown retry cannot write or prove the state unchanged. See [tool outcomes and recovery](../skills/debug-slack-channel-bots/SKILL.md#persona-channel-delivery-set). The following target rules apply to the five Slack tools. Only `reply` takes a user ID; the other four need a channel or DM conversation ID. When `dm.enabled` ([Persona fields](configuration.md#persona-fields)) is `false`, the persona has no DM target in either mode: no tool can post in, read or open a DM.
 
-- **In strict mode,** a tool call with any other target, a channel the persona isn't configured into included, is refused with a tool error naming the persona and the target, and nothing is sent to Slack. Configured scope means a current non-off shared entry; off, removed and unresolved targets are refused before Slack.
-- **In open mode,** a target that is neither a channel ID nor an allowed DM target is refused before any Slack call, with a tool error naming the persona and the target. Any other channel target goes to Slack, which decides: Slack's refusal, for example `not_in_channel` for a channel the persona's app is not in, reaches the persona as a tool error naming the persona, the channel and Slack's error code.
+In strict mode, channel targets need a current non-off shared entry. In open mode, any channel ID goes to Slack, which decides access. See [tool target errors](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-slack-tool-refuses-its-target) for refusals and recovery.
 
 - For a tool call, CSCB makes no Slack call to learn whether a channel holds the persona's app, is externally shared or is a group DM. So in open mode it refuses no post, read, reaction or edit in an externally shared channel that the app belongs to, although open mode never delivers a message from such a channel.
 - The same holds in a group DM the app belongs to, except that Slack refuses reads there: the app has no `mpim:history` scope.
@@ -32,7 +31,9 @@ For Claude personas: On a host whose Claude Code permission settings don't allow
 
 ## Interject
 
-POST to `/interject` to store a message for a configured persona from localhost. The message is queued only for the named persona, including while it is down. Each request is an independent queued item, even with identical sender and text; requests are never merged or deduplicated. Only requests from `127.0.0.1` or `::1` are accepted — external callers are rejected with 403. The bot sees it as described in [How a persona receives messages](#how-a-persona-receives-messages); this input never arms a Slack reply reminder. An injected message carries no Slack conversation; say in its text where to post any Slack reply. For recurring prompts, prefer the built-in [Scheduled Prompts](scheduled-prompts.md#scheduled-prompts-cscb_cron) to a host `cron` job calling this endpoint.
+POST to `/interject` to store a message for a configured persona from localhost. The message is queued only for the named persona, including while it is down. Each request is an independent queued item, even with identical sender and text; requests are never merged or deduplicated. Only requests from `127.0.0.1` or `::1` are accepted. The bot sees it as described in [How a persona receives messages](#how-a-persona-receives-messages); this input never arms a Slack reply reminder.
+
+An injected message carries no Slack conversation; say in its text where to post any Slack reply. For recurring prompts, prefer the built-in [Scheduled Prompts](scheduled-prompts.md#scheduled-prompts-cscb_cron) to a host `cron` job calling this endpoint.
 
 ```sh
 curl -X POST http://localhost:<port>/interject -H "Content-Type: application/json" -d '{"persona": "planner", "message": "Hello from a script", "sender": "my-cron-job"}'
@@ -42,16 +43,7 @@ Required fields: `persona` (the persona's name or key) and `message` (the text t
 
 After durable storage it returns HTTP 200 with `{ "ok": true, "persona": "planner" }`. This acknowledges storage, not delivery; `persona` is the target persona's name, even when the request named it by key.
 
-### Error conditions
-
-| Status | Meaning |
-|---|---|
-| 400 | Invalid JSON, or a missing, empty or non-string `persona` or `message`. |
-| 403 | Request did not originate from localhost. |
-| 404 | No persona in the applied configuration has that name or key. |
-| 405 | Must use POST method. |
-| 413 | Request body exceeds 32KB. |
-| 500 | The message could not be stored (`Message not stored`). |
+For HTTP errors, see [/interject troubleshooting](../skills/debug-slack-channel-bots/SKILL.md#symptom-interject-returns-an-http-error).
 
 ---
 
@@ -60,11 +52,13 @@ After durable storage it returns HTTP 200 with `{ "ok": true, "persona": "planne
 When a persona's Agent requires tool approval, agent-director holds the request and CSCB picks it up within `agent_director_poll_interval_ms` (default 1000 ms). The Slack prompt has **Allow** and **Deny** buttons; there are **no hook scripts to install**.
 
 1. CSCB posts as the owning persona to its required `permission_prompts` destination, in either mode: the selected channel or, for `"dm"`, its app's DM to `dm.contact`. It opens that DM if needed, including for a DM-only persona's first prompt.
-2. Allow / Deny works in either destination and passes the decision through agent-director; Allowed or Denied appears only after delivery is confirmed. Until then the prompt stays pending while CSCB polls for delivery or closure. A refused click replaces the buttons with "*Permission* — click not applied: agent-director refused it (no open request it will answer); watch this prompt for its verdict or a pane notice"; see [permission recovery](../skills/debug-slack-channel-bots/SKILL.md#agent-director-permission-recovery).
+2. Allow / Deny works in either destination and passes the decision through agent-director; Allowed or Denied appears only after delivery is confirmed. Until then the prompt stays pending while CSCB polls for delivery or closure. For a refused click, see [permission-click troubleshooting](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-permission-click-shows-click-not-applied).
 3. A request whose relay falls back gets a notice without Slack buttons, directing a human to inspect and answer it or record its outside answer through agent-director. Follow the [permission recovery entry](../skills/debug-slack-channel-bots/SKILL.md#agent-director-permission-recovery); CSCB does neither automatically.
 4. If a prompt closes without a Slack click, the next check replaces the buttons with "⏱ *Permission* — Timed out", "🪦 *Permission* — Session ended", "*Permission* — Allowed", "*Permission* — Denied by operator", or "*Permission* — Denied (closed)" when the reason is unknown.
 
 The prompt names the tool and shows its input: Bash's command, `apply_patch`'s `command` (the patch), `write_stdin`'s `chars` (terminal input), or Edit's or Write's file path. For any other tool, or when that field is missing or `null`, it shows the input as JSON, up to 500 characters. An input too long for Slack's 3000-character limit on a message section is cut to fit and followed by `… (truncated, <shown> of <total> chars shown)`; the rest is not shown in Slack.
+
+Verdicts and notices keep that message copy's original request section when available, including its truncation or short request summary, and replace only the buttons or previous status. A request first seen after its relay falls back or a decision is recorded shows the request followed by the notice, without buttons.
 
 While a persona is not up (broken or retrying), its instance keeps running but its permission prompts are not posted and its already-posted prompts are left as they are. They appear, or get their verdict, on the first poll after the persona comes up.
 

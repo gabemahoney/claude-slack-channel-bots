@@ -1,4 +1,5 @@
 /** Shared typing ownership and the no-engine reconnect driver. */
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { afterEach, describe, expect, test } from 'bun:test'
 import { createDeliveryAdScope } from '../src/delivery-ad-scope.ts'
 import { createDeliveryLifecycle, NOT_NOW_RETRY_MS, type DeliveryLifecycle, type TypingOwner } from '../src/delivery-lifecycle.ts'
@@ -367,11 +368,11 @@ test('concurrent and nested reconnect scopes keep each persona client and budget
     expect(scope.current('beta')).toBeUndefined()
     expect(scope.current('alpha')?.client).toBe(alpha as any)
     scope.current('alpha')!.beforeCall()
-    await expect(scope.run('beta', beta as any, () => { counts[1]++ }, async () => {
+    await expectRejectionToThrow(scope.run('beta', beta as any, () => { counts[1]++ }, async () => {
       expect(scope.current('alpha')).toBeUndefined()
       scope.current('beta')!.beforeCall()
       throw new Error('scoped refusal')
-    })).rejects.toThrow('scoped refusal')
+    }), 'scoped refusal')
     expect(scope.current('alpha')?.client).toBe(alpha as any)
   })
   await scope.run('beta', beta as any, () => { counts[1]++ }, async () => {

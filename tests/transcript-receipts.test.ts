@@ -1,6 +1,7 @@
 /** Synthetic controls for real-scenario accounting; no native agent or credentials. */
 import { CLAUDE_PROFILE } from '../src/agent-profiles.ts'
 import { afterEach, expect, test, describe } from 'bun:test'
+import { expectRejection, expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import * as fs from 'node:fs'
@@ -55,7 +56,7 @@ test.each(['missing profile', 'missing parser', 'nonfunction parser', 'missing m
         deliveryTranscript: { parseRecord: mode === 'nonfunction parser' ? true : undefined },
       } }
     }
-    await expect(packageReceiptAdapters(load)).rejects.toThrow(mode === 'failed module' ? 'package module failed'
+    await expectRejectionToThrow(packageReceiptAdapters(load), mode === 'failed module' ? 'package module failed'
       : mode.includes('matcher') ? 'Package receipt matcher is unavailable' : 'Package receipt profile parser is unavailable')
   },
 )
@@ -1169,8 +1170,8 @@ test.each([
   h.save();writeFileSync(h.rowPath,JSON.stringify(h.row))
   if(mode==='legacy typed take-in') expect(h.entries().filter(e=>e.kind==='take-in')).toHaveLength(1)
   const verdict=runCoveredAnswerBranch(h,coveredAnswerHelpers)
-  if(nonterminal) await expect(verdict).rejects.toMatchObject({message:coveredAnswerFailure})
-  else await expect(verdict).rejects.toThrow(reason)
+  if(nonterminal) expect(await expectRejection(verdict)).toMatchObject({message:coveredAnswerFailure})
+  else await expectRejectionToThrow(verdict, reason)
 })
 
 test('real-case-assertions selfcheck retains exit-1 rejections and background-sleep terminal controls', async()=>{

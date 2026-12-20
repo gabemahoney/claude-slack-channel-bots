@@ -1,3 +1,4 @@
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { refusePersona, supportedPersonaFor, refusedPersona, type PersonaSpec } from './test-helpers/persona-config.ts'
 import { isSupportedPersona, type Persona, type PersonaConfig } from '../src/config.ts'
 /**
@@ -1794,7 +1795,7 @@ describe('Agent refusal at the shared bring-up controller', () => {
     const calls = ad.callCount()
     const refused = refusePersona(a)
     cfg = { ...cfg, personas: [refused, b] }
-    await expect(h.controller.bringUp(refused, cfg.personas)).rejects.toThrow()
+    await expectRejectionToThrow(h.controller.bringUp(refused, cfg.personas))
     expect(drops).toEqual([a.key])
     expect(h.stops).toEqual([a.key])
     expect(h.conn.manager.status(a.key)).toBeUndefined()

@@ -6,6 +6,7 @@ import { isSupportedPersona } from '../src/config.ts'
  * SPDX-License-Identifier: MIT
  */
 
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from 'bun:test'
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync, type Stats } from 'node:fs'
 import { createHash } from 'node:crypto'
@@ -352,10 +353,10 @@ describe('Thread Memory store', () => {
   test.each(['addJoin', 'saveJoins'] as const)('%s refuses extra nested stamp fields without retaining or saving them', async method => {
     const h = fixture(); await h.start(); const fact = h.fact(), before = journalBytes(h)
     const input = { ...fact, stamp: { ...fact.stamp, text: LEAK_SENTINEL, user_name: LEAK_SENTINEL, credentials: LEAK_SENTINEL } }
-    await expect((async () => {
+    await expectRejectionToThrow((async () => {
       if (method === 'addJoin') h.memory.addJoin('alpha', input)
       else await h.memory.saveJoins('alpha', [input])
-    })()).rejects.toThrow()
+    })())
     expect(h.memory.joins('alpha')).toEqual([]); expect(h.memory.keptFacts('alpha')).toEqual([])
     expect(h.memory.isJoinSaved('alpha', fact)).toBe(false)
     await h.memory.flush('alpha')

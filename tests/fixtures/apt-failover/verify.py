@@ -17,7 +17,7 @@ def require(value, message):
         raise SystemExit(message)
 
 
-def verify(rows, scenario, elapsed, update, install, mirror_log):
+def verify(rows, scenario, elapsed, update, install, local, mirror_log):
     orders = {"control": [[REAL]],
               "rotation": [[BAD, STALLED, REAL], [STALLED, REAL, BAD], [REAL, BAD, STALLED]],
               "per-file": [[BAD, REAL]]}[scenario]
@@ -44,18 +44,26 @@ def verify(rows, scenario, elapsed, update, install, mirror_log):
             "missing or unexpected winning attempt/priority-1 mirror")
     # With mirror+file, the per-file winner is still labelled mirror=BAD:
     # it names the attempt's priority-1 mirror, not the actual download host.
-    installs = [(i, row) for i, row in enumerate(rows) if row.get("phase") == "install"
-                and row.get("result") is None]
-    require(len(installs) == 1 and installs[0][1].get("attempt") == winner
-            and starts[-1][0] < installs[0][0] < success[0][0],
-            "winning attempt did not reach install in order")
+    # Failed updates must never reach local recovery or either install step.
+    # The install phase is the network download; install-local applies the debs.
+    install_phases = [(i, row) for i, row in enumerate(rows)
+                      if row.get("phase") in {"configure", "install", "install-local"}
+                      and row.get("result") is None]
+    require([row.get("phase") for _, row in install_phases]
+            == ["configure", "install", "install-local"],
+            "expected exactly one configure/download/local-install sequence")
+    require(all(row.get("attempt") == winner and row.get("mirror") == orders[-1][0]
+                for _, row in install_phases)
+            and starts[-1][0] < install_phases[0][0]
+            and install_phases[-1][0] < success[0][0],
+            "winning attempt did not reach configure/download/local-install in order")
     require(all(row.get("attempt", winner) in {str(i) for i in range(1, len(orders) + 1)}
                 for row in rows), "unexpected extra attempt")
-    require(not any(row.get("result") in {"invalid", "exhausted"} for row in rows),
-            "helper reported invalid/exhausted")
+    require(not any(row.get("result") in {"invalid", "exhausted", "stalled"} for row in rows),
+            "cap-driven probe reported invalid/exhausted/stalled")
     # Rotation burns two full update bounds before a real mirror leads.
     lower = 2 * update - 1 if scenario == "rotation" else 0
-    upper = len(orders) * (update + 5) + install + 5 + 15
+    upper = len(orders) * (update + 5) + 2 * (local + 5) + install + 5 + 15
     require(lower <= elapsed <= upper, f"elapsed={elapsed}s outside [{lower},{upper}]s")
     if scenario != "control":
         require(any(line.startswith("MIRROR response prefix=404 status=404 ")
@@ -71,11 +79,12 @@ def main():
     parser.add_argument("elapsed", type=int)
     parser.add_argument("update", type=int)
     parser.add_argument("install", type=int)
+    parser.add_argument("local", type=int, help="cap for each of configure and install-local")
     parser.add_argument("--logs", type=Path, required=True)
     args = parser.parse_args()
     mirror_log = [] if args.scenario == "control" else (args.logs / "mirror.log").read_text().splitlines()
     lower, upper = verify(records(args.logs / "helper.log"), args.scenario, args.elapsed,
-                          args.update, args.install, mirror_log)
+                          args.update, args.install, args.local, mirror_log)
     print(f"CSCB-APT-FIXTURE PASS scenario={args.scenario} elapsed={args.elapsed}s "
           f"window={lower}..{upper}s", flush=True)
 

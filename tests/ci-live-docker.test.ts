@@ -152,6 +152,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
@@ -511,13 +512,26 @@ describe('parseContainerStats (docker stats, for the memory watchdog)', () => {
 })
 
 describe('the Claude credentials', () => {
+  test.each([{}, { DISABLE_PROMPT_CACHING: '0' }])('bot Claudes always inherit disabled prompt caching through docker run (%#)', async host => {
+    const claude = claudeChildEnv(host)
+    expect(claude.childEnv.DISABLE_PROMPT_CACHING).toBe('1')
+    expect(claude.names.filter(name => name === 'DISABLE_PROMPT_CACHING')).toEqual(['DISABLE_PROMPT_CACHING'])
+    const args = buildRunArgs(runSpec({ secretEnvNames: claude.names }))
+    expect(args.slice(args.indexOf('DISABLE_PROMPT_CACHING') - 1, args.indexOf('DISABLE_PROMPT_CACHING') + 1))
+      .toEqual(['--env', 'DISABLE_PROMPT_CACHING'])
+    assertSafeRunArgs(args, HOME)
+    const { calls, spawn } = recordingSpawn()
+    await new DockerCli(spawn, minimalChildEnv({})).run(args, { timeoutMs: 1000, extraEnv: claude.childEnv })
+    expect(calls[0]!.options.env.DISABLE_PROMPT_CACHING).toBe('1')
+  })
+
   test("claudeChildEnv maps CI_ANTHROPIC_* to ANTHROPIC_* and never reads the host's own ANTHROPIC_*", () => {
     const env = hostEnv()
     expect(claudeChildEnv(env)).toEqual({
-      childEnv: { ANTHROPIC_API_KEY: GATEWAY_KEY, ANTHROPIC_BASE_URL: 'https://gateway.invalid', ANTHROPIC_MODEL: 'model-x' },
-      names: ['ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_MODEL'],
+      childEnv: { DISABLE_PROMPT_CACHING: '1', ANTHROPIC_API_KEY: GATEWAY_KEY, ANTHROPIC_BASE_URL: 'https://gateway.invalid', ANTHROPIC_MODEL: 'model-x' },
+      names: ['DISABLE_PROMPT_CACHING', 'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_MODEL'],
     })
-    expect(claudeChildEnv({ ANTHROPIC_API_KEY: env.ANTHROPIC_API_KEY, CI_ANTHROPIC_MODEL: '' })).toEqual({ childEnv: {}, names: [] })
+    expect(claudeChildEnv({ ANTHROPIC_API_KEY: env.ANTHROPIC_API_KEY, CI_ANTHROPIC_MODEL: '' })).toEqual({ childEnv: { DISABLE_PROMPT_CACHING: '1' }, names: ['DISABLE_PROMPT_CACHING'] })
   })
 
   test.each([
@@ -553,7 +567,7 @@ describe('minimalChildEnv', () => {
     await docker.run(['run', 'x'], { timeoutMs: 1000, extraEnv: claudeChildEnv(hostEnv()).childEnv })
     expect(calls.map((c) => c.argv)).toEqual([['docker', 'ps'], ['docker', 'run', 'x']])
     expect(Object.keys(calls[0]!.options.env).sort()).toEqual(['DOCKER_HOST', 'HOME', 'PATH', 'TMUX_TMPDIR', 'USER'])
-    expect(Object.keys(calls[1]!.options.env).sort()).toEqual(['ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_MODEL', 'DOCKER_HOST', 'HOME', 'PATH', 'TMUX_TMPDIR', 'USER'])
+    expect(Object.keys(calls[1]!.options.env).sort()).toEqual(['ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_MODEL', 'DISABLE_PROMPT_CACHING', 'DOCKER_HOST', 'HOME', 'PATH', 'TMUX_TMPDIR', 'USER'])
     expect(calls[1]!.options.env.ANTHROPIC_API_KEY).toBe(GATEWAY_KEY)
   })
 })
@@ -691,7 +705,7 @@ describe('TestContainer', () => {
 
   test('writeFile refuses a mode that is not three octal digits, and reports a failed write by path and exit code', async () => {
     const ok = recordingSpawn()
-    await expect(new TestContainer(new DockerCli(ok.spawn, {}), NAME).writeFile('/x', 'y', '6000')).rejects.toThrow('three octal digits')
+    await expectRejectionToThrow(new TestContainer(new DockerCli(ok.spawn, {}), NAME).writeFile('/x', 'y', '6000'), 'three octal digits')
     expect(ok.calls).toEqual([])
     const failing = recordingSpawn({ code: 1, stderr: LEAK_SENTINEL })
     let err: unknown
@@ -3087,34 +3101,34 @@ describe('the /ci images (source audit)', () => {
     return [...files].flatMap(([name, text]) => [
       ...(!FROM_CONSUMERS.includes(name) ? [`unlisted base consumer: ${name}`] : []),
       ...[...text.matchAll(/^\s*FROM\s+(?:--\S+\s+)*(cscb-ci-base:[\w.-]+)/gim)]
-        .filter(match => match[1] !== 'cscb-ci-base:v18').map(match => `${name}: ${match[1]}`),
+        .filter(match => match[1] !== 'cscb-ci-base:v19').map(match => `${name}: ${match[1]}`),
     ])
   }
 
-  test('b.bvq: every FROM consumer is discovered, including candidate, and uses v18', () => {
+  test('b.bvq: every FROM consumer is discovered, including candidate, and uses v19', () => {
     const files = discoverBaseConsumers()
     expect([...files.keys()].sort()).toEqual(FROM_CONSUMERS)
     expect(consumerProblems(files)).toEqual([])
     for (const file of FROM_CONSUMERS)
       expect(dockerInstructions(file)).toContain('RUN test -x /opt/codex/0.166.0/bin/codex-code-mode-host')
-    expect(BASE_IMAGE).toBe('cscb-ci-base:v18')
+    expect(BASE_IMAGE).toBe('cscb-ci-base:v19')
   })
 
-  test('b.jjf: current base builders and live diagnostics agree on v18', () => {
+  test('b.jjf: current base builders and live diagnostics agree on v19', () => {
     for (const file of [CI_BASE_BUILD_STEP, 'scripts/real-agent-matrix.ts', 'ci-live/lib/docker.ts', 'docker/Dockerfile.live']) {
       const tags = repoFile(file).match(/cscb-ci-base:v[0-9]+/g) ?? []
       expect(tags.length, file).toBeGreaterThan(0)
-      expect([...new Set(tags)], file).toEqual(['cscb-ci-base:v18'])
+      expect([...new Set(tags)], file).toEqual(['cscb-ci-base:v19'])
     }
   })
 
-  test('b.bvq: discovery rejects a new unlisted consumer even on v18', () => {
+  test('b.bvq: discovery rejects a new unlisted consumer even on v19', () => {
     const files = discoverBaseConsumers()
-    files.set('docker/Dockerfile.unlisted', 'FROM cscb-ci-base:v18\n')
+    files.set('docker/Dockerfile.unlisted', 'FROM cscb-ci-base:v19\n')
     expect(consumerProblems(files)).toContain('unlisted base consumer: docker/Dockerfile.unlisted')
   })
 
-  test.each(['v9', 'v10', 'v11', 'v12', 'v13', 'v14', 'v15', 'v16', previousBaseTag().split(':')[1]])('b.bvq: an obsolete %s FROM is refused', tag => {
+  test.each(['v9', 'v10', 'v11', 'v12', 'v13', 'v14', 'v15', 'v16', 'v17', previousBaseTag().split(':')[1]])('b.bvq: an obsolete %s FROM is refused', tag => {
     const file = FROM_CONSUMERS[0]!
     expect(consumerProblems(new Map([[file, `FROM cscb-ci-base:${tag}\n`]]))).toContain(`${file}: cscb-ci-base:${tag}`)
   })

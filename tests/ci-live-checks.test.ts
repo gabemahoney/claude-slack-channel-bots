@@ -1,3 +1,4 @@
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { requireSupportedPersona } from './test-helpers/persona-config.ts'
 /**
  * ci-live-checks.test.ts — Tests for the /ci-live runner's check framework
@@ -1712,7 +1713,7 @@ ${script}`], { env: hostSafeChildEnv(home, { tools: ['bash', 'jq'] }) })
     ['missing fields', { stdout: '{}' }, 'malformed'],
     ['negative count', { stdout: JSON.stringify({ accepted: -1, compacted: 0, seqs: [1], outstanding: 1, confirmed: 0, sent: 0, receipts: 0, totalOutstanding: 1 }) }, 'malformed'],
   ])('%s fails closed', async (_name, reply, reason) => {
-    await expect(queueEvidence(makeCtx({ container: fakeContainer([['', reply]]).container }), 'a', COORD, TS)).rejects.toThrow(reason)
+    await expectRejectionToThrow(queueEvidence(makeCtx({ container: fakeContainer([['', reply]]).container }), 'a', COORD, TS), reason)
   })
 })
 
@@ -2406,7 +2407,7 @@ describe("Check 12: the stop bans nothing, and is lifted once coordination is qu
 
   test('a step that throws after the stop still lifts it before the error ends the check', async () => {
     const { ctx, events } = exchange({ fail: 'grep -inE' })
-    await expect(check12.run(ctx)).rejects.toThrow('container: grep -inE failed')
+    await expectRejectionToThrow(check12.run(ctx), 'container: grep -inE failed')
     expect(events.at(-1)).toBe(liftPost)
   })
 
@@ -2504,7 +2505,7 @@ describe('live agent control through AD', () => {
     ['missing', '{"state":"missing"}'],
   ] as const)('%s never submits or reads a pane', async (_name, reply) => {
     const { container, scripts } = fakeContainer([['agent-director status', reply]])
-    await expect(sendPersonaText(makeCtx({ container }), 'a', 'hello')).rejects.toThrow('agent-director')
+    await expectRejectionToThrow(sendPersonaText(makeCtx({ container }), 'a', 'hello'), 'agent-director')
     expect(scripts).toEqual(["agent-director status --instance-id 'cscb_persona_a'"])
   })
 
@@ -2512,14 +2513,14 @@ describe('live agent control through AD', () => {
     const { container, scripts } = fakeContainer([['agent-director status', JSON.stringify({ state })]])
     const clock = virtualClock()
     const started = clock.now()
-    await expect(sendPersonaText(makeCtx({ container, clock }), 'a', 'hello')).rejects.toThrow('within the input deadline')
+    await expectRejectionToThrow(sendPersonaText(makeCtx({ container, clock }), 'a', 'hello'), 'within the input deadline')
     expect(clock.now() - started).toBe(REPLY_TIMEOUT_MS)
     expect(scripts.every(script => script === "agent-director status --instance-id 'cscb_persona_a'")).toBe(true)
   })
 
   test.each([90, 1])('a refused or uncertain interruption (exit %s) is never retried and submits nothing', async code => {
     const { container, scripts } = fakeContainer([['--key Escape', { code }]])
-    await expect(sendPersonaText(makeCtx({ container }), 'a', 'stop', true)).rejects.toThrow('interrupt refused or unconfirmed')
+    await expectRejectionToThrow(sendPersonaText(makeCtx({ container }), 'a', 'stop', true), 'interrupt refused or unconfirmed')
     expect(scripts).toEqual([`guard || exit 90\n${personaInterruptCommand('a')}`])
   })
 
@@ -2528,7 +2529,7 @@ describe('live agent control through AD', () => {
       ['agent-director status', '{"state":"waiting"}'],
       ['agent-director send-keys', { code }],
     ])
-    await expect(sendPersonaText(makeCtx({ container }), 'a', 'hello')).rejects.toThrow('input was not retried')
+    await expectRejectionToThrow(sendPersonaText(makeCtx({ container }), 'a', 'hello'), 'input was not retried')
     expect(scripts).toEqual([
       "agent-director status --instance-id 'cscb_persona_a'",
       `guard || exit 90\n${personaTextCommand('a', 'hello')}`,
@@ -3416,7 +3417,7 @@ describe("the test human's createChannel, kick and archive", () => {
   test.each(GESTURES.filter(([, , , , , harmless]) => harmless !== null))('%s accepts its one harmless code as already done, and throws every other code', async (_name, call, method, _params, _result, harmless) => {
     expect(await call(answering({ ok: false, error: harmless }).human)).toBeUndefined()
     for (const code of ['channel_not_found', 'is_archived', 'cant_kick_self', 'not_in_channel', 'already_archived'].filter((c) => c !== harmless)) {
-      await expect(call(answering({ ok: false, error: code }).human)).rejects.toThrow(`${method} failed: ${code}`)
+      await expectRejectionToThrow(call(answering({ ok: false, error: code }).human), `${method} failed: ${code}`)
     }
   })
 
@@ -3427,7 +3428,7 @@ describe("the test human's createChannel, kick and archive", () => {
     ['a DM ID', { channel: { id: 'D0RUNCH001' } }],
     ['a lowercase ID', { channel: { id: 'c0runch001' } }],
   ])('createChannel refuses an answer with %s (no_channel_id)', async (_what, answer) => {
-    await expect(answering(answer).human.createChannel('cscb-live-invited-1700000000')).rejects.toThrow('conversations.create failed: no_channel_id')
+    await expectRejectionToThrow(answering(answer).human.createChannel('cscb-live-invited-1700000000'), 'conversations.create failed: no_channel_id')
   })
 
 })
@@ -4018,7 +4019,7 @@ describe('Checks 30 to 32 against a scripted workspace and server', () => {
 
   test('Check 30 records the copy before its edit, and the channel as soon as it exists: a later throw leaves both for Check 34', async () => {
     const run = invitedRun({ createRefused: true })
-    await expect(check30.run(run.ctx)).rejects.toThrow('conversations.create failed: name_taken')
+    await expectRejectionToThrow(check30.run(run.ctx), 'conversations.create failed: name_taken')
     expect(run.ctx.shared.invitedConfigCopy).toBe(CONFIG_COPY)
     expect(run.ctx.shared.invitedChannel).toBeUndefined()
     const quiet = invitedRun({ quiet: true })
@@ -4582,7 +4583,7 @@ describe('Check 23: what it raised is denied when it ends, even on an early retu
         throw new Error('container gone')
       },
     ])
-    await expect(check23.run(ctx)).rejects.toThrow('container gone')
+    await expectRejectionToThrow(check23.run(ctx), 'container gone')
     expect(guard.sweeps).toBe(1)
   })
 })

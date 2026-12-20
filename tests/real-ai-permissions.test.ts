@@ -110,7 +110,7 @@ modeCases.push(
   { label: 'explicit relay option', call: `real_prepare 9.8.7 --permission-relay ${reply}`, allow: [reply], mode: 'default' },
   { label: 'no version or options', call: 'real_prepare', allow: [], mode: 'dontAsk' },
 )
-test.each(modeCases)('real_prepare permissions for $label', ({ call, allow, mode }) => {
+test.each(modeCases.flatMap(c => ['', 'test-model'].map(modelPin => ({ ...c, modelPin }))))('real_prepare settings for $label (model pin: "$modelPin")', ({ call, allow, mode, modelPin }) => {
   const helper = readFileSync(new URL('./integration/lib/real-scenario.sh', import.meta.url), 'utf8')
   const prepare = helper.slice(helper.indexOf('real_prepare() {')).split('\n}\n')[0]!
   const parser = prepare.slice(0, prepare.indexOf('    [[ -x '))
@@ -127,12 +127,14 @@ test.each(modeCases)('real_prepare permissions for $label', ({ call, allow, mode
   try {
     const result = spawnSync('bash', ['-c', script], {
       env: hostSafeChildEnv(home, { tools: ['bash', 'python3'], extras: {
-        SCENARIO_AD_ROOT: root, REAL_AGENT_CLAUDE_VERSION: '9.8.7',
+        SCENARIO_AD_ROOT: root, REAL_AGENT_CLAUDE_VERSION: '9.8.7', REAL_AGENT_MODEL_PIN: modelPin,
       } }), encoding: 'utf8', timeout: 5_000,
     })
     expect(result.stderr).toBe('')
     expect(result.status).toBe(0)
-    expect(JSON.parse(readFileSync(join(home, '.claude/settings.json'), 'utf8')).permissions).toEqual({
+    const written = JSON.parse(readFileSync(join(home, '.claude/settings.json'), 'utf8'))
+    expect(written.env?.DISABLE_PROMPT_CACHING).toBe('1')
+    expect(written.permissions).toEqual({
       allow, defaultMode: mode,
     })
   } finally { rmSync(root, { recursive: true, force: true }) }

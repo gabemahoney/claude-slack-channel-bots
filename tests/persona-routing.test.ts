@@ -1,5 +1,6 @@
 import { requireSupportedPersona, personaInputOf, refusedPersona, makeMultiPersonaConfig, type PersonaSpec } from './test-helpers/persona-config.ts'
 import { _assignFixture, fixtureThreadHybridSince, configBytes, makeSharedAuthority, makeMembershipHarness, membershipPage, sharedRecoveryRequest } from './test-helpers/shared-channels.ts'
+import { expectRejectionToThrow, expectResolution } from './test-helpers/promise-assertions.ts'
 /** Durable intake of Slack messages and reactions, and of other personas' react-tool reactions: decision wiring, persona isolation, ack boundary and immutable preparation. */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
@@ -1524,10 +1525,10 @@ describe('message intake with a throwing logger', () => {
       isPersonaUp: () => false,
     })
     try {
-      await expect(routing.receive(event, () => {
+      expect(await expectResolution(routing.receive(event, () => {
         order.push('ack')
         if (failure === 'ack') throw new Error('ack unavailable')
-      }, key, false)).resolves.toBeUndefined()
+      }, key, false))).toBeUndefined()
       const dropped = failure === 'dm' || failure === 'routing'
       expect(order).toEqual(failure === 'routing' ? [] : dropped ? ['ack'] : ['store', 'ack', 'report', 'prepare'])
       expect(queue.items(key)).toHaveLength(dropped ? 0 : 1)
@@ -2474,7 +2475,7 @@ describe.each(['strict', 'open'] as const)('%s Post Hold routing through real ow
     // The reply tool reports the refusal on the console, captured here and leak-checked.
     assertNoLeak(await outputDuringAsync(async () => {
       post.answer.settle({ kind: 'platform', error: 'not_in_channel' })
-      await expect(post.settle()).rejects.toThrow('reported an error')
+      await expectRejectionToThrow(post.settle(), 'reported an error')
     }))
   }
 
@@ -3326,7 +3327,7 @@ describe('reaction intake', () => {
   test.each(FAILING_SINK)('with a log sink that throws on every call, $path still resolves with its own ack and work', async row => {
     const h = rh({ ...row.opts, logHook: () => { throw new Error('log sink failed') } })
     row.arrange?.(h)
-    await expect(h.receiveReaction((row.event ?? reaction)(), 'alpha', () => { h.order.push('ack'); row.afterAck?.(h) })).resolves.toBeUndefined()
+    expect(await expectResolution(h.receiveReaction((row.event ?? reaction)(), 'alpha', () => { h.order.push('ack'); row.afterAck?.(h) }))).toBeUndefined()
     expect(acks(h)).toBe(row.acks)
     expect(records(h).map(r => r.kind)).toEqual(row.kinds)
     expect(methods(h)).toEqual([...row.calls]); expect(h.p('beta').stub.callLog).toEqual([])

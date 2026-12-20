@@ -17,6 +17,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+import { expectRejection, expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { describe, expect, test } from 'bun:test'
 
 import {
@@ -73,7 +74,7 @@ describe('makeStubResolveSystemBinary', () => {
     })
 
     expect(await resolve()).toEqual({ path: '/opt/ad/bin/agent-director', version: OLD_AD_VERSION })
-    await expect(resolve()).rejects.toBe(first)
+    expect(await expectRejection(resolve())).toBe(first)
     const last = { path: '/srv/ad/agent-director', version: PHASE1_RC_VERSION }
     expect(await resolve()).toEqual(last)
     // Past the end of the list: the last entry repeats, not the first.
@@ -106,7 +107,7 @@ describe('makeStubResolveSystemBinary', () => {
 
     await resolve(optsA)
     const hung = resolve(optsB)
-    await expect(resolve()).rejects.toThrow()
+    await expectRejectionToThrow(resolve())
 
     expect(await settledOrPending(hung)).toBe(PENDING)
     expect(calls).toHaveLength(3)
@@ -121,8 +122,8 @@ describe('makeStubResolveSystemBinary', () => {
     const resolve = makeStubResolveSystemBinary({ calls, throws: err })
     const opts = { timeoutMs: 3 }
 
-    await expect(resolve(opts)).rejects.toBe(err)
-    await expect(resolve()).rejects.toBe(err)
+    expect(await expectRejection(resolve(opts))).toBe(err)
+    expect(await expectRejection(resolve())).toBe(err)
 
     expect(calls).toEqual([opts, undefined])
     expect(calls[0]).toBe(opts)

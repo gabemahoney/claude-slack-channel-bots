@@ -1,6 +1,7 @@
 /** Heavy coordinator contracts, driven with fake fetch, streams and children.
  * No Docker, agent, agent-director, tmux or model call runs on the host.
  */
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -761,9 +762,9 @@ describe('heavy execution with fake children', () => {
       .toEqual({ repo, output, planOnly: false, claudeVersions: ['2.1.304'], aiOnly: true, aiCriteria: [15, 23] })
     expect(() => matrixOptions(['--claude-versions', '2.1.304', '--ai-criteria', '15'], repo)).toThrow('Usage')
     for (const aiCriteria of [[], [14], [15, 15]]) {
-      await expect(runMatrix({ repo, output, planOnly: true, claudeVersions: ['2.1.304'], aiOnly: true, aiCriteria })).rejects.toThrow('Invalid AI criteria selection')
+      await expectRejectionToThrow(runMatrix({ repo, output, planOnly: true, claudeVersions: ['2.1.304'], aiOnly: true, aiCriteria }), 'Invalid AI criteria selection')
     }
-    await expect(runMatrix({ repo, output, planOnly: true, claudeVersions: ['2.1.304'], aiCriteria: [15] })).rejects.toThrow('Invalid AI criteria selection')
+    await expectRejectionToThrow(runMatrix({ repo, output, planOnly: true, claudeVersions: ['2.1.304'], aiCriteria: [15] }), 'Invalid AI criteria selection')
     const [job] = selectedClaudePlan(['2.1.304'], gates(), heavyNames(), true, [23, 15])
     expect(job!.invocations.map(i => [i.script, i.trial])).toEqual([15, 23].flatMap(ac => [1, 2, 3].map(trial => [`real-agent/test-${100 + ac}-fmk-real-ai-ac${ac}.sh`, trial])))
   })
@@ -919,7 +920,7 @@ describe('heavy execution with fake children', () => {
     expect(stdout).toContain('a'.repeat(64) + '\n')
     expect(stdout.some(line => line.includes('private inspect diagnostic'))).toBe(false)
     expect(calls.find(c => c.argv[1] === 'image' && c.argv[2] === 'inspect')!.argv)
-      .toEqual(['docker', 'image', 'inspect', 'cscb-ci-base:v18'])
+      .toEqual(['docker', 'image', 'inspect', 'cscb-ci-base:v19'])
     expect(calls.filter(c => c.argv[0] === 'bash')).toEqual([])
   })
 
@@ -1167,7 +1168,7 @@ describe('heavy execution with fake children', () => {
 
   test.each(['CI_ANTHROPIC_API_KEY', 'CI_ANTHROPIC_MODEL'] as const)('missing %s refuses before filesystem or child effects', async key => {
     delete process.env[key]
-    await expect(run()).rejects.toThrow('required')
+    await expectRejectionToThrow(run(), 'required')
     expect(calls).toEqual([])
     expect(existsSync(output)).toBe(false)
   })
@@ -1200,7 +1201,7 @@ describe('heavy execution with fake children', () => {
 
   test.each(['', 'model with spaces', 'model\n', 'model\r', '-model', 'a'.repeat(257), 'model$(command)'])('invalid AI override %j refuses before filesystem or child effects', async value => {
     process.env.CI_ANTHROPIC_AI_MODEL = value
-    await expect(run()).rejects.toThrow('Invalid matrix model identifier')
+    await expectRejectionToThrow(run(), 'Invalid matrix model identifier')
     expect(calls).toEqual([])
     expect(existsSync(output)).toBe(false)
   })

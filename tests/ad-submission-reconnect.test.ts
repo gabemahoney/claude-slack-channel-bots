@@ -1,3 +1,4 @@
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { afterEach, describe, expect, test } from 'bun:test'
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { getFailureCount, recordFailure } from '../src/backoff.ts'
@@ -654,7 +655,7 @@ describe('reconnect durable B ruling', () => {
       if (args[2] === 'uncertain') { expect(saved.ok).toBe(true); throw crash }
       return saved
     }
-    await expect(f.run()).rejects.toThrow(crash.message)
+    await expectRejectionToThrow(f.run(), crash.message)
     expect(f.getsAfterError()).toBe(0)
     expect(f.h.episodeNotices).toEqual([])
     const keys = [...f.h.stub.calls.sendKeysCalls]

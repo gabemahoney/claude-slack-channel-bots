@@ -1,4 +1,5 @@
 /** b.bvq: strict released-AD provenance. All I/O is injected, including time. */
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { describe, expect, spyOn, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -612,7 +613,7 @@ describe('pinned published AD access transitions', () => {
 })
 
 describe('b.htp bounded base-read diagnostics', () => {
-  const image = 'cscb-ci-base:v18'
+  const image = 'cscb-ci-base:v19'
   const immutable = `sha256:${'a'.repeat(64)}`
   const labels = [
     ['dockerfile-read', 'read docker/Dockerfile.test'],
@@ -650,7 +651,7 @@ describe('b.htp bounded base-read diagnostics', () => {
     })
   })
 
-  test.each(['FROM unrelated\nunchecked', 'cscb-ci-base:v18; echo unchecked', `sha256:${'A'.repeat(64)}`, ''])('does not echo invalid image input %j', invalidImage => {
+  test.each(['FROM unrelated\nunchecked', 'cscb-ci-base:v19; echo unchecked', `sha256:${'A'.repeat(64)}`, ''])('does not echo invalid image input %j', invalidImage => {
     expect(baseDiagnostics.AD_BASE_READ_UNRESOLVED_IMAGE).toBe('cscb-ci-base:vN (unresolved)')
     const error = baseDiagnostics.createAdBaseReadError({ image: invalidImage, operation: 'record-read', cause: 'failed' })
     expect(error.baseRead?.image).toBe('cscb-ci-base:vN (unresolved)')
@@ -816,7 +817,7 @@ describe('released AD HTTP transport', () => {
   test.each(['https://example.invalid/release', 'http://registry.npmjs.org/package', 'https://user@api.github.com/release'])
   ('anonymous transport still refuses unsupported origin/userinfo: %s', async url => {
     await withCapturedFetch(async () => { throw new Error('unexpected send') }, async calls => {
-      await expect(fetchReleasedAd(url, { signal: new AbortController().signal, maxBytes: AD_METADATA_MAX_BYTES })).rejects.toThrow('Unsupported release origin')
+      await expectRejectionToThrow(fetchReleasedAd(url, { signal: new AbortController().signal, maxBytes: AD_METADATA_MAX_BYTES }), 'Unsupported release origin')
       expect(calls).toEqual([])
     })
   })

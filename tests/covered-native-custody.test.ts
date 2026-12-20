@@ -1,4 +1,5 @@
 /** Synthetic controls of the actual native oracles; no native/model/AD runs. */
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { beforeAll, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
@@ -308,12 +309,12 @@ test.each(['fresh', 'other-released', 'known-path', 'foreign-before-send', 'fore
       if (mode === 'foreign-cwd') current.cwd = join(root, 'foreign')
       if (mode === 'lost-coverage') current.busy_send = 'not_covered'
       if (['foreign-before-send', 'foreign-cwd', 'lost-coverage'].includes(mode)) {
-        await expect(run('seed', context)).rejects.toThrow()
+        await expectRejectionToThrow(run('seed', context))
         expect(sends).toBe(0)
         expect(existsSync(join(directory, 'seed-attempt.json'))).toBe(false)
         return
       }
-      if (mode === 'uncertain-send') await expect(run('seed', context)).rejects.toThrow('inert uncertain send')
+      if (mode === 'uncertain-send') await expectRejectionToThrow(run('seed', context), 'inert uncertain send')
       else await run('seed', context)
       expect(sends).toBe(1)
       expect(JSON.parse(readFileSync(join(directory, 'seed-attempt.json'), 'utf8'))).toMatchObject(pair)
@@ -649,7 +650,7 @@ test('actual custody server checkpoint freezes pre-restart quiet for quiet/recon
     const before = readFileSync(join(directory, 'quiet.json'), 'utf8')
     writeFileSync(journal, f.compacted.map((r: any) => JSON.stringify(r)).join('\n') + '\n')
     // Journal shape alone never selects the post-restart route.
-    await expect(run('quiet', context)).rejects.toThrow('missing or duplicate exact Slack acceptance')
+    await expectRejectionToThrow(run('quiet', context), 'missing or duplicate exact Slack acceptance')
     await run('server', { ...context, arg: '456' })
     const frozen = readFileSync(join(directory, 'restart.json'), 'utf8')
     expect(JSON.parse(frozen).quiet).toEqual(JSON.parse(before))
@@ -711,7 +712,7 @@ test('actual abandonment surface expects may-still-arrive and retains the Slack 
     api.push({ ...api[0], text: buildMessageAbandonedNotice(renderPersonaRef('alpha'), setup.sender), channel: 'OTHER', label: 'OTHER' })
     const failedBytes = api.map(r => JSON.stringify(r)).join('\n') + '\n'
     writeFileSync(slack, failedBytes)
-    await expect(run('surface', context)).rejects.toThrow('plain abandonment notice forbidden (observed count: 1)')
+    await expectRejectionToThrow(run('surface', context), 'plain abandonment notice forbidden (observed count: 1)')
     expect(readFileSync(join(evidenceDirectory, 'custody-slack.jsonl'), 'utf8')).toBe(failedBytes)
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
@@ -725,19 +726,19 @@ test.each(['release', 'abort', 'foreign-release', 'early-release', 'duplicate', 
       if (mode === 'early-release') {
         expect(() => releaseGate(directory, 'seed', nonce)).toThrow()
         writeFileSync(paths.release, '{}')
-        await expect(holdGate(directory, 'seed', nonce, controller.signal)).rejects.toThrow()
+        await expectRejectionToThrow(holdGate(directory, 'seed', nonce, controller.signal))
         return
       }
       if (mode === 'pre-aborted') {
         controller.abort()
-        await expect(holdGate(directory, 'seed', nonce, controller.signal)).rejects.toThrow()
+        await expectRejectionToThrow(holdGate(directory, 'seed', nonce, controller.signal))
         return
       }
       pending = holdGate(directory, 'seed', nonce, controller.signal)
       expect(JSON.parse(readFileSync(paths.entered, 'utf8')).nonce).toBe(nonce)
       if (mode === 'duplicate') {
         const entered = readFileSync(paths.entered, 'utf8')
-        await expect(holdGate(directory, 'seed', nonce, controller.signal)).rejects.toThrow()
+        await expectRejectionToThrow(holdGate(directory, 'seed', nonce, controller.signal))
         expect(readFileSync(paths.entered, 'utf8')).toBe(entered)
         expect(existsSync(paths.release)).toBe(false)
         expect(existsSync(paths.ended)).toBe(false)
@@ -748,7 +749,7 @@ test.each(['release', 'abort', 'foreign-release', 'early-release', 'duplicate', 
         expect(() => releaseGate(directory, 'seed', 'foreign')).toThrow()
         releaseGate(directory, 'seed', nonce)
       }
-      if (mode === 'abort' || mode === 'foreign-release') await expect(pending).rejects.toThrow()
+      if (mode === 'abort' || mode === 'foreign-release') await expectRejectionToThrow(pending)
       else await pending
       expect(JSON.parse(readFileSync(paths.ended, 'utf8')).outcome).toBe(mode === 'abort' || mode === 'foreign-release' ? 'failed' : 'released')
       expect(() => releaseGate(directory, 'seed', nonce)).toThrow()

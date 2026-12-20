@@ -9,6 +9,7 @@
  * entry need only `node:` and the committed tree, and the entry refuses
  * outside the image first.
  */
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
@@ -317,13 +318,13 @@ describe('the committed tree is what the generator writes', () => {
   })
 
   test('the generator refuses a directory outside the OS temp dir', async () => {
-    await expect(writeUpgradeFixtures(join(REPO_ROOT, 'tests', 'fixtures', 'not-the-upgrade-tree'))).rejects.toThrow('refused')
+    await expectRejectionToThrow(writeUpgradeFixtures(join(REPO_ROOT, 'tests', 'fixtures', 'not-the-upgrade-tree')), 'refused')
   })
 
   const COMMITTED_REFUSAL = 'refused: it is, holds or lies under the committed fixture tree'
 
   test('no test can rewrite the committed tree: the generator refuses it before the scratch guard', async () => {
-    await expect(writeUpgradeFixtures(UPGRADE_FIXTURE_DIR)).rejects.toThrow(COMMITTED_REFUSAL)
+    await expectRejectionToThrow(writeUpgradeFixtures(UPGRADE_FIXTURE_DIR), COMMITTED_REFUSAL)
   })
 
   test('a copy whose committed tree the scratch guard admits still refuses it, its parent and a path under it, even with a forged pass', async () => {
@@ -331,9 +332,9 @@ describe('the committed tree is what the generator writes', () => {
     const committed = copy.UPGRADE_FIXTURE_DIR
     expect(guardScratchDir(committed, 'the copy\'s committed tree')).toBeTruthy()
     for (const dir of [committed, dirname(committed), join(committed, 'nested')]) {
-      await expect(copy.writeUpgradeFixtures(dir)).rejects.toThrow(COMMITTED_REFUSAL)
+      await expectRejectionToThrow(copy.writeUpgradeFixtures(dir), COMMITTED_REFUSAL)
     }
-    await expect(copy.writeUpgradeFixtures(committed, Symbol('shared-channel-upgrade write'))).rejects.toThrow(COMMITTED_REFUSAL)
+    await expectRejectionToThrow(copy.writeUpgradeFixtures(committed, Symbol('shared-channel-upgrade write')), COMMITTED_REFUSAL)
     expect(existsSync(dirname(committed))).toBe(false)
   })
 

@@ -51,6 +51,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+import { expectRejection } from './test-helpers/promise-assertions.ts'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { EventEmitter } from 'node:events'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
@@ -1513,7 +1514,7 @@ describe('dialClearLatch: the production dial', () => {
     const http = fakeHttp(throwing ? err : undefined)
     const dialled = dialClearLatch(3101, A_NAME, http.requestFn)
     fail(http, err)
-    await expect(dialled).rejects.toBe(err)
+    expect(await expectRejection(dialled)).toBe(err)
   })
 
   test('a response aborted before its end rejects at the abort, with no end: a plain Error of the dial\'s own naming neither the persona nor the body read; the same body ended with no abort is answered', async () => {

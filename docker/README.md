@@ -6,7 +6,7 @@ cache as a separate image and don't get invalidated on every CSCB source edit.
 
 ## Images
 
-- **`cscb-ci-base:v18`** (built from `docker/Dockerfile.test.base`) — slow base
+- **`cscb-ci-base:v19`** (built from `docker/Dockerfile.test.base`) — slow base
   layers (apt deps incl. tmux, pinned Bun 1.4.4, nodejs, cozempic, agent-director and native
   Claude/Codex versions). Built lazily once per host. No checkout source
   inside; published CSCB tarballs are fixtures. From the repo build context
@@ -15,7 +15,7 @@ cache as a separate image and don't get invalidated on every CSCB source edit.
   `docker/install-real-codex.sh`, and no `package.json`. What it holds is in
   [What the base holds](#what-the-base-holds).
 - **The run's test image** (built from `docker/Dockerfile.test`,
-  `FROM cscb-ci-base:v18`) — adds `docker/entrypoint.sh`, `tests/`,
+  `FROM cscb-ci-base:v19`) — adds `docker/entrypoint.sh`, `tests/`,
   `testplans/`, the `testuser` account, and the `ENTRYPOINT`. It also copies
   the current tree's `docker/ad-client-check.sh` with mode `0755` over
   `/opt/agent-director/check/ad-client-check.sh`, refreshing the checker even
@@ -24,7 +24,7 @@ cache as a separate image and don't get invalidated on every CSCB source edit.
   tags it only `cscb-ci-run:<RUN_ID>-<PID>-test`, and removes it at the run's
   end (see [The run's images and tags](#the-runs-images-and-tags)). The build
   should complete in under 10 s on a warm base.
-- **`cscb-ci-live:v2`** (built from `docker/Dockerfile.live`, `FROM cscb-ci-base:v18`)
+- **`cscb-ci-live:v2`** (built from `docker/Dockerfile.live`, `FROM cscb-ci-base:v19`)
   — the `/ci-live` image (see [/ci-live](#ci-live-the-live-slack-acceptance-run)
   below). It adds Claude Code at a pinned version with auto-update off, the
   agent-director binary the runner stages, checked against the base's
@@ -38,12 +38,12 @@ cache as a separate image and don't get invalidated on every CSCB source edit.
   Built on every `/ci-live` run.
 
 - **The candidate test image** (`docker/Dockerfile.test.candidate`,
-  `FROM cscb-ci-base:v18`) — the explicit `/ci --ad-candidate-dist` overlay.
+  `FROM cscb-ci-base:v19`) — the explicit `/ci --ad-candidate-dist` overlay.
   Its base passes the same pinned-release/provenance gate before the candidate
   is installed; its verdict remains selective and cannot satisfy a release gate.
 
 - **The heavy run's image** (`docker/Dockerfile.real-agent`,
-  `FROM cscb-ci-base:v18`) — a self-contained packed `package.tgz`, tests and
+  `FROM cscb-ci-base:v19`) — a self-contained packed `package.tgz`, tests and
   `docker/real-agent-job.sh` and `docker/real-agent-codex-job.sh`, tagged `cscb-real-agent:<run-id>` and removed
   by `scripts/real-agent-matrix.ts`. Jobs select native Claude through
   agent-director, install runtime latest inside the container when needed,
@@ -113,11 +113,12 @@ bash /opt/cscb-ci/ubuntu-apt-install.sh install [--no-install-recommends] PACKAG
 bash /opt/cscb-ci/ubuntu-apt-install.sh nodesource-20
 ```
 
-`install` refreshes indexes and installs the requested packages. Each
-`nodesource-20` attempt first runs `dpkg --configure -a`, then the upstream
-NodeSource 20 setup pipeline, sharing the bounded setup phase. It then clears
-setup indexes, runs the bounded update, and runs install-phase dpkg recovery
-before installing `nodejs`.
+Each `install` attempt runs update (`apt-get --error-on=any update`),
+configure (`dpkg --configure -a`), install (download-only), then install-local
+(`--no-download`). Both install steps receive the same package arguments.
+Each `nodesource-20` attempt first runs a separate configure phase and the
+whole upstream NodeSource 20 setup pipeline, then clears setup indexes and
+runs that same update/configure/download/local sequence for `nodejs`.
 
 The helper accepts Ubuntu's `VERSION_CODENAME`, writes
 `mirror+file:/etc/apt/mirrors/ubuntu.list` sources for the base, updates and
@@ -128,43 +129,132 @@ The default mirror order is `http://mirrors.mit.edu/ubuntu`,
 `http://mirrors.edge.kernel.org/ubuntu`, then `http://archive.ubuntu.com/ubuntu`.
 
 Each attempt lists all mirrors with priorities 1 through N, lowest first.
-APT falls through per file on errors or inactivity; if a phase fails or
-reaches its wall limit, the next attempt rotates the entire order left once
-and clears indexes. Attempts equal the number of mirrors; the first success
-ends the loop.
+APT falls through per file on errors or inactivity.
+
+A failed or stalled phase, an explicit phase cap, a network phase's budget
+share or a reserved-turn limit moves to the next attempt, rotating priority
+and clearing indexes.
+For each network phase, the share is the remaining invocation budget divided
+by the mirrors not yet tried in that rotation; the last gets all that remains.
+
+The first rotation also reserves turns across the entire attempt, so successive
+network phases, local work and termination cannot starve later mirrors when
+the reserves fit. Let T be the configured total seconds, W the stall window,
+N the configured mirror count, and G = 7 s (5 s TERM/KILL, 1 s exit verification,
+1 s boundary-clock allowance). Compute once, rounding down to centiseconds:
+
+```text
+useful turn M = min(W, max(0.01 s, (T - (N - 1) * G) / N))
+reserve per later mirror R = G + M
+```
+
+At an attempt's start, with r later untried mirrors, keep the reserve only
+if the remaining budget is greater than r * R. That decision stays fixed for
+all phases of that attempt. Network and local work stop by the invocation
+deadline minus r * R; the existing cleanup then consumes at most G of that
+allocation, leaving a useful turn for the next mirror. Earlier network shares
+and explicit/local caps still apply. Baseline sampling and each new phase
+recheck that work deadline; a phase with no time left starts no command and
+ends the attempt as share-ended.
+
+With T = 540 s and W = 30 s, M = 30 s and R = 37 s for two or three mirrors.
+With two mirrors, mirror 1's work stops by elapsed 503 s; allowing G leaves
+mirror 2 at least 30 s. With three, mirror 1 stops by 466 s; after cleanup,
+mirror 2 can work through 503 s and clean up before mirror 3's final 30 s.
+These are reserve limits in addition to the per-phase shares; a progressing
+325 s first attempt can still succeed without a whole-attempt equal-share cut.
+
+For an 8 s total and two mirrors, M = 0.5 s and R = 7.5 s, so mirror 1's
+work stops by 0.5 s, allowing cleanup before mirror 2. If the reserves cannot
+fit, the existing total-budget rule takes precedence and may exhaust before
+every mirror is tried. For example, a 1 s total cannot hold a two-mirror
+reserve. The last untried mirror and deferred retries keep no reserve.
+
+After the rotation, mirrors stopped only for their share or reserve are retried with
+the remaining budget. Failed or stalled mirrors are not retried. The first
+success ends the loop; budget expiry ends it without starting further work.
 
 APT retries are zero, HTTP and HTTPS inactivity limits are 10 s, and
-`Dpkg::Use-Pty` is zero. Every install first runs `dpkg --configure -a` to
-resume interrupted work; recovery and install share one wall limit. Both the
-setup and install recovery shells ignore TERM, with KILL after the five-second
-grace if needed.
+`Dpkg::Use-Pty` is zero. Update, download-only install and the setup pipeline
+are watched about once a second.
 
+A phase stalls when its rolling 30 s window shows less than 262144 bytes
+(256 KiB) of progress and no new or changed completed file under
+`/var/lib/apt/lists` or `/var/cache/apt/archives`. Progress sums positive
+changes between consecutive samples of the regular-file byte total in both
+trees, including `partial/`; decreases never subtract earlier progress.
+Completed-file activity excludes `partial/` and includes same-size rewrites.
+Equality meets the floor; unchanged cached files and an old burst do not
+keep a silent phase alive, and a sub-floor partial-file trickle still stalls.
+
+This measures apt-file growth, including decompressed indexes, rather than
+wire throughput. Setup script/key downloads outside those trees are not
+counted, and setup's internal local work shares its watched window.
+
+Configure and install-local have separate 240 s limits and no progress test.
+Every phase also respects the remaining invocation budget and any reserved-turn work deadline.
+
+Each phase runs in its own process group under `timeout -k 5s`. On abort,
+the helper supervises the group through TERM, KILL after at most 5 s, and up
+to 1 s to verify exit before starting another mirror.
+
+The helper clears lists, retaining completed and partial archives across
+attempts; apt's own
+hooks or changed package versions/sources can still prevent their reuse.
 Dockerfiles retain responsibility for final index cleanup.
 
 | Override | Default | Meaning |
 |---|---|---|
 | `CSCB_APT_MIRRORS` | The three URLs above | Single line of HTTP(S) mirrors separated by spaces/tabs, in initial priority order |
-| `CSCB_APT_UPDATE_SECONDS` | `30` | Update wall limit (U), using `apt-get --error-on=any update` |
-| `CSCB_APT_INSTALL_SECONDS` | `90` | Dpkg recovery plus install wall limit (I) |
-| `CSCB_APT_SETUP_SECONDS` | `45` | Dpkg recovery plus NodeSource setup pipeline wall limit (S), including its apt work |
+| `CSCB_APT_STALL_SECONDS` | `30` | Rolling progress window in seconds for update, download and setup |
+| `CSCB_APT_STALL_BYTES` | `262144` | Minimum sum of positive apt-file byte deltas over that window, unless a completed file changed |
+| `CSCB_APT_TOTAL_SECONDS` | `540` | Total per invocation, shared across all phases and mirrors |
+| `CSCB_APT_LOCAL_SECONDS` | `240` | Wall limit for each configure and install-local phase |
 | `CSCB_APT_HTTP_SECONDS` | `10` | HTTP/HTTPS inactivity limit |
-| `CSCB_APT_ROOT` | `/` | Absolute source/config/list root for isolated fixtures; does not chroot apt |
+| `CSCB_APT_UPDATE_SECONDS` | Unset | Optional update wall cap |
+| `CSCB_APT_INSTALL_SECONDS` | Unset | Optional download-only install wall cap |
+| `CSCB_APT_SETUP_SECONDS` | Unset | Optional whole NodeSource setup pipeline wall cap, including its apt work |
+| `CSCB_APT_ROOT` | `/` | Absolute source/config/list/archive root for isolated fixtures; does not chroot apt |
 
-All four bounds must be positive integer seconds without a suffix (for example,
-`30`, not `30s`, `0` or `1.5`).
+All eight numeric bounds, when supplied, must be canonical decimal integers
+from `1` through `2147483647`, without leading zeros or a suffix (for example,
+`30`, not `030`, `30s`, `0` or `1.5`). An explicitly empty optional cap is
+invalid. Invalid bounds exit 2 before filesystem changes.
 
-Each network-bearing phase uses `timeout -k 5s`. With three mirrors, the
-conservative bounds including kill grace are `3 × (30+5+90+5) = 390 s` for
-packages and `3 × (45+5+30+5+90+5) = 540 s` for NodeSource: **930 s (15m30s)**
-across the base's two apt steps, leaving room within the scheduler's 30-minute
-build cap for other steps. Overrides change these totals.
+The monotonic clock samples a freshly forked subshell's start time from
+`/proc/self/stat` field 22, converting ticks to centiseconds with
+`getconf CLK_TCK`. It reads neither `/proc/uptime` nor inherited stdin.
 
-These limits use the job-scheduler README's “Bounded apt in job builds”
-mechanism with measured CSCB budgets. Measurement job
-`j20261214185902-31ee67` had good-mirror updates at most 6.4 s, base installs
-at most 19 s, NodeSource setup at most 19.3 s and nodejs download at most
-40.2 s. The recipe's 120/300 s limits alone allow 21.5 minutes per apt step,
-which would exceed the build cap across these two steps.
+Startup takes one sample and refuses immediately on failure, before changing
+sources or running a phase. Later samples try at most four times, pausing
+0.01, 0.04 and 0.1 s between failures (0.15 s total requested delay per sample).
+A recovered sample emits no extra diagnostic and never resets a deadline.
+
+The total budget starts at helper entry and never resets between
+phases or mirrors. Budget expiry takes precedence over phase failure, cap
+or stall and starts no further phase or mirror. Each invocation has a 540 s
+ceiling plus at most 5 s termination grace and 1 s exit verification.
+
+Retries consume those same deadlines; reserve another 1 s for samples at
+their boundaries, including the post-KILL sample that starts verification
+and a final budget check. The retry delays in those four boundary samples
+total at most 0.6 s; the 1 s reserve rounds up that allowance. These are
+requested-delay allowances, not bounds on OS scheduling or filesystem I/O.
+
+Every current kit calls the helper at most twice. Successful builds since
+2026-12-14T20:20Z took at most 572 s in total, apt included; using that whole
+build as a conservative allowance for other work gives
+`2 × (540 + 5 + 1 + 1) + 572 = 1666 s`, **134 s below the 1800 s build cap**.
+
+Overrides change this allocation. The scheduler's per-job image cleanup
+usually removes the apt layer, so this budget assumes no cache reuse.
+
+Good-mirror measurement job `j20261214185902-31ee67` recorded updates at most
+6.4 s, base installs at most 19 s, NodeSource setup at most 19.3 s and nodejs
+download at most 40.2 s. These are sizing context, not network phase caps;
+local work has its own limit and each network phase has its share of the
+remaining budget. The helper retains the job-scheduler README's “Bounded apt in job
+builds” mirror and recovery mechanism.
 
 The ordinary base build reads the helper from the repository context.
 Sched-lanes stages the archived helper into lane/heavy and Collab1 base
@@ -178,14 +268,76 @@ remain compatible with the classic builder. The TLA job image still uses its
 existing apt recipe (follow-up b.4ix).
 
 `CSCB-APT` diagnostics name `attempt`, its priority-1 `mirror`, and `phase`
-(`setup`, `update`, `install`); each attempt's first line adds `order=`.
+(`setup`, `update`, `configure`, `install`, `install-local`); each attempt's
+first phase line adds `order=` (configure in NodeSource mode, update otherwise)
+and, when a reserve fits, `reserve=` with the total reserved seconds to two
+decimal places. An absent `reserve` means no reserve is kept for that attempt.
 The mirror field is the attempt's first choice, not proof of which host served
 a file.
 
-Failed phases report `result=failed exit=...`; success reports
-`result=success` (exit 0), exhausted attempts `result=exhausted` (exit 1),
-and invalid arguments/configuration or local setup `result=invalid` with a
-reason (exit 2). See [the opt-in live fixture](../tests/README.md#live-apt-fail-over-probe)
+Phase starts, failures, stalls, share endings, mirror switches and success go to stdout; terminal exhaustion
+and invalid results go to stderr:
+
+```text
+CSCB-APT attempt=N phase=P result=failed exit=RC
+CSCB-APT attempt=N phase=P result=stalled bytes_window=B seconds=S
+CSCB-APT attempt=N phase=P result=share-ended share=S.ss elapsed=E.ee
+CSCB-APT switch attempt=N mirror=M next=M2 reason=REASON
+CSCB-APT attempt=N mirror=M result=success
+CSCB-APT result=exhausted attempts=N
+CSCB-APT result=exhausted reason=budget elapsed=E
+CSCB-APT clock-read-failed step=STEP status=RC attempts=N
+CSCB-APT result=invalid reason=CAUSE
+```
+
+Success exits 0; exhaustion or budget expiry exits 1. A stall emits no
+duplicate failed record; budget expiry emits no `attempts=` terminal record.
+`elapsed` is integer seconds at expiry observation, before group cleanup.
+On a share ending, `share` and `elapsed` are seconds with two decimal places;
+elapsed is measured before cleanup. Every mirror switch names the previous
+attempt and its reason (`failed`, `stalled` or `share`), including second-pass
+switches. A share ending emits no duplicate failed record. `attempts=N`
+counts all attempts, including retries of share-ended mirrors.
+The `share` field is the effective network or reserve allowance. A reserved
+phase that cannot start logs `share=0.00 elapsed=0.00`; its mirror is eligible
+for a deferred retry, and the following switch uses `reason=share`.
+
+A finished result keeps its exit status through EXIT cleanup, which needs no
+clock once its phase has stopped.
+
+An unfinished phase's cleanup retries its
+clock too; if that still fails, it sends group KILL without another wait or
+terminal result. Its fixed step diagnostic remains on stderr, the original
+exit status is kept, and no next mirror starts. GNU timeout's original
+deadline and `-k 5s` escalation remain an independent termination backstop
+while that supervisor is alive; this clockless fallback does not verify exit.
+
+Invalid arguments/configuration or local setup exits 2. Supervisor refusal
+causes are `clock-read-failed` (a failed or invalid clock stat read or
+`getconf CLK_TCK` result), `progress-read-failed` (byte sampling) and
+`phase-stop-failed` (group-exit verification); fix that environment failure
+before retrying. A live group surviving verification refuses the next mirror.
+
+Clock refusal adds the `clock-read-failed step=...` stderr line before the
+unchanged invalid result. `status` is the child's step code (11 through 16
+for `stat-read` through `clock-output`), the observed command/substitution
+status, or 1 for invalid clock-rate values. `attempts` is the number of
+samples tried (one at startup, at most four later).
+
+The closed step names are `getconf-clk-tck`, `clk-tck-format`,
+`clk-tck-overflow`, `stat-read`, `stat-delimiter`, `stat-fields`, `stat-ticks`,
+`stat-overflow`, `clock-output`, `command-substitution` and `retry-sleep`.
+
+The stat steps distinguish the read, comm delimiter, array parse, tick
+validation and conversion-overflow guard; `clock-output` is the numeric
+output step. An unrecognized substitution status is `command-substitution`,
+without attributing it to a particular child step.
+
+`retry-sleep` names a
+failed pause and reports the number of samples already attempted. Cleanup
+can add its own step diagnostic, but never a second terminal result.
+
+See [the opt-in live fixture](../tests/README.md#live-apt-fail-over-probe)
 for runtime evidence and its limits.
 
 ## What the base holds
@@ -362,7 +514,7 @@ git -C "$CSCB_AD_SRC_DIR" show "v$AD_VERSION:skills/install-agent-director/insta
 GH_TOKEN="$(gh auth token)" docker build --network=host \
   --secret id=gh_token,env=GH_TOKEN --progress=quiet \
   --build-context agent-director-install="$AD_INSTALL_CTX" \
-  -f docker/Dockerfile.test.base -t cscb-ci-base:v18 .
+  -f docker/Dockerfile.test.base -t cscb-ci-base:v19 .
 rm -rf "$AD_INSTALL_CTX"
 ```
 
@@ -383,7 +535,7 @@ rm -rf "$AD_INSTALL_CTX"
   `--progress=plain` to see which step failed and why.
 - **Check for build secrets by count only.** The inspection wrapper does
   not support `docker history`, so agents must skip this operator-only check.
-  For `cscb-ci-base:v18`, require a successful read of the full history and
+  For `cscb-ci-base:v19`, require a successful read of the full history and
   zero matches for `GH_TOKEN=` without displaying or logging the history.
 - **Earlier tags are retired.** Nothing names `v4` or an earlier tag. Tags
   before `v4` took the token as a build-arg, so their image history held its
@@ -560,11 +712,12 @@ relays the diagnostic verbatim and leaves recovery to the operator.
 ## When to bump the base image version
 
 The v16 base used Codex 0.159.2. Two different v17 images added either
-Codex 0.166.0 or pinned Bun 1.4.4. Use `cscb-ci-base:v18` for both together,
-including the [full Codex vendor tree and host check](#what-the-base-holds),
-so neither cached v17 image can stand in for this base.
+Codex 0.166.0 or pinned Bun 1.4.4. The v18 builds also differed. One
+included the [full Codex vendor tree and host check](#what-the-base-holds)
+and the other updated the apt helper. Use `cscb-ci-base:v19` for both,
+so neither cached v18 image can stand in for this base.
 
-Bump `cscb-ci-base`'s version tag (next, `v18` → `v19`) whenever you change
+Bump `cscb-ci-base`'s version tag (next, `v19` → `v20`) whenever you change
 `docker/Dockerfile.test.base`, its pins included: the release's
 `AD_VERSION`, `AD_COMMIT`, `AD_SHA256`, `AD_ADMIN_SHA256`,
 `AD_INSTALL_SH_SHA256`, independent `AD_CLIENT_VERSION` and
@@ -656,7 +809,7 @@ the pin revision. A live-only pin change leaves `cscb-ci-base`'s tag alone.
 To simulate a fresh host, remove the base tag by its name, and nothing else:
 
 ```sh
-docker rmi cscb-ci-base:v18
+docker rmi cscb-ci-base:v19
 /ci   # with CSCB_AD_SRC_DIR set; or run the hand build above
 ```
 
@@ -674,7 +827,7 @@ stop the check and follow [Safe Docker inspection](../docs/testing-guide.md#safe
 without a raw fallback.
 
 ```sh
-bun scripts/safe-docker-inspect.ts docker image inspect --format '{{.Id}}' cscb-ci-base:v18
+bun scripts/safe-docker-inspect.ts docker image inspect --format '{{.Id}}' cscb-ci-base:v19
 ```
 
 Then edit a comment in (e.g.) `tests/integration/test-1-install-startup.sh`
@@ -1134,7 +1287,7 @@ The sweep never touches:
 
 - anything whose owner is alive;
 - any `cscb-live=1` container, or any container without `cscb-ci=1`;
-- any other tag shape, such as `cscb-ci:latest`, `cscb-ci-base:v18`,
+- any other tag shape, such as `cscb-ci:latest`, `cscb-ci-base:v19`,
   `cscb-ci-live:v2` or a lane tag like `cscb-ci-l5:m5`;
 - an image that still has a tag, or an image with no owner label;
 - any file beside the lock but a dead owner's reservation;
@@ -2290,7 +2443,7 @@ run command) is in `ci-live/README.md`. The skill is `.claude/skills/ci-live/SKI
 runner lives in `ci-live/` and is not part of the npm package.
 
 A full run includes two native Guided Setup conversations and needs this
-host's existing Codex login, `cscb-ci-base:v18`, matching
+host's existing Codex login, `cscb-ci-base:v19`, matching
 runner/testuser UIDs, and app D available in `d-home` and `coordination`.
 `Dockerfile.live` rebuilds `cscb-ci-live:v2` and verifies as `testuser` that
 `/usr/local/bin/codex` resolves to `/opt/codex/0.166.0/bin/codex` and reports
@@ -2663,7 +2816,7 @@ against the runtime record and proves the client accepts it.
   - Anything else (a missing or malformed release record, steps 1
     (tarball) to 4 (exports), a missing check script, the check's refusal or
     usage error):
-    `ERROR: the base image's global agent-director client or its ad-client check failed (the line above names what failed): the base image cscb-ci-base:v18 predates this tree's docker/Dockerfile.test.base or docker/ad-client-check.sh; bump the base image version as the When to bump the base image version section of docker/README.md describes`.
+    `ERROR: the base image's global agent-director client or its ad-client check failed (the line above names what failed): the base image cscb-ci-base:v19 predates this tree's docker/Dockerfile.test.base or docker/ad-client-check.sh; bump the base image version as the When to bump the base image version section of docker/README.md describes`.
 
   Whichever line it is, the run reports a `container` FAIL row for the failed
   build, `docker build of the live image failed (exit N)`, followed by what

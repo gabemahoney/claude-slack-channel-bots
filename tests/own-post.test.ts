@@ -3,6 +3,7 @@
  * Thread Memory, delivery queue and membership readers.
  * SPDX-License-Identifier: MIT
  */
+import { expectResolution } from './test-helpers/promise-assertions.ts'
 import { afterEach, describe, expect, test } from 'bun:test'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -99,7 +100,7 @@ describe('the own-post observer', () => {
     const error = new Error('injected append fault'), faults: unknown[] = []
     const observer = createOwnPostObserver(() => ({ startOperation: () => ({ operation: operation(), ready: Promise.reject(error) }), endOperation() {} }),
       e => { faults.push(e); if (throws) throw new Error('injected reporting fault') })
-    await expect(observer.start('alpha', 'text', TARGET, CONTENT)!.ready!).resolves.toBeUndefined()
+    expect(await expectResolution(observer.start('alpha', 'text', TARGET, CONTENT)!.ready!)).toBeUndefined()
     expect(faults).toEqual([error])
   })
 
@@ -341,7 +342,7 @@ describe('own-post registration and outcomes', () => {
     const h = await fixture()
     if (failure !== 'outcome') h.io.fail('writeSync')
     const post = h.begin()
-    await expect(post.ready!).resolves.toBeUndefined()
+    expect(await expectResolution(post.ready!)).toBeUndefined()
     if (failure === 'intent') h.io.heal()
     if (failure === 'outcome') h.io.fail('writeSync')
     const release = h.owner.retainOutcomes('alpha', [post.id])

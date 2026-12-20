@@ -1,3 +1,4 @@
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from 'bun:test'
 import { chmodSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
@@ -58,22 +59,37 @@ function boundedAptRecipe(text: string): string {
 }
 
 const fixtureSeeds = new Map<string, string>()
+const fixtureSeedFailures = new Map<string, Error>()
 const fixtureSeedBuilds = new Map<string, number>()
 const fixtureSeedDigests = new Map<string, string>()
 const seedRoots: string[] = []
 
 function fixtureSeed(key: string, build: (root: string) => void): string {
+  const failed = fixtureSeedFailures.get(key)
+  if (failed) throw failed
   const cached = fixtureSeeds.get(key)
   if (cached) return cached
   const count = (fixtureSeedBuilds.get(key) ?? 0) + 1
   fixtureSeedBuilds.set(key, count)
   expect(count, `fixture seed rebuilt: ${key}`).toBe(1)
-  const root = mkdtempSync(join(tmpdir(), 'sched-lanes-seed-'))
-  seedRoots.push(root)
-  build(root)
-  fixtureSeedDigests.set(root, treeDigest(root))
-  fixtureSeeds.set(key, root)
-  return root
+  let root: string | undefined
+  try {
+    root = mkdtempSync(join(tmpdir(), 'sched-lanes-seed-'))
+    seedRoots.push(root)
+    build(root)
+    const digest = treeDigest(root)
+    fixtureSeedDigests.set(root, digest)
+    fixtureSeeds.set(key, root)
+    return root
+  } catch (cause) {
+    let failure = new Error(`fixture seed failed: ${key}`, { cause })
+    try { if (root) rmSync(root, { recursive: true, force: true }) }
+    catch (cleanup) {
+      failure = new AggregateError([cause, cleanup], `fixture seed failed: ${key}; partial root cleanup failed`, { cause })
+    }
+    fixtureSeedFailures.set(key, failure)
+    throw failure
+  }
 }
 function copyFixtureSeed(source: string, destination: string) {
   // cpSync copies file contents, including .git; writable copies never share
@@ -100,10 +116,16 @@ afterAll(() => {
 const goodCollab = { problems: [], results: [] }
 const ISOLATIONS: BurstIsolation[] = ['exclusive-parallel', 'exclusive-serial', 'exclusive-per-host']
 const UNPINNED_ISOLATIONS: BurstIsolation[] = ['exclusive-parallel', 'exclusive-serial']
-// dev2: fresh driver 4.93 s, placement matrices 4.37–4.57 s, sibling merge 2.57 s.
-// Archive/pack/proof children allow 120 s; add 15 s (about 3x the measured max)
-// for remaining case work, scheduling, output and cleanup on a loaded host.
+// Four-CPU job: sibling before reducing its inputs was 3.4 s median / 5.0 s max
+// idle, 5.7 / 6.2 s with eight busy loops (3/30 timeouts). At the excessive
+// 192-loop load, real-checkout git archive alone took 99–118 s. Keep 120 s
+// archive/pack/proof child limits plus 15 s for remaining work and error output.
+// Small-source recovery cases keep the default timeout after cutting their cost.
 const SLOW_DRIVER_CASE_TIMEOUT_MS = 120_000 + 15_000
+// Cold HEAD seed: 1.2 s median / 2.5 s max idle; extreme-load archive 99–118 s.
+// Exceed command()'s 120 s child guard by 60 s for extraction, hashing and cleanup.
+// The compact source hook derives its input from this same immutable archive.
+const FIXTURE_ARCHIVE_SEED_TIMEOUT_MS = 120_000 + 60_000
 // Bound only a hung completion handshake; allow setup/launch their own guards.
 const COLLAB_LAUNCH_HANDSHAKE_TIMEOUT_MS = 10_000
 // dev2: the 1,920-poll case took 22-27 ms over 50 idle runs after batching
@@ -326,7 +348,7 @@ describe('b.4uo exclusive timing batch regressions', () => {
     const s = state(), output = scratch(), calls: string[] = []
     s.burstIsolation = isolation
     expect(() => submitArgs(output, s, s.plan.jobs[0]!, BURST_HOSTS[0])).toThrow()
-    await expect(runJobs(output, s, forbiddenScheduler(calls), () => {})).rejects.toThrow()
+    await expectRejectionToThrow(runJobs(output, s, forbiddenScheduler(calls), () => {}))
     expect(calls).toEqual([])
     expect(s.jobs).toEqual({})
   })
@@ -415,11 +437,11 @@ describe('b.4uo exclusive timing batch regressions', () => {
       async submit(args) { calls.push(args); throw new Error('lost selected batch reply') },
     }
     const save = () => saveJson(join(output, 'jobs.json'), s)
-    await expect(runJobs(output, s, scheduler, save)).rejects.toThrow('lost selected batch reply')
+    await expectRejectionToThrow(runJobs(output, s, scheduler, save), 'lost selected batch reply')
     const saved: RunState = JSON.parse(readFileSync(join(output, 'jobs.json'), 'utf8'))
     expect(saved.jobs[batch.key]!.phase).toBe('submitting')
     expect(saved.canaries[batch.key]).toBe(canary)
-    await expect(runJobs(output, saved, scheduler, () => {})).rejects.toThrow('Unconfirmed submission')
+    await expectRejectionToThrow(runJobs(output, saved, scheduler, () => {}), 'Unconfirmed submission')
     expect(calls).toHaveLength(1)
     expect(calls[0]).toContain(`SCHED_CANARY=${canary}`)
     assertNoLeak({ saved, calls })
@@ -497,7 +519,7 @@ describe('b.4uo TR-2 submission boundary matrix', () => {
           expect(args.slice(args.indexOf('--') + 1)).toEqual(f.target.scripts)
           assertNoLeak(args)
         }
-      } else if (refused) await expect(runJobs(f.output, f.s, f.scheduler, f.save)).rejects.toThrow(reason)
+      } else if (refused) await expectRejectionToThrow(runJobs(f.output, f.s, f.scheduler, f.save), reason)
       else {
         await runJobs(f.output, f.s, f.scheduler, f.save)
         expect(f.submitted).toHaveLength(f.jobs.length)
@@ -625,7 +647,7 @@ describe('scheduler plan and options', () => {
     expect(after.jobs).toEqual(before.jobs)
     expect(() => assertCoverage(after, f.archived)).not.toThrow()
     assertNoLeak({ before, after })
-  })
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
   test('strict SHA and part selection; scheduler-only subsets remain incomplete', () => {
     for (const value of ['HEAD', 'abcd', sha + '\n', 'z'.repeat(40)]) expect(() => fullCommit(value)).toThrow()
     expect(parseArgs([sha, '--output', '/tmp/fixture', '--parts', 'bursts,heavy']).parts).toEqual(['bursts', 'heavy'])
@@ -732,7 +754,7 @@ describe('submit-once host lanes', () => {
         ? [{ id: 'jOTHER', error: 'private-record-error-bvan' }] : mode === 'unreadable-null' ? null : mode === 'unreadable-object' ? {} : 'invalid' }
       return mode === 'not-json' ? 'not json' : mode === 'missing-jobs' ? {} : { jobs: [null] }
     }
-    await expect(runJobs(output, s, f.scheduler, () => {})).rejects.toThrow('--resume')
+    await expectRejectionToThrow(runJobs(output, s, f.scheduler, () => {}), '--resume')
     expect(f.submissions.some(args => args.includes('--exclusive'))).toBe(false)
     expect(s.jobs[s.plan.jobs[0]!.key]).toBeUndefined()
   })
@@ -744,7 +766,7 @@ describe('submit-once host lanes', () => {
       ...['succeeded', 'failed', 'out-of-memory', 'timed-out', 'disk-exceeded', 'cancelled', 'build-failed', 'rejected', 'infrastructure-error'].map(state => ({ ...row, state })),
     ] })
     f.interrupt()
-    await expect(runJobs(output, s, f.scheduler, () => {})).rejects.toThrow('interrupted')
+    await expectRejectionToThrow(runJobs(output, s, f.scheduler, () => {}), 'interrupted')
     expect(f.submissions.filter(args => args.includes('--exclusive'))).toHaveLength(1)
     f.scheduler.list = async () => { throw new Error('must not list for an already recorded batch') }
     await runJobs(output, s, f.scheduler, () => {})
@@ -780,7 +802,7 @@ describe('submit-once host lanes', () => {
       return id
     }
     f.interrupt()
-    await expect(runJobs(output, s, f.scheduler, save)).rejects.toThrow('interrupted')
+    await expectRejectionToThrow(runJobs(output, s, f.scheduler, save), 'interrupted')
     expect(f.submissions).toHaveLength(limit + 3) // burst slots and all three non-exclusive heavy jobs
     expect(f.submissions.filter(args => !args.includes('--exclusive'))).toHaveLength(3)
     s = JSON.parse(readFileSync(join(output, 'jobs.json'), 'utf8'))
@@ -826,10 +848,10 @@ describe('submit-once host lanes', () => {
           if (f.submissions.length === limit) throw new Error('lost reply')
           return id
         }
-        await expect(runJobs(output, s, f.scheduler, save)).rejects.toThrow('lost reply')
+        await expectRejectionToThrow(runJobs(output, s, f.scheduler, save), 'lost reply')
         const saved: RunState = JSON.parse(readFileSync(join(output, 'jobs.json'), 'utf8'))
         expect(Object.values(saved.jobs).filter(record => record.phase === 'submitting')).toHaveLength(1)
-        await expect(runJobs(output, saved, f.scheduler, save)).rejects.toThrow('Unconfirmed submission')
+        await expectRejectionToThrow(runJobs(output, saved, f.scheduler, save), 'Unconfirmed submission')
         expect(f.submissions).toHaveLength(limit)
       } else {
         const wait = f.scheduler.wait
@@ -840,9 +862,9 @@ describe('submit-once host lanes', () => {
           if (mode === 'unconfirmed-stop') status.reason = 'remote stop unconfirmed'
         }
         if (mode === 'unconfirmed-stop') {
-          await expect(runJobs(output, s, f.scheduler, save)).rejects.toThrow('host lane remains held')
+          await expectRejectionToThrow(runJobs(output, s, f.scheduler, save), 'host lane remains held')
           const saved: RunState = JSON.parse(readFileSync(join(output, 'jobs.json'), 'utf8'))
-          await expect(runJobs(output, saved, f.scheduler, save)).rejects.toThrow('host lane remains held')
+          await expectRejectionToThrow(runJobs(output, saved, f.scheduler, save), 'host lane remains held')
           expect(f.submissions).toHaveLength(limit + 3)
         } else {
           await runJobs(output, s, f.scheduler, () => {})
@@ -858,7 +880,7 @@ describe('submit-once host lanes', () => {
     second.key = 'forged-bursts'
     s.plan.jobs.push(second)
     s.canaries[second.key] = 'b'.repeat(32)
-    await expect(runJobs(output, s, f.scheduler, () => {})).rejects.toThrow()
+    await expectRejectionToThrow(runJobs(output, s, f.scheduler, () => {}))
     expect(f.submissions).toEqual([])
   })
   test.each(['exclusive-per-host'] as const)('%s: one exclusive batch survives partial waits and resume; no second submits', async isolation => {
@@ -866,7 +888,7 @@ describe('submit-once host lanes', () => {
     s.burstIsolation = isolation
     let saves = 0
     f.interrupt()
-    await expect(runJobs(output, s, f.scheduler, () => { saves++ })).rejects.toThrow('interrupted')
+    await expectRejectionToThrow(runJobs(output, s, f.scheduler, () => { saves++ }), 'interrupted')
     expect(f.submissions).toHaveLength(4)
     expect(Object.values(s.jobs).every(r => r.phase === 'submitted' && r.id)).toBe(true)
     const firstStatus = f.statuses.values().next().value!
@@ -879,20 +901,20 @@ describe('submit-once host lanes', () => {
   test('lost submit reply keeps intent and refuses automatic retry on resume', async () => {
     const s = state(), output = scratch(), f = fake(s, output)
     f.scheduler.submit = async () => { throw new Error('lost reply') }
-    await expect(runJobs(output, s, f.scheduler, () => {})).rejects.toThrow('lost reply')
+    await expectRejectionToThrow(runJobs(output, s, f.scheduler, () => {}), 'lost reply')
     expect(Object.values(s.jobs)[0]?.phase).toBe('submitting')
-    await expect(runJobs(output, s, f.scheduler, () => {})).rejects.toThrow('Unconfirmed submission')
+    await expectRejectionToThrow(runJobs(output, s, f.scheduler, () => {}), 'Unconfirmed submission')
   })
   test.each(['wrong-request', 'wrong-remote', 'similar-prefix', 'missing-request'])('host placement refuses %s', async bad => {
     const s = state(), output = scratch(), f = fake(s, output)
     f.interrupt()
-    await expect(runJobs(output, s, f.scheduler, () => {})).rejects.toThrow('interrupted')
+    await expectRejectionToThrow(runJobs(output, s, f.scheduler, () => {}), 'interrupted')
     const status = f.statuses.values().next().value!
     if (bad === 'wrong-request') status.requested_host = 'another-host'
     if (bad === 'missing-request') delete status.requested_host
     if (bad === 'wrong-remote') status.remote_host = 'another-host.example.invalid'
     if (bad === 'similar-prefix') status.remote_host = status.requested_host + '2.example.invalid'
-    await expect(runJobs(output, s, f.scheduler, () => {})).rejects.toThrow('Burst placed on a different host')
+    await expectRejectionToThrow(runJobs(output, s, f.scheduler, () => {}), 'Burst placed on a different host')
     expect(f.submissions).toHaveLength(4)
   })
   test('terminal build failure with no run exit frees its host lane', async () => {
@@ -909,7 +931,7 @@ describe('submit-once host lanes', () => {
   test('pinned AD failure precedes every submit; success runs once across resume', async () => {
     const s = state(), output = scratch(), f = fake(s, output); s.latestChecked = false
     let checks = 0
-    await expect(admitAndRun(output, repo, s, f.scheduler, () => {}, async () => { checks++; throw new Error('stale AD') })).rejects.toThrow('stale AD')
+    await expectRejectionToThrow(admitAndRun(output, repo, s, f.scheduler, () => {}, async () => { checks++; throw new Error('stale AD') }), 'stale AD')
     expect(f.submissions).toHaveLength(0)
     await admitAndRun(output, repo, s, f.scheduler, () => {}, async () => { checks++ })
     await admitAndRun(output, repo, s, f.scheduler, () => {}, async () => { throw new Error('second lookup') })
@@ -1391,7 +1413,7 @@ describe('clean commit and collab1 operator boundary', () => {
     const proof = proveCollabCommit(repo, commit, commit, root)
     expect(proof.objects.map(o => o.path)).toEqual([...COLLAB_PROOF_PATHS])
     expect(proof.objects.every(o => o.scheduler === o.collab1 && /^[a-f0-9]{40}$/.test(o.scheduler))).toBe(true)
-  })
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
   test('transport sends only archived tree/plain kit; no host-key options, no credential', async () => {
     const calls: { argv: string[]; input?: Uint8Array }[] = []
     const transfer = { async call(argv: string[], input?: Uint8Array) { calls.push({ argv, input }); return { code: 0, text: '' } } }
@@ -1515,7 +1537,7 @@ describe('clean commit and collab1 operator boundary', () => {
     mkdirSync(runDir, { recursive: true })
     if (started) writeFileSync(join(runDir, 'started'), '')
     if (manifestAt === 0) writeFileSync(join(runDir, 'manifest.json'), manifest)
-    await expect(collectCollab({ async call(argv) { calls.push(argv); return { code: 255, text: '' } } }, remote, root)).rejects.toThrow()
+    await expectRejectionToThrow(collectCollab({ async call(argv) { calls.push(argv); return { code: 255, text: '' } } }, remote, root))
     // Only sleep is accelerated; execute the actual captured wait unchanged.
     // Record the final count once, including explicit exits, rather than doing
     // filesystem I/O on every poll. The EXIT trap preserves the wait's status.
@@ -1614,7 +1636,7 @@ describe('clean commit and collab1 operator boundary', () => {
       return { code: 0, text: JSON.stringify(manifest) }
     } }, remote, output)
     if (stripPreserve) {
-      await expect(collection).rejects.toThrow('Incomplete collab1 evidence transfer')
+      await expectRejectionToThrow(collection, 'Incomplete collab1 evidence transfer')
       expect(treeDigest(destination)).not.toBe(manifest.exportHash)
     } else {
       expect(await collection).toEqual(manifest)
@@ -1826,10 +1848,76 @@ function configureFixtureGit(tree: string, home: string) {
   fixtureGit(tree, home, 'config', 'user.email', 'test@example.invalid')
   fixtureGit(tree, home, 'config', 'commit.gpgsign', 'false')
 }
+function archiveFixtureSeed(sourceRepo: string, commit: string): string {
+  return fixtureSeed(`archive:${commit}`, output => { archiveCommit(sourceRepo, commit, output) })
+}
 function archiveFixtureCopy(sourceRepo: string, commit: string, root: string): string {
-  const seed = fixtureSeed(`archive:${commit}`, output => { archiveCommit(sourceRepo, commit, output) })
+  const seed = archiveFixtureSeed(sourceRepo, commit)
   copyFixtureSeed(seed, root)
   return join(root, 'tree')
+}
+let fixtureHead: string
+beforeAll(function prepareArchiveFixtureSeed() {
+  const home = mkdtempSync(join(tmpdir(), 'sched-lanes-head-'))
+  try {
+    fixtureHead = fixtureGit(repo, home, 'rev-parse', 'HEAD')
+    archiveFixtureSeed(repo, fixtureHead)
+  } finally { rmSync(home, { recursive: true, force: true }) }
+}, FIXTURE_ARCHIVE_SEED_TIMEOUT_MS)
+
+// Real planner/reader imports, their runtime closure and kit inputs. This is a
+// planning-only source: fake transfers never run its integration scripts.
+const COLLAB_SOURCE_FILES = [
+  'scripts/ci-run.ts', 'scripts/ci-verdict.ts', 'scripts/codex-login.ts',
+  'scripts/real-agent-matrix.ts', 'scripts/non-reclaimable-memory.ts',
+  'scripts/safe-docker-inspect.ts', 'scripts/lib/ad-latest.ts', 'src/codex-config-keys.ts',
+  'tests/fixtures/claude-covered-versions.ts', 'tests/integration/fixtures/transcript-receipts.ts',
+  'tests/real-agent/ai-failure-diagnostics.ts', 'tests/real-agent/codex-failure-snapshot.ts',
+  'tests/real-agent/codex-failure.ts', 'tests/real-agent/native-task-notification.ts',
+  'tests/real-agent/real-debug-log.ts', 'tests/ci-durations.tsv',
+  'docker/Dockerfile.test.base', 'docker/ad-client-check.sh', 'docker/install-real-agents.sh',
+  'docker/install-real-codex.sh', APT_HELPER,
+]
+let collabSource: { repo: string; commit: string }
+beforeAll(async function prepareCollabSourceFixture() {
+  const seed = fixtureSeed(`collab-source:${fixtureHead}`, root => {
+    const source = join(archiveFixtureSeed(repo, fixtureHead), 'tree'), tree = join(root, 'repo'), home = join(root, 'git-home')
+    mkdirSync(tree); mkdirSync(home)
+    const scripts = ['tests/integration', 'tests/real-agent'].flatMap(dir =>
+      readdirSync(join(source, dir)).filter(file => file.endsWith('.sh')).map(file => `${dir}/${file}`))
+    for (const file of [...COLLAB_SOURCE_FILES, ...scripts]) {
+      const target = join(tree, file)
+      mkdirSync(resolve(target, '..'), { recursive: true })
+      cpSync(join(source, file), target)
+    }
+    fixtureGit(tree, home, 'init', '-q'); configureFixtureGit(tree, home)
+    fixtureGit(tree, home, 'add', '.')
+    fixtureGit(tree, home, 'commit', '-q', '-m', 'collab1 planning fixture\n\nCo-authored-by: Codex <noreply@openai.com>')
+  })
+  const tree = join(seed, 'repo'), commit = fixtureGit(tree, join(seed, 'git-home'), 'rev-parse', 'HEAD')
+  const archived = await commitModules(tree), expected = plan()
+  const actual = makePlan(tree, archived, { ...expected, commit })
+  // collabFixture consumes only these two jobs, independent of SHA/latest/parts.
+  for (const key of ['test-41', 'job-codex']) {
+    expect(actual.jobs.find(job => job.key === key)).toEqual(expected.jobs.find(job => job.key === key))
+  }
+  collabSource = { repo: tree, commit }
+}, FIXTURE_ARCHIVE_SEED_TIMEOUT_MS)
+
+function attemptSnapshot(root: string) {
+  const entries: { path: string; directory: boolean; metadata: bigint[]; digest?: string }[] = []
+  const visit = (path: string, relative: string) => {
+    const st = lstatSync(path, { bigint: true }), directory = st.isDirectory()
+    if (!directory && !st.isFile()) throw new Error('Attempt contains a non-regular entry')
+    // Include the root and all directory timestamps to catch transient entries;
+    // atime alone is excluded because merely reading an archive can change it.
+    const digest = relative === 'collab1-state.json' || relative === 'collab1-failure.json'
+      ? createHash('sha256').update(readFileSync(path)).digest('hex') : undefined
+    entries.push({ path: relative, directory, metadata: [st.dev, st.ino, st.mode, st.size, st.mtimeNs, st.ctimeNs], digest })
+    if (directory) for (const name of readdirSync(path).sort()) visit(join(path, name), relative ? `${relative}/${name}` : name)
+  }
+  visit(root, '')
+  return entries
 }
 function committedFixtureSeed(kind: string, commit: string, edit: (tree: string) => void): string {
   return fixtureSeed(`committed:${kind}:${commit}`, root => {
@@ -2867,7 +2955,7 @@ describe('per-script selection regression', () => {
       },
     }
     const save = () => saveJson(join(output, 'jobs.json'), s)
-    await expect(runJobs(output, s, scheduler, save)).rejects.toThrow('selection fixture interrupted wait')
+    await expectRejectionToThrow(runJobs(output, s, scheduler, save), 'selection fixture interrupted wait')
     expect(submissions).toHaveLength(limit)
     await runJobs(output, s, scheduler, save)
     expect(peak).toBeLessThanOrEqual(limit)
@@ -2888,7 +2976,7 @@ describe('per-script selection regression', () => {
     s.jobs = { [job.key]: { phase: 'submitted', id: row.id, host: BURST_HOSTS[0] } }
     Object.assign(row.status!, { requested_host: UNPINNED_ISOLATIONS.includes(isolation) ? null : BURST_HOSTS[0], exclusive: true, remote_host: 'outside-host.example.invalid' })
     const scheduler: Scheduler = { ...forbiddenScheduler([]), async status() { return row.status! } }
-    await expect(runJobs(output, s, scheduler, () => {})).rejects.toThrow(/different host/)
+    await expectRejectionToThrow(runJobs(output, s, scheduler, () => {}), /different host/)
     const verdict = mergeVerdict(output, p, rows, modules, goodCollab, s)
     expect(verdict.outcome).toBe('FAIL')
     expect(verdict.reasons).toContain(`${job.key}: Burst placed on a different host`)
@@ -3151,7 +3239,7 @@ describe('per-script selection regression', () => {
       expect(mergeVerdict(root, p, evidence(p, root), currentModules, goodCollab, identity(p)).outcome).toBe('FAIL')
     }
     assertNoLeak({ current, args })
-  })
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
 })
 
 // b.feo gap 2: the real archived five-argument planner supplies AI trials;
@@ -3496,7 +3584,7 @@ describe('extra real gate inventory regression', () => {
     expect(p.otherLanes.lane2a).toContain('test-71-fmk-real-memory.sh')
     expect(() => assertCoverage(p, f.archived)).not.toThrow()
     assertNoLeak(p)
-  })
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
 
   test('ten-gate full dry run exits zero and writes all ten gates in each Claude command', async () => {
     const f = tenGateFixture(), output = join(scratch(), 'run'), calls: string[] = []
@@ -3547,7 +3635,7 @@ describe('extra real gate inventory regression', () => {
       expectGateRefusal(() => assertCoverage(changed, f.archived), GATE_DISK_REFUSAL)
     }
     assertNoLeak(p)
-  })
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
 
   for (const kind of ['missing', 'duplicate'] as const) {
     test(kind + ' extra gate filename refuses before archived discovery with the exact disk literal', async () => {
@@ -3561,7 +3649,7 @@ describe('extra real gate inventory regression', () => {
         expectGateRefusal(() => makePlan(f.tree, f.archived, f.inputs), GATE_DISK_REFUSAL)
         expect(discover).not.toHaveBeenCalled()
       } finally { discover.mockRestore() }
-    })
+    }, SLOW_DRIVER_CASE_TIMEOUT_MS)
 
     test.each([false, true])(kind + ' extra gate filename prints all three surfaces and submits nothing (selective=%s)', async selective => {
       const f = await gateArchive(undefined, tree => {
@@ -3589,7 +3677,7 @@ describe('extra real gate inventory regression', () => {
     const f = await brokenGatePrefix(kind)
     expect(f.archived.matrix.GATE_SLUGS).toHaveLength(9)
     expectGateRefusal(() => makePlan(f.tree, f.archived, f.inputs), 'Heavy inventory constants drift')
-  })
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
 
   for (const kind of ['dropped', 'reordered'] as const) {
     test.each([false, true])(kind + ' reviewed prefix prints all three surfaces and submits nothing (selective=%s)', async selective => {
@@ -3617,7 +3705,7 @@ describe('extra real gate inventory regression', () => {
       expectGateRefusal(() => makePlan(f.tree, f.archived, f.inputs), GATE_DISK_REFUSAL)
       expect(discover).not.toHaveBeenCalled()
     } finally { discover.mockRestore() }
-  })
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
 
   test('saved coverage rejects a repeated-marker substitute even when partition and matrices agree', async () => {
     const f = await gateArchive(), p = makePlan(f.tree, f.archived, f.inputs)
@@ -3628,7 +3716,7 @@ describe('extra real gate inventory regression', () => {
     }
     expectGateRefusal(() => assertCoverage(p, f.archived), GATE_DISK_REFUSAL)
     assertNoLeak(p)
-  })
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
 
   test.each(['shadow-fmk-real-memory', 'real-memory'])('the safe extra slug %s coexists with memory as a distinct gate', async slug => {
     const file = 'test-72-fmk-real-' + slug + '.sh'
@@ -3642,7 +3730,7 @@ describe('extra real gate inventory regression', () => {
     expect(planApi.inventoryCounts(p)).toEqual({ claudeByContainer: [14, 36, 14], claude: 64, codex: 15, total: 79 })
     expect(() => assertCoverage(JSON.parse(JSON.stringify(p)), f.archived)).not.toThrow()
     assertNoLeak(p)
-  })
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
 
   test.each([false, true])('a .sh.bak file is ignored by gate lookup (real memory file missing=%s)', async missing => {
     const f = await gateArchive(undefined, tree => {
@@ -3657,7 +3745,7 @@ describe('extra real gate inventory regression', () => {
       expect(planApi.inventoryCounts(p)).toEqual({ claudeByContainer: [13, 35, 13], claude: 61, codex: 15, total: 76 })
       assertNoLeak(p)
     }
-  })
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
 
   test('collab1-part plans the ten-gate fixture archive through a fake transport', async () => {
     const f = tenGateFixture(), root = scratch(), output = join(root, 'run'), calls: string[][] = []
@@ -4099,7 +4187,7 @@ describe('b.qms collab1 pre-launch recovery', () => {
   }
 
   async function failedStart(failedCall: 1 | 2 | 3) {
-    const output = scratch(), commit = fixtureGit(repo, output, 'rev-parse', 'HEAD')
+    const output = scratch(), { commit } = collabSource
     const calls: string[][] = [], phases: string[] = [], token = fakeToken('', 'collab-start-failure')
     const path = join(output, 'collab1-state.json')
     const result = await capturedDriver(output, () => runCollabPart([commit, '--output', output], {
@@ -4109,7 +4197,7 @@ describe('b.qms collab1 pre-launch recovery', () => {
         // Immediate canned replies only: never execute a remote shell or wait.
         return { code: calls.length >= failedCall ? 255 : 0, text: token }
       },
-    }))
+    }, collabSource.repo))
     const reason = failedCall === 1 ? 'collab1 SSH/archive failed; check operator host-key, bastion and reachability (no retry)'
       : failedCall === 2 ? 'collab1 SCP kit failed (no retry)' : 'collab1 launch unconfirmed; resume only, never relaunch'
     expectFailure(output, commit, result, reason)
@@ -4132,7 +4220,7 @@ describe('b.qms collab1 pre-launch recovery', () => {
     const saved = readFileSync(f.path), uploadHash = treeDigest(join(f.output, 'collab1-upload'))
     const result = await capturedDriver(f.output, () => runCollabPart([f.commit, '--output', f.output, ...(resume ? ['--resume'] : [])], {
       async call(argv) { calls.push(argv); return { code: 125, text: fakeToken('', 'forbidden-recovery') } },
-    }))
+    }, collabSource.repo))
     expectFailure(f.output, f.commit, result, 'collab1 never launched; use a new empty sibling output directory, then merge --collab1-dir')
     expect(calls).toEqual([])
     expect(readFileSync(f.path)).toEqual(saved)
@@ -4145,7 +4233,7 @@ describe('b.qms collab1 pre-launch recovery', () => {
     expect(f.phases).toEqual(['unlaunched', 'unlaunched', 'starting'])
     const result = await capturedDriver(f.output, () => runCollabPart([f.commit, '--output', f.output], {
       async call(argv) { calls.push(argv); return { code: 125, text: '' } },
-    }))
+    }, collabSource.repo))
     expectFailure(f.output, f.commit, result, 'collab1 already started; use --resume, never rerun')
     expect(calls).toEqual([])
     expect(readFileSync(f.path)).toEqual(saved)
@@ -4174,13 +4262,13 @@ describe('b.qms collab1 pre-launch recovery', () => {
   test('archive failure before the state write leaves an upload that the next plain run names', async () => {
     const output = scratch(), calls: string[][] = [], absentCommit = '0'.repeat(40)
     const transfer = { async call(argv: string[]) { calls.push(argv); return { code: 125, text: '' } } }
-    const first = await capturedDriver(output, () => runCollabPart([absentCommit, '--output', output], transfer))
+    const first = await capturedDriver(output, () => runCollabPart([absentCommit, '--output', output], transfer, collabSource.repo))
     // The missing Git object remains a generic error: arbitrary child text is private.
     expectFailure(output, absentCommit, first, 'collab1 preparation or transfer failed')
     expect(existsSync(join(output, 'collab1-state.json'))).toBe(false)
     expect(existsSync(join(output, 'collab1-upload'))).toBe(true)
     const before = treeDigest(join(output, 'collab1-upload'))
-    const rerun = await capturedDriver(output, () => runCollabPart([absentCommit, '--output', output], transfer))
+    const rerun = await capturedDriver(output, () => runCollabPart([absentCommit, '--output', output], transfer, collabSource.repo))
     expectFailure(output, absentCommit, rerun, 'collab1-upload exists without collab1-state.json; use a new empty sibling output directory')
     expect(calls).toEqual([])
     expect(existsSync(join(output, 'collab1-state.json'))).toBe(false)
@@ -4207,17 +4295,17 @@ describe('explicit merge from a sibling collab1 attempt', () => {
   })
 
   test('standalone collab1 starts in an empty sibling after failed unpack, without jobs.json, and refuses a second fresh start', async () => {
-    const { root, commit, p, archived } = await driverFixture(), parent = scratch(), sibling = join(parent, 'attempt-2')
+    const root = scratch(), { commit } = collabSource, p = { ...plan(), commit }, parent = scratch(), sibling = join(parent, 'attempt-2')
     mkdirSync(sibling)
     const firstOutput = join(parent, 'attempt-1'), failedCalls: string[][] = []
     const failed = await capturedDriver(firstOutput, () => runCollabPart([commit, '--output', firstOutput], {
       async call(argv) { failedCalls.push(argv); return { code: 255, text: fakeToken('', 'first-attempt') } },
-    }))
+    }, collabSource.repo))
     expect(failed.code).toBe(1)
     expect(failed.stdout).toContain('collab1 SSH/archive failed; check operator host-key, bastion and reachability (no retry)')
     expect(failedCalls).toHaveLength(1)
-    const firstHash = treeDigest(firstOutput)
-    const source = collabFixture(root, p, archived.codex.CODEX_VERSION); source.m.commit = commit; source.write()
+    const firstSnapshot = attemptSnapshot(firstOutput)
+    const source = collabFixture(root, p); source.m.commit = commit; source.write()
     const calls: string[][] = []
     const transfer = { async call(argv: string[]) {
       calls.push(argv)
@@ -4225,21 +4313,21 @@ describe('explicit merge from a sibling collab1 attempt', () => {
       if (calls.length === 5) cpSync(source.files, argv.at(-1)!, { recursive: true })
       return { code: 0, text: '' }
     } }
-    const started = await capturedDriver(sibling, () => runCollabPart([commit, '--output', sibling], transfer))
+    const started = await capturedDriver(sibling, () => runCollabPart([commit, '--output', sibling], transfer, collabSource.repo))
     expect(started.code).toBe(0); expect(started.stdout).toContain('SCHED-LANES-COLLAB1 PASS')
     expect(calls).toHaveLength(5)
     expect(existsSync(join(sibling, 'jobs.json'))).toBe(false)
     const saved = readFileSync(join(sibling, 'collab1-state.json'), 'utf8'), hash = treeDigest(join(sibling, 'collab1'))
     expect(JSON.parse(saved).phase).toBe('collected')
-    const refused = await capturedDriver(sibling, () => runCollabPart([commit, '--output', sibling], transfer))
+    const refused = await capturedDriver(sibling, () => runCollabPart([commit, '--output', sibling], transfer, collabSource.repo))
     expect(refused.code).toBe(1); expect(refused.stdout).toContain('collab1 already started; use --resume, never rerun')
     expect(calls).toHaveLength(5)
     expect(readFileSync(join(sibling, 'collab1-state.json'), 'utf8')).toBe(saved)
     expect(treeDigest(join(sibling, 'collab1'))).toBe(hash)
-    expect((await capturedDriver(sibling, () => runCollabPart([commit, '--output', sibling, '--resume'], transfer))).code).toBe(0)
+    expect((await capturedDriver(sibling, () => runCollabPart([commit, '--output', sibling, '--resume'], transfer, collabSource.repo))).code).toBe(0)
     expect(calls).toHaveLength(6)
     expect(calls[5]![2]).not.toContain('nohup')
-    expect(treeDigest(firstOutput)).toBe(firstHash)
+    expect(attemptSnapshot(firstOutput)).toEqual(firstSnapshot)
     assertNoLeak({ calls, state: writtenFile(join(sibling, 'collab1-state.json')), failure: writtenFile(join(sibling, 'collab1-failure.json')) })
   })
 
@@ -4338,7 +4426,7 @@ describe('merge of a run made by an older kit', () => {
       expect(verdict.outcome).toBe('FAIL'); expect(verdict.kit.label).toBe('merged by a later kit')
       expect(readFileSync(join(root, 'jobs.json'), 'utf8')).toBe(saved)
     }
-  })
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
 })
 
 describe('terminal placement verdict', () => {
@@ -4391,7 +4479,7 @@ describe('terminal placement verdict', () => {
       const problem = placementProblem(p.jobs[0]!, first.status!, s)
       expect(problem === null).toBe(good)
       if (good) await runJobs(root, s, deps.scheduler, () => { throw new Error('completed hosts already recorded') })
-      else await expect(runJobs(root, s, deps.scheduler, () => {})).rejects.toThrow(problem!)
+      else await expectRejectionToThrow(runJobs(root, s, deps.scheduler, () => {}), problem!)
       saveJson(join(root, 'jobs.json'), s)
       const saved = readFileSync(join(root, 'jobs.json'), 'utf8')
       for (const action of ['resume', 'merge', 'proof']) {
@@ -4457,7 +4545,7 @@ describe('terminal placement verdict', () => {
       expect(readFileSync(join(root, 'jobs.json'), 'utf8')).toBe(saved)
       rows[0]!.status!.terminal = true; rows[0]!.status!.state = 'succeeded'
     }
-  })
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
 
   test.each(['short-name', 'fqdn', 'wrong-request', 'missing-request', 'wrong-remote', 'similar-prefix'])('%s remains consistent through resume, merge and proof merge', async placement => {
     const { root, commit, p, treeHash, kitHash, archived } = await driverFixture()
@@ -4499,7 +4587,7 @@ describe('terminal placement verdict', () => {
       expect(readFileSync(join(root, 'jobs.json'), 'utf8')).toBe(saved)
       assertNoLeak({ output, verdict: writtenFile(join(root, 'verdict.json')), report: writtenFile(join(root, 'report.md')) })
     }
-  })
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
 })
 
 test.each(['no submissions', 'terminal ordinary jobs', 'unreadable records', 'unreadable null', 'unreadable object', 'unreadable string'])('b.van list failures stay INCOMPLETE with --resume (%s)', async mode => {
@@ -4570,7 +4658,7 @@ test('driver concludes only terminal submissions; interrupted runs remain resuma
     expect(readFileSync(join(root, 'jobs.json'), 'utf8')).toBe(saved)
     assertNoLeak({ output, state: writtenFile(join(root, 'jobs.json')), files: incomplete ? [] : [writtenFile(join(root, 'verdict.json')), writtenFile(join(root, 'report.md'))] })
   }
-})
+}, SLOW_DRIVER_CASE_TIMEOUT_MS)
 
 describe('keyless collab1 and explicit proof merge', () => {
   test('remote child allowlist omits all GH_TOKEN prefixes without changing admission or its input', () => {

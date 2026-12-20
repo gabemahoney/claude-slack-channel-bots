@@ -894,6 +894,9 @@
  *                                    the start sweep's summary line for those
  *                                    counts (src/session-manager.ts)
  *   startSweepSummaryLine.head       its fixed part before the first count
+ *   startSweepSkippedRowLine.legacy-unconfigured-persona <instance-id> <persona>
+ *                                    the skip line for an unlabelled row of
+ *                                    an unconfigured persona
  *   startSweepLatchedFromOwnRowLine.launch-start-not-recorded <name> <instance-id>
  *                                    the start sweep's line for the persona
  *                                    named <name> latched from its own listed
@@ -3339,6 +3342,13 @@ const ARGS_ENTRIES: Readonly<Record<string, ArgsEntry>> = {
   'startSweepKillSucceededLine.tail': {
     args: ['instance-id'],
     print: async ([instanceId]) => (await startSweepKillSucceededParts(instanceId, undefined)).tail,
+  },
+  'startSweepSkippedRowLine.legacy-unconfigured-persona': {
+    args: ['instance-id', 'persona'],
+    print: async ([instanceId, personaKey]) => {
+      const skipped = await fn<(input: object) => string>('session-manager.ts', 'startSweepSkippedRowLine')
+      return skipped({ instanceId, personaKey, reason: 'legacy-unconfigured-persona' })
+    },
   },
   startSweepSummaryLine: {
     args: ['listed', 'killed', 'kept', 'kill-failed', 'recorded-as-retired', 'left-for-latch'],

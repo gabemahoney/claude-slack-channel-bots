@@ -37,7 +37,7 @@ import { join, resolve, sep } from 'node:path'
 import { countTokenShaped } from './redact.ts'
 import type { ProcResult, SpawnFn } from './proc.ts'
 
-export const BASE_IMAGE = 'cscb-ci-base:v18'
+export const BASE_IMAGE = 'cscb-ci-base:v19'
 /** Claude Code 2.1.296 for typed delivery; the base pin is separate. */
 export const LIVE_IMAGE = 'cscb-ci-live:v2'
 export const CONTAINER_LABEL_KEY = 'cscb-live'
@@ -199,10 +199,10 @@ export interface ClaudeEnv {
   names: string[]
 }
 
-/** Map the host's `CI_ANTHROPIC_*` to the container's `ANTHROPIC_*`. */
+/** Map the Claude credentials and disable client prompt caching in the container. */
 export function claudeChildEnv(hostEnv: Record<string, string | undefined>): ClaudeEnv {
-  const childEnv: Record<string, string> = {}
-  const names: string[] = []
+  const childEnv: Record<string, string> = { DISABLE_PROMPT_CACHING: '1' }
+  const names: string[] = ['DISABLE_PROMPT_CACHING']
   for (const [inner, outer] of CLAUDE_ENV_MAP) {
     const value = hostEnv[outer]
     if (value !== undefined && value !== '') {

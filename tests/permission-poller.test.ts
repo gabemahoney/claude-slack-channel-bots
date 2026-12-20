@@ -1100,6 +1100,20 @@ describe('buildPermissionBlocks (action_id shape with request_token)', () => {
 /** The text of a prompt's section block (its first block). */
 const sectionText = (blocks: unknown): string => (blocks as Array<{ text: { text: string } }>)[0]!.text.text
 
+/** A replacement keeps the exact request shown on that copy, then one current status. */
+function expectRequestStatus(
+  message: { text?: unknown; blocks?: unknown },
+  requestSection: unknown,
+  status: string,
+): void {
+  expect(message.text).toBe(status)
+  expect(message.blocks).toEqual([
+    requestSection,
+    { type: 'section', text: { type: 'mrkdwn', text: status } },
+  ])
+  expect(JSON.stringify(message)).not.toMatch(/<@|<!here>|<!channel>/)
+}
+
 /** A UTF-16 surrogate without its partner: not valid text for Slack. */
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/
 
@@ -2525,12 +2539,15 @@ describe('poller tick — a destination failure holds the persona\'s prompts and
       expect((short!.blocks as unknown[])[1]).toEqual((full!.blocks as unknown[])[1])
       expect(getLivePermission(INSTANCE_A, TOKEN_A)).toMatchObject({ channelId: A_DEST, messageTs: POST_TS })
 
+      const shortSection = structuredClone((short!.blocks as unknown[])[0])
       // Tick 3: nothing more is posted. Then the request closes: one update, on the short prompt.
       await ivl.tick()
       expect(posts(stubA)).toHaveLength(4)
       rows = [request(TOKEN_B, 2)]
       await ivl.tick()
       expect(updates(stubA).map((c) => [c.channel, c.ts])).toEqual([[A_DEST, POST_TS]])
+      expectRequestStatus(updates(stubA)[0]!, shortSection, '*Permission* — Allowed')
+      expect(JSON.stringify(updates(stubA)[0]!.blocks)).not.toContain('ls /tmp')
       expect(getLivePermission(INSTANCE_A, TOKEN_A)).toBeUndefined()
 
       expect(logLines(logCalls, failure)).toHaveLength(1)
@@ -3162,17 +3179,14 @@ describe('poller tick — row disappears from plural projection (closure reconci
     expect(updateCalls).toHaveLength(1)
     expect(updateCalls[0].ts).toBe(POST_TS)
     expect(updateCalls[0].text).toBe('⏱ *Permission* — Timed out')
+    expectRequestStatus(updateCalls[0], (posts(stubA)[0]!.blocks as unknown[])[0], '⏱ *Permission* — Timed out')
     expectNoMetadata(updateCalls[0])
     expect(getLivePermission(INSTANCE_A, TOKEN_A)).toBeUndefined()
   })
 
   test('handled=true: reconciliation still fires verdict chat.update + drops entry', async () => {
-    // component 3 design note: the poller-side verdict rendering is unconditional —
-    // it stands in for the case where the click handler's chat.update didn't
-    // land. With handled=true the click's "Allowed by X" rendering is the
-    // authoritative happy-path rendering; the poller-side overwrite with the
-    // verdict surface is a known, acceptable tradeoff (see source comment on
-    // `buildVerdictRendering`).
+    // Reconciliation also covers a click whose Slack update did not land.
+    // Both renderers keep the posted request and replace only the status.
     scriptPostTs(stubA, POST_TS)
     let listReturn: import('agent-director').ListResult = cannedListResult({
       spawns: [checkPermRow()],
@@ -3202,6 +3216,7 @@ describe('poller tick — row disappears from plural projection (closure reconci
     expect(updateCalls).toHaveLength(1)
     expect(updateCalls[0].ts).toBe(POST_TS)
     expect(updateCalls[0].text).toBe('*Permission* — Allowed')
+    expectRequestStatus(updateCalls[0], (posts(stubA)[0]!.blocks as unknown[])[0], '*Permission* — Allowed')
     expectNoMetadata(updateCalls[0])
     expect(getLivePermission(INSTANCE_A, TOKEN_A)).toBeUndefined()
   })
@@ -3224,12 +3239,15 @@ async function seedAndClose(opts: {
   getPermissionError?: Error
   postTs?: string
   token?: string
+  request?: Partial<PermissionRequestRow>
 }): Promise<{
   ivl: ManualIntervalControl
   getPermissionCalls: GetPermissionParams[]
   token: string
   calls: ReturnType<typeof makeStubCallLog>
   captured: unknown
+  logCalls: unknown[][]
+  requestSection: unknown
 }> {
   scriptPostTs(stubA, opts.postTs ?? POST_TS)
   const token = opts.token ?? TOKEN_A
@@ -3237,13 +3255,12 @@ async function seedAndClose(opts: {
   const getPermissionCalls = calls.getPermissionCalls
   const logCalls: unknown[][] = []
   const trail = makeTrailCapture()
-
   let rowsPresent = true
   const ivl = startPoller(() => ({
     ...makeStubClient(calls),
     list: async params => { calls.listCalls.push(params ?? {}); return cannedListResult({ spawns: [checkPermRow()] }) },
     get: async params => { calls.getCalls.push(params); return getResult(rowsPresent
-      ? [cannedPermissionRequest({ request_token: token, request_id: 1, tool_use_id: null })]
+      ? [cannedPermissionRequest({ tool_input: JSON.stringify({ command: 'printf b.v34-original' }), tool_use_id: null, ...opts.request, request_token: token, request_id: 1 })]
       : []) },
     getPermission: async (params: GetPermissionParams): Promise<GetPermissionResult> => {
       getPermissionCalls.push(params)
@@ -3256,12 +3273,153 @@ async function seedAndClose(opts: {
   // Tick 1: seed
   await ivl.tick()
 
+  const requestSection = structuredClone((posts(stubA)[0]!.blocks as unknown[])[0])
+
   // Tick 2: row disappears → closure path
   rowsPresent = false
   await ivl.tick()
 
-  return { ivl, getPermissionCalls, token, calls, captured: { logCalls, trail: trail.events, posts: posts(stubA), updates: updates(stubA) } }
+  return { ivl, getPermissionCalls, token, calls, logCalls, requestSection, captured: { logCalls, trail: trail.events, posts: posts(stubA), updates: updates(stubA) } }
 }
+
+describe('b.v34 request preservation through poller renders', () => {
+  test.each(['projection', 'closing read'] as const)('%s fallback notice is replaced by the final verdict without stacking or rebuilding the request', async entrance => {
+    const original = cannedPermissionRequest({ request_token: TOKEN_A, tool_input: JSON.stringify({ command: 'printf b.v34-before-fallback' }) })
+    // Later AD data cannot establish what this Slack copy originally showed.
+    const fallback = { ...original, delivery: 'fallen_back' as const, pane_answer: 'none' as const, tool_input: JSON.stringify({ command: 'printf CHANGED-AFTER-POST' }) }
+    let phase: 'open' | 'fallback' | 'closed' = 'open'
+    const calls = makeStubCallLog()
+    const trail = makeTrailCapture()
+    const logCalls: unknown[][] = []
+    const client = makeStubClient({
+      ...calls,
+      listResult: { spawns: [checkPermRow()] },
+      getFn: () => getResult(phase === 'open' ? [original] : phase === 'fallback' && entrance === 'projection' ? [fallback] : []),
+      getPermissionQueue: [
+        ...(entrance === 'closing read' ? Array.from({ length: 2 }, () => cannedOk(cannedGetPermissionResponse({ request_token: TOKEN_A, delivery: 'fallen_back', pane_answer: 'none' }))) : []),
+        cannedOk(cannedGetPermissionResponse({ request_token: TOKEN_A, decision: 'deny', decision_reason: 'timeout' })),
+      ],
+    })
+    const ivl = startPoller(() => client, { emitTrail: trail.emit, log: (...args) => { logCalls.push(args) } })
+    await ivl.tick()
+    const request = structuredClone((posts(stubA)[0]!.blocks as unknown[])[0])
+    expect(sectionText([request])).toContain('printf b.v34-before-fallback')
+    phase = 'fallback'
+    await ivl.tick()
+    // An unresolved fallback is rendered once, remains tracked and is never reposted.
+    await ivl.tick()
+    expect(updates(stubA)).toHaveLength(1)
+    expect(getLivePermission(INSTANCE_A, TOKEN_A)).toMatchObject({ handled: false })
+    expect(calls.getPermissionCalls).toHaveLength(entrance === 'projection' ? 0 : 2)
+    expectRequestStatus(updates(stubA)[0]!, request, RELAY_FALLEN_BACK_TEXT)
+
+    phase = 'closed'
+    await ivl.tick()
+    await ivl.tick()
+    expect(updates(stubA)).toHaveLength(2)
+    expectRequestStatus(updates(stubA)[1]!, request, '⏱ *Permission* — Timed out')
+    expectNoMetadata(updates(stubA))
+    expect(posts(stubA)).toHaveLength(1)
+    expect(calls.getPermissionCalls).toEqual(Array.from({ length: entrance === 'projection' ? 1 : 3 }, () => ({ request_token: TOKEN_A })))
+    expect(stubCallCount(calls)).toBe(10 + (entrance === 'projection' ? 1 : 3))
+    expect(getLivePermission(INSTANCE_A, TOKEN_A)).toBeUndefined()
+    expect(slackCalls(stubB, stubD)).toBe(0)
+    assertNoLeak({ calls: stubA.calls, logCalls, trail: trail.events })
+  })
+
+  test.each([
+    ['Bash command', 'Bash', JSON.stringify({ command: 'printf b.v34-as-posted' }), 'printf b.v34-as-posted', 'whole'],
+    ['Edit path', 'Edit', JSON.stringify({ file_path: '/scratch/b.v34-edit.ts', old_string: 'before', new_string: 'after' }), '/scratch/b.v34-edit.ts', 'whole'],
+    ['Write path', 'Write', JSON.stringify({ file_path: '/scratch/b.v34-write.ts', content: 'body' }), '/scratch/b.v34-write.ts', 'whole'],
+    ['other tool JSON', 'Read', JSON.stringify({ file_path: '/scratch/b.v34-read.ts' }), '{"file_path":"/scratch/b.v34-read.ts"}', 'whole'],
+    ['malformed JSON', 'Bash', '{command: broken b.v34}', JSON.stringify({ raw: '{command: broken b.v34}' }), 'whole'],
+    ['JSON string input', 'Read', JSON.stringify('raw b.v34 input'), JSON.stringify({ raw: JSON.stringify('raw b.v34 input') }), 'whole'],
+    ['section boundary', 'Bash', JSON.stringify({ command: 'b'.repeat(SLACK_SECTION_TEXT_MAX - '🤖🛠️ *Bash*\n``'.length) }), '', 'bound'],
+    ['long Bash command', 'Bash', JSON.stringify({ command: 'b'.repeat(SLACK_SECTION_TEXT_MAX * 2) }), '', 'cut'],
+    ['emoji at the cut', 'Bash', JSON.stringify({ command: '😀'.repeat(SLACK_SECTION_TEXT_MAX) }), '', 'cut'],
+    ['JSON summary truncation', 'Read', JSON.stringify({ query: 'q'.repeat(PROMPT_JSON_SUMMARY_MAX * 2) }), '', 'json-cut'],
+  ] as const)('%s: closure preserves the complete posted section and its existing bounds', async (_name, tool, input, content, shape) => {
+    const { getPermissionCalls, logCalls, requestSection: request } = await seedAndClose({
+      request: { tool_name: tool, tool_input: input },
+      getPermissionResult: cannedGetPermissionResponse({ tool_name: 'Write', tool_input: JSON.stringify({ file_path: '/scratch/CHANGED-AFTER-POST' }), decision: 'deny', decision_reason: 'timeout' }),
+    })
+    expect(posts(stubA)).toHaveLength(1)
+    const text = sectionText([request])
+    expect(text.length).toBeLessThanOrEqual(SLACK_SECTION_TEXT_MAX)
+    expect(LONE_SURROGATE.test(text)).toBe(false)
+    if (shape === 'whole') expect(text).toBe(`🤖🛠️ *${tool}*\n\`${content}\``)
+    else if (shape === 'bound') {
+      expect(text.length).toBe(SLACK_SECTION_TEXT_MAX)
+      expect(text).not.toContain('(truncated,')
+    } else {
+      const parsed = JSON.parse(input)
+      const fullContent = tool === 'Bash' ? parsed.command : JSON.stringify(parsed)
+      const shown = expectCut(text, tool, fullContent)
+      if (shape === 'json-cut') expect(shown).toBe(PROMPT_JSON_SUMMARY_MAX)
+    }
+    expect(getPermissionCalls).toEqual([{ request_token: TOKEN_A }])
+    expect(updates(stubA)).toHaveLength(1)
+    expectRequestStatus(updates(stubA)[0]!, request, '⏱ *Permission* — Timed out')
+    expectNoMetadata(updates(stubA))
+    expect(getLivePermission(INSTANCE_A, TOKEN_A)).toBeUndefined()
+    expect(slackCalls(stubB, stubD)).toBe(0)
+    assertNoLeak({ calls: stubA.calls, logCalls })
+  })
+
+  test.each([
+    ['fallen_back', 'invalid_blocks', RELAY_FALLEN_BACK_TEXT],
+    ['fallen_back', 'msg_too_long', RELAY_FALLEN_BACK_TEXT],
+    ['not_confirmed', 'invalid_blocks', '*Permission* — verdict recorded; waiting for agent delivery confirmation'],
+    ['not_confirmed', 'msg_too_long', '*Permission* — verdict recorded; waiting for agent delivery confirmation'],
+  ] as const)('rejected first-seen %s notice (%s) retries as short request plus notice and closes with that short section', async (delivery, error, notice) => {
+    stubA.script.post.push({ kind: 'platform', error }, { kind: 'ok', result: { ts: POST_TS } })
+    const initial = cannedPermissionRequest({ request_token: TOKEN_A, delivery, decision: 'allow', tool_input: JSON.stringify({ command: 'printf REJECTED-b.v34-PAYLOAD' }) })
+    let closed = false
+    const calls = makeStubCallLog()
+    const trail = makeTrailCapture()
+    const logCalls: unknown[][] = []
+    const { hold } = makeHold(logCalls)
+    const client = makeStubClient({
+      ...calls,
+      listResult: { spawns: [checkPermRow()] },
+      getFn: () => getResult(closed ? [] : [initial]),
+      getPermissionQueue: [
+        ...(delivery === 'not_confirmed' ? Array.from({ length: 2 }, () => cannedOk(cannedGetPermissionResponse({ request_token: TOKEN_A, delivery, decision: 'allow' }))) : []),
+        cannedOk(cannedGetPermissionResponse({ request_token: TOKEN_A, decision: 'allow' })),
+      ],
+    })
+    const ivl = startPoller(() => client, { destinationHold: hold, emitTrail: trail.emit, log: (...args) => { logCalls.push(args) } })
+    await ivl.tick() // rejected full request + notice
+    expect(getLivePermission(INSTANCE_A, TOKEN_A)).toBeUndefined()
+    await ivl.tick() // short request + notice
+    await ivl.tick() // no duplicate retry
+    expect(posts(stubA)).toHaveLength(2)
+    expect(posts(stubA).map(post => post.text)).toEqual([notice, notice])
+    expect(getLivePermission(INSTANCE_A, TOKEN_A)).toMatchObject({ messageTs: POST_TS, handled: false })
+    expect(episodeLines(logCalls)).toEqual([])
+    expect(chatPosts(trail).map(event => [event['ok'], event['error']])).toEqual([[false, error], [true, undefined]])
+    const shortRequest = buildFallbackPermissionBlocks('Bash', error, INSTANCE_A, TOKEN_A)[0]
+    expect(posts(stubA)[1]!).toHaveProperty('metadata', SERVER_POST_METADATA)
+    expectRequestStatus(posts(stubA)[1]!, shortRequest, notice)
+    expect(JSON.stringify(posts(stubA)[1]!.blocks)).not.toContain('REJECTED-b.v34-PAYLOAD')
+    // Neither the rejected attempt nor the retry can offer actionable buttons.
+    for (const post of posts(stubA)) expect((post.blocks as Array<{ type: string }>).map(block => block.type)).toEqual(['section', 'section'])
+    closed = true
+    await ivl.tick()
+    await ivl.tick()
+    expect(posts(stubA)).toHaveLength(2)
+    expect(updates(stubA)).toHaveLength(1)
+    expectRequestStatus(updates(stubA)[0]!, shortRequest, '*Permission* — Allowed')
+    expectNoMetadata(updates(stubA))
+    expect(updates(stubA)[0]!.ts).toBe(POST_TS)
+    expect(updates(stubA)[0]!.channel).toBe(A_DEST)
+    expect(calls.getPermissionCalls).toHaveLength(delivery === 'not_confirmed' ? 3 : 1)
+    expect(stubCallCount(calls)).toBe(10 + (delivery === 'not_confirmed' ? 3 : 1))
+    expect(getLivePermission(INSTANCE_A, TOKEN_A)).toBeUndefined()
+    expect(slackCalls(stubB, stubD)).toBe(0)
+    assertNoLeak({ calls: stubA.calls, logCalls, trail: trail.events })
+  })
+})
 
 describe('newly-closed reconciliation + verdict rendering', () => {
   test('pin: shared relay fallback allows an absent native prompt', () => {
@@ -3273,11 +3431,11 @@ describe('newly-closed reconciliation + verdict rendering', () => {
     beforeEach(() => { useRelayAgent(agent) })
     describe.each(['normal', 'payload retry'] as const)('%s fresh notice', form => {
   test.each([
-    ['not_confirmed', 'none', null, 'waiting for agent delivery confirmation'],
+    ['not_confirmed', 'none', null, '*Permission* — verdict recorded; waiting for agent delivery confirmation'],
     ['fallen_back', 'none', null, RELAY_FALLEN_BACK_TEXT],
     ['fallen_back', 'intent', null, RELAY_FALLEN_BACK_TEXT],
   ] as const)('0.12 a newly discovered %s request (%s) posts a notice without buttons and resolves later', async (delivery, pane_answer, reason, notice) => {
-    const initial = cannedPermissionRequest({ request_token: TOKEN_A, delivery, pane_answer, decision: 'allow', decision_reason: reason, tool_use_id: null })
+    const initial = cannedPermissionRequest({ tool_input: JSON.stringify({ command: 'printf b.v34-first-seen' }), request_token: TOKEN_A, delivery, pane_answer, decision: 'allow', decision_reason: reason, tool_use_id: null })
     let closed = false
     const calls = makeStubCallLog()
     const getPermissionCalls = calls.getPermissionCalls
@@ -3297,17 +3455,23 @@ describe('newly-closed reconciliation + verdict rendering', () => {
     }), { log: (...args) => { logCalls.push(args) }, emitTrail: trail.emit })
     await ivl.tick()
     if (form === 'payload retry') await ivl.tick()
-    await ivl.tick()
-    expect(posts(stubA)).toHaveLength(form === 'normal' ? 1 : 2)
-    for (const post of posts(stubA)) {
-      if (delivery === 'fallen_back') {
-        expect(post.text).toBe(RELAY_FALLEN_BACK_TEXT)
-        expect(post.blocks).toEqual([{ type: 'section', text: { type: 'mrkdwn', text: RELAY_FALLEN_BACK_TEXT } }])
-      } else expect(post.text).toContain(notice)
-      expect(JSON.stringify(post.blocks)).not.toContain('"type":"actions"')
-      expect(JSON.stringify(post.blocks)).not.toContain('"type":"button"')
+    const sent = posts(stubA)
+    const expectedPosts = form === 'normal' ? 1 : 2
+    expect(sent).toHaveLength(expectedPosts)
+    const full = { type: 'section', text: { type: 'mrkdwn', text: '🤖🛠️ *Bash*\n`printf b.v34-first-seen`' } }
+    const request = form === 'normal' ? full : buildFallbackPermissionBlocks('Bash', 'invalid_blocks', INSTANCE_A, TOKEN_A)[0]
+    for (const [index, post] of sent.entries()) {
+      expect(post.text).toBe(notice)
+      expect(post).toHaveProperty('metadata', SERVER_POST_METADATA)
+      expectRequestStatus(post, index === 0 ? full : request, notice)
       expect(post.channel).toBe(A_DEST)
     }
+    expect(updates(stubA)).toEqual([])
+    expect(getLivePermission(INSTANCE_A, TOKEN_A)).toMatchObject({ handled: false })
+    expect(getPermissionCalls).toEqual(delivery === 'not_confirmed' ? [{ request_token: TOKEN_A }] : [])
+    // A pending request does not restore the buttons or cause another post.
+    await ivl.tick()
+    expect(posts(stubA)).toHaveLength(expectedPosts)
     expect(updates(stubA)).toEqual([])
     expect(getLivePermission(INSTANCE_A, TOKEN_A)).toMatchObject({ handled: false })
     const awaitingDelivery = delivery === 'not_confirmed'
@@ -3316,11 +3480,11 @@ describe('newly-closed reconciliation + verdict rendering', () => {
     await ivl.tick()
     expect(getPermissionCalls).toEqual(Array.from({ length: awaitingDelivery ? 3 : 1 }, () => ({ request_token: TOKEN_A })))
     expect(updates(stubA).map((c) => c.text)).toEqual(['*Permission* — Allowed'])
+    expectRequestStatus(updates(stubA)[0]!, request, '*Permission* — Allowed')
     expect(getLivePermission(INSTANCE_A, TOKEN_A)).toBeUndefined()
     expect(slackCalls(stubB, stubD)).toBe(0)
     expect(calls.listCalls).toHaveLength(form === 'normal' ? 3 : 4)
     expect(calls.getCalls).toHaveLength(calls.listCalls.length)
-    expect(getPermissionCalls).toEqual(Array.from({ length: delivery === 'not_confirmed' ? 3 : 1 }, () => ({ request_token: TOKEN_A })))
     expect(Object.entries(calls).filter(([name]) => !['listCalls', 'getCalls', 'getPermissionCalls'].includes(name)).flatMap(([, values]) => values)).toEqual([])
     assertNoLeak({ calls, logCalls, trail: trail.events, posts: posts(stubA), updates: updates(stubA) }, 'fresh delivery notice')
   })
@@ -3342,7 +3506,7 @@ describe('newly-closed reconciliation + verdict rendering', () => {
     await ivl.tick()
     expect(getPermissionCalls).toEqual(Array.from({ length: 3 }, () => ({ request_token: token })))
     expect(updates(stubA).map((c) => c.text)).toEqual([text])
-    expect(updates(stubA)[0].blocks).toEqual([{ type: 'section', text: { type: 'mrkdwn', text } }])
+    expectRequestStatus(updates(stubA)[0]!, (posts(stubA)[0]!.blocks as unknown[])[0], text)
     expect(updates(stubA)[0]).toMatchObject({ channel: A_DEST, ts: POST_TS })
     expect(JSON.stringify(updates(stubA)[0].blocks)).not.toMatch(/"type":"(actions|button)"/)
     expect(calls.listCalls).toHaveLength(4)
@@ -3366,7 +3530,7 @@ describe('newly-closed reconciliation + verdict rendering', () => {
     expect(updateCalls[0].channel).toBe(A_DEST)
     expect(updateCalls[0].ts).toBe(POST_TS)
     expect(updateCalls[0].text).toBe('*Permission* — Allowed')
-    expect(JSON.stringify(updateCalls[0].blocks)).not.toMatch(/"type":"(actions|button)"/)
+    expectRequestStatus(updateCalls[0], (posts(stubA)[0]!.blocks as unknown[])[0], '*Permission* — Allowed')
     assertNoLeak(captured, 'delivered allow')
     expectNoMetadata(updateCalls[0])
     expect(slackCalls(stubB, stubD)).toBe(0)
@@ -3381,6 +3545,7 @@ describe('newly-closed reconciliation + verdict rendering', () => {
     const updateCalls = updates(stubA)
     expect(updateCalls).toHaveLength(1)
     expect(updateCalls[0].text).toBe('*Permission* — Denied by operator')
+    expectRequestStatus(updateCalls[0], (posts(stubA)[0]!.blocks as unknown[])[0], '*Permission* — Denied by operator')
     expect(updateCalls[0]).toMatchObject({ channel: A_DEST, ts: POST_TS })
     expect(slackCalls(stubB, stubD)).toBe(0)
     expect(JSON.stringify(updateCalls[0].blocks)).not.toMatch(/"type":"(actions|button)"/)
@@ -3398,6 +3563,7 @@ describe('newly-closed reconciliation + verdict rendering', () => {
     const updateCalls = updates(stubA)
     expect(updateCalls).toHaveLength(1)
     expect(updateCalls[0].text).toBe('⏱ *Permission* — Timed out')
+    expectRequestStatus(updateCalls[0], (posts(stubA)[0]!.blocks as unknown[])[0], '⏱ *Permission* — Timed out')
     expect(getLivePermission(INSTANCE_A, token)).toBeUndefined()
   })
 
@@ -3410,6 +3576,7 @@ describe('newly-closed reconciliation + verdict rendering', () => {
     expect(updateCalls).toHaveLength(1)
     const findMissingText = updateCalls[0].text
     expect(findMissingText).toBe('🪦 *Permission* — Session ended')
+    expectRequestStatus(updateCalls[0], (posts(stubA)[0]!.blocks as unknown[])[0], '🪦 *Permission* — Session ended')
 
     // distinctness: find_missing must NOT collapse to operator-deny or timeout text.
     expect(findMissingText).not.toBe('*Permission* — Denied by operator')
@@ -3432,7 +3599,7 @@ describe('newly-closed reconciliation + verdict rendering', () => {
     const ivl = startPoller(() => ({
       list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => getResult(rowsPresent.map((r) =>
-        cannedPermissionRequest({ request_token: r.token, request_id: r.req_id }),
+        cannedPermissionRequest({ request_token: r.token, request_id: r.req_id, tool_input: JSON.stringify({ command: `printf b.v34-request-${r.req_id}` }) }),
       )),
       getPermission: async (params: GetPermissionParams): Promise<GetPermissionResult> => {
         getPermissionCalls.push(params)
@@ -3462,6 +3629,7 @@ describe('newly-closed reconciliation + verdict rendering', () => {
     expect(updateCalls).toHaveLength(1)
     expect(updateCalls[0].ts).toBe(POST_TS)
     expect(updateCalls[0].text).toBe('*Permission* — Denied (closed)')
+    expectRequestStatus(updateCalls[0], (posts(stubA)[0]!.blocks as unknown[])[0], '*Permission* — Denied (closed)')
     expect(getLivePermission(INSTANCE_A, TOKEN_A)).toBeUndefined()
 
     // Log fired with the unknown value
@@ -3483,7 +3651,7 @@ describe('newly-closed reconciliation + verdict rendering', () => {
     const ivl = startPoller(() => ({
       list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => getResult(rowsPresent
-        ? [cannedPermissionRequest({ request_token: TOKEN_A, request_id: 1 })]
+        ? [cannedPermissionRequest({ request_token: TOKEN_A, request_id: 1, tool_input: JSON.stringify({ command: 'printf b.v34-unrecoverable-at-AD' }) })]
         : []),
       getPermission: async (params: GetPermissionParams): Promise<GetPermissionResult> => {
         getPermissionCalls.push(params)
@@ -3502,6 +3670,7 @@ describe('newly-closed reconciliation + verdict rendering', () => {
     const updateCalls = updates(stubA)
     expect(updateCalls).toHaveLength(1)
     expect(updateCalls[0].text).toBe('*Permission* — Denied (closed)')
+    expectRequestStatus(updateCalls[0], (posts(stubA)[0]!.blocks as unknown[])[0], '*Permission* — Denied (closed)')
     expect(getLivePermission(INSTANCE_A, TOKEN_A)).toBeUndefined()
     const nfLogs = logLines(logCalls, 'not-found')
     expect(nfLogs.length).toBe(1)

@@ -76,12 +76,19 @@ import {
 } from './agent-director-errors.ts'
 import { isSupportedPersona, type Persona } from './config.ts'
 import { withOutageDetection } from './outage-state.ts'
-import { parsePermissionActionId, type PermissionDecision } from './permission-action-id.ts'
-import { buildRelayFallenBackClickDiagnostic, RELAY_FALLEN_BACK_TEXT } from './permission-notices.ts'
+import { parsePermissionActionId } from './permission-action-id.ts'
+import {
+  buildPermissionStatusMessage,
+  permissionRequestSectionFromBlocks,
+  PERMISSION_REQUEST_SECTION_UNAVAILABLE_LINE,
+  type PermissionStatus,
+} from './permission-message.ts'
+export { ALREADY_ANSWERED_PROMPT_TEXT, NO_OPEN_REQUEST_TEXT } from './permission-message.ts'
+import { buildRelayFallenBackClickDiagnostic } from './permission-notices.ts'
 import { describeSlackCallFailure } from './persona-connection-errors.ts'
 import { classifySlackError } from './persona-destination.ts'
 import { personaInstanceId, renderPersonaRef } from './persona-identity.ts'
-import { describeAgentDirectorFailure, getLivePermission, permissionPromptCopies, permissionPromptRegistrationGuard, rememberPermissionPromptCopy } from './permission-poller.ts'
+import { describeAgentDirectorFailure, getLivePermission, permissionPromptCopies, permissionPromptRegistrationGuard, rememberPermissionPromptCopy, type PermissionPromptCopy } from './permission-poller.ts'
 import { emitTrail as defaultEmitTrail } from './permission-trail.ts'
 import { redactSlackLogText } from './slack-log-redaction.ts'
 import type {
@@ -140,61 +147,9 @@ function classifyAdDecideError(err: unknown): AdDecideResponseClass {
   return 'other'
 }
 
-// Match the poller's terminal verdict text exactly so the click-handler
-// render and the next-tick reconciliation render are byte-identical — no
-// visible flicker.
-function buildDecisionBlocks(decision: PermissionDecision): unknown[] {
-  const text = decision === 'allow'
-    ? '*Permission* — Allowed'
-    : '*Permission* — Denied by operator'
-  return [
-    {
-      type: 'section',
-      text: { type: 'mrkdwn', text },
-    },
-  ]
-}
-
 /**
- * message body for a click AD refused with `ErrRelayFallenBack`. The
- * relay hook can no longer deliver the click. Strip the inert buttons and
- * direct a human to inspect and answer or record the request through AD.
- */
-function buildRelayFallenBackBlocks(): unknown[] {
-  return [
-    {
-      type: 'section',
-      text: { type: 'mrkdwn', text: RELAY_FALLEN_BACK_TEXT },
-    },
-  ]
-}
-
-/**
- * message body for a click AD refused with `ErrNoOpenPermissionRequest`. AD
- * took no verdict, so the rendering says the click was not applied and strips
- * the buttons, which would only be refused again. It claims only what AD said,
- * that it has no open request it will answer, since on agent-director 0.18.0
- * to 0.18.7 AD may still list the request (issue #51). It advises no pane
- * answer: AD's contract gives none for this refusal; the poller's later
- * verdict or pane fallback notice renders over this message.
- */
-export const NO_OPEN_REQUEST_TEXT =
-  '*Permission* — click not applied: agent-director refused it (no open request it will answer); watch this prompt for its verdict or a pane notice'
-
-export const ALREADY_ANSWERED_PROMPT_TEXT = '*Permission* — Already answered; this copy is stale'
-
-function buildNoOpenRequestBlocks(): unknown[] {
-  return [
-    {
-      type: 'section',
-      text: { type: 'mrkdwn', text: NO_OPEN_REQUEST_TEXT },
-    },
-  ]
-}
-
-/**
- * Render a terminal state over a live prompt's Slack message through the
- * receiving persona's client and emit the
+ * Render the copy's original request plus the shared verdict/notice, exactly
+ * as poller reconciliation does, through the receiving persona's client. Emit the
  * `cscb.chat_update.attempted` event. Returns true when Slack accepted the
  * update. When the persona's client is unavailable, logs one line and makes
  * no update (decide has already happened; the next poller tick reconciles
@@ -204,9 +159,9 @@ async function renderPromptUpdate(
   deps: ClickDeps,
   emit: (partial: Omit<TrailEventBase, 'ts'> & { [extra: string]: unknown }) => void,
   persona: Persona,
-  entry: { instanceId: string; requestToken: string; channelId: string; messageTs: string },
-  text: string,
-  blocks: unknown[],
+  entry: { instanceId: string; requestToken: string },
+  copy: PermissionPromptCopy,
+  status: PermissionStatus,
   verdictTag: ClosureVerdictTag,
 ): Promise<boolean> {
   const eligible = () => { try { const current = deps.getPersona(persona.key); return !!current && isSupportedPersona(current) } catch { return false } }
@@ -221,12 +176,17 @@ async function renderPromptUpdate(
     )
     return false
   }
+  if (!copy.requestSection && !copy.requestSectionUnavailableLogged) {
+    copy.requestSectionUnavailableLogged = true
+    logDeps(deps, PERMISSION_REQUEST_SECTION_UNAVAILABLE_LINE)
+  }
+  const { text, blocks } = buildPermissionStatusMessage(copy.requestSection, status)
   const envelope = {
     event: 'cscb.chat_update.attempted',
     instance_id: entry.instanceId,
     request_token: entry.requestToken,
-    channel: entry.channelId,
-    message_ts: entry.messageTs,
+    channel: copy.channelId,
+    message_ts: copy.messageTs,
     text,
     blocks,
     verdict_tag: verdictTag,
@@ -234,8 +194,8 @@ async function renderPromptUpdate(
   }
   try {
     await web.chat.update({
-      channel: entry.channelId,
-      ts: entry.messageTs,
+      channel: copy.channelId,
+      ts: copy.messageTs,
       text,
       blocks: blocks as never,
     })
@@ -266,6 +226,8 @@ export interface ClickInteractionContext {
   channel?: string
   /** The clicked-message ts from the interactive payload. */
   messageTs?: string
+  /** The clicked message's blocks; only its bounded request section is retained. */
+  messageBlocks?: unknown
   /** Clicking user's Slack id from the interactive payload. */
   user?: string
 }
@@ -344,16 +306,24 @@ export async function handlePermissionClick(
   // primary's timestamp. Ownership checks above precede discovery.
   const clicked = typeof context.channel === 'string' && context.channel !== '' &&
     typeof context.messageTs === 'string' && context.messageTs !== ''
-    ? { channelId: context.channel, messageTs: context.messageTs } : undefined
+    ? { channelId: context.channel, messageTs: context.messageTs,
+      requestSection: permissionRequestSectionFromBlocks(context.messageBlocks) } : undefined
   if (clicked && getLivePermission(instanceId, requestToken)) {
     rememberPermissionPromptCopy(instanceId, requestToken, persona.key, clicked)
   }
-  const renderCopies = async (text: string, blocks: unknown[], tag: ClosureVerdictTag, terminal = false) => {
+  // Keep the clicked copy's display even if reconciliation drops its entry
+  // while decide is pending. Never borrow another copy's request section.
+  const clickedEntry = getLivePermission(instanceId, requestToken)
+  const clickedCopy: PermissionPromptCopy | undefined = clicked
+    ? (clickedEntry && permissionPromptCopies(clickedEntry).find(copy =>
+      copy.channelId === clicked.channelId && copy.messageTs === clicked.messageTs)) ?? { ...clicked, handled: false }
+    : undefined
+  const renderCopies = async (status: PermissionStatus, tag: ClosureVerdictTag, terminal = false) => {
     const entry = getLivePermission(instanceId, requestToken)
-    const copies = entry ? permissionPromptCopies(entry) : clicked ? [{ ...clicked, handled: false }] : []
+    const copies = entry ? permissionPromptCopies(entry) : clickedCopy ? [clickedCopy] : []
     for (const copy of copies) {
       if (!isCurrent()) return
-      const ok = await renderPromptUpdate(deps, emit, persona, { instanceId, requestToken, ...copy }, text, blocks, tag)
+      const ok = await renderPromptUpdate(deps, emit, persona, { instanceId, requestToken }, copy, status, tag)
       if (!isCurrent()) return
       if (terminal) copy.handled = ok
     }
@@ -379,10 +349,16 @@ export async function handlePermissionClick(
       }),
     )
     if (!isCurrent()) return true
-    // Retain a discovered copy for either delivery result before rendering.
+    // Reconciliation may have dropped the entry while decide awaited. Recreate
+    // it from the preferred exact-copy snapshot, never the weaker payload.
     // Failed or unavailable Slack updates then remain for the closing sweep.
-    const pending = clicked
-      ? rememberPermissionPromptCopy(instanceId, requestToken, persona.key, clicked)
+    const pending = clickedCopy
+      ? rememberPermissionPromptCopy(instanceId, requestToken, persona.key, {
+        channelId: clickedCopy.channelId,
+        messageTs: clickedCopy.messageTs,
+        requestSection: clickedCopy.requestSection,
+        requestSectionUnavailableLogged: clickedCopy.requestSectionUnavailableLogged,
+      })
       : getLivePermission(instanceId, requestToken)
     // call-side success emission.
     emit({ ...decideEnvelope, result_class: 'ok' satisfies AdDecideResponseClass, delivery: result.delivery, confirm_by: result.confirm_by })
@@ -433,10 +409,9 @@ export async function handlePermissionClick(
     // AD owns the winning verdict. A stale click supplies the exact copy
     // to repaint even after its logical live entry has been dropped.
     if (err instanceof ErrAlreadyDecided) {
-      if (clicked) {
-        await renderPromptUpdate(deps, emit, persona, { instanceId, requestToken, ...clicked },
-          ALREADY_ANSWERED_PROMPT_TEXT,
-          [{ type: 'section', text: { type: 'mrkdwn', text: ALREADY_ANSWERED_PROMPT_TEXT } }],
+      if (clickedCopy) {
+        await renderPromptUpdate(deps, emit, persona, { instanceId, requestToken }, clickedCopy,
+          'already_answered',
           'click_handler_already_answered')
       }
       return true
@@ -450,7 +425,7 @@ export async function handlePermissionClick(
       )
       // This refusal is not an applied verdict; later AD reconciliation may
       // still replace the fallback rendering on every known copy.
-      await renderCopies(RELAY_FALLEN_BACK_TEXT, buildRelayFallenBackBlocks(), 'click_handler_relay_fallen_back')
+      await renderCopies('relay_fallen_back', 'click_handler_relay_fallen_back')
       return true
     }
     // AD took no verdict: it has no open request it will answer by this
@@ -465,7 +440,7 @@ export async function handlePermissionClick(
           `(request_token=${requestToken}) — agent-director refused it (no open request it will answer); ` +
           `the click was not applied: ${describeAgentDirectorFailure(err)}`,
       )
-      await renderCopies(NO_OPEN_REQUEST_TEXT, buildNoOpenRequestBlocks(), 'click_handler_no_open_request')
+      await renderCopies('click_not_applied', 'click_handler_no_open_request')
       return true
     }
     if (isInvalidFlagsError(err)) {
@@ -495,14 +470,10 @@ export async function handlePermissionClick(
   // A delivered verdict repaints retained copies, including one just learned
   // from the envelope. Failed rendering stays eligible for the closing sweep.
   // Sibling requests remain separate.
-  const text = decision === 'allow'
-    ? '*Permission* — Allowed'
-    : '*Permission* — Denied by operator'
-  const blocks = buildDecisionBlocks(decision)
   const verdictTag: ClosureVerdictTag = decision === 'allow'
     ? 'click_handler_allow'
     : 'click_handler_deny'
-  await renderCopies(text, blocks, verdictTag, true)
+  await renderCopies(decision === 'allow' ? 'allowed' : 'denied_by_operator', verdictTag, true)
   return true
 }
 

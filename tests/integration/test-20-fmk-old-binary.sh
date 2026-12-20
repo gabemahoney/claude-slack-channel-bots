@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
 # Test 20 (HO §7 scenarios 8 and 23, 11, 21,
-# 22, 23): this build never runs against an agent-director older than Phase 1
+# 22, 23): this build never runs against an agent-director below the Codex Bots floor
 # or a development build. It refuses to start on 0.10.0, stops without
 # touching a worker or row when the binary behind the shim becomes 0.10.0
 # while it runs, shrugs off a version re-check that cannot run (one log line
 # for the run), and on a reuse spawn's ErrInvalidFlags either stops (a
 # below-floor binary) or holds the persona with one alert and no delete until
 # the binary's version changes (a passing one) (scenario 8). It launches on
-# the floor's release-candidate form, refuses the development builds
+# the Codex Bots floor's next patch prerelease, refuses the development builds
 # `0.0.0-dev` and `dev` at startup, launching nothing, and judges the binary's
 # version (`binaryVersion`), never the client's package version (scenario
 # 23).
 #
 # Set-up (fmk mode, lib/scenario.sh): the scenario's own HOME, store and tmux
-# server under SCENARIO_ROOT; the agent-director 0.11.0 release installed
+# server under SCENARIO_ROOT; the image's pinned agent-director release installed
 # through its install.sh, behind the agent-director shim; the tmux shim in
 # front of tmux for every CSCB process, in `log` mode; the Slack stub
 # (fixtures/slack-stub-server.ts --record), which records each
@@ -31,7 +31,7 @@
 #
 # The binary behind the shim (the shim itself stays at the standard path
 # throughout, apart from the not-found step):
-#   setup        the release (0.11.0)
+#   setup        the image's pinned release (read from release.json at runtime)
 #   8a           0.10.0 (`swap_ad_binary 0.10.0`), then the release again
 #   8b           the release; nothing (`hide_ad_install`: shim and binary
 #                moved aside, no agent-director on the server's PATH); the
@@ -44,7 +44,7 @@
 #   8e           the release; the below-floor stand-in (`install_ad_stand_in
 #                <0.10.0's version> reject`) once the start-pass launch has
 #                failed; the release once the server has stopped
-#   23a          the stand-in reporting the floor's release-candidate form
+#   23a          the stand-in reporting the Codex Bots floor's next patch prerelease
 #                (`install_ad_stand_in <next-patch>-rc.1 pass`), then the release
 #                once the server has stopped
 #   23b          the stand-in reporting the client's development sentinel
@@ -81,8 +81,8 @@
 #   8a   0.10.0 behind the shim; its reported version is read with a harness
 #        `version` call (OLD_VERSION, kept for 8e's stand-in); a live `start`
 #        then fails: the CLI reports the daemon's non-zero exit, exactly one
-#        `ad-below-phase1-floor` entry equals the startup form of the floor
-#        message for OLD_VERSION and the binary's path, with its one
+#        `ad-system-install-too-old` entry equals the startup form of the native
+#        client-minimum message for OLD_VERSION and the binary's path, with its one
 #        server-log line; no spawn, resume, kill, kill-finished, delete or
 #        pause call, no new tmux session and no new stub-record line (no
 #        Slack connection) from this start. The release goes back.
@@ -100,8 +100,8 @@
 #        line, the server running.
 #   8c   0.10.0 swapped in (the time taken); the server exits within
 #        RECHECK_S + 10 s of the swap, with its re-check shutdown line and
-#        exactly one new entry, equal to the runtime form of the floor
-#        message (OLD_VERSION, the path; it carries RUNTIME_RECHECK_PHRASE
+#        exactly one new entry, equal to the runtime form of the native
+#        client-minimum message (OLD_VERSION, the path; it carries RUNTIME_RECHECK_PHRASE
 #        and the debug skill), with its one server-log line; no CSCB kill,
 #        kill-finished, pause, delete, spawn or resume after the swap. What
 #        CSCB's calls met while 0.10.0 sat behind the shim (ErrSchemaMismatch
@@ -112,7 +112,7 @@
 #        `ad_store_mark_finished <P> ended`, then agent-director-admin's
 #        `kill-finished` through `ad_kill_include_finished`, which ends its
 #        session; a harness `get` reads `ended` or `missing`). The passing
-#        wrapper goes behind the shim: it reports the next patch above the floor with an `-rc.1`
+#        wrapper goes behind the shim: it reports the Codex Bots floor's next patch with an `-rc.1`
 #        tag (PASSING_VERSION), and a harness `version` call reads it.
 #        fmk-driver.ts's forced reuse of P (through `cscb_run`) prints one
 #        `DRIVER:` line naming ErrInvalidFlags and CSCB's class for it, the
@@ -177,6 +177,8 @@
 # package (never retyped):
 #   FLOOR                PHASE1_FLOOR_VERSION              src/ad-version-gate.ts
 #   FLOOR_LABEL          AD_BELOW_PHASE1_FLOOR             src/install-check-labels.ts
+#   DELIVERY_FLOOR       AGENT_DELIVERY_FLOOR_VERSION      src/ad-version-gate.ts
+#   CODEX_FLOOR          CODEX_BOTS_FLOOR_VERSION          src/ad-version-gate.ts
 #   TOO_OLD_LABEL        AD_SYSTEM_INSTALL_TOO_OLD         src/install-check-labels.ts
 #   CLIENT_MINIMUM       readClientMinVersion             src/install-check.ts
 #   version messages     buildBelowPhase1FloorMessage (sentinel) or
@@ -226,18 +228,18 @@
 # - the below-floor binary is the stand-in reporting 0.10.0's own version
 #   (read in 8a), since a real 0.10.0 answers ErrSchemaMismatch on the
 #   migrated store before it parses flags;
-# - the passing wrapper reports PASSING_VERSION, the next patch with an `-rc.1`
-#   tag: both the native client and CSCB admit it,
-#   and putting the release (exactly the floor) back is the version change
+# - the passing wrapper reports PASSING_VERSION, the Codex Bots floor's
+#   next patch with an `-rc.1` tag: the native client and all three CSCB floors admit it,
+#   and putting the distinct pinned release back is the version change
 #   that ends the hold (the hold ends only on a different version string);
 # - the exit bound is RECHECK_S + EXIT_ALLOWANCE_S, measured from the swap;
 # - ErrSchemaMismatch noise while 0.10.0 sits behind the shim is printed,
 #   not asserted;
 # - scenario 23's release-candidate leg (23a) runs on the stand-in reporting
 #   PASSING_VERSION in `pass` mode, every call handed to the release, since
-#   the image holds the 0.11.0 release and no release candidate;
-# - the installed client's package version is the release's (0.11.0),
-#   which meets the floor, so the proof is the development-build legs: a
+#   the image holds its pinned release, not that synthetic prerelease;
+# - the installed client's package version is checked to meet the Phase 1
+#   floor, so the proof is the development-build legs: a
 #   CSCB that judged the client's package version would launch on
 #   `0.0.0-dev` and `dev`, and it refuses both.
 #
@@ -295,9 +297,9 @@ FINISH_AGE_S=$(( (AD_STARTING_BOUND_S > AD_STOPPING_WINDOW_S ? AD_STARTING_BOUND
 EXIT_ALLOWANCE_S=10
 RECHECK_WAIT_S=$(( RECHECK_S + EXIT_ALLOWANCE_S ))
 
-# A floor prerelease is below the native client minimum. The next patch
-# prerelease passes both checks while remaining a distinct version for the
-# version-change and ErrInvalidFlags-hold checks.
+# The Codex Bots floor's next patch prerelease is above that floor,
+# the Agent Delivery and Phase 1 floors and the native client minimum.
+# It differs from the pinned release for the version-change and ErrInvalidFlags-hold checks.
 IFS=. read -r floor_major floor_minor floor_patch <<< "${CODEX_FLOOR}"
 PASSING_VERSION="${floor_major}.${floor_minor}.$(( 10#${floor_patch} + 1 ))-rc.1"
 

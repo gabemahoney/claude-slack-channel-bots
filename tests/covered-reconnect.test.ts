@@ -1,3 +1,4 @@
+import { expectRejection } from './test-helpers/promise-assertions.ts'
 import { CLAUDE_PROFILE, CODEX_PROFILE } from '../src/agent-profiles.ts'
 import { describe, expect, test } from 'bun:test'
 import { COVERED_RESUME_DEFERRED, COVERED_RESUME_REPLACEMENT, COVERED_RESUME_RESUMED, createCoveredReconnect, type CoveredResumeDecision } from '../src/covered-delivery.ts'
@@ -50,7 +51,7 @@ describe('b.6hj conditional reconnect runtime guard', () => {
       },
     }
     try {
-      await expect(run(input)).rejects.toBeInstanceOf(errCallTimeout().constructor)
+      expect(await expectRejection(run(input))).toBeInstanceOf(errCallTimeout().constructor)
       expect(await run(input)).toBe('deferred')
       expect(await run(input)).toBe('deferred')
       expect(h.calls).toEqual(['pause', 'resume'])
@@ -66,7 +67,7 @@ describe('b.6hj conditional reconnect runtime guard', () => {
     const h = fixture()
     let attempts = 0
     h.input.resume = async () => { h.calls.push('resume'); if (++attempts === 1) throw errTmuxSessionCreate(); return COVERED_RESUME_RESUMED }
-    await expect(h.run()).rejects.toBeInstanceOf(errTmuxSessionCreate().constructor)
+    expect(await expectRejection(h.run())).toBeInstanceOf(errTmuxSessionCreate().constructor)
     expect(await h.run()).toBe('ok')
     expect(h.calls.filter(call => call === 'pause')).toHaveLength(1)
     expect(h.calls).toEqual(['get', 'pause', 'get', 'resume', 'get', 'get', 'resume'])
@@ -213,7 +214,7 @@ describe('profile guards at the conditional reconnect boundaries', () => {
     }
     try {
       const run = createCoveredReconnect()
-      await expect(run(input)).rejects.toBeInstanceOf(errCallTimeout().constructor)
+      expect(await expectRejection(run(input))).toBeInstanceOf(errCallTimeout().constructor)
       const attempt = continuation.resumeAttempt
       expect(attempt?.unknown).toBe(true)
       fresh = { ...fresh, agent: CODEX_PROFILE.agent }

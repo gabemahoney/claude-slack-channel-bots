@@ -29,7 +29,7 @@ exception is `hgx`, which takes a value only as an argument (see
     created on the current VM through mail.tm's API, and its address is also
     in `/tmp/cscb-test-mailbox-address.txt`.
 - On the VM: docker, the `/ci` base image (check with
-  `bun scripts/safe-docker-inspect.ts docker image inspect cscb-ci-base:v18`;
+  `bun scripts/safe-docker-inspect.ts docker image inspect cscb-ci-base:v19`;
   if confirmed missing, run `/ci` once with `CSCB_AD_SRC_DIR` set: see
   `docker/README.md`; an inspection error stops the check, with no raw fallback), Google Chrome
   (`google-chrome --version`), Bun >=1.4.1 (tested on 1.4.4), and `CSCB_AD_SRC_DIR` set to a checkout
@@ -49,7 +49,7 @@ exception is `hgx`, which takes a value only as an argument (see
 - For a full run or either Guided Setup check: the host's own existing Codex
   login and a top-level model in its selected `config.toml`. Complete sign-in
   in your terminal before running; never transfer a login from another host.
-  The runner rebuilds `cscb-ci-live:v2` from `cscb-ci-base:v18` and checks
+  The runner rebuilds `cscb-ci-live:v2` from `cscb-ci-base:v19` and checks
   that `codex-code-mode-host` is executable. As `testuser`, the build verifies
   that `/usr/local/bin/codex` resolves to `/opt/codex/0.166.0/bin/codex`
   and reports `codex-cli 0.166.0`.

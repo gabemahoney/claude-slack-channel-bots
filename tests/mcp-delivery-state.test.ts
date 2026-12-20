@@ -1,3 +1,4 @@
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { captureMcpDeliveryEpoch, clearMcpDeliveryState, forgetMcpDeliveryState, hasDeliveryReceiptSinceMcpConnected, noteDeliveryReceiptConfirmed, noteMcpConnected } from '../src/mcp-delivery-state.ts'
 import { makeBusyHarness, type BusyHarness } from './test-helpers/busy-send.ts'
@@ -132,7 +133,7 @@ describe('covered result observation and durable completion', () => {
       if (fail && record.kind === 'delivered') throw new Error('injected receipt append failure')
       await append(key, record)
     }
-    await expect(h.step(hook)).rejects.toThrow('injected receipt append failure')
+    await expectRejectionToThrow(h.step(hook), 'injected receipt append failure')
     const intent = h.intent()
     expect(hook.counts).toEqual({ prepared: 1, completed: 0 })
     expect(h.completions).toBe(0)

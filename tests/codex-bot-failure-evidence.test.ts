@@ -1,4 +1,5 @@
 /** Synthetic failure diagnostics/transport only; no Docker, AD or native agent. */
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { afterEach, describe, expect, test } from 'bun:test'
 import { cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
@@ -824,10 +825,10 @@ bot_pause_for_switch before.json
     const f = setup()
     await captureBotFailureEvidence(f.options, {})
     const digest = treeDigest(f.output)
-    await expect(captureBotFailureEvidence(f.options, {})).rejects.toThrow()
+    await expectRejectionToThrow(captureBotFailureEvidence(f.options, {}))
     expect(treeDigest(f.output)).toBe(digest)
     symlinkSync(f.output, join(f.root, 'alias'))
-    await expect(captureBotFailureEvidence({ ...f.options, directory: join(f.root, 'alias/next') }, {})).rejects.toThrow()
+    await expectRejectionToThrow(captureBotFailureEvidence({ ...f.options, directory: join(f.root, 'alias/next') }, {}))
     expect(existsSync(join(f.output, 'next'))).toBe(false)
     assertNoLeak(tree(f.options.directory))
   })

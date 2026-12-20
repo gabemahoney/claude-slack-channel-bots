@@ -1,4 +1,5 @@
 /** Pure transcript/plan controls; no AD, model, tmux, Docker or network. */
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { expect, spyOn, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -86,14 +87,14 @@ test.each(['stable', 'session-ready', 'cwd-ready', 'state-ready', 'path-ready', 
     try {
       const run = await nativeDriverControl(root, 'legacy')
       const context = { root, home, work, instance, raw, pkg: join(import.meta.dir, '..') }
-      await expect(run('ready', context)).rejects.toThrow('legacy native readiness first observation precedes spawn window')
+      await expectRejectionToThrow(run('ready', context), 'legacy native readiness first observation precedes spawn window')
       expect(existsSync(join(root, 'legacy-native-readiness-first.json'))).toBe(false)
       clock.mockReturnValue(4000)
-      await expect(run('ready', context)).rejects.toThrow('legacy native readiness observation gap is incomplete')
+      await expectRejectionToThrow(run('ready', context), 'legacy native readiness observation gap is incomplete')
       const first = JSON.parse(readFileSync(join(root, 'legacy-native-readiness-first.json'), 'utf8'))
       expect(first).toEqual({ row, at: 4000 })
       clock.mockReturnValue(6999)
-      await expect(run('ready', context)).rejects.toThrow('legacy native readiness observation gap is incomplete')
+      await expectRejectionToThrow(run('ready', context), 'legacy native readiness observation gap is incomplete')
       const changeRow = () => {
         if (mode.startsWith('session-')) row.session_id = 'foreign'
         if (mode.startsWith('cwd-')) row.cwd = '/other'
@@ -103,7 +104,7 @@ test.each(['stable', 'session-ready', 'cwd-ready', 'state-ready', 'path-ready', 
       clock.mockReturnValue(7000)
       if (mode.endsWith('-ready')) {
         changeRow()
-        await expect(run('ready', context)).rejects.toThrow()
+        await expectRejectionToThrow(run('ready', context))
         expect(existsSync(beforePath)).toBe(false)
       } else {
         await run('ready', context)
@@ -122,7 +123,7 @@ test.each(['stable', 'session-ready', 'cwd-ready', 'state-ready', 'path-ready', 
         if (mode === 'stable') {
           await run('send', context)
           expect(JSON.parse(readFileSync(beforePath, 'utf8')).fixture_readiness).toEqual(before.fixture_readiness)
-        } else await expect(run('send', context)).rejects.toThrow()
+        } else await expectRejectionToThrow(run('send', context))
       }
       expect(gets.slice(0, 4)).toEqual([3999, 4000, 6999, 7000])
       expect(sent).toEqual(mode === 'stable' ? [{ instance_id: instance, text: LEGACY_NATIVE_INPUT }] : [])
@@ -142,8 +143,7 @@ test('job-1 pre-session timeline cannot authorize legacy input', async () => {
   const clock = spyOn(Date, 'now').mockReturnValue(spawn + 442)
   try {
     const run = await nativeDriverControl(root, 'legacy')
-    await expect(run('ready', { root, home, work, instance, raw, pkg: join(import.meta.dir, '..') }))
-      .rejects.toThrow('legacy native readiness first observation precedes spawn window')
+    await expectRejectionToThrow(run('ready', { root, home, work, instance, raw, pkg: join(import.meta.dir, '..') }), 'legacy native readiness first observation precedes spawn window')
     expect(sends).toBe(0)
     expect(existsSync(join(root, 'legacy-native-before.json'))).toBe(false)
     expect(existsSync(join(root, 'legacy-native-send-attempted'))).toBe(false)
@@ -208,12 +208,12 @@ test.each(['fresh', 'known-path', 'foreign-before-send', 'foreign-after-send', '
       if (mode === 'foreign-before-send') current.session_id = 'foreign'
       if (mode === 'foreign-cwd') current.cwd = join(root, 'foreign')
       if (['foreign-before-send', 'foreign-cwd'].includes(mode)) {
-        await expect(run('send', context)).rejects.toThrow()
+        await expectRejectionToThrow(run('send', context))
         expect(sends).toBe(0)
         expect(existsSync(join(root, 'legacy-native-send-attempted'))).toBe(false)
         return
       }
-      if (mode === 'uncertain-send') await expect(run('send', context)).rejects.toThrow('inert uncertain send')
+      if (mode === 'uncertain-send') await expectRejectionToThrow(run('send', context), 'inert uncertain send')
       else await run('send', context)
       expect(sends).toBe(1)
       expect(readFileSync(join(root, 'legacy-native-send-attempted'), 'utf8')).toBe('once\n')
@@ -246,7 +246,7 @@ test.each(['fresh', 'known-path', 'foreign-before-send', 'foreign-after-send', '
       // Return to the admitted identity so this specifically exercises wx,
       // rather than failing a preceding readiness/continuity predicate.
       current = { ...current, session_id: 'session', jsonl_path: path }
-      await expect(run('send', context)).rejects.toThrow('EEXIST')
+      await expectRejectionToThrow(run('send', context), 'EEXIST')
       expect(sends).toBe(1)
     } finally { raw.close(); rmSync(root, { recursive: true, force: true }) }
   })
@@ -613,7 +613,7 @@ test.each(['existing', 'symlink'])('pane retention refuses %s destinations witho
     writeFileSync(target, 'unchanged fixture')
     if (mode === 'symlink') symlinkSync(target, path)
     else writeFileSync(path, 'unchanged output')
-    await expect(retainPaneEvidence(path, JSON.stringify({ pane: 'safe fixture' }), {})).rejects.toThrow()
+    await expectRejectionToThrow(retainPaneEvidence(path, JSON.stringify({ pane: 'safe fixture' }), {}))
     expect(readFileSync(target, 'utf8')).toBe('unchanged fixture')
     expect(readFileSync(path, 'utf8')).toBe(mode === 'symlink' ? 'unchanged fixture' : 'unchanged output')
   } finally { rmSync(root, { recursive: true, force: true }) }

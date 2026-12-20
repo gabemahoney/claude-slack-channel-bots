@@ -96,6 +96,7 @@ p = pathlib.Path(home, '.claude.json')
 p.write_text(json.dumps(d))
 p.chmod(0o600)
 settings = {
+    'env':{'DISABLE_PROMPT_CACHING':'1'},
     'permissions':{'allow':allow, 'defaultMode':permission_mode},
     'autoUpdatesChannel':'stable', 'enableAllProjectMcpServers':True}
 model_pin = os.environ.get('REAL_AGENT_MODEL_PIN')

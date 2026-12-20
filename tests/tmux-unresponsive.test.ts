@@ -1,3 +1,4 @@
+import { expectRejection, expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { useImmediateTypingLifecycle } from './test-helpers/legacy-typing.ts'
 useImmediateTypingLifecycle()
 
@@ -498,7 +499,7 @@ describe('tmux-unresponsive: what starts it', () => {
     const { h, p, b } = build()
 
     await runInAttempt(p, 'launch', () =>
-      expect(withOutageDetection(p, undefined, call, () => Promise.reject(errTmuxUnresponsive()))).rejects.toThrow(),
+      expectRejectionToThrow(withOutageDetection(p, undefined, call, () => Promise.reject(errTmuxUnresponsive()))),
     )
 
     expect(h.triggers).toEqual([{ key: p, kind: UNAVAILABLE_RETRY_CAUSE_UNAVAILABLE }])
@@ -512,7 +513,7 @@ describe('tmux-unresponsive: what starts it', () => {
     const at = h.clock.now()
 
     await runInAttempt(p, 'recovery', () =>
-      expect(withOutageDetection(p, undefined, 'read-pane', () => Promise.reject(errTmuxUnresponsive('read-pane')))).rejects.toThrow(),
+      expectRejectionToThrow(withOutageDetection(p, undefined, 'read-pane', () => Promise.reject(errTmuxUnresponsive('read-pane')))),
     )
 
     expectHolds(h, p, 'read-pane', at)
@@ -595,7 +596,7 @@ describe('tmux-unresponsive: what starts it', () => {
  * state, so no class label is written here).
  */
 async function raiseOutage(key: string, workingDirectory: string | undefined, err: Error): Promise<OutageClass> {
-  await expect(withOutageDetection(key, workingDirectory, 'status', () => Promise.reject(err))).rejects.toBe(err)
+  expect(await expectRejection(withOutageDetection(key, workingDirectory, 'status', () => Promise.reject(err)))).toBe(err)
   const flags = [...getOutageFlags(key)]
   expect(flags).toHaveLength(1)
   return flags[0]!
@@ -2400,7 +2401,7 @@ describe('tmux-unresponsive: a latch re-check\'s probe or retry answering UNAVAI
     expect(getSessionByPersona(p)?.connected).toBe(true)
     expect(h.latch.isLatched(p)).toBe(false)
     const at = h.clock.now()
-    await runInAttempt(p, 'launch', () => expect(withOutageDetection(p, undefined, verb, () => Promise.reject(make(verb)))).rejects.toThrow())
+    await runInAttempt(p, 'launch', () => expectRejectionToThrow(withOutageDetection(p, undefined, verb, () => Promise.reject(make(verb)))))
     expectHolds(h, p, verb, at)
     expectNeverStarted(h, b)
   })

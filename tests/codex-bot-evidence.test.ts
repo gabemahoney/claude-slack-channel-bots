@@ -1,4 +1,5 @@
 /** Synthetic refusal controls, never native acceptance or native execution. */
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -338,16 +339,16 @@ test('actual ready/fresh observer accepts no-session readiness, then binds first
   const runFresh = () => fresh(() => before, join, '/private', ['before.json', '1.000001'], async () => ({ value: after, journal: [], result: { completions } }),
     () => ({ seq: 1 }), { verifyFreshConversation })
   await ready(async () => after, () => {}, { requireEvidence }, [instance])
-  await expect(runFresh()).rejects.toThrow('fresh-conversation-missing')
+  await expectRejectionToThrow(runFresh(), 'fresh-conversation-missing')
   after = { ...after, session_id: 'published', jsonl_path: '/private/published', transcript_status: 'available' }
   completions = [{ seq: 1, session: 'published' }]
   await runFresh()
   for (const mutation of [{ session_id: 'previous' }, { instance_id: 'cscb_peer78' }, { agent: 'claude' }]) {
     const saved = after; after = { ...after, ...mutation }
-    await expect(runFresh()).rejects.toThrow('fresh-conversation-missing'); after = saved
+    await expectRejectionToThrow(runFresh(), 'fresh-conversation-missing'); after = saved
   }
   completions = [{ seq: 1, session: 'foreign-completion' }]
-  await expect(runFresh()).rejects.toThrow('fresh-conversation-missing')
+  await expectRejectionToThrow(runFresh(), 'fresh-conversation-missing')
   assertNoLeak({ before, after, completions })
 })
 
@@ -482,19 +483,19 @@ test('actual transition observer checks marked prefixes, CSCB caller lifetime, A
   const afterExit = Buffer.from(rows.shim.toString().replace('1.100000', '1.120000'))
   const second = Buffer.from(rows.shim.toString().replace('1.100000\t123', '1.105000\t124'))
   for (const shim of [unrelated, afterExit, Buffer.concat([rows.shim, second])])
-    await expect(invoke({ ...rows, shim })).rejects.toThrow('native-relaunch-missing')
+    await expectRejectionToThrow(invoke({ ...rows, shim }), 'native-relaunch-missing')
   await invoke({ ...rows, shim: Buffer.concat([unrelated, rows.shim]) })
   await invoke({ shim: unrelated }, prefix, session, 'server')
-  await expect(invoke({ shim: rows.shim }, prefix, session, 'server')).rejects.toThrow('server-restarted-native-launch')
-  await expect(invoke({})).rejects.toThrow('native-relaunch-missing')
-  await expect(invoke(rows, prefix, 'foreign')).rejects.toThrow('transition-conversation-changed')
+  await expectRejectionToThrow(invoke({ shim: rows.shim }, prefix, session, 'server'), 'server-restarted-native-launch')
+  await expectRejectionToThrow(invoke({}), 'native-relaunch-missing')
+  await expectRejectionToThrow(invoke(rows, prefix, 'foreign'), 'transition-conversation-changed')
   for (const name of Object.keys(rows) as (keyof typeof rows)[]) {
-    await expect(invoke({ ...rows, [name]: undefined })).rejects.toThrow(name === 'selectors' ? 'transition-resume-missing' : 'native-relaunch-missing')
-    await expect(invoke(rows, { ...prefix, [name]: Buffer.from('tampered\n') })).rejects.toThrow('transition-boundary-lost')
+    await expectRejectionToThrow(invoke({ ...rows, [name]: undefined }), name === 'selectors' ? 'transition-resume-missing' : 'native-relaunch-missing')
+    await expectRejectionToThrow(invoke(rows, { ...prefix, [name]: Buffer.from('tampered\n') }), 'transition-boundary-lost')
   }
   for (const name of ['server', 'shim'] as const) {
     const foreign = Buffer.from(rows[name].toString().replaceAll('codex78', 'peer78'))
-    await expect(invoke({ ...rows, [name]: foreign })).rejects.toThrow('native-relaunch-missing')
+    await expectRejectionToThrow(invoke({ ...rows, [name]: foreign }), 'native-relaunch-missing')
     await invoke({ ...rows, [name]: Buffer.concat([foreign, rows[name]]) })
   }
 })
@@ -734,10 +735,10 @@ describe('stale CSCB prompts at leg boundaries', () => {
         { log: (s: string) => log.push(s) })
       // Already attempted by the previous turn, with an uncertain acknowledgment.
       writeFileSync(requests, JSON.stringify(f.before.slice(0, 1)))
-      await expect(observe()).rejects.toThrow('permission-destination-invalid')
+      await expectRejectionToThrow(observe(), 'permission-destination-invalid')
       records = posts
       substitute = true
-      await expect(observe()).rejects.toThrow('tool-permission-invalid')
+      await expectRejectionToThrow(observe(), 'tool-permission-invalid')
       substitute = false
       expect(existsSync(click)).toBe(false)
       // The earlier post is late. It cannot block a second, already bound prompt.
@@ -750,7 +751,7 @@ describe('stale CSCB prompts at leg boundaries', () => {
         expect(parsePermissionActionId(action.action_id)).toEqual({ decision: 'deny', instanceId: instance, requestToken: request.request_token })
       }
       // AD has not yet removed the rows. No replay, even from a later poll.
-      if (command === 'ready') await expect(observe()).rejects.toThrow('ad-not-ready')
+      if (command === 'ready') await expectRejectionToThrow(observe(), 'ad-not-ready')
       else await observe()
       expect(reads.slice(1)).toEqual(order.map(r => r.request_token))
       expect(log).toEqual(['click', 'click', 'click'])
@@ -790,7 +791,7 @@ describe('stale CSCB prompts at leg boundaries', () => {
       // An uncertain ACK with the same request still open cannot cause replay,
       // including during cleanup or the following leg's real readiness check.
       await observe('drain', 'files')
-      await expect(observe('ready', 'n3')).rejects.toThrow('ad-not-ready')
+      await expectRejectionToThrow(observe('ready', 'n3'), 'ad-not-ready')
       expect(log).toEqual(['click'])
       expect(reads).toEqual([request.request_token])
       // The inert AD fixture closes the exact denied request, then publishes
@@ -952,7 +953,7 @@ describe('tools leg permission relay', () => {
     expect(files.get('requests')).toEqual(f.before.slice(0, 1))
     expect(files.get('/private/bot-tool-click.json')).toEqual(f.click(0))
     files.delete('/private/bot-tool-click.json')
-    await expect(run(1, 0)).rejects.toThrow('tool-permission-invalid')
+    await expectRejectionToThrow(run(1, 0), 'tool-permission-invalid')
     expect([...files.keys()]).toEqual(['requests'])
     await run(1, 1)
     expect(files.get('requests')).toEqual(f.before.slice(0, 2))
@@ -977,13 +978,13 @@ describe('tools leg permission relay', () => {
         { env: { BOT_DIAGNOSTIC_LEG: leg } }, () => f.row, (_: string, _flag: string, token: string) =>
           f.before.find(r => r.request_token === token), () => f.records, (path: string, body: string) =>
           files.set(path, JSON.parse(body)), join, { root }, { log: (action: string) => actions.push(action) })
-      await expect(run(0, 'tools')).rejects.toThrow('tool-permission-invalid')
+      await expectRejectionToThrow(run(0, 'tools'), 'tool-permission-invalid')
       for (let i = 0; i < f.before.length; i++) {
         await run(i)
         expect(actions[i]).toBe('click')
         expect(files.get(join(root, 'bot-tool-click.json'))).toEqual(f.click(i))
       }
-      await expect(run(f.before.length)).rejects.toThrow('permission-request-missing')
+      await expectRejectionToThrow(run(f.before.length), 'permission-request-missing')
       f.row.state = 'waiting'
       f.row.permission_requests = []
       await run(f.before.length)
@@ -1328,7 +1329,7 @@ test('PM-V2-5 reminder observer requires the Codex override with the server defa
     { stop_hook_bootstrap: false, personas: [{ name: 'codex78' }] },
     { stop_hook_bootstrap: true, personas: [{ name: 'codex78' }] },
     { stop_hook_bootstrap: true, personas: [{ name: 'peer78', stop_hook_bootstrap: false }, { name: 'codex78' }] },
-  ]) await expect(run(config)).rejects.toThrow('reminder-opt-out-not-applied')
+  ]) await expectRejectionToThrow(run(config), 'reminder-opt-out-not-applied')
 })
 
 test.each(['claude', 'codex'])('PM-V2-2 actual switch carries accepted undelivered input through restart into %s', agent => {
@@ -1516,12 +1517,12 @@ test.each(['claude', 'codex'])('switch observer to %s requires intact stopped ev
   })
   if (agent === 'codex') {
     files['before-switch-claude.json'] = after
-    await expect(run()).rejects.toThrow('switch-revived-conversation')
+    await expectRejectionToThrow(run(), 'switch-revived-conversation')
     files['before-switch-claude.json'] = { session_id: 'original-codex' }
   }
   for (const name of Object.keys(suffix)) {
     logs[name][0] ^= 1
-    await expect(run()).rejects.toThrow('transition-boundary-lost')
+    await expectRejectionToThrow(run(), 'transition-boundary-lost')
     logs[name][0] ^= 1
   }
   const delivered = `switch-${agent}-delivery.json`
@@ -1789,14 +1790,14 @@ test('stop-start records only server presence and a closed reason, and both AD r
   await run(true)
   assertNoLeak(saved)
   expect(saved).toEqual({ serverPresent: true, readiness: 'unknown' })
-  await expect(run(false)).rejects.toThrow('stop-start-server-missing')
-  await expect(run(true, 'ended', 'missing', false)).rejects.toThrow('stop-start-bots-not-stopped')
-  await expect(run(true, 'waiting')).rejects.toThrow('stop-start-bots-not-stopped')
-  await expect(run(true, 'ended', 'working')).rejects.toThrow('stop-start-bots-not-stopped')
+  await expectRejectionToThrow(run(false), 'stop-start-server-missing')
+  await expectRejectionToThrow(run(true, 'ended', 'missing', false), 'stop-start-bots-not-stopped')
+  await expectRejectionToThrow(run(true, 'waiting'), 'stop-start-bots-not-stopped')
+  await expectRejectionToThrow(run(true, 'ended', 'working'), 'stop-start-bots-not-stopped')
   const ready = new Function('row', 'remember', 'proof', 'args', `const command = 'ready'; return (async()=>{${observationBranch('ready', 'expect-input')}})()`)
   for (const state of ['pending', 'waiting']) {
     const row = { ...before, state, labels: { tag_prompt: '1' }, readiness_unavailable: 'resume_goal' }
-    await expect(ready(async () => row, () => {}, botProof, [instance])).rejects.toThrow('ad-readiness-resume-goal')
+    await expectRejectionToThrow(ready(async () => row, () => {}, botProof, [instance]), 'ad-readiness-resume-goal')
   }
 })
 
@@ -1883,8 +1884,8 @@ test('PM-V2-3 resumed Operator proof rejects a different native session or compl
   const run = (value: any, session: string) => branch(() => before, join, '/private', ['before.json', '1.000001'],
     async () => ({ value, journal: [], result: { completions: [{ seq: 1, session }] } }), () => ({ seq: 1 }), botProof)
   await run({ ...before, state: 'waiting' }, before.session_id)
-  await expect(run({ ...before, state: 'waiting', session_id: 'new' }, 'new')).rejects.toThrow('instruction-resumed-conversation-missing')
-  await expect(run({ ...before, state: 'waiting' }, 'foreign')).rejects.toThrow('instruction-resumed-conversation-missing')
+  await expectRejectionToThrow(run({ ...before, state: 'waiting', session_id: 'new' }, 'new'), 'instruction-resumed-conversation-missing')
+  await expectRejectionToThrow(run({ ...before, state: 'waiting' }, 'foreign'), 'instruction-resumed-conversation-missing')
 })
 
 test.each([['C0CODEX78', 'channel'], ['D0CODEX78', 'im']])('PM-V2-1 actual push marks %s with Slack channel_type %s', (channel, type) => {

@@ -1,3 +1,4 @@
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { sentinelInMessage, assertNoLeak } from './test-helpers/credentials.ts'
 import { SUPPORTED_AGENTS, agentProfileFor } from '../src/agent-profiles.ts'
 import { errDeliveryMissing, errDeliveryUnsupported, cannedMakeTemplate, errTemplateMalformed, errTemplateNameUnsafe, makeStubClient } from './test-helpers/agent-director-stub.ts'
@@ -320,13 +321,11 @@ describe('installSlackChannelBotTemplate', () => {
     }
     const recorded: { classLabel: string; message: string }[] = []
     let exited = false
-    await expect(
-      installSlackChannelBotTemplate({
+    await expectRejectionToThrow(installSlackChannelBotTemplate({
         getClient: () => stub,
         recordStartupError: (classLabel, message) => recorded.push({ classLabel, message: String(message) }),
         exit: (() => { exited = true; throw new Error('__exit__') }) as never,
-      }),
-    ).rejects.toThrow('__exit__')
+      }), '__exit__')
     expect(exited).toBe(true)
     expect(recorded).toEqual([{ classLabel: 'ad-template-install', message: expect.stringContaining(text) }])
     expect(makeTemplateCalls.map(call => call.name)).toEqual(['slack-channel-bot', 'slack-channel-bot-typed', 'slack-channel-bot-codex'].slice(0, at + 1))
@@ -380,10 +379,10 @@ describe('three boot Templates: readiness and independent failures', () => {
       if (params.name === templates[failed]!.name) throw errTemplateMalformed()
       return cannedMakeTemplate(join(baseDir, params.name + '.toml'))
     } })
-    await expect(installSlackChannelBotTemplate({ getClient: () => client,
+    await expectRejectionToThrow(installSlackChannelBotTemplate({ getClient: () => client,
       recordStartupError: (label, message) => { entries.push({ label, message }) },
       exit: code => { exits.push(code); throw new Error('fatal template install') },
-    })).rejects.toThrow('fatal template install')
+    }), 'fatal template install')
     expect(exits).toEqual([1])
     expect(entries).toEqual([{ label: 'ad-template-install', message: expect.stringContaining(templates[failed]!.name) }])
     expect(calls).toEqual(templates.slice(0, failed + 1))
@@ -396,7 +395,7 @@ describe('three boot Templates: readiness and independent failures', () => {
     const error = build('make-template', `${rejected} ${sentinelInMessage('template-delivery')}`)
     for (const field of ['message', 'errDescription', 'details']) Object.defineProperty(error, field, { get() { throw new Error('must not inspect rejected payload') } })
     const client = makeStubClient({ makeTemplateError: error })
-    await expect(installSlackChannelBotTemplate({ getClient: () => client, recordStartupError: (label, message) => { entries.push({ label, message }) }, exit: () => { throw new Error('fatal') } })).rejects.toThrow('fatal')
+    await expectRejectionToThrow(installSlackChannelBotTemplate({ getClient: () => client, recordStartupError: (label, message) => { entries.push({ label, message }) }, exit: () => { throw new Error('fatal') } }), 'fatal')
     expect(entries).toEqual([{ label: 'ad-template-install', message: expect.stringContaining(name) }])
     expect(JSON.stringify(entries)).not.toContain(rejected)
     assertNoLeak(entries)

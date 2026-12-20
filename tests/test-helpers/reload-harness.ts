@@ -84,7 +84,7 @@ import {
 } from '../../src/persona-credentials.ts'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
-import type { JSONRPCResponse, JSONRPCError } from '@modelcontextprotocol/sdk/types.js'
+import { ErrorCode, McpError, type JSONRPCResponse, type JSONRPCError } from '@modelcontextprotocol/sdk/types.js'
 import { type MakeTemplateParams, type SendKeysParams, type SpawnParams } from 'agent-director'
 
 import { _resetAckTracker, consumeAck, createDeliveryAckCallback, createQueuedAckCallback, forgetPersonaAcks } from '../../src/ack-tracker.ts'
@@ -3715,7 +3715,15 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
 
     // MCP sessions in the real registry, and the tool clients opened on them.
     const notificationsByKey = new Map<string, ChannelNotification[]>()
-    const toolClients = new Map<SessionEntry, Client>()
+    interface ToolClient {
+      client: Client
+      requests: Set<Promise<unknown>>
+      closing?: Promise<void>
+    }
+    const toolClients = new Map<SessionEntry, ToolClient>()
+    const initializingToolClients = new Map<SessionEntry, Promise<ToolClient>>()
+    // Own clients before any await, including initializers and clients removed after response loss.
+    const ownedToolClients = new Set<ToolClient>()
     const responseLoss = new Set<SessionEntry>()
     const lostResponses = new Set<SessionEntry>()
     const toolActivity: Array<{ start: ReloadRunCheckpoint; finished?: ReloadRunActivity }> = []
@@ -3768,12 +3776,44 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       return registerSession(cwd, key, makeTransport(`mcp-${key}-${++sessionSeq}`), makeSessionServer(captured), controller.sharedChannels()?.incarnation(key))
     }
 
+    function assertToolClientOpen(owned?: ToolClient): void {
+      if (stopped || owned?.closing) throw new McpError(ErrorCode.ConnectionClosed, 'Connection closed')
+    }
+
+    function toolRequest<T>(owned: ToolClient, perform: (signal: AbortSignal) => Promise<T>): Promise<T> {
+      assertToolClientOpen(owned)
+      const controller = new AbortController()
+      const request = (async () => {
+        try { return await perform(controller.signal) } catch (error) {
+          // SDK 1.27.1 rejects on close without clearing the request timer.
+          // Abort only after capturing that rejection, then preserve its identity.
+          controller.abort(error)
+          throw error
+        }
+      })()
+      owned.requests.add(request)
+      // Both branches fulfill: unlike finally(), this observation creates no abandoned rejection.
+      void request.then(() => owned.requests.delete(request), () => owned.requests.delete(request))
+      return request
+    }
+
+    function closeToolClient(owned: ToolClient): Promise<void> {
+      return owned.closing ??= (async () => {
+        try { await owned.client.close() } finally {
+          // Close rejects client requests without waiting for held server/Slack handlers.
+          await Promise.allSettled([...owned.requests])
+          ownedToolClients.delete(owned)
+        }
+      })()
+    }
+
     /**
      * The tool client over `session` when given (an entry kept from
      * `run.session(name)`, whether or not the registry holds it now), else
      * over the persona's registered session now. One client per entry.
      */
-    async function toolClientFor(name: string, session?: SessionEntry): Promise<Client> {
+    async function toolClientFor(name: string, session?: SessionEntry): Promise<ToolClient> {
+      assertToolClientOpen()
       const key = personaKey(name)
       const entry = session ?? getSessionByPersona(key)
       if (entry === undefined) throw new Error(`reload-harness: no session registered for ${JSON.stringify(name)}`)
@@ -3782,46 +3822,62 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
           `reload-harness: the session given for ${JSON.stringify(name)} is matched to key ${JSON.stringify(entry.personaKey)}`,
         )
       }
-      let client = toolClients.get(entry)
-      if (client === undefined) {
-        const server = createSessionServer(entry, toolDeps)
-        const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair()
-        const calls = new Map<string | number, typeof toolActivity[number]>()
-        const sendRequest = clientTransport.send.bind(clientTransport)
-        clientTransport.send = async message => {
-          if ('method' in message && message.method === 'tools/call' && 'id' in message) {
-            await runOpts.beforeToolCall?.()
-            const activity = { start: checkpoint() }
-            toolActivity.push(activity)
-            calls.set(message.id, activity)
-          }
-          return sendRequest(message)
+      const ready = toolClients.get(entry)
+      if (ready) return ready
+      const initializing = initializingToolClients.get(entry)
+      if (initializing) return initializing
+      const pending = connectToolClient(entry, key)
+      initializingToolClients.set(entry, pending)
+      try { return await pending } finally { initializingToolClients.delete(entry) }
+    }
+
+    async function connectToolClient(entry: SessionEntry, key: string): Promise<ToolClient> {
+      const client = new Client({ name: 'reload-harness', version: '1.0.0' }, { capabilities: {} })
+      const owned: ToolClient = { client, requests: new Set() }
+      ownedToolClients.add(owned)
+      const server = createSessionServer(entry, toolDeps)
+      const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair()
+      const calls = new Map<string | number, typeof toolActivity[number]>()
+      const sendRequest = clientTransport.send.bind(clientTransport)
+      clientTransport.send = async message => {
+        if ('method' in message && message.method === 'tools/call' && 'id' in message) {
+          await runOpts.beforeToolCall?.()
+          assertToolClientOpen(owned)
+          const activity = { start: checkpoint() }
+          toolActivity.push(activity)
+          calls.set(message.id, activity)
         }
-        const sendResponse = serverTransport.send.bind(serverTransport)
-        serverTransport.send = async message => {
-          if ('id' in message && message.id !== undefined && ('result' in message || 'error' in message)) {
-            const activity = calls.get(message.id)
-            if (activity) {
-              runOpts.beforeToolResponse?.(message)
-              activity.finished = since(activity.start)
-              calls.delete(message.id)
-              const lost = responseLoss.delete(entry)
-              toolResponses.push({ key, message: structuredClone(message), lost })
-              if (lost) {
-                lostResponses.add(entry)
-                await client!.close()
-                return
-              }
+        return sendRequest(message)
+      }
+      const sendResponse = serverTransport.send.bind(serverTransport)
+      serverTransport.send = async message => {
+        if ('id' in message && message.id !== undefined && ('result' in message || 'error' in message)) {
+          const activity = calls.get(message.id)
+          if (activity) {
+            runOpts.beforeToolResponse?.(message)
+            activity.finished = since(activity.start)
+            calls.delete(message.id)
+            const lost = responseLoss.delete(entry)
+            toolResponses.push({ key, message: structuredClone(message), lost })
+            if (lost) {
+              lostResponses.add(entry)
+              await closeToolClient(owned)
+              return
             }
           }
-          return sendResponse(message)
         }
-        await server.connect(serverTransport)
-        client = new Client({ name: 'reload-harness', version: '1.0.0' }, { capabilities: {} })
-        await client.connect(clientTransport)
-        toolClients.set(entry, client)
+        return sendResponse(message)
       }
-      return client
+      try {
+        await server.connect(serverTransport)
+        await toolRequest(owned, signal => client.connect(clientTransport, { signal }))
+        assertToolClientOpen(owned)
+        toolClients.set(entry, owned)
+        return owned
+      } catch (error) {
+        await closeToolClient(owned)
+        throw error
+      }
     }
 
     const run: ReloadRun = {
@@ -3940,9 +3996,9 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       notice: (name, text) => Promise.resolve(noticeStack.notifier.notify(personaKey(name), text)),
       noticeClock: noticeStack.clock,
       async callTool(name, tool, args, session) {
-        const client = await toolClientFor(name, session)
+        const owned = await toolClientFor(name, session)
         try {
-          const result = await client.callTool({ name: tool, arguments: args })
+          const result = await toolRequest(owned, signal => owned.client.callTool({ name: tool, arguments: args }, undefined, { signal }))
           toolResults.push({ key: personaKey(name), result: structuredClone(result) })
           const content = result.content as Array<{ type: string; text?: string }>
           return { isError: result.isError === true, text: content.map(c => c.text ?? '').join('\n') }
@@ -3953,7 +4009,10 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
           throw error
         }
       },
-      async listTools(name, session) { return (await toolClientFor(name, session)).listTools() },
+      async listTools(name, session) {
+        const owned = await toolClientFor(name, session)
+        return toolRequest(owned, signal => owned.client.listTools(undefined, { signal }))
+      },
       async loseToolResponse(name, tool, args, session) {
         const entry = session ?? getSessionByPersona(personaKey(name))!
         await toolClientFor(name, entry)
@@ -4229,7 +4288,9 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       // As main's shutdown: every retry timer is stopped,
       // and no later arm is taken.
       retryTimers?.close(UNAVAILABLE_RETRY_STOP_SHUTDOWN)
-      for (const client of toolClients.values()) await client.close()
+      await Promise.all([...ownedToolClients].map(closeToolClient))
+      await Promise.allSettled([...initializingToolClients.values()])
+      toolClients.clear()
       await connections.manager.stopAll()
       await launchLifecycle?.stop()
     }

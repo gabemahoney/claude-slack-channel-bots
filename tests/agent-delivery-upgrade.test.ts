@@ -1,3 +1,4 @@
+import { expectRejectionToThrow, expectResolution } from './test-helpers/promise-assertions.ts'
 import { afterEach, describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -373,13 +374,13 @@ function wholeTrace(key: string, count: number) {
 }
 test.each([['alpha', 3], ['bravo', 2], ['charlie', 4]] as const)('final %s audit catches late extra takes and submissions after its correct %i-item trace', async (key, count) => {
   const t = wholeTrace(key, count)
-  await expect(assertDeliveryUpgradeTrace(t)).resolves.toBeUndefined()
+  expect(await expectResolution(assertDeliveryUpgradeTrace(t))).toBeUndefined()
   const extraTake = structuredClone(t); extraTake.transcript.push(structuredClone(t.transcript[0]!))
-  await expect(assertDeliveryUpgradeTrace(extraTake)).rejects.toThrow('whole native take-in')
+  await expectRejectionToThrow(assertDeliveryUpgradeTrace(extraTake), 'whole native take-in')
   const extraSubmit = structuredClone(t); extraSubmit.hooks.push(structuredClone(t.hooks[0]!))
-  await expect(assertDeliveryUpgradeTrace(extraSubmit)).rejects.toThrow('submission audit')
+  await expectRejectionToThrow(assertDeliveryUpgradeTrace(extraSubmit), 'submission audit')
   const foreign = structuredClone(t); foreign.hooks[0]!.session_id = 'foreign'
-  await expect(assertDeliveryUpgradeTrace(foreign)).rejects.toThrow('submission count/session')
+  await expectRejectionToThrow(assertDeliveryUpgradeTrace(foreign), 'submission count/session')
 })
 
 const scenarioSource = readFileSync(join(import.meta.dir, 'integration/test-75-fmk-agent-delivery-upgrade.sh'), 'utf8')

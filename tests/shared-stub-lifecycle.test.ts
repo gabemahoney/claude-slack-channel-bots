@@ -1,3 +1,4 @@
+import { expectRejection, expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { expect, test } from 'bun:test'
 import { CLAUDE_PROFILE } from '../src/agent-profiles.ts'
 import { installLifecycleTrace, lifecycleProjection, reconnectLogProjection, waitForCoveredReconnect, type LifecycleSnapshot } from './integration/fixtures/shared-stub-lifecycle.ts'
@@ -73,9 +74,9 @@ test('b.sb5: no tail take-in yet waits for the connected replacement before the 
 test.each([undefined, 2500])('b.sb5: a new Pair before MCP reconnect fails even if the old worker takes it in (connect=%s)', async reconnectedAt => {
   const f = separateWakeEvidence(), actions: string[] = []
   const current = { ...f.current, submittedAt: [1500, 2200], reconnectedAt }
-  await expect(waitForCoveredReconnect(f.before, { observe: async () => current, trace() {}, now: () => 0,
+  await expectRejectionToThrow(waitForCoveredReconnect(f.before, { observe: async () => current, trace() {}, now: () => 0,
     sleep: async () => { throw Error('unexpected wait') }, restartAt: 2000, afterReceipt: f.head })
-    .then(() => { actions.push('release-old-wake') })).rejects.toThrow('submission-before-mcp-reconnect')
+    .then(() => { actions.push('release-old-wake') }), 'submission-before-mcp-reconnect')
   expect(actions).toEqual([])
 })
 
@@ -101,9 +102,9 @@ test.each(['pid', 'instance', 'session', 'earlier-time', 'earlier-record', 'head
     if (fault === 'head-stop-time') f.stop.at = '2.0'
     if (fault === 'same-hash') f.tail.text_hash = f.head.text_hash
     if (fault === 'released-wake') f.current.hooks.push({ ...f.stop, text_hash: f.tail.text_hash, at: '2.3' })
-    await expect(waitForCoveredReconnect(f.before, { observe: async () => f.current, trace() {}, now: () => 0,
+    await expectRejectionToThrow(waitForCoveredReconnect(f.before, { observe: async () => f.current, trace() {}, now: () => 0,
       sleep: async () => { throw Error('unexpected wait') }, timeoutMs: 0, afterReceipt: f.head, restartAt: 2000 })
-      .then(() => { actions.push('release-old-wake') })).rejects.toThrow(fault.startsWith('head-stop-') ? 'reconnect-receipt' : 'reconnect-timeout')
+      .then(() => { actions.push('release-old-wake') }), fault.startsWith('head-stop-') ? 'reconnect-receipt' : 'reconnect-timeout')
     expect(actions).toEqual([])
   })
 
@@ -341,7 +342,7 @@ test.each(['pause', 'resume'] as const)('client trace preserves %s arguments, re
   expect(JSON.stringify(trace)).not.toContain('never project')
   expect(await client[verb](params)).toBe(result)
   refused = true
-  await expect(client[verb](params)).rejects.toBe(error)
+  expect(await expectRejection(client[verb](params))).toBe(error)
   expect(trace.map((r: any) => [r.phase, r.verb, r.result_class])).toEqual([
     ['result', 'get', 'ok'], ['call', verb, undefined], ['result', verb, 'ok'], ['call', verb, undefined], ['result', verb, 'ErrNotPausable'],
   ])
@@ -371,7 +372,7 @@ test.each(['not_covered', undefined])('R9 trace disarms on a matching current le
   expect(await client.get(params)).toBe(current)
   for (const verb of ['pause', 'resume']) {
     refused = false; expect(await client[verb](params)).toBe(answer)
-    refused = true; await expect(client[verb](params)).rejects.toBe(error)
+    refused = true; expect(await expectRejection(client[verb](params))).toBe(error)
   }
   expect(trace).toHaveLength(1)
   expect(calls).toEqual(['get', 'get', 'pause', 'pause', 'resume', 'resume'])

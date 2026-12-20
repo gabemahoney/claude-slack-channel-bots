@@ -1,3 +1,4 @@
+import { expectRejection, expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import * as sessionInUseOutage from '../src/outage-state.ts'
 import * as sessionInUseRetry from '../src/unavailable-retry.ts'
 /**
@@ -485,9 +486,7 @@ describe('cases 15-19: withOutageDetection and withSpawnDetection', () => {
   test('15a. withOutageDetection ErrSystemInstallDisappeared → ad-unreachable raised with binaryPath; error rethrows', async () => {
     const { emissions } = makeHarness()
     const err = new ErrSystemInstallDisappeared('spawn', '/bin/ad')
-    await expect(
-      withOutageDetection(P1, '/cwd', 'spawn', async (_client) => { throw err })
-    ).rejects.toBeInstanceOf(ErrSystemInstallDisappeared)
+    expect(await expectRejection(withOutageDetection(P1, '/cwd', 'spawn', async (_client) => { throw err }))).toBeInstanceOf(ErrSystemInstallDisappeared)
     expect(getOutageFlags(P1).has('ad-unreachable')).toBe(true)
     expect(emissions).toHaveLength(1)
     expect(emissions[0].text).toContain('/bin/ad')
@@ -496,9 +495,7 @@ describe('cases 15-19: withOutageDetection and withSpawnDetection', () => {
   test('15b. withOutageDetection ErrCwdNotFound + workingDirectory → cwd-unreachable raised; error rethrows', async () => {
     const { emissions } = makeHarness()
     const err = new ErrCwdNotFound('spawn', 'ErrCwdNotFound', 'cwd not found')
-    await expect(
-      withOutageDetection(P1, '/foo', 'spawn', async (_client) => { throw err })
-    ).rejects.toBeInstanceOf(ErrCwdNotFound)
+    expect(await expectRejection(withOutageDetection(P1, '/foo', 'spawn', async (_client) => { throw err }))).toBeInstanceOf(ErrCwdNotFound)
     expect(getOutageFlags(P1).has('cwd-unreachable')).toBe(true)
     expect(emissions).toHaveLength(1)
     expect(emissions[0].text).toContain('/foo')
@@ -507,9 +504,7 @@ describe('cases 15-19: withOutageDetection and withSpawnDetection', () => {
   test('15c. withOutageDetection unrelated error (ErrSpawnNotFound) → no flag change; error rethrows', async () => {
     const { emissions } = makeHarness()
     const err = new ErrSpawnNotFound('get', 'ErrSpawnNotFound', 'not found')
-    await expect(
-      withOutageDetection(P1, '/cwd', 'get', async (_client) => { throw err })
-    ).rejects.toBeInstanceOf(ErrSpawnNotFound)
+    expect(await expectRejection(withOutageDetection(P1, '/cwd', 'get', async (_client) => { throw err }))).toBeInstanceOf(ErrSpawnNotFound)
     expect(getOutageFlags(P1).size).toBe(0)
     expect(emissions).toHaveLength(0)
   })
@@ -589,9 +584,7 @@ describe('cases 15-19: withOutageDetection and withSpawnDetection', () => {
     setOutageFlag(P1, 'tmux-unavailable')
     const before = emissions.length
     const err = new ErrCwdNotFound(call, 'ErrCwdNotFound', 'cwd not found')
-    await expect(
-      withSpawnDetection(P1, '/foo', call, async (_client) => { throw err })
-    ).rejects.toBeInstanceOf(ErrCwdNotFound)
+    expect(await expectRejection(withSpawnDetection(P1, '/foo', call, async (_client) => { throw err }))).toBeInstanceOf(ErrCwdNotFound)
     expect(getOutageFlags(P1).has('cwd-unreachable')).toBe(true)
     expect(getOutageFlags(P1).has('ad-unreachable')).toBe(true)
     expect(getOutageFlags(P1).has('tmux-unavailable')).toBe(true)
@@ -613,17 +606,13 @@ describe('cases 20-21: flap cycles and never-set no-op', () => {
     const err = new ErrSystemInstallDisappeared('spawn', '/bin/ad')
 
     // Throw 1 → onset
-    await expect(
-      withOutageDetection(P1, '/cwd', 'spawn', async (_client) => { throw err })
-    ).rejects.toBeInstanceOf(ErrSystemInstallDisappeared)
+    expect(await expectRejection(withOutageDetection(P1, '/cwd', 'spawn', async (_client) => { throw err }))).toBeInstanceOf(ErrSystemInstallDisappeared)
 
     // Succeed 1 → all-clear
     await withOutageDetection(P1, '/cwd', 'spawn', async (_client) => 'ok')
 
     // Throw 2 → onset
-    await expect(
-      withOutageDetection(P1, '/cwd', 'spawn', async (_client) => { throw err })
-    ).rejects.toBeInstanceOf(ErrSystemInstallDisappeared)
+    expect(await expectRejection(withOutageDetection(P1, '/cwd', 'spawn', async (_client) => { throw err }))).toBeInstanceOf(ErrSystemInstallDisappeared)
 
     // Succeed 2 → all-clear
     await withOutageDetection(P1, '/cwd', 'spawn', async (_client) => 'ok')
@@ -1702,7 +1691,7 @@ describe('withOutageDetection passive Running Agent evidence', () => {
     const run = kind === 'status'
       ? withOutageDetection(P1, WRAP_WORKDIR, 'status', c => c.status({ instance_id: personaInstanceId(P1) }), { client })
       : withOutageDetection(P1, WRAP_WORKDIR, 'get', c => c.get({ instance_id: personaInstanceId(P1) }), { client })
-    if (kind.endsWith('get') && kind !== 'foreign get') await expect(run).rejects.toBeDefined()
+    if (kind.endsWith('get') && kind !== 'foreign get') expect(await expectRejection(run)).toBeDefined()
     else await run
     // The wrapper has no absence authority. The own-row reader forgets it.
     expect(runningAgentOf(P1)).toBe(CODEX_PROFILE.agent)
@@ -3857,9 +3846,7 @@ describe('static audits', () => {
     // Step 2: drive the wrapper to raise ad-unreachable from a spawn throw.
     const adErr = new ErrSystemInstallDisappeared('spawn', '/bin/ad')
     const spawnStub = async () => { throw adErr }
-    await expect(
-      withSpawnDetection(P1, '/persona/workdir', 'spawn', spawnStub),
-    ).rejects.toThrow(ErrSystemInstallDisappeared)
+    await expectRejectionToThrow(withSpawnDetection(P1, '/persona/workdir', 'spawn', spawnStub), ErrSystemInstallDisappeared)
 
     // Assert: two onsets in order.
     expect(emissions).toHaveLength(2)
@@ -4070,7 +4057,7 @@ test('explicit persona clients preserve outage wrapping and never read the singl
   const b = makeStubClient({ sendKeysCalls: bCalls }) as unknown as Client
   const params = (key: string) => ({ instance_id: `cscb_${key}`, key: 'Enter' })
   const send = (key: string, client: Client) => withOutageDetection(key, undefined, 'send-keys', selected => selected.sendKeys(params(key)), { client })
-  await expect(send('A', a)).rejects.toBe(failure)
+  expect(await expectRejection(send('A', a))).toBe(failure)
   expect(getOutageFlags('A').has('tmux-unavailable')).toBe(true)
   await send('B', b)
   expect([...getOutageFlags('B')]).toEqual([])

@@ -4,6 +4,7 @@ import { DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS, MAX_AGENT_DIRECTOR_CALL_TIMEOUT
 import { APP_TOKEN_PREFIX, LEAK_SENTINEL, REDACTED_SENTINEL_TAIL, assertNoLeak, fakeToken, sentinelInMessage, writeCredentialsFile, writtenFile } from './test-helpers/credentials.ts'
 import { _resetRunningAgents } from '../src/running-agent.ts'
 import { afterEach, beforeEach, describe, expect, test, spyOn } from 'bun:test'
+import { expectRejection, expectResolution } from './test-helpers/promise-assertions.ts'
 import { cscbServerLabelValue } from '../src/persona-identity.ts'
 import { _resetCscbServerLabelValue, setCscbServerLabelValue } from '../src/session-manager.ts'
 import { setOwnRowSettleServices } from '../src/own-row-settle.ts'
@@ -4361,8 +4362,8 @@ describe('_buildKillSessionAdapter: the checked kill\'s outcome', () => {
     const err = errTmuxUnresponsive('kill')
     install(err)
 
-    await runInAttempt('C1', 'recovery', () =>
-      expect(withOutageDetection('C1', undefined, AD_CALL_KILL_ROW_READ_LIVE, () => Promise.reject(err))).rejects.toBe(err),
+    await runInAttempt('C1', 'recovery', async () =>
+      expect(await expectRejection(withOutageDetection('C1', undefined, AD_CALL_KILL_ROW_READ_LIVE, () => Promise.reject(err)))).toBe(err),
     )
     expect(starts).toEqual([{ key: 'C1', verb: 'kill' }])
 
@@ -4838,7 +4839,7 @@ describe('_runCallTimeoutStartStep', () => {
     ['a configured agent_director_call_timeout_ms', { agent_director_call_timeout_ms: MAX_AGENT_DIRECTOR_CALL_TIMEOUT_MS }, MAX_AGENT_DIRECTOR_CALL_TIMEOUT_MS],
     ['the default configuration (and no warning at the default settings)', {}, DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS],
   ] as const)('with %s, the persona client carries that callTimeoutMs and replaces the gate client', async (_label, overrides, expected) => {
-    await expect(runStep(makePersonaConfig(overrides), atDefaults)).resolves.toBeUndefined()
+    expect(await expectResolution(runStep(makePersonaConfig(overrides), atDefaults))).toBeUndefined()
 
     expectPersonaClientInstalled(expected)
     expect(logs).toEqual([])
@@ -4849,9 +4850,7 @@ describe('_runCallTimeoutStartStep', () => {
     const expectedLine = buildAdCallTimeoutWarningLine(belowNeed, DEFAULT_AD_SETTINGS_IN_EFFECT)
     expect(expectedLine).toBeDefined()
 
-    await expect(
-      runStep(makePersonaConfig({ agent_director_call_timeout_ms: belowNeed }), atDefaults),
-    ).resolves.toBeUndefined()
+    expect(await expectResolution(runStep(makePersonaConfig({ agent_director_call_timeout_ms: belowNeed }), atDefaults))).toBeUndefined()
 
     expect(logs).toEqual([expectedLine!])
     expectPersonaClientInstalled(belowNeed)
@@ -4865,7 +4864,7 @@ describe('_runCallTimeoutStartStep', () => {
     const expectedLine = buildAdCallTimeoutWarningLine(DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS, adSettingsInEffect())
     expect(expectedLine).toBeDefined()
 
-    await expect(runStep(makePersonaConfig(), undefined)).resolves.toBeUndefined()
+    expect(await expectResolution(runStep(makePersonaConfig(), undefined))).toBeUndefined()
 
     expect(logs).toEqual([expectedLine!])
     expectPersonaClientInstalled(DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS)

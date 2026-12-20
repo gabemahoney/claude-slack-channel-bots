@@ -53,6 +53,8 @@ import { makeStubSlack, type StubSlack, type WebApiOutcome } from './test-helper
 import { LEAK_SENTINEL, assertNoLeak, writtenFile } from './test-helpers/credentials.ts'
 import {
   makePersonaClients,
+  posts,
+  updates,
   slackCalls,
   startManualPoller,
   type ManualIntervalControl,
@@ -244,8 +246,10 @@ describe('permission-poller — trail file end-to-end ()', () => {
 
   test('closure persists on disk: row_decision{reconciled_closed} + chat_update.attempted{operator_allow} land with the original prompt ts (contract §10 Q5)', async () => {
     let listProjection: ReturnType<typeof cannedPermissionRequest>[] = [
-      cannedPermissionRequest({ request_token: TOKEN_A, request_id: 1 }),
+      cannedPermissionRequest({ request_token: TOKEN_A, request_id: 1, tool_input: JSON.stringify({ command: 'printf b.v34-persisted-request' }) }),
     ]
+    const logCalls: unknown[][] = []
+    const getPermissionCalls: GetPermissionParams[] = []
     const getClient = () => ({
       list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => cannedGetResultPlural({
@@ -253,11 +257,13 @@ describe('permission-poller — trail file end-to-end ()', () => {
         state: 'check_permission',
         permission_requests: listProjection,
       }),
-      getPermission: async (p: GetPermissionParams): Promise<GetPermissionResult> =>
-        cannedGetPermissionResponse({ request_token: p.request_token, decision: 'allow', decision_reason: null }),
+      getPermission: async (p: GetPermissionParams): Promise<GetPermissionResult> => {
+        getPermissionCalls.push(p)
+        return cannedGetPermissionResponse({ request_token: p.request_token, decision: 'allow', decision_reason: null })
+      },
     })
     initOutageState({ getClient: () => getClient() as unknown as Client, notify: () => {} })
-    const ivl = startPoller(getClient)
+    const ivl = startPoller(getClient, { log: (...args) => { logCalls.push(args) } })
 
     // Tick 1: post
     await ivl.tick(20)
@@ -288,6 +294,17 @@ describe('permission-poller — trail file end-to-end ()', () => {
     // contract §10 Q5: closure renders on the same ts the original post returned.
     expect(closure['message_ts']).toBe(post['slack_ts'])
     expect(closure['channel']).toBe(CHANNEL_CH)
+    expect(getPermissionCalls).toEqual([{ request_token: TOKEN_A }])
+    const originalRequest = (post['blocks'] as unknown[])[0]
+    expect(post['blocks']).toEqual(posts(stubA)[0]!.blocks)
+    const expectedBlocks = [originalRequest, { type: 'section', text: { type: 'mrkdwn', text: '*Permission* — Allowed' } }]
+    expect(closure['text']).toBe('*Permission* — Allowed')
+    expect(closure['blocks']).toEqual(expectedBlocks)
+    expect(stubA.calls.update).toHaveLength(1)
+    expect(updates(stubA)[0]!.blocks).toEqual(expectedBlocks)
+    expect(updates(stubA)[0]!.text).toBe('*Permission* — Allowed')
+    expect(JSON.stringify(expectedBlocks)).not.toMatch(/<@|<!here>|<!channel>/)
+    assertNoLeak({ logCalls, calls: stubA.calls, trail: writtenFile(trailFile()) })
     // The closure update went through A's own client, on the recorded channel and ts.
     expect(stubA.calls.update as Array<{ channel: string; ts: string }>).toMatchObject([
       { channel: CHANNEL_CH, ts: SLACK_RETURNED_TS },

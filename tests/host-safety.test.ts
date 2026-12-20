@@ -142,6 +142,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -5101,7 +5102,7 @@ test('shared registered-hook controls bind the actual row and fail closed withou
         await run()
         expect(readFileSync(control + '.observed', 'utf8')).toContain(`observed-${command}\n`)
         const before = readFileSync(control)
-        await expect(run()).rejects.toThrow()
+        await expectRejectionToThrow(run())
         expect(readFileSync(control)).toEqual(before)
       }
       change = undefined
@@ -5112,7 +5113,7 @@ test('shared registered-hook controls bind the actual row and fail closed withou
       context.argv = ['bun', 'declarations', bin, 'outcome', work, key, 'observed-permission-1']
       await run()
       context.argv[6] = 'not-observed'
-      await expect(run()).rejects.toThrow()
+      await expectRejectionToThrow(run())
       unlinkSync(control); unlinkSync(record); unlinkSync(control + '.observed')
     })
     await check('completion needs an observed allow/delivered request, then AD itself reads waiting after its registered Stop', async () => {
@@ -5165,7 +5166,7 @@ test('shared registered-hook controls bind the actual row and fail closed withou
       expect(row.state).toBe('waiting')
       for (const requestedAt of ['not a time', undefined]) {
         arm(); permission.requested_at = requestedAt
-        await expect(complete()).rejects.toThrow()
+        await expectRejectionToThrow(complete())
         expect(readFileSync(control, 'utf8')).toBe('permission-1\n')
       }
       // Each case leaves every other completion guard satisfied, so it fails
@@ -5184,27 +5185,27 @@ test('shared registered-hook controls bind the actual row and fail closed withou
       for (const [, mutate, command] of refusals) {
         arm(); mutate()
         const before = readFileSync(control, 'utf8')
-        await expect(complete(command)).rejects.toThrow()
+        await expectRejectionToThrow(complete(command))
         expect(readFileSync(control, 'utf8')).toBe(before)
       }
       arm()
       context.argv = ['bun', 'declarations', bin, 'complete-1', work, key]
-      await expect(run()).rejects.toThrow()
+      await expectRejectionToThrow(run())
       expect(readFileSync(control, 'utf8')).toBe('permission-1\n')
       // A recorded non-Stop event never counts as the turn's end.
       arm(); stopEvent = 'PermissionRequest'
-      await expect(complete()).rejects.toThrow()
+      await expectRejectionToThrow(complete())
       // AD never reading waiting expires at the unchanged 20 s bound, with
       // the one control appended and never retried.
       arm(); reaches = false
       const started = clock.now()
-      await expect(complete()).rejects.toThrow()
+      await expectRejectionToThrow(complete())
       expect(clock.now() - started).toBe(20000)
       expect(readFileSync(control, 'utf8')).toBe('permission-1\ncomplete-1\n')
       expect(row.state).toBe('check_permission')
       // Once per session: a timed-out completion, row still check_permission,
       // is never appended again.
-      await expect(complete()).rejects.toThrow()
+      await expectRejectionToThrow(complete())
       expect(readFileSync(control, 'utf8')).toBe('permission-1\ncomplete-1\n')
       unlinkSync(control); unlinkSync(record); unlinkSync(observed)
     })
@@ -5221,11 +5222,11 @@ test('shared registered-hook controls bind the actual row and fail closed withou
       expect(readFileSync(control, 'utf8')).toBe(`receipt:${receiptHash}\n`)
       change = undefined
       writeFileSync(record, JSON.stringify({ command: 'submitted', text_hash: receiptHash, instance_id: id, session_id: session }) + '\n')
-      await expect(run()).rejects.toThrow()
+      await expectRejectionToThrow(run())
       expect(readFileSync(control, 'utf8')).toBe(`receipt:${receiptHash}\n`)
       unlinkSync(control); writeFileSync(record, '')
       const started = clock.now()
-      await expect(run()).rejects.toThrow()
+      await expectRejectionToThrow(run())
       expect(clock.now() - started).toBe(20000)
       expect(existsSync(control)).toBe(false)
     })
@@ -5290,11 +5291,11 @@ test('shared registered-hook controls bind the actual row and fail closed withou
       context.argv = ['bun', 'declarations', bin, 'setup', work]
       const previous = context.env.TMPDIR
       context.env.TMPDIR = scratch
-      await expect(run()).rejects.toThrow()
+      await expectRejectionToThrow(run())
       context.env.TMPDIR = previous
       const modes = join(bin, 'stub-claude-modes'), bytes = readFileSync(modes)
       unlinkSync(modes); symlinkSync(transcript, modes)
-      await expect(run()).rejects.toThrow()
+      await expectRejectionToThrow(run())
       unlinkSync(modes); writeFileSync(modes, bytes)
     })
     // Test 29's receipt evidence: hook records only, with a planted record

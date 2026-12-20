@@ -1,4 +1,5 @@
 /** Isolation/refusal contract for the shared bounded Bun-test entry. */
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { afterEach, expect, test } from 'bun:test'
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -52,9 +53,9 @@ test('Bun-test mode kills a synchronous spin and removes its preload', () => {
 
 test('bounded test cases require completion proof from the exact selected body', async () => {
   const f = fixture("import { test } from 'bun:test'; test('empty case', () => {})")
-  await expect(runInFakeHomeTestCase({ testPath: f.testPath, name: 'empty case', timeoutMs: 1000 }, async () => {
+  await expectRejectionToThrow(runInFakeHomeTestCase({ testPath: f.testPath, name: 'empty case', timeoutMs: 1000 }, async () => {
     throw new Error('the parent must not run the child body')
-  })).rejects.toThrow('selected case did not complete')
+  }), 'selected case did not complete')
 }, 3000)
 
 test('bounded test cases return only after the selected body and cleanup complete', async () => {

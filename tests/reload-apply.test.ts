@@ -1,6 +1,7 @@
 import { requireClaudePersona } from './test-helpers/persona-config.ts'
 import { handleInterject } from '../src/interject.ts'
 import { _assignFixture, fixtureThreadHybridSince, activationRecord, applicationState, membershipPage, deliveryAttempt, holdsLifetime, expectCurrent, expectSuperseded } from './test-helpers/shared-channels.ts'
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { confirmReload, previewReload } from './test-helpers/reload-confirmation.ts'
 import { THREAD_ROOTS, threadPath, threadFsControls, readThreads } from './test-helpers/thread-memory.ts'
 import { THREAD_MEMORY_RETRY_MIN_MS, RETYPE_BACKOFF_MS } from '../src/delivery-constants.ts'
@@ -572,8 +573,7 @@ describe('Thread Memory at confirmed apply', () => {
       const now = run.clock.now()
       // Only the helper's strict toBe(true) on the marker, with or without bun's colour codes.
       const sgr = '(?:\\u001b\\[[0-9;]*m)*'
-      await expect(expectCreatedAfterIo(run, 'bravo')).rejects.toThrow(
-        new RegExp(`toBe${sgr}\\(${sgr}expected${sgr}\\)${sgr}\\n\\nExpected: ${sgr}true${sgr}\\nReceived: ${sgr}false${sgr}\\n$`))
+      await expectRejectionToThrow(expectCreatedAfterIo(run, 'bravo'), new RegExp(`toBe${sgr}\\(${sgr}expected${sgr}\\)${sgr}\\n\\nExpected: ${sgr}true${sgr}\\nReceived: ${sgr}false${sgr}\\n$`))
       expect(marker).toHaveBeenCalledWith('bravo')
       expect(authority.threadMemoryCreated('bravo')).toBe(false)
       expect(run.threadMemoryEvents.some(event => event.type === 'creation-failed' && event.key === 'bravo')).toBe(true)

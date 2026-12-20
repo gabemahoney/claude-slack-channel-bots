@@ -1,5 +1,6 @@
 /** Fidelity pin for AD caller-contract.md, Covered sends / Repeats:
  * Pair ownership compares target and exact text bytes; owner's options stand. */
+import { expectRejection } from './test-helpers/promise-assertions.ts'
 import { expect, test } from 'bun:test'
 import type { SendKeysParams } from 'agent-director'
 import { cannedGetResult } from './test-helpers/agent-director-stub.ts'
@@ -38,7 +39,7 @@ test.each((['steer_turn', 'wait_turn'] as const).flatMap(mode =>
     const held = structuredClone(ad.admissions[0]!.result)
     const conflicting = { ...original, ...(change === 'target' ? { instance_id: 'cscb_beta' }
       : { text: change === 'whitespace' ? original.text! + ' ' : original.text!.normalize('NFD') }) }
-    const refused = () => expect(ad.client.sendKeys(conflicting)).rejects.toMatchObject({
+    const refused = async () => expect(await expectRejection(ad.client.sendKeys(conflicting))).toMatchObject({
       errName: 'ErrCantSend', errDetails: { class: 'cant_send', reason: 'id_conflict' },
     })
     await refused()

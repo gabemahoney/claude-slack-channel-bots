@@ -1,5 +1,6 @@
 /** Decision21(c) observation controls. No model, native binary or integration driver runs here. */
 import { CLAUDE_PROFILE } from '../src/agent-profiles.ts'
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -68,7 +69,7 @@ describe('original completion deadline and diagnostic-only observation', () => {
     expect(result.result).toBe(false); expect(result.rows.some(row => row.event === 'completed_within_180s')).toBe(false)
   })
   test.each([-1, NaN, Infinity, 0.5, 1])('invalid or future start %s rejects', async startMs => {
-    await expect(observeAC20Completion({ startMs, now: () => 0, sleep: async () => {}, completed: async () => false, retryObserved: () => undefined, emit: () => {}, caseNumber: 1 })).rejects.toThrow('wait start unavailable')
+    await expectRejectionToThrow(observeAC20Completion({ startMs, now: () => 0, sleep: async () => {}, completed: async () => false, retryObserved: () => undefined, emit: () => {}, caseNumber: 1 }), 'wait start unavailable')
   })
 })
 
@@ -323,7 +324,7 @@ describe('PID-preserving native launcher and strict collector handshake', () => 
     const returned = launchSeam({ returns: true }); expect((await returned.run()).failed).toBe(true); expect(returned.state().execs).toBe(1)
   })
   test.each([0, -1, 100, 0.5, NaN])('collector refuses impossible/self PID %s before readiness', async nativePid => {
-    const seam = collectorSeam({ nativePid }); await expect(seam.run()).rejects.toThrow('native identity unavailable'); expect(seam.writes).toEqual([]); expect(seam.rows).toEqual([])
+    const seam = collectorSeam({ nativePid }); await expectRejectionToThrow(seam.run(), 'native identity unavailable'); expect(seam.writes).toEqual([]); expect(seam.rows).toEqual([])
   })
   test('collector announces readiness only with an opened pipe and reports exit as unknown', async () => {
     const seam = collectorSeam({ chunks: [Buffer.from(`[API:timing] first byte after 17ms\nError ${secret}\n`)] }); await seam.run(); safe([seam.rows, seam.writes])
