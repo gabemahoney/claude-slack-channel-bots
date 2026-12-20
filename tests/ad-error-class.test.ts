@@ -1,4 +1,5 @@
 import * as sessionRefusalClassifier from '../src/ad-error-class.ts'
+import { classifyResumeFromError } from '../src/ad-error-class.ts'
 import * as installedAgentDirector from 'agent-director'
 import { errSessionInUse as nativeSessionInUse } from './test-helpers/agent-director-stub.ts'
 import { ErrDeliveryMissing, ErrDeliveryUnsupported } from '../src/agent-director-errors.ts'
@@ -189,6 +190,11 @@ import {
   errGeneric,
   errInstanceIdCollision,
   errInternal,
+  errResumeFromMismatch,
+  errResumeNotResumable,
+  errResumeLookup,
+  errSourceSessionInUse,
+  RESUME_LOOKUP_ERRORS,
   errInvalidFlags,
   errJsonlMissing,
   errJsonlNeverWritten,
@@ -386,6 +392,62 @@ const ROWS: readonly Row[] = [
     AD_ERROR_CLASS_UNCLASSIFIED,
   ],
 ]
+
+describe('Resume From classifies the answer independently of ordinary recovery', () => {
+  const source = 'source-id'
+  const legacy = (details: unknown, name = 'ErrFutureRefusal') =>
+    new ErrUnknownErrorName(name, { err_name: name, err_description: 'legacy', err_details: details })
+  const native = (details: unknown) =>
+    new AgentDirectorError('resume', 'ErrFutureRefusal', 'native', details as Record<string, unknown>)
+
+  test('only a genuine AD error with its own nonempty Source marker is an Adoption Refusal', () => {
+    for (const wrap of [native, legacy]) {
+      expect(classifyResumeFromError(wrap({ resume_from: source }))).toBe('adoption-refusal')
+      for (const details of [undefined, null, 'bad', {}, Object.create({ resume_from: source }),
+        { resume_from: '' }, { resume_from: 7 }, { resume_from: null }, Object.assign([], { resume_from: source }),
+        { get resume_from() { throw new Error('unreadable') } }]) {
+        expect(classifyResumeFromError(wrap(details))).toBe('failed')
+      }
+    }
+    for (const value of [null, undefined, new AgentDirectorError('resume', CSCB_UNKNOWN_ERROR_NAME, 'bad reply'), 'lost reply', new Error('malformed response'),
+      { errName: 'ErrResumeFromMismatch', errDetails: { resume_from: source } },
+      { envelope: { err_details: { resume_from: source } } }]) {
+      expect(classifyResumeFromError(value)).toBe('unknown')
+    }
+  })
+
+  test('Source and Target can have the same name, including native session and transcript refusals', () => {
+    for (const [name] of RESUME_LOOKUP_ERRORS) {
+      expect(classifyResumeFromError(errResumeLookup(name, source))).toBe('adoption-refusal')
+      expect(classifyResumeFromError(errResumeLookup(name))).toBe('failed')
+    }
+    const marker = { resume_from: source }
+    for (const error of [
+      errResumeFromMismatch(source), errSourceSessionInUse(source), nativeSessionInUse(marker, 'unknown'),
+      errResumeNotResumable({ cause: 'covering_version_lacks_resume_from', provider: 'claude', ...marker }),
+      errResumeNotResumable({ cause: 'resume_from_changed', ...marker }),
+      errResumeNotResumable({ cause: 'resume_from_launch_not_gone', ...marker }),
+      new ErrInternal('resume', 'ErrInternal', 'source lookup failed', marker),
+    ]) expect(classifyResumeFromError(error)).toBe('adoption-refusal')
+    expect(classifyAdError(errSourceSessionInUse(source)).errorClass).toBe(AD_ERROR_CLASS_STATE)
+    for (const error of [
+      new installedAgentDirector.ErrResumeFromMismatch('resume', 'ErrResumeFromMismatch', 'unmarked'),
+      nativeSessionInUse(), errSpawnNotResumable(),
+      errResumeNotResumable({ cause: 'covering_version_unavailable', provider: 'claude' }),
+      errConfigMalformed(), errInvalidFlags('resume'), errTmuxSessionCreate(), errUnusableName(),
+      new ErrInternal('resume', 'ErrInternal', 'adapter unavailable', { cause: 'launch_adapter_unavailable' }),
+      legacy({}, 'ErrInternal'),
+    ]) expect(classifyResumeFromError(error)).toBe('failed')
+  })
+
+  test('a lost answer is unknown, including a detail-free internal error unless the name is unusable', () => {
+    for (const error of [errTmuxUnresponsive(), errInternal(), legacy(undefined, 'ErrInternal'),
+      errCallTimeout('resume'), new installedAgentDirector.ErrConsumerSignal('resume', 'SIGTERM')]) {
+      expect(classifyResumeFromError(error)).toBe('unknown')
+    }
+    expect(classifyAdError(errUnusableName()).errorClass).toBe(AD_ERROR_CLASS_UNUSABLE_NAME)
+  })
+})
 
 describe('classifyAdError: every row of the contract', () => {
   test.each(ROWS.map(([label, build, expected]) => [label, expected, build] as const))('%s is %s', (_label, expected, build) => {

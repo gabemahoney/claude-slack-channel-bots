@@ -1367,7 +1367,8 @@ describe('every suite that touches config, credentials or reload calls assertNoL
   test.each([
     ['src/clean-restart-intent.ts', 'handleNamedRestart', 'NAMED_RESTART_ROUTE', 'NamedRestartDeps', 'tests/clean-restart-intent.test.ts'],
     ['src/retired-keys.ts', 'parseRetiredKeys', 'RETIRED_KEYS_HANDOFF_FORMAT_VERSION', 'RetiredKeyStore', 'tests/retired-keys.test.ts'],
-    ['src/handoff-outcome.ts', 'handoffNotAppliedLine', 'HANDOFF_NOT_APPLIED_PREFIX', 'HandoffOutcomeSink', 'tests/handoff-outcome.test.ts'],
+    ['src/handoff-outcome.ts', ['handoffNotAppliedLine', 'handoffAcceptedLine', 'handoffFailedLine', 'handoffUnknownLine', 'createHandoffOutcomeSink'],
+      ['HANDOFF_NOT_APPLIED_PREFIX', 'HANDOFF_ACCEPTED_PREFIX', 'HANDOFF_FAILED_PREFIX', 'HANDOFF_UNKNOWN_PREFIX', 'HANDOFF_OUTCOME_LOG_FILE_NAME'], 'HandoffOutcomeSink', 'tests/handoff-outcome.test.ts'],
     ['src/thread-memory.ts', 'classifyMetadataFailure', 'THREAD_MEMORY_LOOKUP_METHODS', 'MetadataFailure', 'tests/thread-memory.test.ts'],
     ['src/own-post-lookup.ts', 'createOwnPostLookups', 'OWN_POST_LOOKUP_PAGE_LIMIT', 'OwnPostLookupsDeps', 'tests/own-post-lookup.test.ts'],
     ['src/thread-memory-reports.ts', 'createThreadMemoryReporting', 'THREAD_MEMORY_DIAGNOSTIC_CLASSES', 'ThreadMemoryLoss', 'tests/thread-memory-reports.test.ts'],
@@ -1377,16 +1378,31 @@ describe('every suite that touches config, credentials or reload calls assertNoL
   ] as const)('%s is a source surface: its functions touch, its constants and types alone do not, and every suite that touches it leak-checks with no exemption', (module, fn, constant, type, suite) => {
     expect(SOURCE_FILES).toContain(module)
     expect(SOURCE_SURFACES.filter(([re]) => re.test(module))).toHaveLength(1)
-    expect(touchReasonsOf(suite, `import { ${fn} } from '../${module}'`)).toHaveLength(1)
-    expect(touchReasonsOf(suite, `import { ${fn} as used } from '../${module}'`)).toHaveLength(1)
+    for (const name of typeof fn === 'string' ? [fn] : fn) {
+      expect(touchReasonsOf(suite, `import { ${name} } from '../${module}'`)).toHaveLength(1)
+      expect(touchReasonsOf(suite, `import { ${name} as used } from '../${module}'`)).toHaveLength(1)
+    }
     expect(touchReasonsOf(suite, `import * as api from '../${module}'`)).toHaveLength(1)
     expect(touchReasonsOf(suite, `const api = await import('../${module}')`)).toHaveLength(1)
-    if (constant !== undefined) expect(touchReasonsOf(suite, `import { ${constant} } from '../${module}'`)).toEqual([])
+    for (const name of typeof constant === 'string' ? [constant] : constant ?? []) {
+      expect(touchReasonsOf(suite, `import { ${name} } from '../${module}'`)).toEqual([])
+    }
     expect(touchReasonsOf(suite, `import type { ${type} } from '../${module}'`)).toEqual([])
     expect(touchReasonsOf(suite, `import { type ${type} } from '../${module}'`)).toEqual([])
     expect(touchReasonsOf(suite, `import type * as api from '../${module}'`)).toEqual([])
     const touching = SUITES.filter((file) => touchReasons(file).some((r) => r.includes(module)))
     expect(touching.map((file) => [file, callsAssertNoLeak(file), file in EXEMPT])).toEqual(touching.map((file) => [file, true, false]))
+  })
+
+  test('outcome builders redact both identities and every reported description before either sink', () => {
+    const renderer = codeOf('src/handoff-outcome.ts')
+    const exposed = (code: string) => code.replace(/renderLogMessageText\((?:binding\.(?:requestId|fromAgent)|description)\)/g, '')
+      .match(/binding\.(?:requestId|fromAgent)|(?<![\w.])description\b(?!\??:)/g) ?? []
+    expect(exposed(renderer)).toEqual([])
+    for (const field of ['binding.requestId', 'binding.fromAgent', 'description']) {
+      const guarded = `renderLogMessageText(${field})`
+      expect(exposed(renderer.replace(guarded, field))).toEqual([field])
+    }
   })
 
   test('the request, store, reporting and observation suites touch their modules and fail the rule without their assertNoLeak calls', () => {
@@ -1395,6 +1411,9 @@ describe('every suite that touches config, credentials or reload calls assertNoL
       ['tests/clean-restart-intent.test.ts', 'src/clean-restart-intent.ts'],
       ['tests/retired-keys.test.ts', 'src/retired-keys.ts'],
       ['tests/handoff-outcome.test.ts', 'src/handoff-outcome.ts'],
+      ['tests/session-manager.test.ts', 'src/handoff-outcome.ts'],
+      ['tests/session-manager.test.ts', 'src/retired-keys.ts'],
+      ['tests/covered-reconnect-recovery.test.ts', 'src/handoff-outcome.ts'],
       ['tests/thread-memory.test.ts', 'src/thread-memory.ts'],
       ['tests/own-post-lookup.test.ts', 'src/own-post-lookup.ts'],
       ['tests/thread-memory-reports.test.ts', 'src/thread-memory-reports.ts'],

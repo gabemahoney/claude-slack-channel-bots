@@ -8503,3 +8503,102 @@ exit 0`
     })
   }
 })
+
+/** SR-10. Follow the live listener and the functions that own the diagnostic.
+ * Allow ordinary local values, but no second destination, delayed work or AD
+ * query. A new dispatch path or persistent field needs an explicit review. */
+describe('handoff outcomes stay local to the two log writes', () => {
+  const source = (file: string) => SRC_FILES.find(([name]) => name === file)![1]
+
+  function dispatch(text: string): string[] {
+    const paths: string[] = []
+    forEachNode(parseSource('server.ts', text), node => {
+      if (!ts.isCallExpression(node) || node.expression.getText() !== 'Bun.serve') return
+      const options = node.arguments[0]!
+      if (!ts.isObjectLiteralExpression(options)) return paths.push('indirect options')
+      for (const property of options.properties) {
+        paths.push(property.name?.getText() ?? 'spread')
+        if (property.name?.getText() !== 'fetch') continue
+        forEachNode(property, part => {
+          if (!ts.isPropertyAccessExpression(part) && !ts.isElementAccessExpression(part)) return
+          const field = ts.isPropertyAccessExpression(part) ? part.name.text : part.argumentExpression.getText()
+          if (/url|pathname/i.test(field)) {
+            const parent = part.parent
+            paths.push(ts.isTemplateSpan(parent) ? 'log' : parent.getText().replace(/\s+/g, ' '))
+          }
+        })
+      }
+    })
+    return paths
+  }
+
+  test('one listener, the existing request paths and no outcome lookup', () => {
+    const server = source('server.ts')
+    const routes = dispatch(server)
+    expect(routes).toEqual([
+      'hostname', 'port', 'idleTimeout', 'fetch', 'new URL(req.url)',
+      'url.pathname === TEST_MCP_DROP_ROUTE', 'log', "url.pathname === '/interject'",
+      'url.pathname === CLEAR_LATCH_ROUTE', 'url.pathname === NAMED_RESTART_ROUTE',
+      'url.pathname === ABANDON_MESSAGE_ROUTE', 'url.pathname === MEMBERSHIP_READINESS_ROUTE',
+      "url.pathname !== '/mcp'",
+    ])
+    expect(dispatch(server.replace('const url = new URL(req.url)',
+      "const url = new URL(req.url); if (url.pathname === '/handoff-outcome') return lookup()"))).not.toEqual(routes)
+    expect(dispatch(server.replace('Bun.serve({', "Bun.serve({ routes: { '/handoff-outcome': lookup },"))).not.toEqual(routes)
+  })
+
+  const localCalls = new Set([
+    'join', 'append', 'deps.now', 'deps.log', 'JSON.stringify', 'renderLogMessageText', 'retiredKeyRef',
+    'outcomeLead', 'isHandoffBindingInWindow', 'sink', 'handoffNotAppliedLine', 'handoffAcceptedLine',
+    'handoffFailedLine', 'handoffUnknownLine', 'reportResumeOutcome', 'launchOutcomeSink', 'reportHandoffDiscards',
+    'retiredKeyStore?.handoffBinding', 'store.handoffBinding', 'store.removeHandoffBinding', '_now', 'console.error',
+    'takeLaunchHandoff', 'launch', 'callWithBusySendTiming', 'buildCurrentResumeParams', 'client.resume',
+    'resumeFrom', 'invoke', 'invoke(false).catch', 'handledRefusal', 'classifyResumeFromError', 'onRefusal',
+    'isAdErrorInstance', 'describeReportedAdFailure',
+  ])
+
+  function effects(owner: ts.Node): string[] {
+    const problems: string[] = []
+    forEachNode(owner, node => {
+      if (ts.isCallExpression(node) && !localCalls.has(node.expression.getText())) problems.push(node.expression.getText())
+      if (ts.isNewExpression(node)) problems.push(node.getText())
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+          node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
+        // Only stack-local result/error assignments and the kind of pending call survive here.
+        if (!/^(result|refusal|continuation\.ordinaryResumePending)$/.test(node.left.getText())) problems.push(node.getText())
+      }
+    })
+    return problems
+  }
+
+  test('the sink, renderers, attempt and resume path retain no outcome and do no polling or pane inspection', () => {
+    const outcome = parseSource('handoff-outcome.ts', source('handoff-outcome.ts'))
+    expect(effects(outcome)).toEqual([])
+    for (const statement of outcome.statements.filter(ts.isVariableStatement)) {
+      expect(statement.declarationList.flags & ts.NodeFlags.Const).toBe(ts.NodeFlags.Const)
+      for (const declaration of statement.declarationList.declarations) expect(ts.isStringLiteral(declaration.initializer!)).toBe(true)
+    }
+    const manager = parseSource('session-manager.ts', source('session-manager.ts'))
+    for (const name of ['handoffAtStart', 'takeLaunchHandoff', 'finishLaunch', 'resumeWithHandoff', 'resumeFrom', 'reportResumeOutcome']) {
+      const owners = manager.statements.filter(s => ts.isFunctionDeclaration(s) && s.name?.text === name)
+      expect(owners).toHaveLength(1)
+      expect(effects(owners[0]!)).toEqual([])
+    }
+    const fields = (file: ts.SourceFile, name: string) => file.statements.filter(ts.isInterfaceDeclaration)
+      .filter(s => s.name.text === name).flatMap(s => s.members.map(m => m.name?.getText()))
+    expect(fields(manager, 'LaunchHandoff')).toEqual(['requestId'])
+    const lifecycle = parseSource('delivery-lifecycle.ts', source('delivery-lifecycle.ts'))
+    expect(fields(lifecycle, 'CoveredReconnectRun')).toEqual(['session', 'request', 'retryDelayMs', 'onRetired',
+      'exhausted', 'resumePending', 'ordinaryResumePending', 'resumeRefused', 'priorConnection', 'resumeAttempt', 'replacementLaunch'])
+    expect(source('covered-delivery.ts')).toContain('input.resume(continuation, ready)')
+  })
+
+  test('stack-local diagnostics are legal, retaining a payload or scheduling work after logging is not', () => {
+    const plant = (extra: string) => effects(parseSource('handoff-outcome.ts',
+      source('handoff-outcome.ts').replace('deps.log(line)', 'deps.log(line); ' + extra)))
+    expect(plant('const copy = line /* cache.push(line) */')).toEqual([])
+    for (const extra of ['last = line', 'state.event = line', 'cache.set(key, line)', 'setTimeout(retry)', 'client.get(key)', 'client.readPane(key)']) {
+      expect(plant(extra).length).toBeGreaterThan(0)
+    }
+  })
+})

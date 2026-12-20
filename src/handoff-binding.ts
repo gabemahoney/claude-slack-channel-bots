@@ -14,8 +14,10 @@ export interface HandoffBinding {
 
 export type HandoffBindingRecord = ReadonlyMap<string, HandoffBinding>
 
-/** The trigger for a discard. Only the outcome renderer gives expiry precedence. */
-export type HandoffNotAppliedReason = 'past-window' | 'key-not-configured-at-start' | 'persona-state-torn-down' | 'replaced' | 'cleared'
+/** Launch owners supply the final action. The renderer gives expiry precedence at every discard. */
+export type HandoffNotAppliedReason =
+  | 'past-window' | 'key-not-configured-at-start' | 'persona-state-torn-down' | 'replaced' | 'cleared'
+  | { readonly action: string }
 
 export interface HandoffDiscard {
   readonly key: string
@@ -39,7 +41,7 @@ export interface HandoffBindingsStartupResult {
   readonly failureLine?: string
 }
 
-/** A clock rollback before acknowledgement or an unrepresentable instant closes the window. */
+/** Check at use or discard. The exact end, rollback before acknowledgement and invalid times are outside. */
 export function isHandoffBindingInWindow(binding: HandoffBinding, nowMs: number): boolean {
   const elapsed = nowMs - Date.parse(binding.acknowledgedAt)
   return elapsed >= 0 && elapsed < binding.windowMs

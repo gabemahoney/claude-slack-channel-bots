@@ -5792,6 +5792,7 @@ describe('main() installs the configured-persona query over the live applied con
 describe('main() installs the one retired-key store for the session manager once, behind no branch, before the start sweep and every launch path', () => {
   // Tied to src by type: renaming any of these fails the typecheck.
   const INSTALL: keyof typeof SessionManagerModule = 'setRetiredKeyStore'
+  const SINK: keyof typeof SessionManagerModule = 'setHandoffOutcomeSink'
   const RESET: keyof typeof SessionManagerModule = '_resetRetiredKeyStore'
   const START_READ: keyof typeof RetiredKeysModule = 'readRetiredKeysAtStart'
   const STORE_DEP: keyof ReloadControllerDeps = 'retiredKeys'
@@ -5831,6 +5832,11 @@ describe('main() installs the one retired-key store for the session manager once
   test('it is installed after the store is bound and before the start sweep, every launch path (the retry controller, the restart module, the start bring-up, the health check), the liveness adapter, the connection manager and Bun.serve', () => {
     const install = onlyCallOf(INSTALL)
     expect(install).toBeGreaterThan(storeBinding().at)
+    const sinkInstall = onlyCallOf(SINK)
+    expect(importSource(SERVER_CODE, SINK)).toBe('./session-manager.ts')
+    expect(atMainTopLevel(SERVER_CODE, sinkInstall)).toBe(true)
+    expect(onlyCallArgs(SINK)).toEqual([constOf('createHandoffOutcomeSink')])
+    expect(sinkInstall).toBeGreaterThan(onlyCallOf('createHandoffOutcomeSink'))
     const sweep = onlyCallOf(START_SWEEP)
     expect(insideMain(sweep)).toBe(true)
     const adapterBuilds = indicesOf(new RegExp(`(?<![\\w.$]|function\\s+)${LIVENESS_ADAPTER}\\s*\\(`, 'g'), SERVER_CODE)
@@ -5842,7 +5848,10 @@ describe('main() installs the one retired-key store for the session manager once
       onlyCallOf('createPersonaConnectionManager'),
       onlyCallOf('Bun\\.serve'),
     ]
-    for (const at of later) expect(install).toBeLessThan(at)
+    for (const at of later) {
+      expect(install).toBeLessThan(at)
+      expect(sinkInstall).toBeLessThan(at)
+    }
   })
 })
 

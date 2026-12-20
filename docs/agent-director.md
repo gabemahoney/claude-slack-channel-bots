@@ -8,7 +8,7 @@ CSCB runs every bot through [agent-director](https://github.com/gabemahoney/agen
 
 CSCB chooses delivery per persona from agent-director's `get` result. Instances with `busy_send` absent or `not_covered` support delivery and automatic reconnect with the pinned client. The bundled `agent-director@0.21.1` client also supports covered delivery when agent-director reports `busy_send: covered` and the persona is connected and ready for delivery. A successful install check does not establish covered-delivery support.
 
-With a matching busy-send client and agent-director 0.19.0 or later (release candidates included), covered reconnect conditionally pauses the waiting persona, then resumes with explicit Agent Delivery in the same Conversation, replacing its worker once. Startup recovery, restored service after an Agent Delivery refusal and missing delivery route recovery use this path, including with `session_restart_delay: 0`.
+With a matching busy-send client and agent-director 0.19.0 or later (release candidates included), ordinary covered reconnect conditionally pauses the waiting persona, then resumes with explicit Agent Delivery in the same Conversation, replacing its worker once. Startup recovery, restored service after an Agent Delivery refusal and missing delivery route recovery use this path, including with `session_restart_delay: 0`.
 
 See [Troubleshooting](troubleshooting.md#troubleshooting) for recovery symptoms and [the debug skill](../skills/debug-slack-channel-bots/SKILL.md#a-personas-instance-runs-but-isnt-connected) for refusal notices, disabled reconnects and their remedies. The debug skill also explains [startup outcomes](../skills/debug-slack-channel-bots/SKILL.md#symptom-reading-the-start-summary) and [covered delivery holds](../skills/debug-slack-channel-bots/SKILL.md#covered-delivery-is-held-or-unconfirmed).
 
@@ -16,15 +16,25 @@ Once a release with the new queue record kinds (`submitted` and `submission-bloc
 
 A refused Bot keeps its identity and durable state and receives no persona-specific service reads. See [the start summary](../skills/debug-slack-channel-bots/SKILL.md#symptom-reading-the-start-summary) and [Agent Delivery refusal](../skills/debug-slack-channel-bots/SKILL.md#persona-agent-refused); separately authorized teardown and old-life cleanup remain distinct.
 
+### Handoff Restart
+
+For a [named restart](cli.md#restarting-named-bots) with a different agent ID, CSCB uses `resume_from` to resume that agent’s current Conversation on the persona’s own row. Handoff Restart requires agent-director **0.22.0 or later**, including `0.22.0-rc.N`. Passing the ordinary install and server checks alone doesn’t establish support.
+
+If agent-director marks a refusal with `resume_from`, CSCB can try the persona’s own session once. This includes a live holder or a missing transcript for the requested Conversation. See [server handoff outcomes](../skills/debug-slack-channel-bots/SKILL.md#server-handoff-outcomes) before requesting another handoff.
+
 ### Resume of a session another row records
 
-| Version combination | Result |
+| Version combination | Ordinary resume |
 |---|---|
 | This CSCB + AD executing the session guard | Dedicated refusal and eligible retry after the holder condition clears. |
 | This CSCB + AD without the guard | Existing behavior; that AD still permits the duplicate-session resume. |
 | Older CSCB + AD with the guard | AD refuses; CSCB remains non-destructive, but covered reconnect can reach its uncertain-outcome deadline and report `automatic reconnect disabled`. Clearing the holder later does not restart that exhausted recovery. |
 
-The guard belongs to the AD runtime executing resume, including a retained delegate; this refusal handling needs no further client-pin or AD-floor change. See [the debug skill](../skills/debug-slack-channel-bots/SKILL.md#resume-refused-because-another-row-records-the-session) for logs and recovery.
+The agent-director runtime executing resume enforces the guard, including when another version delegates to it. Ordinary refusal handling needs no change to the client pin or version floors. See [session holder recovery](../skills/debug-slack-channel-bots/SKILL.md#resume-refused-because-another-row-records-the-session).
+
+Same-agent reuse starts a fresh Conversation. A new Conversation with no messages yet can show `transcript_status: rotated` because agent-director keeps earlier sessions in `prior_sessions`. Neither ordinary resume nor Handoff Restart uses an archived session as a fallback.
+
+CSCB checks a missing persona transcript before starting fresh. A missing source transcript alone cannot trigger that step. See [lost conversation history](../skills/debug-slack-channel-bots/SKILL.md#symptom-bots-come-back-with-no-memory-of-the-prior-conversation-after-a-reboot) and [tmux session conflicts](../skills/debug-slack-channel-bots/SKILL.md#a-persona-posts-a-held-tmux-session-conflict-notice) for recovery.
 
 ---
 
@@ -185,9 +195,3 @@ Either way the server still starts, and no value changes. The check runs only at
 To fix it, raise `agent_director_call_timeout_ms` in `config.json` above the need and confirm the change (see [Reload](reload.md#reload)). `stop --stop-bots` and `clean_restart` use the new value at once; the server uses it from its next start.
 
 For the second line, give `[pause] timeout_seconds` a positive whole number, or remove it for the 30 s default; the next start checks the setting against the need that gives.
-
-
-AD 0.12 keeps archived sessions in `prior_sessions` across same-agent reuse. A fresh spawn uses a new current session; archived sessions are available for inspection and are never resumed as a fallback. A launch with no recorded tmux server or pane can leave an abandoned session: AD reports it unavailable until the starting-session bound, then refuses it as an own-id conflict. CSCB latches that conflict for human review and retries only through the existing own-id recheck policy.
-
-
-An unmessaged conversation created by same-agent reuse can report `transcript_status: rotated`: its current transcript has not been written, but earlier sessions remain inspectable. A resume with missing current-session paths then returns `ErrJsonlMissing`. `ErrJsonlNeverWritten` requires both an empty current recorded path and empty visible prior history. CSCB still diagnoses missing transcripts before reusing the row, reports uncertainty when evidence is insufficient, and never resumes an archived session as a fallback.

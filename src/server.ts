@@ -174,6 +174,7 @@ import {
   type OldLifeWaitUnclassifiedErrors,
   waitsOnKillFailedHold,
   setSystemPromptPreparer,
+  setHandoffOutcomeSink,
   setRetiredKeyStore,
   setSessionNotifier,
   spawnForPersona,
@@ -3813,6 +3814,8 @@ export async function main(): Promise<void> {
   // row the server reads already clears; with no store installed no read
   // would clear, and an entry whose new life reads live would stay retired.
   setRetiredKeyStore(retiredKeys)
+  // Launches use the same binding record and both log destinations as startup and named restarts.
+  setHandoffOutcomeSink(handoffOutcomeSink)
   // the one old-life hold set built above, the one the reload
   // controller begins apply step 1's holds in, installed with no branch
   // before the start sweep (which rebuilds the holds a restart dropped, from

@@ -6,6 +6,13 @@ import { confirmedPendingReads } from './test-helpers/confirmed-pending-reads.ts
 import { createBusySendTimingStore, setBusySendTimingStore, launchedBusySendTiming } from '../src/busy-send-timing.ts'
 import { errDeliveryMissing, errDeliveryUnsupported } from './test-helpers/agent-director-stub.ts'
 import { deliveryLaunchFailureNameOf } from '../src/ad-error-class.ts'
+import { describeReportedAdFailure } from '../src/ad-error-class.ts'
+import { errnoSuffix } from '../src/persona-credentials.ts'
+import { cleanRestartRelaunchWaitMs, teardownBoundMs } from '../src/cli-teardown.ts'
+import { retiredKeysCannotRemoveHandoffLine } from '../src/retired-keys.ts'
+import { RECOVERY_RETIRED_KEY_WRITE_FAILURE_CODE } from './test-helpers/recovery-harness.ts'
+import { ErrConsumerSignal, ErrInternal as ResumeInternal } from 'agent-director'
+import { errResumeLookup, errResumeFromMismatch, errResumeNotResumable, errSourceSessionInUse, RESUME_LOOKUP_ERRORS, SESSION_IN_USE_DIAGNOSTIC_MARKERS } from './test-helpers/agent-director-stub.ts'
 import { requireSupportedPersona } from './test-helpers/persona-config.ts'
 import { refusedPersona } from './test-helpers/persona-config.ts'
 import { OLD_LIFE_HOLD_CAUSE_APPLY_STEP_1 } from '../src/retired-keys.ts'
@@ -769,6 +776,8 @@ import { makeConnectionHarness } from './test-helpers/persona-connection-harness
 import { makeNotifierHarness, type NotifierHarness } from './test-helpers/persona-notifier.ts'
 import {
   adConfigMalformedRaiseLines,
+  bindHandoff,
+  expectHandoffLines,
   callCounts,
   callCountsSince,
   collided,
@@ -823,7 +832,7 @@ import {
   type TimedLaunch
 } from './test-helpers/recovery-harness.ts'
 import { observeLaunchCalls } from './test-helpers/launch-calls.ts'
-import { HANDOFF_NOT_APPLIED_PREFIX, handoffNotAppliedLine } from '../src/handoff-outcome.ts'
+import { HANDOFF_NOT_APPLIED_PREFIX, handoffAcceptedLine, handoffFailedLine, handoffNotAppliedLine, handoffUnknownLine } from '../src/handoff-outcome.ts'
 import { handoffBindingFor, handoffLines, readHandoffBindings, readRetiredKeysRecord, retiredKeysRecordOf, RFC3339_UTC, type RetiredKeySeed } from './test-helpers/retired-keys.ts'
 import {
   makeDeferredConnect,
@@ -25454,7 +25463,7 @@ describe('b.6ik reconnect call-budget refusals', () => {
   })
 
   async function budgetCase(boundary: 'text' | 'Enter' | 'admission' | 'before-text', durable: boolean) {
-    const scope = createDeliveryAdScope(), { h, p } = buildRecoveryCase({ deliveryScope: scope })
+    const scope = createDeliveryAdScope(), { h, p } = buildRecoveryCase({ deliveryScope: scope, harnessNow: true })
     const clock = createFakeClock(), lifecycle = life = createDeliveryLifecycle({ clock })
     setDeliveryLifecycle(lifecycle)
     const row = harnessRow(h, harnessPersona(h, p), { state: 'waiting' })
@@ -25533,6 +25542,7 @@ describe('b.6ik reconnect call-budget refusals', () => {
 
   test('text refusal with failed durable removal holds input without submitting', async () => {
     const f = await budgetCase('text', true)
+    const binding = bindHandoff(f.h, f.p)
     f.disk!.faults.remove = true
     expect((await f.run()).outcome).toBe('input-unconfirmed')
     expect(f.life.inputHeld(f.p)).toBe(true)
@@ -25543,6 +25553,8 @@ describe('b.6ik reconnect call-budget refusals', () => {
     expect(f.input()).toBe('')
     expect(f.submitted).toHaveLength(0)
     noRecovery(f)
+    expect(f.h.retiredKeys.handoffBinding(f.p)).toEqual(binding)
+    expectHandoffLines(f.h)
   })
 
   test.each([false, true].flatMap(durable => (['Enter', 'admission', 'before-text'] as const).map(boundary => ({ durable, boundary }))))(
@@ -25702,6 +25714,7 @@ describe('b.ehz CR1: a retired confirmation cannot adopt a newer reconnect lease
   test.each(['fresh connection', 'past deadline without connection'] as const)(
     '%s: the retired reconnect is cancelled and leaves the newer reconnect deferral unchanged', async evidence => {
       const { h, p } = buildRecoveryCase({ harnessNow: true })
+      const binding = bindHandoff(h, p)
       const life = createDeliveryLifecycle({ clock: h.clock })
       setDeliveryLifecycle(life)
       let row = harnessRow(h, harnessPersona(h, p), { state: 'waiting', relay_mode: 'on', busy_send: 'not_covered' })
@@ -25752,6 +25765,9 @@ describe('b.ehz CR1: a retired confirmation cannot adopt a newer reconnect lease
         expect(life.owner(p)).toBe('reconnect')
         expect(life.reconnectInput(p)).toBeDefined()
         expect(h.stub.calls.readPaneCalls).toEqual([])
+        expect(h.stub.calls.resumeCalls).toEqual([])
+        expect(h.retiredKeys.handoffBinding(p)).toEqual(binding)
+        expectHandoffLines(h)
       } finally {
         await life.stop()
         releaseText.resolve()
@@ -26058,6 +26074,274 @@ describe('b.r6d covered reconnect factory E6 seam', () => {
 })
 
 import { runEnabledReconnectBranch } from './test-helpers/covered-reconnect.ts'
+describe('the launch owner acts only on its entry request', () => {
+  afterEach(recoveryAfterEach)
+
+  test.each(['absent', 'replaced', 'cleared'] as const)('%s at the first await cannot change what the ladder or a joiner owns', async change => {
+    const { h, p } = buildRecoveryCase({ harnessNow: true })
+    const first = change === 'absent' ? undefined : bindHandoff(h, p)
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+    h.script({ ...collided(h, harnessPersona(h, p), ENDED_WITH_SESSION),
+      spawnFn: async () => { entered.resolve(); await release.promise; throw errInstanceIdCollision() } })
+    const owner = h.launch(p)
+    try {
+      await entered.promise
+      // The clock does not move. Only request identity can distinguish these ACKs.
+      const current = change === 'cleared' ? undefined : bindHandoff(h, p, 'later')
+      if (change === 'cleared') h.retiredKeys.removeHandoffBinding(p, first!.requestId)
+      const joiner = h.launch(p)
+      release.resolve()
+      const results = await Promise.all([owner, joiner])
+      expect(results).toEqual([{ key: p, action: 'resumed' }, { key: p, action: 'resumed' }])
+      expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(p), delivery: harnessPersona(h, p).agent_delivery }])
+      expect(h.retiredKeys.handoffBinding(p)).toEqual(current)
+      expectHandoffLines(h)
+    } finally { release.resolve(); await owner }
+  })
+
+  test('sequence-waiting retains the binding until the detached reuse finishes', async () => {
+    const { h, p } = buildRecoveryCase({ harnessNow: true })
+    const binding = bindHandoff(h, p)
+    scriptLiveRowElsewhere(h, p)
+    expect(await h.launch(p)).toEqual({ key: p, action: 'sequence-waiting' })
+    expect(h.retiredKeys.handoffBinding(p)).toEqual(binding)
+    expectHandoffLines(h)
+    expect(await h.driveSequence(h.sequenceSettled(p))).toMatchObject({ result: { key: p, action: 'spawned' } })
+    expect(h.stub.calls.resumeCalls).toEqual([])
+    expect(h.retiredKeys.handoffBinding(p)).toBeUndefined()
+    expectHandoffLines(h, handoffNotAppliedLine(p, binding, { action: 'spawned' }, h.clock.now()))
+  })
+
+  test.each(['joined', 'detached sequence'] as const)('%s while an earlier spawn is running and a new ACK arrives', async kind => {
+    const { h, p } = buildRecoveryCase({ harnessNow: true })
+    const persona = harnessPersona(h, p)
+    bindHandoff(h, p)
+    const release = Promise.withResolvers<void>()
+    h.script({ spawnFn: async () => { await release.promise; return cannedSpawnResult(personaInstanceId(p)) } })
+    const first = h.launch(p)
+    const sequence = kind === 'detached sequence'
+      ? launchForLiveRowSequence(persona, h.config, { kind: LIVE_ROW_LAUNCH_RESUME, lastRead: ENDED_READ }) : undefined
+    const newer = bindHandoff(h, p, 'newer', kind === 'joined' ? 1 : undefined)
+    const joiner = h.launch(p)
+    if (kind === 'joined') await h.clock.advance(newer.windowMs)
+    release.resolve()
+    expect(await first).toEqual({ key: p, action: 'spawned' })
+    expect(await joiner).toEqual({ key: p, action: 'spawned' })
+    if (sequence) {
+      expect(await sequence).toMatchObject({ action: 'resumed' })
+      expect(h.stub.calls.resumeCalls.map(c => c.resume_from)).toEqual([newer.fromAgent])
+      expectHandoffLines(h, handoffAcceptedLine(p, newer))
+    } else {
+      expect(h.retiredKeys.handoffBinding(p)).toEqual(newer)
+      expectHandoffLines(h)
+    }
+  })
+
+  test.each(['last ms', 'end', 'future ACK', 'write failure'] as const)('the binding is judged at invocation after a collision read: %s', async boundary => {
+    const { h, p } = buildRecoveryCase({ harnessNow: true })
+    const windowMs = teardownBoundMs(h.config.exit_timeout, h.config.agent_director_call_timeout_ms)
+      + cleanRestartRelaunchWaitMs(h.config.session_restart_delay)
+    const binding = handoffBindingFor('delayed', h.clock.now() + (boundary === 'future ACK' ? 1 : 0), windowMs)
+    expect(h.retiredKeys.putHandoffBinding(p, binding).outcome).toBe('written')
+    h.config.exit_timeout += 1 // Extending the applied setting cannot extend the acknowledged window.
+    const broken = boundary === 'write failure'
+    if (broken) h.failRetiredKeyWrites()
+    const seen: unknown[] = []
+    const row = harnessRow(h, harnessPersona(h, p), ENDED_WITH_SESSION)
+    const get = h.stub.client.get.bind(h.stub.client)
+    h.stub.client.get = async params => {
+      const answer = await get(params)
+      if (boundary !== 'future ACK') await h.clock.advance(binding.windowMs - (boundary === 'end' ? 0 : 1))
+      seen.push(h.retiredKeys.handoffBinding(p), handoffLines(h.stateDir))
+      return answer
+    }
+    h.script({ spawnQueue: [cannedErr(errInstanceIdCollision())], getResult: row,
+      resumeFn: () => {
+        seen.push(h.retiredKeys.handoffBinding(p), readHandoffBindings(h.stateDir)?.get(p), retiredKeyLinesIn(h.errors))
+        return { instance_id: row.instance_id }
+      },
+    })
+    expect(await h.launch(p)).toEqual({ key: p, action: 'resumed' })
+    const expired = boundary === 'end' || boundary === 'future ACK'
+    const detail = `${errnoSuffix({ code: RECOVERY_RETIRED_KEY_WRITE_FAILURE_CODE })}; the file is unchanged`
+    const failures = broken ? [retiredKeysCannotRemoveHandoffLine(p, JSON.stringify(h.retiredKeys.path), detail)] : []
+    assertNoLeak({ seen, captured: h.captured() })
+    expect(seen).toEqual([binding, [], undefined, broken ? binding : undefined, failures])
+    expect(retiredKeyLinesIn(h.errors)).toEqual(failures)
+    expect(h.retiredKeyWrites.map(w => w.ok)).toEqual([true, !broken])
+    expect(h.stub.calls.resumeCalls.map(c => c.resume_from)).toEqual([expired ? undefined : binding.fromAgent])
+    expectHandoffLines(h, expired ? handoffNotAppliedLine(p, binding, 'past-window', h.clock.now()) : handoffAcceptedLine(p, binding))
+  })
+
+  test.each(['graceful', 'abrupt'] as const)('an acknowledged record survives a %s stop without a CLI, and startup spends it once', async mode => {
+    const options = { harnessNow: true, personas: [{}] }
+    const previous = buildRecoveryCase(options)
+    const binding = bindHandoff(previous.h, previous.p)
+    if (mode === 'graceful') previous.h.shutdown()
+    const saved = readHandoffBindings(previous.h.stateDir)!
+    expect(saved.get(previous.p)).toEqual(binding)
+    recoveryAfterEach()
+    const { h, p } = buildRecoveryCase({ ...options, handoffs: () => saved })
+    collidedOver(h, p, ENDED_WITH_SESSION)
+    const result = await startupSessionManager(h.config, { concurrency: 1 })
+    assertNoLeak({ result, captured: h.captured() })
+    expect(result.perPersona).toEqual([{ key: p, action: 'resumed' }])
+    expect(h.stub.calls.resumeCalls.map(c => c.resume_from)).toEqual([binding.fromAgent])
+    expectHandoffLines(h, handoffAcceptedLine(p, binding))
+    const spent = readHandoffBindings(h.stateDir)!
+    expect(spent.size).toBe(0)
+    recoveryAfterEach()
+    const next = buildRecoveryCase({ ...options, handoffs: () => spent })
+    collidedOver(next.h, next.p, ENDED_WITH_SESSION)
+    expect((await next.h.launch(next.p)).action).toBe('resumed')
+    expect(next.h.stub.calls.resumeCalls[0]).not.toHaveProperty('resume_from')
+    expectHandoffLines(next.h)
+  })
+
+  // Retired keys cannot also have a binding. Both amnesia diagnoses require
+  // an already invoked resume, covered by the Source/Target routing cases.
+  const finality = {
+    spawned: 'discard', 'fresh-retired': 'retirement', 'fresh-after-amnesia': 'spent',
+    'fresh-after-inconclusive-amnesia': 'spent', resumed: 'spent', reconnected: 'discard',
+    'not-reconnected': 'discard', 'reconnect-disabled': 'discard', 'no-op': 'discard',
+    failed: 'discard', deferred: 'discard', held: 'discard', latched: 'discard',
+    retrying: 'retain', 'sequence-waiting': 'retain',
+  } as const satisfies Record<SpawnPersonaResult['action'], 'discard' | 'spent' | 'retirement' | 'retain'>
+
+  const actions = Object.keys(finality) as (keyof typeof finality)[]
+  test.each(actions.filter(action => finality[action] === 'discard'))(
+    'an unspent request is discarded once at the outer %s result', async action => {
+      const { h, p } = buildRecoveryCase({ harnessNow: true, personas: [{}] })
+      const persona = harnessPersona(h, p)
+      const binding = bindHandoff(h, p)
+      switch (action) {
+        case 'no-op': collidedOver(h, p, { state: AGENT_DIRECTOR_PENDING_STATE }); break
+        case 'latched': h.latchSet.set(p, { latchCase: LATCH_CASE_LEFTOVER, refusedOperation: REFUSED_OPERATION_PLAIN_SPAWN, rowState: LATCH_ROW_STATE_NO_ROW }); break
+        case 'held': setInvalidFlagsHold({ set: () => false, isHeld: key => key === p }); break
+        case 'deferred': h.config.personas[0] = refusedPersona(persona); break
+        case 'failed': h.script({ spawnError: errTmuxSessionCreate('spawn') }); break
+        case 'reconnected': collidedOver(h, p, { state: 'waiting' }, { sendKeysFn: connectTypedOnEnter(p, persona.working_directory) }); break
+        case 'not-reconnected': collidedOver(h, p, { state: 'working' }); break
+        case 'reconnect-disabled': collidedOver(h, p, { state: 'waiting', busy_send: 'covered' }, { binaryVersion: PRE_AGENT_DELIVERY_AD_VERSION }); break
+      }
+      const result = await spawnForPersona(persona, h.config, true, { onWorkingRowWait: () => cancelWorkingRowWait(p) })
+      assertNoLeak({ result, captured: h.captured() })
+      expect(result.action).toBe(action)
+      expect(h.stub.calls.resumeCalls).toEqual([])
+      expect(h.retiredKeys.handoffBinding(p)).toBeUndefined()
+      expectHandoffLines(h, handoffNotAppliedLine(p, binding, { action }, h.clock.now()))
+    },
+  )
+
+  test('expiry also wins at final cleanup when no resume was made', async () => {
+    const { h, p } = buildRecoveryCase({ harnessNow: true })
+    const binding = bindHandoff(h, p)
+    h.script({ spawnFn: async params => { await h.clock.advance(binding.windowMs); return cannedSpawnResult(params.instance_id!) } })
+    expect((await h.launch(p)).action).toBe('spawned')
+    expectHandoffLines(h, handoffNotAppliedLine(p, binding, 'past-window', h.clock.now()))
+  })
+})
+
+describe('Resume From at the collision ladder and direct covered reconnect', () => {
+  // Compare with this site's actual ordinary handler, including every AD read and
+  // recovery decision. Only the refused Source call itself may be extra.
+  type Answer = (source: string) => Error
+  type Route = { label: string; kind: 'accepted' | 'failed' | 'unknown' | 'adoption-refusal'; error?: Answer; fallback?: Answer }
+  const cases: Route[] = [
+    { label: 'success', kind: 'accepted' },
+    ...RESUME_LOOKUP_ERRORS.flatMap(([name]): Route[] => [
+      { label: 'Source ' + name, kind: 'adoption-refusal', error: source => errResumeLookup(name, source) },
+      { label: 'Target ' + name, kind: 'failed', error: () => errResumeLookup(name) },
+    ]),
+    { label: 'session held at Source', kind: 'adoption-refusal', error: errSourceSessionInUse },
+    { label: 'source changed', kind: 'adoption-refusal', error: resume_from => errResumeNotResumable({ cause: 'resume_from_changed', resume_from }) },
+    { label: 'mismatch then no transcript', kind: 'adoption-refusal', error: errResumeFromMismatch, fallback: () => errJsonlNeverWritten() },
+    { label: 'mismatch then launch failure', kind: 'adoption-refusal', error: errResumeFromMismatch, fallback: () => errTmuxSessionCreate() },
+    { label: 'mismatch then lost reply', kind: 'adoption-refusal', error: errResumeFromMismatch, fallback: () => errCallTimeout('resume') },
+    { label: 'conflict', kind: 'failed', error: () => conflictRowsFor('resume')[0]!.build() },
+    { label: 'invalid flags', kind: 'failed', error: () => errInvalidFlags('resume') },
+    { label: 'config', kind: 'failed', error: () => errConfigMalformed() },
+    { label: 'launch failure', kind: 'failed', error: () => errTmuxSessionCreate() },
+    { label: 'unusable name', kind: 'failed', error: () => errUnusableName() },
+    { label: 'known internal', kind: 'failed', error: () => new ResumeInternal('resume', 'ErrInternal', 'no adapter', { cause: 'launch_adapter_unavailable' }) },
+    { label: 'internal without details', kind: 'unknown', error: () => errInternal(sentinelInMessage('internal')) },
+    { label: 'tmux timeout', kind: 'unknown', error: () => errTmuxUnresponsive() },
+    { label: 'call timeout', kind: 'unknown', error: () => errCallTimeout('resume') },
+    { label: 'consumer signal', kind: 'unknown', error: () => new ErrConsumerSignal('resume', 'SIGTERM') },
+    { label: 'lost reply', kind: 'unknown', error: () => Object.assign(new Error(sentinelInMessage('lost')), { headers: LEAK_SENTINEL }) },
+  ]
+
+  async function run(site: 'ladder' | 'covered', route: Route, bound: boolean) {
+    const h = makeRecoveryHarness({ harnessNow: true, personas: [{}] })
+    const key = h.keys[0]!, persona = harnessPersona(h, key)
+    const life = site === 'covered' ? createDeliveryLifecycle({ clock: h.clock }) : undefined
+    if (life) setDeliveryLifecycle(life)
+    try {
+      const binding = bound ? bindHandoff(h, key) : undefined
+      const refusal = route.kind === 'adoption-refusal'
+      const first = route.error?.(binding?.fromAgent ?? 'ordinary')
+      const standing = refusal ? route.fallback?.('ordinary') : first
+      const atResume: unknown[] = []
+      let paused = false
+      const row = harnessRow(h, persona, { ...ENDED_WITH_SESSION, busy_send: 'covered' })
+      h.script({
+        ...(life ? {
+          binaryVersion: COVERED_AD_VERSION,
+          getFn: () => ({ ...row, state: paused ? 'ended' : 'waiting' }),
+          pauseFn: () => { paused = true; return {} },
+        } : collided(h, persona, ENDED_WITH_SESSION)),
+        resumeFn: () => {
+          atResume.push([h.retiredKeys.handoffBinding(key), readHandoffBindings(h.stateDir)?.get(key)])
+          return binding && atResume.length === 1 ? first : standing
+        },
+      })
+      const order = recordCallOrder(h)
+      const result = life ? await reconnectMcpWithCause(key, WAITING_READ) : await h.launch(key)
+      await h.settle()
+      const calls = h.stub.calls
+      assertNoLeak({ captured: h.captured(), result, calls, atResume })
+      expect(atResume).toEqual(Array(binding && refusal ? 2 : 1).fill([undefined, undefined]))
+      const ordinary = { instance_id: personaInstanceId(key), delivery: persona.agent_delivery }
+      expect(calls.resumeCalls).toEqual(binding
+        ? [{ ...ordinary, resume_from: binding.fromAgent }, ...(refusal ? [ordinary] : [])] : [ordinary])
+      expect(calls.sendKeysCalls).toEqual([])
+      expect(calls.killCalls).toEqual([])
+      expect(h.retiredKeys.handoffBinding(key)).toBeUndefined()
+      if (binding) {
+        const description = first instanceof AgentDirectorError ? describeReportedAdFailure(first) : undefined
+        const line = route.kind === 'accepted' ? handoffAcceptedLine(key, binding)
+          : route.kind === 'unknown' ? handoffUnknownLine(key, binding, description)
+          : handoffFailedLine(key, binding, description!, route.kind)
+        expectHandoffLines(h, line)
+        expect(h.retiredKeyWrites).toHaveLength(2)
+        for (const marker of Object.values(SESSION_IN_USE_DIAGNOSTIC_MARKERS)) {
+          expect(JSON.stringify(h.captured())).not.toContain(marker)
+          expect(line).not.toContain(marker)
+        }
+        if (refusal) order.splice(order.indexOf('resume'), 1)
+      } else expectHandoffLines(h)
+      if (!standing) {
+        expect(result).toEqual(life ? { outcome: 'ok' } : { key, action: 'resumed' })
+        expect([getFailureCount(key), h.notices]).toEqual([0, []])
+      }
+      if (!life && route.label === 'unusable name') expect(h.latch.record(key)).toBeDefined()
+      return { result, order, failed: getFailureCount(key), armed: h.controller.isArmed(key),
+        latched: h.latch.record(key)?.latchCase, triggers: h.triggers, notices: h.notices.length,
+        spawns: calls.spawnCalls.map(call => !!call.reuse_finished) }
+    } finally {
+      if (life) { await life.stop(); setDeliveryLifecycle(undefined) }
+      h.cleanup()
+    }
+  }
+
+  for (const site of ['ladder', 'covered'] as const) {
+    test.each(cases)(`${site}: $label follows the ordinary result at that site`, async route => {
+      const ordinary = await run(site, route, false)
+      expect(await run(site, route, true)).toEqual(ordinary)
+    })
+  }
+})
+
 describe('b.r6d enabled production reconnect callbacks: lifecycle leases', () => {
   let life: DeliveryLifecycle | undefined
   afterEach(async () => { await life?.stop() })

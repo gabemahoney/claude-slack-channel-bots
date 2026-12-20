@@ -41,8 +41,8 @@ import {
   ErrUnknownErrorName,
   ErrSubmissionUnconfirmed,
 } from 'agent-director'
-import type { UnreachableReason } from 'agent-director'
-import { ErrCantSend, ErrDeliveryMissing, ErrDeliveryUnsupported, ErrSessionInUse } from '../../src/agent-director-errors.ts'
+import type { NotResumableDetails, ResumeFromDetails, ResumeFromMismatchDetails, SessionInUseDetails, UnreachableReason } from 'agent-director'
+import { ErrCantSend, ErrDeliveryMissing, ErrDeliveryUnsupported, ErrResumeFromMismatch, ErrSessionInUse } from '../../src/agent-director-errors.ts'
 import type {
   ClientOptions,
   Confirmation,
@@ -690,6 +690,35 @@ export function markedSessionInUse(): AgentDirectorError {
   }), { errDescription: SESSION_IN_USE_DIAGNOSTIC_MARKERS.description })
 }
 
+/** Native refusals for the selected Source. Omitting the marker gives the ordinary Target error. */
+export function errResumeFromMismatch(resume_from: string, description = 'source differs'): ErrResumeFromMismatch {
+  const details = { resume_from, differs: ['cwd'] } satisfies ResumeFromMismatchDetails
+  return new ErrResumeFromMismatch('resume', 'ErrResumeFromMismatch', description, details)
+}
+
+export function errResumeNotResumable(details: NotResumableDetails): ErrSpawnNotResumable {
+  return new ErrSpawnNotResumable('resume', 'ErrSpawnNotResumable', 'resume refused', { ...details })
+}
+
+export function errSourceSessionInUse(resume_from: string): AgentDirectorError {
+  const { session_id, holder_instance_id } = SESSION_IN_USE_DIAGNOSTIC_MARKERS
+  return errSessionInUse({
+    session_id, holder_instance_id, holder_state: 'waiting', resume_from,
+  } satisfies SessionInUseDetails)
+}
+
+export const RESUME_LOOKUP_ERRORS = [
+  ['ErrSpawnNotFound', ErrSpawnNotFound],
+  ['ErrJsonlMissing', ErrJsonlMissing],
+  ['ErrJsonlNeverWritten', ErrJsonlNeverWritten],
+] as const
+
+export function errResumeLookup(name: typeof RESUME_LOOKUP_ERRORS[number][0], source?: string): AgentDirectorError {
+  const [, ErrorClass] = RESUME_LOOKUP_ERRORS.find(([kind]) => kind === name)!
+  const details = source === undefined ? undefined : { resume_from: source } satisfies ResumeFromDetails
+  return new ErrorClass('resume', name, 'lookup failed', details)
+}
+
 /** Build an ErrSpawnNotResumable (resume / collision-recovery). */
 export function errSpawnNotResumable(): ErrSpawnNotResumable {
   return new ErrSpawnNotResumable('resume', 'ErrSpawnNotResumable', 'row is non-terminal')
@@ -1262,11 +1291,9 @@ export function errUnknownErrorName(
 }
 
 /**
- * Build the released client's `ErrSchemaMismatch`: an
- * `ErrUnknownErrorName` whose `unknownName` is `ErrSchemaMismatch` and whose
- * envelope carries `description`, by default that the store could not be
- * opened. `ErrSchemaMigrationRequired` and `ErrStoreOpen` are built with
- * `errUnknownErrorName`.
+ * Build a native `ErrSchemaMismatch` for `get`. The default description
+ * says the store could not be opened. The classifier tests use
+ * `errUnknownErrorName` for `ErrSchemaMigrationRequired` and `ErrStoreOpen`.
  */
 export function errSchemaMismatch(
   description: string = 'the store could not be opened: its schema does not match this binary; nothing was done',
@@ -1275,9 +1302,7 @@ export function errSchemaMismatch(
 }
 
 /**
- * Build the released client's `ErrInternal`: an
- * `ErrUnknownErrorName` whose `unknownName` is `ErrInternal` and whose
- * envelope carries `description`.
+ * Build a native `ErrInternal` for `get` with `description` as its `errDescription`.
  */
 export function errInternal(description: string = 'the store could not be read'): ErrInternal {
   return new ErrInternal('get', 'ErrInternal', description)
@@ -1333,9 +1358,8 @@ export type UnusableNameFault = 'empty' | 'control-character' | 'stored-differen
 export const UNUSABLE_NAME_FAULTS: readonly UnusableNameFault[] = ['empty', 'control-character', 'stored-differently']
 
 /**
- * Build the unusable-recorded-name `ErrInternal` (an `ErrUnknownErrorName`
- * whose `unknownName` is `ErrInternal`) for `fault`; each description
- * carries "the recorded tmux session name".
+ * Build a native `ErrInternal` for the recorded-name fault. Each description
+ * includes "the recorded tmux session name".
  */
 export function errUnusableName(fault: UnusableNameFault = 'empty'): ErrInternal {
   const text: Record<UnusableNameFault, string> = {
@@ -1347,14 +1371,10 @@ export function errUnusableName(fault: UnusableNameFault = 'empty'): ErrInternal
 }
 
 /**
- * Build the released client's `ErrConfigMalformed`: an
- * `ErrUnknownErrorName` whose `unknownName` is `ErrConfigMalformed` and whose
- * envelope description names a `[tmux]` key, its value and its safe minimum
- * in agent-director's form: `config <path>: refused [tmux] values: [tmux]
- * <key> = <value>, below its safe minimum <minimum> <unit>. A missing key, or
- * 0, gives the default.` The default is `starting_session_seconds` = 30 below
- * its safe minimum 60 s; `unit` is agent-director's symbol, `s` (seconds) or
- * `ms` (milliseconds).
+ * Build a native `ErrConfigMalformed` for `get`. Its description names the
+ * refused `[tmux]` key, value and safe minimum. The default fixture sets
+ * `starting_session_seconds` to 30, below its minimum of 60 seconds.
+ * The unit is `s` (seconds) or `ms` (milliseconds).
  */
 export function errConfigMalformed(
   key: string = 'starting_session_seconds',

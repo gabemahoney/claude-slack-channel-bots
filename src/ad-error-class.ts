@@ -22,7 +22,9 @@
  *   STATE           ErrSpawnNotFound, ErrInstanceIdCollision,
  *                   ErrSpawnNotResumable, ErrSpawnNotInteractive,
  *                   ErrSpawnNotPausable, ErrNoSessionId, ErrJsonlMissing,
- *                   ErrJsonlNeverWritten, validated ErrCantSend refusals,
+ *                   ErrJsonlNeverWritten, ErrSubmissionUnconfirmed,
+ *                   ErrSessionInUse, validated legacy session refusals
+ *                   and validated ErrCantSend refusals,
  *                   ErrInvalidFlags (its meaning is set
  *                   per call site)
  *   DIRECTORY       ErrCwdNotFound, ErrCwdNotADirectory
@@ -41,10 +43,14 @@
  * `src/agent-director-errors.ts`, including the native 0.12 internal,
  * configuration and store errors. An explicit `ErrUnknownErrorName` keeps
  * forward-compatible handling of the five legacy names through its
- * `unknownName` and envelope description. A validated ErrCantSend envelope
- * also retains refusal handling with the pinned client; any other unknown name is
+ * `unknownName` and envelope description. Validated ErrCantSend and
+ * ErrSessionInUse envelopes retain refusal handling; any other unknown name is
  * UNAVAILABLE. Base errors merely named like those classes are UNCLASSIFIED.
  * CSCB's own `UnknownError` wrapper is recognised by its `errName`.
+ *
+ * {@link classifyResumeFromError} separately decides the diagnostic and
+ * whether to fall back to ordinary resume. Even ErrResumeFromMismatch
+ * needs the structured Source marker. No recovery class changes.
  *
  * An UNCLASSIFIED, UNUSABLE_NAME or CONFIG classification carries the
  * reported name (`unknownName` for an `ErrUnknownErrorName`, else `errName`)
@@ -147,6 +153,7 @@ import {
   ErrSchemaMigrationRequired,
   ErrStoreOpen,
   ErrCallTimeout,
+  ErrConsumerSignal,
   ErrCantSend,
   ErrCwdNotADirectory,
   ErrCwdNotFound,
@@ -430,7 +437,7 @@ const CLASS_BY_ERROR_CLASS: ReadonlyArray<readonly [AdErrorConstructor, AdErrorC
 // Classifier
 // ---------------------------------------------------------------------------
 
-/** Validated ordinary session-refusal facts from native or legacy errors. */
+/** Ordinary recovery needs only these validated facts, never the adoption marker. */
 export interface SessionInUseDetails {
   readonly session_id: string
   readonly holder_instance_id: string
@@ -525,6 +532,29 @@ export function classifyAdError(value: unknown): AdErrorClassification {
     return reported(AD_ERROR_CLASS_UNCLASSIFIED, errName, readProp(value, 'errDescription'))
   } catch {
     return { errorClass: AD_ERROR_CLASS_UNAVAILABLE }
+  }
+}
+
+/** Only for errors from an invoked Resume From. No local scheduling signal belongs here. */
+export function classifyResumeFromError(value: unknown): 'adoption-refusal' | 'failed' | 'unknown' {
+  if (!isAgentDirectorError(value)) return 'unknown' // Includes subprocess crashes and unreadable replies.
+  try {
+    const legacy = isAdErrorInstance(value, ErrUnknownErrorName)
+    const envelope = legacy ? readProp(value, 'envelope') : undefined
+    const details = legacy ? readProp(envelope, 'err_details') : readProp(value, 'errDetails')
+    if (typeof details === 'object' && details !== null && !Array.isArray(details) && Object.hasOwn(details, 'resume_from')) {
+      const source = readProp(details, 'resume_from')
+      if (typeof source === 'string' && source.length > 0) return 'adoption-refusal'
+    }
+    if (isAdErrorInstance(value, ErrTmuxUnresponsive) || isAdErrorInstance(value, ErrCallTimeout) ||
+        isAdErrorInstance(value, ErrConsumerSignal)) return 'unknown'
+    const internal = isAdErrorInstance(value, ErrInternal) || (legacy && readProp(value, 'unknownName') === ERR_INTERNAL_NAME)
+    if (internal && details == null && classifyAdError(value).errorClass !== AD_ERROR_CLASS_UNUSABLE_NAME) return 'unknown'
+    if (Object.getPrototypeOf(value) === AgentDirectorError.prototype &&
+        readProp(value, 'errName') === CSCB_UNKNOWN_ERROR_NAME) return 'unknown'
+    return 'failed'
+  } catch {
+    return 'unknown'
   }
 }
 

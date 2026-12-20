@@ -1,5 +1,5 @@
 /**
- * Handoff discard diagnostics and the two best-effort log destinations.
+ * Handoff outcome grammar and the two best-effort log destinations.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -12,9 +12,15 @@ import { join } from 'node:path'
 import type { HandoffBinding, HandoffDiscard } from '../src/handoff-binding.ts'
 import {
   createHandoffOutcomeSink,
+  HANDOFF_ACCEPTED_PREFIX,
+  HANDOFF_FAILED_PREFIX,
   HANDOFF_NOT_APPLIED_PREFIX,
   HANDOFF_OUTCOME_LOG_FILE_NAME,
+  HANDOFF_UNKNOWN_PREFIX,
+  handoffAcceptedLine,
+  handoffFailedLine,
   handoffNotAppliedLine,
+  handoffUnknownLine,
   reportHandoffDiscards,
 } from '../src/handoff-outcome.ts'
 import { appendLogLine } from '../src/logging.ts'
@@ -44,8 +50,8 @@ function observed(call: () => void) {
   try { return call() } catch (error) { return { error } }
 }
 
-describe('handoff not applied', () => {
-  test('each discard keeps its own request, source and reason at discard time, even after a sink throws (text pin)', async () => {
+describe('handoff outcomes', () => {
+  test('call results and discards keep their own identities and detail even after a sink throws (text pin)', async () => {
     const clock = createFakeClock({ start: ACK_MS })
     const first = binding()
     await clock.advance(first.windowMs - 1)
@@ -54,6 +60,9 @@ describe('handoff not applied', () => {
     const batch: HandoffDiscard[] = [
       { key: 'alpha', binding: first, reason: 'key-not-configured-at-start', at: beforeEnd },
       { key: 'beta', binding: binding({ requestId: 'req-18' }), reason: 'persona-state-torn-down', at: beforeEnd },
+      { key: 'alpha', binding: first, reason: 'replaced', at: beforeEnd },
+      { key: 'alpha', binding: first, reason: 'cleared', at: beforeEnd },
+      { key: 'alpha', binding: first, reason: { action: 'fresh-after-amnesia' }, at: beforeEnd },
       {
         key: 'gamma', binding: binding({ requestId: 'req-19', fromAgent: 'source-63' }),
         reason: 'persona-state-torn-down', at: clock.now(),
@@ -66,17 +75,40 @@ describe('handoff not applied', () => {
       if (lines.length === 1) throw logFailure('first')
     }, batch))
 
-    assertNoLeak({ result, lines })
+    const error = 'ErrInternal message="unavailable"'
+    const calls = [
+      handoffAcceptedLine('alpha', first),
+      handoffFailedLine('alpha', first, 'ErrResumeFromMismatch', 'adoption-refusal'),
+      handoffFailedLine('alpha', first, 'ErrInvalidFlags', 'failed'),
+      handoffUnknownLine('alpha', first, error),
+      handoffUnknownLine('alpha', first),
+    ]
+    assertNoLeak({ result, lines, calls })
     expect(result).toBeUndefined()
+    expect(HANDOFF_ACCEPTED_PREFIX).toBe('[slack] handoff accepted:')
+    expect(HANDOFF_FAILED_PREFIX).toBe('[slack] handoff failed:')
+    expect(HANDOFF_UNKNOWN_PREFIX).toBe('[slack] handoff unknown:')
     expect(HANDOFF_NOT_APPLIED_PREFIX).toBe('[slack] handoff not applied:')
+    const identity = 'request_id="req-17" persona=alpha from_agent="source-42" — '
+    const ordinary = 'continuing with the existing resume-error handling'
+    expect(calls).toEqual([
+      `${HANDOFF_ACCEPTED_PREFIX} ${identity}AD now records the Adopted Session for the Original AD; its get shows whether the Persona reported in`,
+      `${HANDOFF_FAILED_PREFIX} ${identity}ErrResumeFromMismatch; continuing with one ordinary resume`,
+      `${HANDOFF_FAILED_PREFIX} ${identity}ErrInvalidFlags; ${ordinary}`,
+      `${HANDOFF_UNKNOWN_PREFIX} ${identity}${error}; ${ordinary}`,
+      `${HANDOFF_UNKNOWN_PREFIX} ${identity}no answer came; ${ordinary}`,
+    ])
     expect(lines).toEqual([
       `${HANDOFF_NOT_APPLIED_PREFIX} request_id="req-17" persona=alpha from_agent="source-42" — key not configured at start`,
       `${HANDOFF_NOT_APPLIED_PREFIX} request_id="req-18" persona=beta from_agent="source-42" — persona state torn down`,
+      `${HANDOFF_NOT_APPLIED_PREFIX} ${identity}replaced by a later Handoff Restart`,
+      `${HANDOFF_NOT_APPLIED_PREFIX} ${identity}cleared by an ordinary Named Restart`,
+      `${HANDOFF_NOT_APPLIED_PREFIX} ${identity}Launch Attempt ended with fresh-after-amnesia`,
       `${HANDOFF_NOT_APPLIED_PREFIX} request_id="req-19" persona=gamma from_agent="source-63" — past its Binding Window of 71009 ms`,
     ])
   })
 
-  test.each(['key-not-configured-at-start', 'persona-state-torn-down'] as const)(
+  test.each(['key-not-configured-at-start', 'persona-state-torn-down', { action: 'held' }] as const)(
     '%s yields to the stored window at its strict end, later and before acknowledgement',
     async reason => {
       const clock = createFakeClock({ start: ACK_MS - 1 })
@@ -98,20 +130,28 @@ describe('handoff not applied', () => {
   test('hostile IDs stay in their own quoted, redacted and capped fields on one line', () => {
     const clock = createFakeClock({ start: ACK_MS })
     const hostile = (tag: string) =>
-      `${tag}"\r\nrequest_id="decoy"\r${sentinelInMessage(tag)}\n${'界'.repeat(MAX_LOGGED_MESSAGE_LENGTH)}`
+      `${tag}"\\\t\u0001\r\nrequest_id="decoy"\u2028${sentinelInMessage(tag)}\u2029${'界'.repeat(MAX_LOGGED_MESSAGE_LENGTH)}`
     const stored = binding({ requestId: hostile('request'), fromAgent: hostile('source') })
-    const line = handoffNotAppliedLine(hostile('key'), stored, 'persona-state-torn-down', clock.now())
-    const ordinary = handoffNotAppliedLine('alpha', binding(), 'persona-state-torn-down', clock.now())
-    assertNoLeak({ line, ordinary })
-
-    const quoted = (tag: string) => JSON.stringify(
-      `${tag}" request_id="decoy" ${REDACTED_SENTINEL_TAIL} `.padEnd(MAX_LOGGED_MESSAGE_LENGTH - 1, '界') + '…',
-    )
-    expect(line).not.toMatch(/[\r\n\u2028\u2029]/)
-    expect(line).toBe(ordinary
+    const render = (key: string, b: HandoffBinding, detail: string) => [
+      handoffNotAppliedLine(key, b, 'persona-state-torn-down', clock.now()),
+      handoffAcceptedLine(key, b),
+      handoffFailedLine(key, b, detail, 'adoption-refusal'),
+      handoffUnknownLine(key, b, detail),
+    ]
+    const detail = `ErrInternal\r\n${sentinelInMessage('detail')}\u2028next\u2029${'界'.repeat(MAX_LOGGED_MESSAGE_LENGTH)}`
+    const lines = render(hostile('key'), stored, detail)
+    const ordinary = render('alpha', binding(), 'description')
+    assertNoLeak({ lines, ordinary })
+    const capped = (start: string) => start.padEnd(MAX_LOGGED_MESSAGE_LENGTH - 1, '界') + '…'
+    const quoted = (tag: string) => JSON.stringify(capped(
+      `${tag}"\\\t\u0001 request_id="decoy" ${REDACTED_SENTINEL_TAIL} `,
+    ))
+    expect(lines.join('')).not.toMatch(/[\r\n\u2028\u2029\u0001\t]/)
+    expect(lines).toEqual(ordinary.map(line => line
       .replace('request_id="req-17"', `request_id=${quoted('request')}`)
       .replace('persona=alpha', `persona=${quoted('key')}`)
-      .replace('from_agent="source-42"', `from_agent=${quoted('source')}`))
+      .replace('from_agent="source-42"', `from_agent=${quoted('source')}`)
+      .replace('description', capped(`ErrInternal ${REDACTED_SENTINEL_TAIL} next `))))
   })
 })
 
@@ -144,8 +184,8 @@ describe('handoff outcome logging', () => {
   ])('append %s, server %s — one attempt each, then the next call proceeds normally', async (append, server) => {
     const clock = createFakeClock({ start: ACK_MS })
     const calls: unknown[][] = []
-    const first = 'already built outcome'
-    const second = 'a separate outcome'
+    const first = handoffFailedLine('alpha', binding(), sentinelInMessage('failure'), 'failed')
+    const second = handoffAcceptedLine('beta', binding({ requestId: 'req-18' }))
     const sink = createHandoffOutcomeSink({
       stateDir: dir, now: clock.now,
       append(path, line, at) {
@@ -198,7 +238,7 @@ describe('handoff outcome logging', () => {
     const interleaved = entry('another writer')
     await clock.advance(1)
     const next = binding({ requestId: 'req-18', fromAgent: `source-42\r\n${sentinelInMessage('agent')}` })
-    const second = handoffNotAppliedLine('beta', next, 'persona-state-torn-down', clock.now())
+    const second = handoffUnknownLine('beta', next, sentinelInMessage('lost'))
     assertNoLeak(second)
     sink(second)
 
@@ -214,6 +254,7 @@ describe('handoff outcome logging', () => {
   test('fresh imports load no server or Slack/AD clients, schedule no timers and leave the scratch home empty', () => {
     const { loads, forbidden } = forbiddenServerLoads('handoff-outcome.ts')
     expect(loads.modules.has('handoff-binding.ts')).toBe(true)
+    expect(loads.modules.has('ad-error-class.ts')).toBe(false)
     expect(forbidden).toEqual([])
     expect(loads.packages.filter(({ specifier }) => /^(?:agent-director|(?:node:)?timers)(?:\/|$)/.test(specifier))).toEqual([])
     for (const name of ['handoff-binding.ts', 'handoff-outcome.ts']) {

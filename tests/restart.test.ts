@@ -27,6 +27,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { handoffAcceptedLine } from '../src/handoff-outcome.ts'
 import { markResumeIntentionallyStopped, AMBIGUOUS_RESUME_HOLD_AFTER, requestResumeConnectionRead, resumeConnectionReadFailedLine, unreportedResumeFallbackFor } from '../src/session-manager.ts'
 import { LATCH_CASE_RESUME_OUTCOME_UNOBSERVED, LATCH_CASE_LAUNCH_START_NOT_RECORDED, REFUSED_OPERATION_NONE, resumeOutcomeUnobservedNoticeText } from '../src/conflict-latch.ts'
 import { handleNamedRestart, NAMED_RESTART_ROUTE, HANDOFF_RESTART_RESUME_DISABLED_REASON, HANDOFF_RESTART_UNREPORTED_REASON, HANDOFF_RESTART_WRITE_FAILED_REASON, type NamedRestartDeps } from '../src/clean-restart-intent.ts'
@@ -296,6 +297,8 @@ import {
   killFailureNotice,
   killFailureRecoveryEntry,
   makeRecoveryHarness,
+  bindHandoff,
+  expectHandoffLines,
   personaCallCounts,
   personaOf,
   personaRow,
@@ -9389,9 +9392,11 @@ describe('a resumed launch counts once its row reports in, and resumes that end 
 
   test.each([false, true])('a named ACK before the resume reply exempts that call only (MCP admitted=%s)', async admitted => {
     let row: StatusResult['state'] = MISSING
-    const loop = buildResumeLoop(() => row, { harness: { latchRecheck: true } })
+    const loop = buildResumeLoop(() => row, { harness: { latchRecheck: true, harnessNow: true } })
     const { h, p, q } = loop
     const deps = namedRestartDeps(loop, { ordinary: true })
+    // The first call adopts. The remaining ordinary controls must not inherit its mark.
+    const binding = bindHandoff(h, p)
     const resume = h.stub.client.resume.bind(h.stub.client)
     for (let i = 0; i <= AMBIGUOUS_RESUME_HOLD_AFTER; i++) {
       row = MISSING
@@ -9419,6 +9424,8 @@ describe('a resumed launch counts once its row reports in, and resumes that end 
       expect(getFailureCount(p)).toBe(0)
       expect(h.latch.isLatched(p)).toBe(false)
     }
+    expect(h.stub.calls.resumeCalls.map(c => c.resume_from)).toEqual([binding.fromAgent, ...Array(AMBIGUOUS_RESUME_HOLD_AFTER).fill(undefined)])
+    expectHandoffLines(h, handoffAcceptedLine(p, binding))
     h.stub.client.resume = resume
     // A later call receives no old exemption, with or without MCP on the
     // acknowledged calls. No live answer or fresh spawn resets history.
@@ -9833,8 +9840,9 @@ describe('a resumed launch counts once its row reports in, and resumes that end 
   })
 
   test.each([false, true])('MCP connection before the resume reply requests no read until success, then one get (resume refuses=%s)', async refuses => {
-    const loop = buildResumeLoop(() => 'waiting')
+    const loop = buildResumeLoop(() => 'waiting', { harness: { harnessNow: true } })
     const { h, p } = loop
+    const binding = refuses ? undefined : bindHandoff(h, p)
     const entered = Promise.withResolvers<void>(), reply = Promise.withResolvers<void>()
     const resume = h.stub.client.resume.bind(h.stub.client)
     h.stub.client.resume = async params => {
@@ -9856,6 +9864,10 @@ describe('a resumed launch counts once its row reports in, and resumes that end 
       reply.resolve()
       await launch
       await h.clock.flush()
+      if (binding) {
+        expect(h.stub.calls.resumeCalls[0]?.resume_from).toBe(binding.fromAgent)
+        expectHandoffLines(h, handoffAcceptedLine(p, binding))
+      }
       expect(callCountsSince(personaCallCounts(h, p), before)).toEqual(refuses ? {} : { getCalls: 1 })
       expect(getFailureCount(p)).toBe(refuses ? 1 : 0)
       await promoteConnection(loop)

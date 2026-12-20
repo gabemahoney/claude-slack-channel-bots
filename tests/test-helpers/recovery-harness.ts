@@ -211,6 +211,7 @@ import {
   setOldLifeWaitBindings,
   setPersonaKillKeepGoingQuery,
   setRetiredKeyStore,
+  setHandoffOutcomeSink,
   setSessionNotifier,
   setStuckLaunchEpisodes,
   spawnForPersona,
@@ -322,15 +323,18 @@ import {
   type StubResolveSystemBinaryOutcome,
   type StubSpawnPath,
 } from './agent-director-stub.ts'
-import { LEAK_SENTINEL, writtenFile } from './credentials.ts'
+import { assertNoLeak, LEAK_SENTINEL, writtenFile } from './credentials.ts'
 import { createFakeClock, type FakeClock } from './fake-clock.ts'
 import { builtAround } from './line-parts.ts'
 import { makeMultiPersonaConfig, type PersonaSpec } from './persona-config.ts'
 import { makeNotifierStack } from './persona-notifier.ts'
 import { launchStartText, type PendingRowModel } from './pending-row-model.ts'
 import { makeChannelMessage, makeStubSlack, type StubSlack } from './slack-stub.ts'
-import { createHandoffOutcomeSink } from '../../src/handoff-outcome.ts'
-import { writeRetiredKeysRecord, type RetiredKeySeed } from './retired-keys.ts'
+import type { HandoffBinding, HandoffBindingRecord } from '../../src/handoff-binding.ts'
+import {
+  createHandoffOutcomeSink, HANDOFF_ACCEPTED_PREFIX, HANDOFF_FAILED_PREFIX, HANDOFF_NOT_APPLIED_PREFIX, HANDOFF_UNKNOWN_PREFIX,
+} from '../../src/handoff-outcome.ts'
+import { handoffBindingFor, handoffLines, writeRetiredKeysRecord, type RetiredKeySeed } from './retired-keys.ts'
 
 /** Clock flushes `advance` waits at most for the in-flight retry runs, before and after each firing. */
 const DEFAULT_SETTLE_FLUSHES = 20
@@ -453,6 +457,8 @@ export interface RecoveryHarnessOptions {
    * empty record) when unset.
    */
   retiredKeys?: (keys: readonly string[]) => Readonly<Record<string, RetiredKeySeed>>
+  /** The handoffs section of the same startup record, including across server lives. */
+  handoffs?: (keys: readonly string[]) => HandoffBindingRecord
   /**
    * Put the session manager's clock (`_setNow`) on the harness clock at
    * build, and back on the real one at `cleanup()` (`_resetNow`), so each
@@ -1409,7 +1415,9 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
     durableWriteFileSync(path, bytes)
     retiredKeyWrites.push({ path, ok: true })
   }
-  if (options.retiredKeys !== undefined) writeRetiredKeysRecord(stateDir, options.retiredKeys(keys))
+  if (options.retiredKeys || options.handoffs) {
+    writeRetiredKeysRecord(stateDir, options.retiredKeys?.(keys) ?? {}, options.handoffs?.(keys))
+  }
   const retirementLog = (line: string) => console.error(line)
   const retiredKeysStart = readRetiredKeysAtStart(stateDir, { log: retirementLog, write: writeRetiredKeys, now: clock.now })
   if (retiredKeysStart.kind !== 'loaded') {
@@ -1638,6 +1646,7 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
   // As main installs it, right after the configured-persona query: any key's own row read live other than pending while the store
   // has the key recorded with its mark set clears its entry.
   setRetiredKeyStore(retiredKeys)
+  setHandoffOutcomeSink(handoffOutcomeSink)
   // As main() installs it, right after the store and before the start sweep
   // every row read the session manager makes ends or
   // re-points a hold, and the start sweep begins its holds here.
@@ -2677,6 +2686,23 @@ function recordingNoticeEpisodes(
 // ---------------------------------------------------------------------------
 // Shared case helpers over a harness
 // ---------------------------------------------------------------------------
+
+/** Acknowledged state at the harness clock, using the running server's one store. */
+export function bindHandoff(h: RecoveryHarness, key: string, id = 'first', windowMs?: number): HandoffBinding {
+  const binding = handoffBindingFor(id, h.clock.now(), windowMs)
+  expect(h.retiredKeys.putHandoffBinding(key, binding).outcome).toBe(RETIRED_KEYS_WRITTEN)
+  return binding
+}
+
+/** Both destinations in event order. Include all requests so a stray second outcome fails. */
+export function expectHandoffLines(h: RecoveryHarness, ...lines: string[]): void {
+  const prefixes = [HANDOFF_ACCEPTED_PREFIX, HANDOFF_FAILED_PREFIX, HANDOFF_UNKNOWN_PREFIX, HANDOFF_NOT_APPLIED_PREFIX]
+  const server = h.errors.filter(line => prefixes.some(prefix => line.startsWith(prefix)))
+  const file = handoffLines(h.stateDir)
+  assertNoLeak({ server, file, captured: h.captured() })
+  expect(server).toEqual(lines)
+  expect(file).toEqual(lines)
+}
 
 /** Persona `key` of the harness's configuration. */
 export function personaOf(h: RecoveryHarness, key: string): Persona {

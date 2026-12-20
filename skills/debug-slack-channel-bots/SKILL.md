@@ -3360,14 +3360,17 @@ for `busy_send`. When conditional covered recovery is unavailable, persona
 
 With a matching busy-send client and agent-director 0.19.0 or later (release
 candidates included), CSCB reconnects by conditionally pausing a waiting
-instance and resuming with explicit Agent Delivery in the same Conversation,
-replacing its worker once. Busy or turn-pending refusals
-retry later; no plain pause is attempted.
+instance and resuming with explicit Agent Delivery, replacing its worker
+once. An ordinary resume keeps the conversation.
+Busy or turn-pending refusals retry later without a plain pause.
 
 Startup recovery and a missing
 agent-director delivery route recover this way even at
 `session_restart_delay: 0`. Messages already held by agent-director keep
 their original identity across resume and are not resent.
+
+The next two remedies apply to the persona's own session. For an error
+marked `resume_from`, see [Handoff Binding](#handoff-binding).
 
 If resume reports `ErrSessionInUse`, covered reconnect defers without another
 pause and keeps its conversation and queued work. Follow
@@ -5911,8 +5914,9 @@ At startup and before launches, CSCB removes recognized retired CSCB hook comman
 
 ## Resume refused because another row records the session
 
-The `ErrSessionInUse` refusal means another live agent-director row records
-the persona's session. The log includes `another live row records this session;
+An `ErrSessionInUse` marked `resume_from` concerns the source session. Follow
+[Handoff Binding](#handoff-binding) instead. Otherwise another live
+agent-director row records the persona's session. The log includes `another live row records this session;
 session-in-use, nothing launched or counted`, followed by one of:
 
 | Log ending | Retry owner |
@@ -8937,17 +8941,75 @@ because the server writes both sections together.
 
 ## Handoff Binding
 
-A Handoff Binding saves a one-time request for a persona to resume the
-successor agent's conversation. Match `request_id` in the state directory's
-`clean_restart.log` and `server.log` because requests can share a successor.
-Both appends are best effort; rotation, write failure or an abrupt stop can
-lose a line without changing the operation.
+A Handoff Binding requests one resume of the source agent's current
+conversation (Adopted Session) on the persona's row (Original AD). After
+acknowledgement the server handles it even if the CLI is killed or the
+bot that ran it stops.
+
+Match `request_id` in the state directory's `clean_restart.log` and `server.log`
+because requests can share a source. Each append is independent and best
+effort. Rotation, a failed write or an abrupt stop can lose either line.
+
+Have the operator replace `<key>` with the persona key and check the Original
+AD's `state`, current `session_id` and `prior_sessions` even if a line is missing.
+
+```sh
+agent-director get --instance-id 'cscb_<key>'
+```
+
+The first resume of a new Launch Attempt after acknowledgement uses the
+binding within its window. An earlier attempt, its joiners and its ordinary
+fallback cannot use or discard a later request. A standalone covered
+reconnect keeps the binding if it never calls resume.
+
+The server removes the binding before calling Resume From. No extra hold
+or settling time delays messages awaiting handover to the conversation
+the persona runs after relaunch.
+
+### Server handoff outcomes
+
+```text
+[slack] handoff accepted: request_id="<id>" persona=<key> from_agent="<agent id>" — AD now records the Adopted Session for the Original AD; its get shows whether the Persona reported in
+```
+
+Acceptance confirms only the recorded session change. Check
+[report-in](#a-personas-resumed-launch-ends-before-it-reports-in) separately
+because the launch can still be `pending`.
+
+```text
+[slack] handoff failed: request_id="<id>" persona=<key> from_agent="<agent id>" — <description>; continuing with one ordinary resume
+[slack] handoff failed: request_id="<id>" persona=<key> from_agent="<agent id>" — <description>; continuing with the existing resume-error handling
+```
+
+An **Adoption Refusal** carries `resume_from` in agent-director's error
+details. CSCB tries the persona's own session once. A missing source
+transcript alone never starts the persona fresh.
+
+Check the fallback in `server.log` and review the [source checks](#handoff-restart-refusals).
+For `ErrResumeFromMismatch`, compare agent type, working directory and
+account folder. For `ErrSessionInUse`, wait for the holder's owner to finish
+or switch conversations because stopping the source can interrupt live work.
+
+For **other definite failures**, CSCB makes no substitute resume. Follow
+the persona's refusal, hold or launch-failure entry in `server.log`.
+
+```text
+[slack] handoff unknown: request_id="<id>" persona=<key> from_agent="<agent id>" — <description>; continuing with the existing resume-error handling
+[slack] handoff unknown: request_id="<id>" persona=<key> from_agent="<agent id>" — no answer came; continuing with the existing resume-error handling
+```
+
+`ErrTmuxUnresponsive`, a call timeout, a lost reply or `ErrInternal` without
+details can leave a launch running. An unusable recorded name still gives
+a definite failure and a hold.
+
+Let ordinary recovery proceed and check the Original AD again. Never
+repeat Resume From on an uncertain result or a missing log line.
 
 ```text
 [slack] handoff not applied: request_id="<id>" persona=<key> from_agent="<agent id>" — <reason>
 ```
 
-This reports a discard. Check agent-director for the persona's actual conversation.
+The server discarded an unused request.
 
 | Reason | What to check before requesting another handoff |
 |---|---|
@@ -8955,11 +9017,20 @@ This reports a discard. Check agent-director for the persona's actual conversati
 | `persona state torn down` | Removal, retirement or a destructive change ended the binding. Check which persona now owns the key, even if the change later failed. |
 | `replaced by a later Handoff Restart` | The line's request ID and agent ID belong to the old request. Follow the later request instead. |
 | `cleared by an ordinary Named Restart` | The line identifies the old handoff; request another handoff only if that is still intended. |
+| `Launch Attempt ended with <action>` | Check the final action in the persona's launch logs and resolve any hold or failure. |
 | `past its Binding Window of <N> ms` | The server reached the end of the stored interval or its clock moved before acknowledgement. Check the clock and restart delays. This reason takes precedence over every discard cause above, including replacement and clear, and names the old binding's stored window. |
 
-The window starts at acknowledgement and lasts for the teardown bound plus
-the relaunch wait set then. A stop preserves the binding without extending
-that window.
+Final actions that discard a binding include `spawned`, `fresh-retired`,
+`fresh-after-amnesia`, `fresh-after-inconclusive-amnesia`, `reconnected`,
+`not-reconnected`, `reconnect-disabled`, `no-op`, `failed`, `deferred`, `held` and
+`latched`. `resumed` is exempt.
+
+`retrying` and `sequence-waiting` are not final. The live-row sequence's
+later launch starts its own attempt.
+
+The Binding Window starts at acknowledgement and lasts for the teardown
+bound plus the relaunch wait set then. Graceful and abrupt server stops
+preserve the binding without extending its window.
 
 ### Handoff writes in `server.log`
 
