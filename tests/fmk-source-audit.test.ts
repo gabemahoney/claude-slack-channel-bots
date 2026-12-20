@@ -7439,11 +7439,13 @@ esac
     }
   }), COVERED_STUB_TEST_TIMEOUT_MS)
   test.each([
-    ['covered', 'SIGTERM', 15], ['legacy', 'SIGTERM', 15],
-    ['covered', 'SIGHUP', 1], ['legacy', 'SIGHUP', 1],
-  ] as const)('R15 single-PID %s %s exits after the read alarm expires in EXIT', isolated((root, route, signal, number) => {
+    ['covered', 'SIGTERM', 0, 15], ['legacy', 'SIGTERM', 0, 15],
+    ['covered', 'SIGHUP', 0, 1], ['legacy', 'SIGHUP', 0, 1],
+    ['covered', 'SIGTERM', 0.25, 15],
+    ['covered-no-request', 'SIGTERM', 0, 15],
+  ] as const)('R15 single-PID %s %s exits after the read alarm expires in EXIT (extra hold=%d s)', isolated((root, route, signal, extraHold, number) => {
     const result = spawnSync('/usr/bin/python3', [join(import.meta.dir, 'fixtures/stub-signal-exit.py'), root,
-      join(import.meta.dir, 'integration/fixtures/stub-claude.sh'), route, signal], {
+      join(import.meta.dir, 'integration/fixtures/stub-claude.sh'), route, signal, ...(extraHold ? [String(extraHold)] : [])], {
       encoding: 'utf8', // The driver owns observation and SIGKILL cleanup; no spawn timeout.
       env: hostSafeChildEnv(root, { tools: ['bash', 'jq', 'cat', 'rm', 'mkdir', 'sed', 'sha256sum', 'date', 'stat', 'mv', 'stty'] }),
     })
