@@ -27,6 +27,10 @@ import { assertNoLeak, sentinelInMessage } from './test-helpers/credentials.ts'
 import { stubCallCount } from './test-helpers/agent-director-stub.ts'
 
 const { primary: A, secondary: B, private: C } = SHARED_CHANNEL_IDS
+// Measured cost: about 25–40 ms (scheduler median 28 ms). A host stall reached
+// 5.1 s in scheduler job j20261220202338-097272. This is a host-stall backstop,
+// not the case's cost: 20 s leaves over 3× margin above the stall plus work.
+const DECLARED_DELIVERY_CASE_TIMEOUT_MS = 20_000
 let h: ReloadHarness
 let runs: ReloadRun[]
 let allowedPosts: Map<ReloadRun, unknown[]>
@@ -106,7 +110,7 @@ test.each(DELIVERY_MODES.flatMap(from => DELIVERY_MODES.map(to => [from, to] as 
   const restarted = await reopen(run)
   expect(choice(restarted)).toBe(to); expect(order(restarted)).toBe(appliedOrder)
   expect(authority(restarted).operatorIntent().requested).toBe(false)
-})
+}, DECLARED_DELIVERY_CASE_TIMEOUT_MS)
 
 test.each(['cancel', 'revise'] as const)('%s replaces durable intent, invalidates its old review and survives refresh/replay/reopen', async action => {
   const alpha = persona(); h.materialize(alpha); const bytes = h.writeConfig({ personas: [alpha] })
