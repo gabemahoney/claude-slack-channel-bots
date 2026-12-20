@@ -4,7 +4,9 @@ CSCB requires agent-director CLI 0.20.0 or later (0.20.0-rc.N included) for serv
 
 Covered busy-send instances have additional compatibility limits below. Claude workers require Claude Code 2.1.280 or later.
 
-Codex `0.166.0` is the Supported Codex Version; later agent-director-qualified versions are not automatically supported. Codex uses Typed delivery; see [Running a Codex persona](bots.md#running-a-codex-persona) for its Agent Folder and policies.
+Codex Bots support Codex 0.179.0 or later, installed and authenticated; CSCB performs no runtime Codex version check. Codex uses Typed delivery; see [Running a Codex persona](bots.md#running-a-codex-persona) for its Agent Folder and policies.
+
+For plain spawn, finished-ID reuse (including an Agent Switch) and resume without a startup prompt, CSCB relies solely on agent-director to report `waiting` after observing readiness. Readiness has no Codex version pin; missing evidence can leave a row `pending` with or without a Readiness Reason. See [Troubleshooting](troubleshooting.md#troubleshooting) for diagnosis.
 
 CSCB runs every bot through [agent-director](https://github.com/gabemahoney/agent-director), installed system-wide. This page covers checking that install, the `install-cscb` skill that walks you through a failed check, and the agent-director settings CSCB reads.
 
@@ -64,14 +66,7 @@ The check is diagnostic: it never prompts, installs or fetches the skill. It doe
 
 ## Installing the install-cscb skill
 
-If `bun run install-check` passes with a note, or it or the startup gate
-reports one of the `ad-system-install-*` failure classes, you can install the `install-cscb`
-Claude skill for an interactive walkthrough. The skill drives the same
-shared check module and walks through each failure class. Missing/too-old
-installs ultimately reach [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery),
-while each of the eight `ErrSystemInstallUnreachable.reason` values has its
-own read-only diagnosis. A missing binary in a bot launcher's HOME/PATH does
-not prove a fresh host; the existing store and workers must be located first.
+If `bun run install-check` passes with a note, or it or the startup gate reports an `ad-system-install-*` failure, the `install-cscb` Claude skill walks through the same shared check. Missing/too-old installs reach [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery); each of the eight `ErrSystemInstallUnreachable.reason` values has its own read-only diagnosis. A missing binary in a bot launcher's HOME/PATH does not prove a fresh host; locate the existing store and workers first.
 
 The skill is not auto-installed by `bun install`; fetch it from CSCB's GitHub repo:
 

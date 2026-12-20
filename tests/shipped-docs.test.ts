@@ -985,13 +985,21 @@ const WIZARD_CREDENTIALS_HEADING = 'Credentials command'
 /** The script the wizard's credentials command runs (`claude-slack-channel-bots credentials`), shipped in the package. */
 const CREDENTIALS_SCRIPT = 'scripts/write-credentials.sh'
 
-/** The inline links in `text`: each target split into its path ('' for a same-file anchor) and its anchor ('' when none). */
+/** Parsed Markdown links/images, including references; code is excluded by the parser. Split destinations after parsing titles, angle delimiters and balanced/escaped parentheses. */
 function markdownLinks(text: string): { target: string; path: string; anchor: string }[] {
-  return [...text.matchAll(/\]\(([^)\s]+)\)/g)].map(([, target]) => {
+  // render()'s href/src metadata retains Markdown escapes and entities. html()
+  // resolves both and URI-escapes attribute delimiters; only & needs HTML decoding.
+  // Disable raw HTML so only the renderer can emit these exact link/image tags.
+  const html = Bun.markdown.html(text, { noHtmlBlocks: true, noHtmlSpans: true })
+  const decode = (value: string) => value.replace(/(?:%[\da-f]{2})+/gi, encoded => {
+    try { return decodeURIComponent(encoded) } catch { return encoded }
+  })
+  return [...html.matchAll(/<(?:a href|img src)="([^"]*)"/g)].map(([, attribute]) => {
+    const target = attribute.replaceAll('&amp;', '&')
     const hash = target.indexOf('#')
     return hash < 0
-      ? { target, path: target, anchor: '' }
-      : { target, path: target.slice(0, hash), anchor: target.slice(hash + 1) }
+      ? { target, path: decode(target), anchor: '' }
+      : { target, path: decode(target.slice(0, hash)), anchor: decode(target.slice(hash + 1)) }
   })
 }
 
@@ -4988,7 +4996,7 @@ function headingAt(readme: string, anchor: string): Heading | undefined {
 
 /** The inline links in `text`, each with its link text and its target split as `markdownLinks` splits it. */
 function linksWithText(text: string): { text: string; path: string; anchor: string; target: string }[] {
-  return [...text.matchAll(/\[([^\]]*)\]\(([^)\s]+)\)/g)].map(([, linkText, target]) => ({ text: linkText, ...markdownLinks(`](${target})`)[0] }))
+  return [...text.matchAll(/\[([^\]]*)\]\(([^)\s]+)\)/g)].map(([, linkText, target]) => ({ text: linkText, ...markdownLinks(`[link](${target})`)[0] }))
 }
 
 /**
@@ -5584,6 +5592,84 @@ const GUIDED_SETUP_RELEASE_EXAMPLE = '# Changelog\n\n## Unreleased\n\n' +
   '. Both setup-slack-channel-bots and debug-slack-channel-bots are linked into ' +
   [...new Set(INSTRUCTION_PROFILES.map(p => p.userSkillsSubdir))].join(', ') + '. Tokens never enter the chat.\n'
 const guidedSetupReleaseEntry = (text: string) => flat(requiredSection(text, /^## Unreleased\b/, CHANGELOG_FILE))
+
+// Product support only: independent of CI/native provenance and AD's release pins.
+const CODEX_PRODUCT_MINIMUM_TEXT = 'Codex 0.179.0 or later'
+const CODEX_PRODUCT_SUPPORT = new RegExp(`Codex Bots support (?:\\*\\*)?${escapeRegExp(CODEX_PRODUCT_MINIMUM_TEXT)}\\b`, 'i')
+const CODEX_SUPPORT_CLAUSE = new RegExp(`support ${escapeRegExp(CODEX_PRODUCT_MINIMUM_TEXT)}`, 'i')
+const NO_RUNTIME_CODEX_CHECK = /\b(?:checks? no runtime Codex version|(?:no|without) (?:normalization or )?runtime Codex version check|(?:does not|never) check(?:s)? (?:the )?runtime Codex version)\b/i
+const NO_INFERRED_CODEX_VERSION = readinessGroup(/\binfers no version failure from /, [
+  /a missing program/, /(?:a )?sign-in failure/,
+  /(?:a )?(?:row (?:remaining|that remains) `pending`|`pending` row)/,
+], /(?=[,.;!?]|$)/)
+
+/** The A/B feature bullet with its continuation paragraphs, even after publication. */
+function codexSupportReleaseNote(text: string): string {
+  const lead = '- **Claude and Codex personas are supported.**'
+  const entries = headings(text).filter(h => h.level === 2)
+    .map(h => requiredSection(text, h.text, CHANGELOG_FILE))
+  const notes = entries.flatMap(entry => {
+    const lines = splitFences(entry).prose.split('\n')
+    return lines.flatMap((line, start) => {
+      if (!line.startsWith(lead)) return []
+      const next = lines.findIndex((line, i) => i > start && /^\S/.test(line))
+      return [lines.slice(start, next < 0 ? lines.length : next).join('\n')]
+    })
+  })
+  if (notes.length !== 1) throw new Error(`expected one Codex A/B support note, found ${notes.length}`)
+  return notes[0]!
+}
+
+const codexReleasePart = (lead: string) => (text: string): string => {
+  const units = textUnits(codexSupportReleaseNote(text)).filter(unit => unit.startsWith(lead))
+  if (units.length !== 1) throw new Error(`expected one Codex A/B release paragraph: ${lead}`)
+  return units[0]!
+}
+const CODEX_RELEASE_ROWS: readonly DocRow[] = [
+  ['Codex A/B support minimum and no runtime diagnosis', codexReleasePart('- **Claude and Codex personas are supported.**'), [
+    CODEX_PRODUCT_SUPPORT, NO_RUNTIME_CODEX_CHECK, NO_INFERRED_CODEX_VERSION,
+  ]],
+  ['Codex A/B current, legacy, unknown and absent readiness reasons', codexReleasePart('Stuck-launch notices'), [
+    readinessClause(/`executable_unavailable`/, /human installation\/launcher checks/),
+    readinessClause(/`resume_goal`/, /a human to answer any resume-goal choice/),
+    readinessClause(/`resume_goal`/, /first prompt in the Bot.s pane/),
+    /provider or goal lookup can fail with no visible choice/i,
+    readinessClause(/Legacy `version_unqualified` on a retained Launch/, /no version prescription/),
+    () => CODEX_READINESS_VERSION_UNQUALIFIED_LINE.split('. ')[1]!.replace(/\.$/, ''),
+    () => CODEX_READINESS_UNKNOWN_LINE,
+    /An unknown value yields[^.]*unknown\.\x60 without echoing it/i,
+    readinessGroup(/an /, [/absent reason/, /Claude row/], / gets no reason line\b/),
+  ]],
+  ['Codex A/B distinct manual resume holds keep the Conversation and queue', codexReleasePart('Resume preparation'), [
+    /two distinct Operator holds/i,
+    ...RESUME_REFUSALS.map(([cause]) => code(cause)),
+    readinessClause(/`launch_adapter_unavailable`/, /requires installation repair and checking the reported outcome\/current row/),
+    /a late refusal can need launch restoration/i,
+    /Only `goal_helper_cleanup_unverified` establishes that this attempt launched no Agent/i,
+    /a human must check for and remove surviving goal lookup helpers/i,
+    readinessGroup(/Both keep the /, [/Conversation/, /queued work/], /(?=[,.;!?]|$)/),
+    readinessGroup(/no automatic /, [/retry/, /kill/, /replacement/, /fresh Conversation/], /(?=[,.;!?]|$)/),
+    /before clearing the hold by hand through the usual recovery gates/i,
+    ...RESUME_REFUSALS.map(([cause]) => () => docLink(CHANGELOG_FILE, DEBUG_SKILL_FILE, headingSlug(`Symptom: ${
+      cause === RESUME_CAUSE_LAUNCH_ADAPTER_UNAVAILABLE ? 'The launch adapter is unavailable on resume' : 'Goal lookup helper cleanup is unverified on resume'
+    }`))),
+  ]],
+]
+const CODEX_RELEASE_REVERSALS: readonly (readonly [row: number, pattern: RegExp, replacement: string])[] = [
+  [0, CODEX_SUPPORT_CLAUSE, 'support only a historical Codex build'],
+  [0, /no runtime Codex version check/, 'a mandatory runtime Codex version check'],
+  [0, /infers no version failure/, 'infers a version failure'],
+  [1, /Legacy `version_unqualified` on a retained Launch/, 'Current `version_unqualified` on every Launch'],
+  [1, /no visible choice/, 'a required visible choice'],
+  [1, /without echoing it/, 'while echoing it'],
+  [1, /an absent reason or Claude row gets no reason line/, 'an absent reason gets no reason line but a Claude row gets one'],
+  [2, /checking the reported outcome\/current row/, 'ignoring the reported outcome/current row'],
+  [2, /a late refusal can need launch restoration/, 'a late refusal never needs launch restoration'],
+  [2, /Only `goal_helper_cleanup_unverified` establishes/, '`launch_adapter_unavailable` also establishes'],
+  [2, /Both keep the Conversation and queued work/, 'Both keep the Conversation but discard queued work'],
+  [2, /no automatic retry, kill, replacement or fresh Conversation/, 'no automatic kill, but automatic retry, replacement or fresh Conversation'],
+  [2, /before clearing the hold by hand through the usual recovery gates/, 'after automatically clearing the hold and bypassing the usual recovery gates'],
+]
 const RELEASE_ENTRY_CHECKS: [element: string, problems: (changelog: string) => string[]][] = [
   ['exactly one unreleased entry, the first `##` entry in the file', (changelog) => {
     const entries = headings(changelog).filter((h) => h.level === 2)
@@ -5597,6 +5683,8 @@ const RELEASE_ENTRY_CHECKS: [element: string, problems: (changelog: string) => s
   [REQUIRED_AGENT_RELEASE_ELEMENT, requiredAgentReleaseProblems],
   [DOWNGRADE_RELEASE_ELEMENT, downgradeReleaseProblems],
   [GUIDED_SETUP_RELEASE_ELEMENT, text => docRowProblems(guidedSetupReleaseEntry, GUIDED_SETUP_RELEASE_ITEMS, text)],
+  ...CODEX_RELEASE_ROWS.map(([element, passage, items]): [string, (text: string) => string[]] =>
+    [element, text => docRowProblems(passage, items, text)]),
   [AGENT_DELIVERY_RELEASE_ELEMENT, changelog => docRowProblems(agentDeliveryReleaseEntry, AGENT_DELIVERY_RELEASE_ITEMS, changelog)],
   [PROMPT_RELEASE_ELEMENT, text => docRowProblems(promptReleaseNote, PROMPT_RELEASE_ITEMS, text)],
   [PROMPT_UPGRADE_ELEMENT, text => docRowProblems(promptReleaseNote, PROMPT_UPGRADE_ITEMS, text)],
@@ -5674,18 +5762,51 @@ function startSummaryCountLabels(): string[] {
   })
 }
 
-/** Every link from `text` (the repository file `file`) that resolves nowhere: a same-file anchor `text` lacks, or a file (relative to `file`'s directory) or its heading that does not exist. */
-function brokenRepoLinks(file: string, text: string): { checked: number; broken: string[] } {
+/** Prose inline/reference links from `text` (fences excluded) that resolve nowhere: a same-file anchor `text` lacks, or a file (relative to `file`'s directory) or its heading that does not exist. */
+function brokenRepoLinks(file: string, text: string, packageEntries?: readonly string[], files = {
+  exists: (path: string) => existsSync(path),
+  read: (path: string) => readFileSync(path, 'utf-8'),
+}): { checked: number; broken: string[] } {
   const own = headingAnchors(text)
-  const links = markdownLinks(text).filter((link) => !/^[a-z][a-z0-9+.-]*:/i.test(link.path))
+  const prose = splitFences(text).prose
+  // Classify the parsed, HTML-unescaped URI before percent decoding (target),
+  // retaining decoded path/anchor only for filesystem and heading resolution.
+  const links = markdownLinks(prose).filter((link) => !/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(link.target))
   const broken = links.flatMap((link) => {
     if (link.path === '') return own.includes(link.anchor) ? [] : [`${file} -> ${link.target} (no such heading in ${file})`]
     const target = resolve(REPO_ROOT, dirname(file), link.path)
-    if (!existsSync(target)) return [`${file} -> ${link.target} (no such file)`]
+    if (packageEntries && !packageIncludes(relative(REPO_ROOT, target), packageEntries)) {
+      return [`${file} -> ${link.target} (not shipped by package.json files)`]
+    }
+    if (!files.exists(target)) return [`${file} -> ${link.target} (no such file)`]
     if (link.anchor === '') return []
-    return headingAnchors(readFileSync(target, 'utf-8')).includes(link.anchor) ? [] : [`${file} -> ${link.target} (no such heading in ${link.path})`]
+    return headingAnchors(files.read(target)).includes(link.anchor) ? [] : [`${file} -> ${link.target} (no such heading in ${link.path})`]
   })
   return { checked: links.length, broken }
+}
+
+/** The manifest's inclusive patterns/directories minus every explicit exclusion. */
+function packageIncludes(file: string, entries: readonly string[]): boolean {
+  const matches = (entry: string) => {
+    const pattern = entry.replace(/\/$/, '')
+    return new Bun.Glob(pattern).match(file) || new Bun.Glob(`${pattern}/**`).match(file)
+  }
+  return !file.startsWith('../') && entries.some(entry => !entry.startsWith('!') && matches(entry))
+    && !entries.some(entry => entry.startsWith('!') && matches(entry.slice(1)))
+}
+
+/** Discover the packaged Markdown carriers, including future docs/skills entries. */
+function packagedMarkdownFiles(entries: readonly string[]): string[] {
+  return [...new Set(entries.filter(entry => /^(?:README\.md$|docs\/|skills\/)/.test(entry)).flatMap(entry => {
+    const path = resolve(REPO_ROOT, entry)
+    const pattern = existsSync(path) && statSync(path).isDirectory() ? `${entry.replace(/\/$/, '')}/**/*` : entry
+    return [...new Bun.Glob(pattern).scanSync({ cwd: REPO_ROOT, onlyFiles: true })]
+  }))].filter(file => file.endsWith('.md') && packageIncludes(file, entries)).sort()
+}
+
+/** The package audit shares the repository resolver, including its fence/reference handling. */
+function brokenPackageLinks(file: string, text: string, entries: readonly string[], files?: Parameters<typeof brokenRepoLinks>[3]): { checked: number; broken: string[] } {
+  return brokenRepoLinks(file, text, entries, files)
 }
 
 /** Each part of a runbook section (its text before the first subsection, then each subsection by heading), flattened, for a word-for-word comparison. */
@@ -5803,6 +5924,20 @@ describe('the CHANGELOG release entry, read through OPERATOR_TEXTS (list)', () =
         GUIDED_SETUP_RELEASE_ELEMENT, `Guided Setup note lacking ${String(item)}`, text =>
           withItemCut(text, guidedSetupReleaseEntry, resolveItem(item)),
       ]),
+      ...CODEX_RELEASE_ROWS.flatMap(([element, passage, items]) => items.map((item): [string, string, (text: string) => string] => [
+        element, `A/B note lacking ${String(item)}`, text => withItemCut(text, passage, resolveItem(item)),
+      ])),
+      ...CODEX_RELEASE_REVERSALS.map(([row, pattern, replacement]): [string, string, (text: string) => string] => {
+        const [element, passage] = CODEX_RELEASE_ROWS[row]!
+        return [element, `A/B policy reversed: ${String(pattern)}`, text => {
+          expect(releaseCheck(element)(text)).toEqual([])
+          const edited = withPassageReplaced(text, passage, pattern, replacement)
+          expect(edited).not.toBe(text)
+          expect(releaseCheck(element)(edited).length).toBeGreaterThan(0)
+          // Keeping the complete original note elsewhere cannot rescue its maintained paragraph.
+          return `${edited}\n## Context for sensitivity control\n\n${passage(text)}\n`
+        }]
+      }),
       ...AGENT_DELIVERY_RELEASE_ITEMS.map((item): [string, string, (text: string) => string] => [
         AGENT_DELIVERY_RELEASE_ELEMENT, `bridge note lacking ${String(item)}`, text =>
           item === AGENT_DELIVERY_RELEASE_LINK
@@ -7504,9 +7639,9 @@ function troubleshootingEntry(readme: string, titlePart: string): string {
 /** A section of `file`'s text under `heading`, flattened (a row's passage). */
 const sectionOf = (file: string, heading: HeadingMatch) => (text: string) => flat(requiredSection(text, heading, file))
 
-/** The one unit (`textUnits`) of `file`'s section under `heading` that opens with `lead`, link targets dropped unless `links` (a row's passage). */
+/** The one prose unit (`textUnits`, fences excluded) of `file`'s section under `heading` that opens with `lead`, link targets dropped unless `links` (a row's passage). */
 const unitOf = (file: string, heading: HeadingMatch, lead: string, links = false) => (text: string) => {
-  const units = textUnits(requiredSection(text, heading, file)).filter((unit) => unit.startsWith(lead))
+  const units = textUnits(splitFences(requiredSection(text, heading, file)).prose).filter((unit) => unit.startsWith(lead))
   if (units.length !== 1) throw new Error(`${file} ${String(heading)}: ${units.length} units open with "${lead}", expected 1`)
   return links ? units[0] : linkTexts(units[0])
 }
@@ -7683,6 +7818,21 @@ function withItemCut(doc: string, passage: (text: string) => string, item: strin
   const inPassage = [...doc.matchAll(pattern)].filter(readsIt)
   if (inPassage.length === 0) throw new Error(`the passage reads no occurrence of ${String(item)} in the document as written`)
   return inPassage.reduce((text, m) => cut(text, m), doc)
+}
+
+/** Replace an actual raw occurrence read by this row; never mutate the shared tree. */
+function withPassageReplaced(doc: string, passage: (text: string) => string, pattern: RegExp, replacement: string): string {
+  const original = passage(doc)
+  for (const match of doc.matchAll(new RegExp(rawGapSource(pattern.source), 'gi'))) {
+    const at = match.index!
+    const edited = doc.slice(0, at) + replacement + doc.slice(at + match[0].length)
+    try {
+      if (passage(edited) !== original) return edited
+    } catch {
+      return edited // Reversing a passage's identifying claim may remove the passage itself.
+    }
+  }
+  throw new Error(`no real passage edit for ${String(pattern)}`)
 }
 
 /**
@@ -11368,19 +11518,116 @@ Unindented prose.
   })
 
   describe('same-file and cross-page links of the user docs', () => {
-    test.each([...USER_DOC_FILES, CONTRIBUTING_FILE])('every same-file link in %s resolves to one of its own headings', (doc) => {
-      expect(brokenReadmeAnchors(operatorText(doc))).toEqual([])
+    const packageEntries: string[] = JSON.parse(readRepoFile('package.json')).files
+    const packaged = packagedMarkdownFiles(packageEntries)
+    test('package link inventory includes every user page and shipped skill Markdown file', () => {
+      expect(packageEntries.length).toBeGreaterThan(0)
+      expect(packaged).toEqual([...USER_DOC_FILES, ...shippedSkillFiles().filter(file => file.endsWith('.md'))].sort())
     })
-
+    test.each([
+      ['unshipped architecture', 'README.md', `[old life](docs/architecture.md#the-old-life-hold)`, packageEntries, 'not shipped'],
+      ['double-quoted inline title', 'README.md', '[old life](docs/architecture.md#the-old-life-hold "Old-life hold")', packageEntries, 'not shipped'],
+      ['single-quoted inline title', 'README.md', "[old life](docs/architecture.md#the-old-life-hold 'Old-life hold')", packageEntries, 'not shipped'],
+      ['CommonMark escaped-quote inline title', 'README.md', String.raw`[old life](docs/architecture.md#the-old-life-hold "Old \"hold\"")`, packageEntries, 'not shipped'],
+      ['CommonMark line-wrapped inline title', 'README.md', '[old life](docs/architecture.md#the-old-life-hold "Old\nhold")', packageEntries, 'not shipped'],
+      ['CommonMark parenthesized inline title', 'README.md', '[old life](docs/architecture.md#the-old-life-hold (Old hold))', packageEntries, 'not shipped'],
+      ['unshipped release notes', 'README.md', '[releases](CHANGELOG.md)', packageEntries, 'not shipped'],
+      ['unshipped contributor page', DEBUG_SKILL_FILE, '[contribute](../../CONTRIBUTING.md)', packageEntries, 'not shipped'],
+      ['missing file', 'README.md', '[missing](docs/no-such-page.md)', [...packageEntries, 'docs/no-such-page.md'], 'no such file'],
+      ['missing heading', 'README.md', `[missing](${BOTS_DOC}#no-such-heading)`, packageEntries, 'no such heading'],
+      ['excluded target', 'README.md', `[bots](${BOTS_DOC})`, [...packageEntries, `!${BOTS_DOC}`], 'not shipped'],
+      ['reference link', 'README.md', '[details][old]\n\n[old]: docs/architecture.md#the-old-life-hold', packageEntries, 'not shipped'],
+    ] as const)('packaged links sensitivity: %s fails after an in-memory edit', (_label, file, added, entries, problem) => {
+      const text = operatorText(file)
+      expect(brokenPackageLinks(file, text, packageEntries).broken).toEqual([])
+      const edited = `${text}\n\n${added}\n`
+      expect(edited).not.toBe(text)
+      expect(brokenPackageLinks(file, edited, entries).broken).toEqual(expect.arrayContaining([expect.stringContaining(problem)]))
+    })
+    test.each([
+      ['docs%3Amissing.md', true],
+      ['%2F%2Fmissing.md', true],
+      ['https%3A-not-a-scheme.md', true],
+      ['https://example.com/', false],
+    ] as const)('encoded relative vs external links: %s retains its URI classification', (destination, isRelative) => {
+      const file = 'README.md'
+      const text = operatorText(file)
+      const edited = `${text}\n\n[link](${destination})\n`
+      expect(edited).not.toBe(text)
+      // Both audits share classification; only the package audit requires shipment.
+      for (const entries of [packageEntries, undefined]) {
+        const baseline = brokenRepoLinks(file, text, entries)
+        expect(baseline.broken).toEqual([])
+        const problem = entries ? 'not shipped by package.json files' : 'no such file'
+        expect(brokenRepoLinks(file, edited, entries)).toEqual({
+          checked: baseline.checked + (isRelative ? 1 : 0),
+          broken: isRelative ? [`${file} -> ${destination} (${problem})`] : [],
+        })
+      }
+    })
+    test.each(['', ' "Codex setup"'])('CommonMark angle destination resolves with optional title %s', title => {
+      const text = operatorText('README.md')
+      const baseline = brokenPackageLinks('README.md', text, packageEntries)
+      expect(baseline.broken).toEqual([])
+      const edited = `${text}\n\n[bot](<${BOTS_DOC}#running-a-codex-persona>${title})\n`
+      expect(edited).not.toBe(text)
+      expect(brokenPackageLinks('README.md', edited, packageEntries)).toEqual({ checked: baseline.checked + 1, broken: [] })
+    })
+    test.each(['docs/bots(Codex).md', String.raw`docs/bots\(Codex\).md`, 'docs/bots&#40;Codex&#41;.md'])('CommonMark balanced/escaped/entity destination resolves through a virtual file: %s', destination => {
+      // No fixture on disk: the real resolver gets one virtual file and otherwise reads the repository.
+      const virtualFile = 'docs/bots(Codex).md'
+      const virtualPath = resolve(REPO_ROOT, virtualFile)
+      const entries = [...packageEntries, virtualFile]
+      const files = {
+        exists: (path: string) => path === virtualPath || existsSync(path),
+        read: (path: string) => path === virtualPath ? '# Setup\n' : readFileSync(path, 'utf-8'),
+      }
+      const text = operatorText('README.md')
+      const baseline = brokenPackageLinks('README.md', text, entries, files)
+      expect(baseline.broken).toEqual([])
+      const edited = `${text}\n\n[bot](${destination}#setup "Codex setup")\n`
+      expect(edited).not.toBe(text)
+      expect(brokenPackageLinks('README.md', edited, entries, files)).toEqual({ checked: baseline.checked + 1, broken: [] })
+      // Count and success cannot hide a lost fragment or a skipped package check.
+      const missingAnchor = edited.replace('#setup "Codex setup"', '#missing "Codex setup"')
+      expect(missingAnchor).not.toBe(edited)
+      expect(brokenPackageLinks('README.md', missingAnchor, entries, files).broken)
+        .toEqual([`README.md -> ${virtualFile}#missing (no such heading in ${virtualFile})`])
+      expect(brokenPackageLinks('README.md', edited, [...entries, `!${virtualFile}`], files).broken)
+        .toEqual([`README.md -> ${virtualFile}#setup (not shipped by package.json files)`])
+    })
+    test('packaged links recognize valid titled inline destinations and ignore fenced titles/references', () => {
+      const text = operatorText('README.md')
+      const edited = text + `\n[bot](${BOTS_DOC}#running-a-codex-persona "Codex setup")\n[own](#prerequisites 'Prerequisites')\n` +
+        "```md\n[bad](not-shipped.md \"example\")\n[bad]: missing.md\n```\n" +
+        '`[bad](not-shipped.md "inline example")`\n\n' +
+        `[bot][codex-setup]\n\n[codex-setup]: <${BOTS_DOC}#running-a-codex-persona> (Codex setup)\n`
+      expect(edited).not.toBe(text)
+      const baseline = brokenPackageLinks('README.md', text, packageEntries)
+      expect(baseline.broken).toEqual([])
+      expect(brokenPackageLinks('README.md', edited, packageEntries)).toEqual({ checked: baseline.checked + 3, broken: [] })
+    })
+    test('packaged links tolerate shipped directories, external links and fenced examples', () => {
+      const text = operatorText('README.md')
+      const added = `\n[bot](${BOTS_DOC}#running-a-codex-persona)\n[site](https://example.invalid/a)\n[cdn](//example.invalid/a)\n\`\`\`md\n[example](not-shipped.md)\n\`\`\`\n`
+      const edited = text + added
+      expect(edited).not.toBe(text)
+      const result = brokenPackageLinks('README.md', edited, ['docs/', ...packageEntries])
+      expect(result.broken).toEqual([])
+      expect(result.checked).toBe(brokenPackageLinks('README.md', text, packageEntries).checked + 1)
+    })
     test('the user docs hold same-file links, so the case above is not vacuous', () => {
       const links = USER_DOC_FILES.flatMap((doc) => markdownLinks(splitFences(operatorText(doc)).prose).filter((link) => link.path === '' && link.anchor !== ''))
       expect(links.length).toBeGreaterThan(25)
     })
 
-    test.each([...USER_DOC_FILES, CONTRIBUTING_FILE])('every repository link in %s resolves: to an existing file and, with an anchor, one of its headings', (doc) => {
-      const { checked, broken } = brokenRepoLinks(doc, operatorText(doc))
+    test.each([...new Set([...packaged, ...USER_DOC_FILES, CONTRIBUTING_FILE])])('every repository link in %s resolves, and packaged destinations ship', (file) => {
+      const text = OPERATOR_TEXTS.some(([name]) => name === file) ? operatorText(file)
+        : SHIPPED_TEXTS.find(([name]) => name === file)![1]()
+      expect(text.trim().length).toBeGreaterThan(0)
+      const { checked, broken } = brokenRepoLinks(file, text, packaged.includes(file) ? packageEntries : undefined)
       expect(broken).toEqual([])
-      expect(checked).toBeGreaterThan(0)
+      if (file !== 'skills/EXAMPLE_CLAUDE.md') expect(checked).toBeGreaterThan(0)
     })
 
     test('self-check: a linked heading renamed is reported, in its own page and from another page', () => {
@@ -12856,7 +13103,6 @@ function readinessGroup(prefix: RegExp, members: readonly RegExp[], suffix: RegE
   return new RegExp(`(?:${prefix.source})${allMembers}${member}(?:${separator}${member})*(?:${suffix.source})`, 'i')
 }
 
-const NO_RUNTIME_CODEX_CHECK = /\b(?:checks? no runtime Codex version|(?:no|without) (?:normalization or )?runtime Codex version check|(?:does not|never) check(?:s)? (?:the )?runtime Codex version)\b/i
 const NO_CHOICE = /\b(?:no choice|without (?:a |any )?choice)\b/i
 const GOAL_LOOKUP = /\b(?:provider(?: or goal|\/goal)?|goal) lookup\b/i
 const NO_REASON_ECHO = readinessGroup(/\bno raw (?:value|input) or (?:an? )?excerpt reaches /,
@@ -12890,7 +13136,84 @@ function reasonlessRelaunchEnding(): string {
   return reasonless.slice(reasonBearingHead.length).trim()
 }
 
+const REQUIRED_AD_CAPABILITIES = '### Required agent-director capabilities'
+/** Select a capability cell by its fact, keeping Cursor's evidence separate. */
+const readinessCapability = (cell: 0 | 1 | 2) => (text: string): string => {
+  const rows = firstTable(splitFences(requiredSection(text, REQUIRED_AD_CAPABILITIES, ARCHITECTURE_FILE)).prose).rows
+    .filter(([fact]) => /Authoritative prompt-free first-input readiness/.test(fact))
+  if (rows.length !== 1) throw new Error('expected one first-input readiness capability row')
+  return flat(rows[0]![cell]!)
+}
+const CODEX_SUPPORT_ROWS: readonly (readonly [string, DocRow])[] = [
+  ['README.md', ['Codex product support in Prerequisites', unitOf('README.md', '## Prerequisites', '- Codex Bots support', true), [
+    CODEX_PRODUCT_SUPPORT, NO_RUNTIME_CODEX_CHECK, /installed and authenticated/i,
+    docLink('README.md', BOTS_DOC, 'running-a-codex-persona'),
+  ]]],
+  [AGENT_DIRECTOR_DOC, ['Codex product support in agent-director introduction', unitOf(AGENT_DIRECTOR_DOC, '# agent-director', 'Codex Bots support', true), [
+    CODEX_PRODUCT_SUPPORT, NO_RUNTIME_CODEX_CHECK, /installed and authenticated/i,
+    /Codex uses Typed delivery/i, docLink(AGENT_DIRECTOR_DOC, BOTS_DOC, 'running-a-codex-persona'),
+  ]]],
+  [AGENT_DIRECTOR_DOC, ['AD alone observes readiness after every prompt-free Launch', unitOf(AGENT_DIRECTOR_DOC, '# agent-director', 'For plain spawn,'), [
+    /plain spawn, finished-ID reuse \(including an Agent Switch\) and resume without a startup prompt/i,
+    /CSCB relies solely on agent-director to report `waiting` after observing readiness/i,
+    /Readiness has no Codex version pin/i,
+    /missing evidence can leave a row `pending` with or without a Readiness Reason/i,
+  ]]],
+  [ARCHITECTURE_FILE, ['readiness assessment provenance is distinct from five baseline capabilities', unitOf(ARCHITECTURE_FILE, REQUIRED_AD_CAPABILITIES, 'Before supporting an Agent,'), [
+    /establish all six requirements/i,
+    `Five assessments retain the **${CODEX_BOTS_FLOOR_VERSION} baseline**`,
+    /readiness assessment uses \*\*b\.xdb at `60a1df54`\*\*, not that release.s contract/i,
+    /Source\/capability inspection establishes no native acceptance/i,
+  ]]],
+  [ARCHITECTURE_FILE, ['readiness capability requires prompt-free input and machine-readable exclusions', readinessCapability(0), [
+    /Authoritative prompt-free first-input readiness after every Launch, with machine-readable reasons for known monitoring exclusions/i,
+  ]]],
+  [ARCHITECTURE_FILE, ['Codex readiness evidence belongs to b.xdb and all Launch forms', readinessCapability(1), [
+    /\*\*b\.xdb, `60a1df54`:\*\*/,
+    /For prompt-free Codex plain spawn, finished-ID reuse \(including an Agent Switch\) and resume/i,
+    /AD alone reports `waiting` after observing current-launch readiness/i,
+    /Readiness has no Codex version pin/i,
+    /known exclusions use optional open-string `readiness_unavailable`/i,
+  ]]],
+  [ARCHITECTURE_FILE, ['Cursor readiness and exclusion policy remain evidence gaps', readinessCapability(2), [
+    /Latest-session load can stay `pending` until a real first prompt/i,
+    /readiness after every Launch remains a \*\*gap\*\*/i,
+    /machine-readable known-exclusion policy needs explicit Cursor evidence/i,
+    /Codex.s reason policy proves nothing for Cursor/i,
+  ]]],
+  [ARCHITECTURE_FILE, ['current exclusions and absent evidence supply no version diagnosis', unitOf(ARCHITECTURE_FILE, REQUIRED_AD_CAPABILITIES, 'For pending Codex under b.xdb,'), [
+    /current exclusions are `executable_unavailable` \(no program resolved\) and `resume_goal`/i,
+    /Only retained Launches prepared by older AD can carry legacy `version_unqualified`/i,
+    /a Launch prepared under b\.xdb never produces it/i,
+    /optional open string can be unknown or absent/i,
+    /missing readiness evidence can leave `pending` with or without a reason/i,
+    /Absence proves neither readiness nor a version diagnosis/i,
+  ]]],
+  [ARCHITECTURE_FILE, ['unavailable readiness grants no workaround authority', unitOf(ARCHITECTURE_FILE, REQUIRED_AD_CAPABILITIES, 'Item (k) owns', true), [
+    /CSCB adds no bootstrap prompt, `allow_pending`, screen parsing, state call or special grace/i,
+    /changes no recovery authority to work around unavailable readiness/i,
+  ]]],
+  [TROUBLESHOOTING_DOC, ['Codex installation summary uses the supported executable and launcher selection',
+    unitOf(TROUBLESHOOTING_DOC, TROUBLESHOOTING_HEADING, '**Installation fails or launches stay pending**', true), [
+      /a human checks/i, CODEX_PRODUCT_MINIMUM_TEXT, /launcher-user `PATH` or `\[launch\] codex_path`/i,
+      /selected-folder sign-in/i, docLink(TROUBLESHOOTING_DOC, DEBUG_SKILL_FILE, 'codex-executable-and-sign-in'),
+    ]]],
+]
+
+/** These exclusions concern this capability only, never historical native fixtures. */
+function readinessEvidenceProblems(text: string): string[] {
+  const section = requiredSection(text, REQUIRED_AD_CAPABILITIES, ARCHITECTURE_FILE)
+  const exclusion = unitOf(ARCHITECTURE_FILE, REQUIRED_AD_CAPABILITIES, 'For pending Codex under b.xdb,')(text)
+  const evidence = `${readinessCapability(1)(text)} ${exclusion}`
+  return [
+    ...[...evidence.matchAll(/\bCodex(?: version)?\s+`?\d+\.\d+\.\d+\b/gi)].map(match => `readiness pins ${match[0]}`),
+    ...[...section.matchAll(/`version_unqualified`[^.;]*\b(?:precedence|before)\b[^.;]*`resume_goal`/gi)]
+      .map(() => 'obsolete version-before-goal precedence'),
+  ]
+}
+
 const AGENT_DOC_ROWS: readonly (readonly [file: string, row: DocRow])[] = [
+  ...CODEX_SUPPORT_ROWS,
   [DEBUG_SKILL_FILE, [
     'Readiness Reason: every profile-owned fix stays in the stuck-launch entry',
     sectionOf(DEBUG_SKILL_FILE, LAUNCH_STUCK_SKILL_HEADING),
@@ -12951,21 +13274,37 @@ const AGENT_DOC_ROWS: readonly (readonly [file: string, row: DocRow])[] = [
     /(?:With a reason it|a reason-bearing notice) (?:keeps|retains) the (?:automatic )?(?:abort\/relaunch|automatic relaunch) explanation/i,
     PRESERVED_REMEDIES,
   ]]],
-  [DEBUG_SKILL_FILE, ['Readiness Reason: missing executable and selected-folder sign-in fixes', sectionOf(DEBUG_SKILL_FILE, '### Codex executable and sign-in'), [
+  [DEBUG_SKILL_FILE, ['Readiness Reason: missing executable and selected-folder sign-in fixes', text => flat(splitFences(requiredSection(text, '### Codex executable and sign-in', DEBUG_SKILL_FILE)).prose), [
+    CODEX_PRODUCT_SUPPORT, /Install a supported release if Codex is absent/i, NO_INFERRED_CODEX_VERSION,
     () => code(codeSpans(CODEX_READINESS_EXECUTABLE_UNAVAILABLE_LINE)[0]!),
     readinessClause(/missing executable|`executable_unavailable`/, /\binstallation\b/),
     readinessClause(/\binstallation\b/, /`PATH`/), code('[launch] codex_path'),
     NO_RUNTIME_CODEX_CHECK, readinessClause(/older Codex/, /no version-specific notice/),
     /legacy reason/i,
-    `${CODEX_PROFILE.agentFolder.environmentKey}="<absolute persona Agent Folder>" ${CODEX_PROFILE.signInCommand}`,
     /bot launcher user/i, readinessClause(/explicitly (?:select|set)/, /default folder/),
-    `${CODEX_PROFILE.agentFolder.environmentKey}="$HOME/${CODEX_PROFILE.agentFolder.defaultSubdir}" ${CODEX_PROFILE.signInCommand}`,
     /(?:Do not|never) use an unrelated inherited `CODEX_HOME`/i,
+    /operator runs this in their own terminal for this persona.s selected Agent Folder/i,
+    /`HOME` must be the \*\*bot launcher user.s home\*\*/i,
+    /Do not read or show credentials or send them in chat/i,
+    docLink(DEBUG_SKILL_FILE, 'README.md', 'prerequisites'),
+    docLink(DEBUG_SKILL_FILE, DEBUG_SKILL_FILE, 'persona-config-dir-unresolvable'),
+  ]]],
+  [DEBUG_SKILL_FILE, ['Readiness Reason: explicit selected and default-folder login commands', text => {
+    const { blocks } = splitFences(requiredSection(text, '### Codex executable and sign-in', DEBUG_SKILL_FILE))
+    if (blocks.length !== 2 || blocks.some(block => block.info !== 'sh')) throw new Error('expected two sh login examples')
+    return flat(blocks.map(block => block.body).join('\n'))
+  }, [
+    `${CODEX_PROFILE.agentFolder.environmentKey}="<absolute persona Agent Folder>" ${CODEX_PROFILE.signInCommand}`,
+    `${CODEX_PROFILE.agentFolder.environmentKey}="$HOME/${CODEX_PROFILE.agentFolder.defaultSubdir}" ${CODEX_PROFILE.signInCommand}`,
   ]]],
   [TROUBLESHOOTING_DOC, ['Readiness Reason: sign-in selects the Bot Agent Folder',
-    unitOf(TROUBLESHOOTING_DOC, TROUBLESHOOTING_HEADING, 'For Codex,'), [
+    unitOf(TROUBLESHOOTING_DOC, TROUBLESHOOTING_HEADING, 'For Codex,', true), [
     code(CODEX_PROFILE.signInCommand), code(CODEX_PROFILE.agentFolder.environmentKey), /explicitly set/i, /persona.s folder/i,
     /including the default/i,
+    /a human repairs/i, new RegExp(escapeRegExp(CODEX_PRODUCT_MINIMUM_TEXT + ' available to the launcher user through `PATH` or `[launch] codex_path`'), 'i'),
+    /runs `codex login` in their terminal/i,
+    `<launcher home>/${CODEX_PROFILE.agentFolder.defaultSubdir}`,
+    docLink(TROUBLESHOOTING_DOC, DEBUG_SKILL_FILE, 'codex-executable-and-sign-in'),
   ]]],
   [ARCHITECTURE_FILE, ['Adding an Agent item (k) owns Readiness Reason fixes in the profile', text => {
     const section = requiredSection(text, '## Adding an Agent', ARCHITECTURE_FILE)
@@ -13140,6 +13479,106 @@ describe('required Agent documentation after the one-step upgrade decision', () 
       .toEqual([`${file}:${line}: ${STRAIGHT_FROM_0194[0]}`])
   })
   const cases = AGENT_DOC_ROWS.map(([file, [element, passage, required]]) => [file, element, passage, required] as const)
+  test('Codex A/B release obligations survive publishing and an empty new Unreleased', () => {
+    const text = operatorText(CHANGELOG_FILE)
+    const published = text.replace(/^## Unreleased\b.*$/m, '## Unreleased\n\n## Published support release')
+    expect(published).not.toBe(text)
+    for (const [element] of CODEX_RELEASE_ROWS) expect(releaseCheck(element)(published)).toEqual([])
+  })
+  test('readiness has no Codex version pin or obsolete reason precedence', () => {
+    expect(readinessEvidenceProblems(operatorText(ARCHITECTURE_FILE))).toEqual([])
+  })
+  test('readiness audit leaves historical native provenance and unrelated pins legal', () => {
+    const text = operatorText(ARCHITECTURE_FILE)
+    const edited = `${text}\n## Historical native fixture\n\nCodex 0.166.0 measured this fixture; AD client ${CI_AD_RUNTIME_VERSION}.\n`
+    expect(edited).not.toBe(text)
+    expect(readinessEvidenceProblems(edited)).toEqual([])
+  })
+  test.each([
+    'Readiness requires Codex 0.166.0.',
+    '`version_unqualified` takes precedence over `resume_goal`.',
+  ])('readiness sensitivity rejects an added obsolete claim: %s', claim => {
+    const text = operatorText(ARCHITECTURE_FILE)
+    const edited = text.replace('For pending Codex under b.xdb,', `For pending Codex under b.xdb, ${claim} `)
+    expect(edited).not.toBe(text)
+    expect(readinessEvidenceProblems(edited).length).toBeGreaterThan(0)
+  })
+
+  // Use the real selected paragraph/table, retaining its correct wording only in a fence.
+  const proseFenceRows = [...CODEX_SUPPORT_ROWS, ...AGENT_DOC_ROWS.filter(([, [name]]) =>
+    name === 'Readiness Reason: missing executable and selected-folder sign-in fixes' ||
+    name === 'Readiness Reason: sign-in selects the Bot Agent Folder')]
+  const fenceTarget = (file: string, passage: (text: string) => string, text: string): string => {
+    if (file === DEBUG_SKILL_FILE) return requiredSection(text, '### Codex executable and sign-in', file)
+    const selected = passage(text)
+    const raw = text.split(/\n\s*\n/).find(unit => flat(unit).includes(selected) || linkTexts(flat(unit)).includes(selected))
+    if (!raw) throw new Error(`no actual paragraph/table for ${file}: ${selected}`)
+    return raw
+  }
+  const fenced = (raw: string): string => `\n~~~~md\n\n${raw}\n\n~~~~\n`
+  test.each(proseFenceRows.map(([file, [name, passage, items]]) => [file, name, passage, items] as const))('fenced Codex prose cannot satisfy %s: %s', (file, _name, passage, items) => {
+    const text = operatorText(file)
+    expect(docRowProblems(passage, items, text)).toEqual([])
+    const raw = fenceTarget(file, passage, text)
+    const edited = text.replace(raw, () => fenced(raw))
+    expect(edited).not.toBe(text)
+    expect(docRowProblems(passage, items, edited).length).toBeGreaterThan(0)
+  })
+  test.each([
+    ['README.md', 'Codex product support in Prerequisites', /Codex Bots support/, 'Codex Bots reject'],
+    [AGENT_DIRECTOR_DOC, 'AD alone observes readiness after every prompt-free Launch', /For plain spawn,/, 'After a bootstrap prompt,'],
+    [ARCHITECTURE_FILE, 'Codex readiness evidence belongs to b.xdb and all Launch forms', /AD alone reports/, 'CSCB alone reports'],
+    [DEBUG_SKILL_FILE, 'Readiness Reason: missing executable and selected-folder sign-in fixes', /infers no version failure/, 'infers a version failure'],
+  ] as const)('fenced correct policy cannot rescue a live reversal: %s: %s', (file, element, pattern, replacement) => {
+    const [, passage, items] = AGENT_DOC_ROWS.find(([name, [title]]) => name === file && title === element)![1]
+    const text = operatorText(file)
+    expect(docRowProblems(passage, items, text)).toEqual([])
+    const raw = fenceTarget(file, passage, text)
+    const reversed = raw.replace(pattern, replacement)
+    expect(reversed).not.toBe(raw)
+    const edited = text.replace(raw, () => `${fenced(raw)}\n${reversed}\n`)
+    expect(edited).not.toBe(text)
+    expect(docRowProblems(passage, items, edited).length).toBeGreaterThan(0)
+  })
+
+  test.each([
+    ['README.md', 'Codex product support in Prerequisites', CODEX_SUPPORT_CLAUSE, 'support only a historical Codex build'],
+    ['README.md', 'Codex product support in Prerequisites', /no runtime Codex version check/, 'a runtime Codex version check'],
+    [AGENT_DIRECTOR_DOC, 'Codex product support in agent-director introduction', CODEX_SUPPORT_CLAUSE, 'support only a historical Codex build'],
+    [AGENT_DIRECTOR_DOC, 'Codex product support in agent-director introduction', /no runtime Codex version check/, 'a runtime Codex version check'],
+    [AGENT_DIRECTOR_DOC, 'AD alone observes readiness after every prompt-free Launch', /without a startup prompt/, 'with a required startup prompt'],
+    [AGENT_DIRECTOR_DOC, 'AD alone observes readiness after every prompt-free Launch', /finished-ID reuse \(including an Agent Switch\)/, 'finished-ID reuse except an Agent Switch'],
+    [AGENT_DIRECTOR_DOC, 'AD alone observes readiness after every prompt-free Launch', /solely on agent-director/, 'on CSCB screen parsing and agent-director'],
+    [AGENT_DIRECTOR_DOC, 'AD alone observes readiness after every prompt-free Launch', /after observing readiness/, 'before observing readiness'],
+    [AGENT_DIRECTOR_DOC, 'AD alone observes readiness after every prompt-free Launch', /no Codex version pin/, 'a fixed Codex version pin'],
+    [AGENT_DIRECTOR_DOC, 'AD alone observes readiness after every prompt-free Launch', /with or without a Readiness Reason/, 'only with a Readiness Reason'],
+    [ARCHITECTURE_FILE, 'readiness assessment provenance is distinct from five baseline capabilities', /readiness assessment uses \*\*b\.xdb at `60a1df54`\*\*, not that release.s contract/, 'readiness assessment uses that baseline release contract, with b.xdb at `60a1df54` mentioned separately'],
+    [ARCHITECTURE_FILE, 'readiness assessment provenance is distinct from five baseline capabilities', /establishes no native acceptance/, 'establishes native acceptance'],
+    [ARCHITECTURE_FILE, 'readiness capability requires prompt-free input and machine-readable exclusions', /machine-readable reasons/, 'human-readable reasons'],
+    [ARCHITECTURE_FILE, 'Codex readiness evidence belongs to b.xdb and all Launch forms', /and resume/, 'except resume'],
+    [ARCHITECTURE_FILE, 'Codex readiness evidence belongs to b.xdb and all Launch forms', /AD alone reports/, 'CSCB reports'],
+    [ARCHITECTURE_FILE, 'Cursor readiness and exclusion policy remain evidence gaps', /after every Launch remains a \*\*gap\*\*/, 'after every Launch is guaranteed'],
+    [ARCHITECTURE_FILE, 'Cursor readiness and exclusion policy remain evidence gaps', /known-exclusion policy needs explicit Cursor evidence/, 'known-exclusion policy is supplied by Codex evidence'],
+    [ARCHITECTURE_FILE, 'current exclusions and absent evidence supply no version diagnosis', /current exclusions are/, 'legacy exclusions are'],
+    [ARCHITECTURE_FILE, 'current exclusions and absent evidence supply no version diagnosis', /under b\.xdb never produces it/, 'under b.xdb now produces it'],
+    [ARCHITECTURE_FILE, 'current exclusions and absent evidence supply no version diagnosis', /Absence proves neither readiness nor a version diagnosis/, 'Absence proves readiness and a version diagnosis'],
+    [ARCHITECTURE_FILE, 'unavailable readiness grants no workaround authority', /adds no bootstrap prompt, `allow_pending`, screen parsing, state call or special grace/, 'adds no bootstrap prompt, but adds `allow_pending`, screen parsing, a state call and special grace'],
+    [ARCHITECTURE_FILE, 'unavailable readiness grants no workaround authority', /changes no recovery authority/, 'changes recovery authority'],
+    [DEBUG_SKILL_FILE, 'Readiness Reason: missing executable and selected-folder sign-in fixes', /infers no version failure/, 'infers a version failure'],
+    [DEBUG_SKILL_FILE, 'Readiness Reason: missing executable and selected-folder sign-in fixes', /operator runs this in their own terminal/, 'Agent automatically runs this in its terminal'],
+    [DEBUG_SKILL_FILE, 'Readiness Reason: explicit selected and default-folder login commands', /CODEX_HOME="<absolute persona Agent Folder>" codex login/, 'CODEX_HOME="<unrelated inherited folder>" codex login'],
+    [TROUBLESHOOTING_DOC, 'Readiness Reason: sign-in selects the Bot Agent Folder', /runs `codex login` in their terminal/, 'automatically runs `codex login` in the Bot pane'],
+    [TROUBLESHOOTING_DOC, 'Readiness Reason: sign-in selects the Bot Agent Folder', /including the default `<launcher home>\/\.codex`/, 'excluding the default `<launcher home>/.codex`'],
+  ] as const)('Codex contract reversal: %s: %s: %s', (file, element, pattern, replacement) => {
+    const [, passage, items] = AGENT_DOC_ROWS.find(([name, [title]]) => name === file && title === element)![1]
+    const text = operatorText(file)
+    expect(docRowProblems(passage, items, text)).toEqual([])
+    const edited = withPassageReplaced(text, passage, pattern, replacement)
+    expect(edited).not.toBe(text)
+    expect(docRowProblems(passage, items, edited).length).toBeGreaterThan(0)
+    const elsewhere = `${edited}\n# Context outside the maintained passage\n\n${passage(text)}\n`
+    expect(docRowProblems(passage, items, elsewhere).length).toBeGreaterThan(0)
+  })
   test.each(cases)('%s: %s', (file, element, passage, required) => {
     expect({ element, problems: docRowProblems(passage, required, operatorText(file)) })
       .toEqual({ element, problems: [] })
@@ -13151,6 +13590,7 @@ describe('required Agent documentation after the one-step upgrade decision', () 
     expect(docRowProblems(passage, required, text)).toEqual([])
     for (const item of required.map(resolveItem)) {
       const edited = withItemCut(text, passage, item)
+      expect(edited).not.toBe(text)
       expect({ element, item: String(item), rejected: docRowProblems(passage, [item], edited).length > 0 })
         .toEqual({ element, item: String(item), rejected: true })
     }

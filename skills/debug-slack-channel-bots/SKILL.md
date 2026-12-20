@@ -33,7 +33,7 @@ package (a global install) links it into
 already at that path is left in place, and postinstall logs
 `skipped: <path> (not a link; …)`: remove it and re-run postinstall to get
 the link. A postinstall run in a git checkout or worktree (including
-[an install from a local worktree](../../CONTRIBUTING.md#installing-from-a-local-worktree)),
+[an install from a local worktree](https://github.com/gabemahoney/claude-slack-channel-bots/blob/main/CONTRIBUTING.md#installing-from-a-local-worktree)),
 outside a `node_modules` directory or with `CI` set leaves `~/.claude/skills/`
 alone and logs `skipped: <home>/.claude/skills (skill links left alone: <reason>)`.
 
@@ -674,7 +674,7 @@ evidence may no longer qualify after restart.
 - **Cause:** The persona’s `agent` is missing or unsupported, or its Claude `agent_delivery` is missing or invalid. These refusals are separate from credentials, directory or Slack failures; the refused persona never enters those bring-up checks. Claude delivery settings on a supported Codex entry instead reject the whole file.
 - **Fix:** Follow the safe reason under [Persona entries](#persona-entries): declare exact `"agent": "claude"` or `"agent": "codex"`; a Claude persona also needs its own valid `agent_delivery`. Codex omits delivery and timing. Review and [confirm the pending change](#confirming-a-pending-change); do not kill its instance or delete its row to fix the declaration.
 
-  With identity unchanged, refusal preserves its session, queued work, Thread Memory and saved channel choices; `/interject` and cron can still queue for it. Its old-life hold survives ordinary, startup and sibling sweeps until evidence is authorized for that exact old life; protected startup holds remain. See [the hold contract](../../docs/architecture.md#the-old-life-hold) for the resulting delay in its end log and directory release.
+  With identity unchanged, refusal preserves its session, queued work, Thread Memory and saved channel choices; `/interject` and cron can still queue for it. See [Old-life holds](#old-life-holds) for the hold's consequences, duration and recovery.
 
   Removing the entry, destructively editing its identity or changing its key follows ordinary retirement instead (see [Pending changes](#pending-changes)).
 
@@ -4220,11 +4220,15 @@ grep -E 'pending-row: ("[^"]*" \(key=<key>\)|persona=<key> )|the pending-row rul
 
 ### Codex executable and sign-in
 
-For a missing executable or `executable_unavailable`, check the installation
-and the bot launcher user's `PATH`, or point agent-director's `[launch] codex_path`
-at the executable. Use the Agent install reference in
+Codex Bots support **Codex 0.179.0 or later**. Install a supported release
+if Codex is absent. For a missing executable or `executable_unavailable`,
+check the installation and the bot launcher user's `PATH`, or point
+agent-director's `[launch] codex_path`
+at that executable. Use the Agent install reference in
 [Prerequisites](../../README.md#prerequisites). CSCB checks no runtime Codex
-version, so an older Codex can receive no version-specific notice. Interpret
+version and infers no version failure from a missing program, a sign-in failure
+or a row remaining `pending`, so an older Codex can receive no version-specific
+notice. Interpret
 the legacy reason through the [Readiness Reason lines](#a-persona-posts-a-launch-stuck-or-session-not-starting-notice).
 For a sign-in failure, the operator runs this in their own terminal for
 this persona's selected Agent Folder:
@@ -7076,7 +7080,7 @@ length-capped rendering. They never print the other server's label value.
 | `[slack] reconcileOrphans: after the findMissing sweep for the rows the start sweep killed — no post-sweep get is made: its caller stopped` | The server began stopping during that run, so no persona's row is read after it. | Nothing. |
 | `[slack] reconcileOrphans: findMissing after the kills of <n> row(s): missing=<n> [<ids>] still-live=<n> [<ids>] not-judged=<n> [<ids>] — a row that still reads live is killed again by the next start's sweep when it sweeps it; a not-judged row was pending and not judged by this run (retry later)` | Which stopped instances agent-director now reads as gone (`missing`), which still read running (`still-live`, stopped again by the next start), and which were still starting (`pending`) and not judged this time (`not-judged`, no fault: looked at again at the next start). | Nothing, unless the same rows stay `still-live` start after start: then check them with `agent-director get --instance-id <id>` and follow the "Operator actions" section of agent-director's README. |
 | `[slack] reconcileOrphans: findMissing after the kills of <n> row(s) failed — each reads as it did, and a live one is killed again by the next start's sweep when it sweeps it` | The `find-missing` run failed (its own failure line comes first). The start goes on. | Nothing, unless it repeats: then check that agent-director answers (`agent-director version`). |
-| `[slack] old-life hold: ended on "<real path>" for oldKey=<key> (instanceId="<id>"): <reason>[ (<read>)]; waiting personas: <keys\|none>` | The server stopped tracking an instance because an eligible or exactly authorized observation reads it finished ([hold contract](../../docs/architecture.md#the-old-life-hold)): the `find-missing` run listed it (`a find-missing run listed the old row in its ids`, read `reconcileOrphans: findMissing sweep`), or a read of its row found it `ended` or `missing` (`reconcileOrphans: start sweep list` for the start's listing, `reconcileOrphans: status read between kill tries` for a read between a kill's tries). A kill alone never ends it, whatever it answered, so an instance the kill stopped stays tracked until such a read. | Nothing. |
+| `[slack] old-life hold: ended on "<real path>" for oldKey=<key> (instanceId="<id>"): <reason>[ (<read>)]; waiting personas: <keys\|none>` | The server stopped tracking an instance because an eligible or exactly authorized observation reads it finished ([Old-life holds](#old-life-holds)): the `find-missing` run listed it (`a find-missing run listed the old row in its ids`, read `reconcileOrphans: findMissing sweep`), or a read of its row found it `ended` or `missing` (`reconcileOrphans: start sweep list` for the start's listing, `reconcileOrphans: status read between kill tries` for a read between a kill's tries). A kill alone never ends it, whatever it answered, so an instance the kill stopped stays tracked until such a read. | Nothing. |
 | `[slack] old-life hold: began again on "<real path>" for oldKey=<key> (instanceId="<id>"): <cause> — one hold is kept, on its held directory` | The server was already tracking this instance. It keeps one record of it, still in the directory it already had (the one the line names), with the new cause; a directory the persona declares does not move it, because the old row's real directory wins. Only a later read of the row showing another directory moves it. | Nothing. |
 | `[slack] old-life hold: an end observer failed for instanceId="<id>": <error>`, `[slack] reconcileOrphans: beginning the old-life hold of instanceId=<id> failed: <error>`, `[slack] reload: beginning the old-life hold of <id> failed: <error>`, `[slack] old-life hold: noting the read of instanceId=<id> failed: <error>`, `[slack] old-life hold: ending the hold of persona=<key> for its new life failed: <error>`, `[slack] old-life hold: marking instanceId=<id> kill-failed failed: <error>` | An internal error tracking an old instance. The start, change or read went on. | Report it as a bug, with the lines around it. |
 | `[slack] reconcileOrphans: summary — listed=<n> killed=<n> kept=<n> (kill-failed=<n>) recorded-as-retired=<n> left-unkilled-for-latch=<n>` | The clean-up's last line. `listed`: every instance returned by the list. `killed`: instances it stopped. `kept`: instances left running or finished as they were (ownership-skipped rows, refused-protected rows, finished ones, ones the persona keeps, ones whose directory check waits for the persona's launch, kills that didn't succeed, and any left after a stop), `kill-failed` of them the kills that didn't succeed. `recorded-as-retired`: keys from admitted rows naming personas no longer configured that it recorded as retired (see [Added again or renamed back](#added-again-or-renamed-back)). `left-unkilled-for-latch`: instances of held personas. | Nothing. With `kill-failed` above 0, read the `orphan-cleanup` entries. |
@@ -8477,9 +8481,42 @@ A refused persona stays configured but never up: CSCB reads no credentials for i
 
 While its identity is unchanged, its row, running session, queue, Thread Memory, input holds, incarnation and channel choices remain intact, and its key is not retired. Accepted `/interject` and cron work still enters its durable queue and waits. Removal, a destructive path edit or a key-changing rename keeps ordinary identity teardown and retirement handling; refusal does not override that handling.
 
-An existing old-life hold survives ordinary, startup and sibling sweeps. Only authorization for that exact old-life instance lets its sweep evidence end the refused hold; authorization for another ID cannot, and protected startup holds remain even when returned by a sweep. Eligible, unprotected rows can still end their holds on completed sweep IDs; memo reuse ends nothing new. An idle refused Bot's hold can persist until an authorized observation, delaying its end log and directory release. The hold does not keep its process alive, and authorization does not make agent-director's `missing` judgement proof of exit. See [The old-life hold](../../docs/architecture.md#the-old-life-hold).
-
 The CLI reads the applied record first. `stop --stop-bots` includes refused personas in its checked teardown. `clean_restart --server` leaves their sessions alone, skipping their precheck, probe, pause, kill and relaunch wait, even when every persona is refused. A named restart prints the same full refusal message, leaves that target untouched, processes supported selected peers and exits 1; a refused-only selection creates no agent-director client. This is neither an unknown target nor a bot `not seen relaunched`.
+
+#### Old-life holds
+
+An old-life hold reserves a working directory while its old instance may still
+be running. New MCP sessions from that directory are refused, the old life is
+not reconnected, and another persona's launch there waits, so new service
+cannot attach to the old life. An already registered MCP session stays
+registered; a same-key replacement follows the ordinary checked lifecycle.
+
+The hold lasts until an eligible or explicitly authorized agent-director read
+finds the old row `ended`, `missing` or absent, a completed sweep supplies
+eligible evidence for that instance, or a recorded key's new life is proved.
+A kill result alone never ends it. The holds live in server memory: restart
+drops them, and startup rebuilds only those passing its ownership checks;
+restart alone proves nothing about process exit.
+
+An existing old-life hold survives ordinary, startup and sibling sweeps for a
+refused Bot. Only authorization for that exact old-life instance lets its sweep
+evidence end the refused hold; authorization for another ID cannot, and
+protected startup holds remain even when returned by a sweep. Eligible,
+unprotected rows can still end their holds on completed sweep IDs; memo reuse
+ends nothing new. An idle refused Bot's hold can persist until an authorized
+observation, delaying its end log and directory release. The hold does not keep
+its process alive, and authorization does not make agent-director's `missing`
+judgement proof of exit.
+
+For recovery, match the held instance ID and directory in the server's
+`old-life hold` and `old-life-wait` lines, then follow the reported outage,
+kill-failure or *Held:* entry in this skill. Only the operator may carry out
+its human remedies; resolve a latch's cause before
+[clearing it by hand](#clearing-a-hold-by-hand-clear-latch). Restore a refused
+persona through the [confirmed configuration change](#pending-changes),
+because it gets no ordinary service recovery while refused. Let the checked
+wait and authorized observations establish the hold's end; eligible waiting
+personas are retried then, subject to their other holds and bring-up gates.
 
 ### Removed configuration keys
 

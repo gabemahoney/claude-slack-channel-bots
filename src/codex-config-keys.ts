@@ -12,10 +12,18 @@ const MAX_DEPTH = 32
 const MAX_SEGMENT_BYTES = 256
 export type CodexConfigKeyPath = readonly string[]
 
-// Rechecked at rust-v0.166.0 / 6ff1e1ca3b30fc8b914720681fcf5fe62e95f856:
-// codex-rs/tui/src/screen_reader.rs:33-99 persists this native startup marker;
-// codex-rs/tui/src/startup_orchestration.rs:389-398 calls its initializer.
-// https://github.com/openai/codex/blob/6ff1e1ca3b30fc8b914720681fcf5fe62e95f856/codex-rs/tui/src/screen_reader.rs
+// Rechecked at rust-v0.179.0 / def35dcf1e9d26e96d542cbe87d9db15d088cb6b:
+// https://github.com/openai/codex/tree/def35dcf1e9d26e96d542cbe87d9db15d088cb6b/codex-rs
+// tui/src/screen_reader.rs:33-99 persists this native startup marker;
+// tui/src/startup_orchestration.rs:507-509 calls its initializer.
+// Launch overrides remain supported: config/src/{config_toml,mcp_types,types}.rs,
+// features/src/lib.rs and core/src/tools/spec_plan.rs (including catalog-enabled
+// async messages). Consumers: codex-mcp/src/{rmcp_client,server}.rs,
+// core/src/mcp_tool_call.rs, tools/src/tool_config.rs, tui/src/{updates.rs,
+// chatwidget/rate_limits.rs} and app-server/src/request_processors/thread_goal_processor.rs.
+// protocol/src/openai_models.rs:79-177 accepts all nine SR-1.7 effort levels
+// plus custom strings; CSCB deliberately keeps SR-1.7's fixed list.
+// This allowlist is for native scratch-config writes, not launch overrides.
 export const CODEX_NATIVE_CONFIG_LEAVES: readonly CodexConfigKeyPath[] = Object.freeze([
   Object.freeze(['tui', 'screen_reader_detection_done']),
 ])

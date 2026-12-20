@@ -1,6 +1,6 @@
 # Moving between releases
 
-Installation and rollback instructions; release changes are in [CHANGELOG.md](../CHANGELOG.md).
+Installation and rollback instructions; release changes are in [CHANGELOG.md](https://github.com/gabemahoney/claude-slack-channel-bots/blob/main/CHANGELOG.md).
 
 Busy Send bots default to `"busy_send_timing": "next_step"`, including existing bots with no timing key. To keep receiving mid-turn messages only after the turn ends, set `"busy_send_timing": "after_turn"` on each Busy Send persona, confirm the [configuration change](reload.md), then start or resume it. Its Conversation is kept.
 

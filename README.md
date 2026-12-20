@@ -52,7 +52,7 @@ Install [Bun](https://bun.sh) and check [Prerequisites](#prerequisites) first. E
 
 - [Bun](https://bun.sh) `>= 1.4.1` (CSCB minimum)
 - [Claude Code](https://claude.ai/code) 2.1.280 or later for the workers that run Claude personas, installed and authenticated: CSCB's supported minimum and the version the fleet runs. The `claude` on the workers' `PATH` must be Claude Code's native binary or a wrapper that `exec`s it. See [Troubleshooting](docs/troubleshooting.md#troubleshooting) for launches that stay `pending`.
-- Codex `0.166.0` is the Supported Codex Version for Codex workers, installed and authenticated. See [Running a Codex persona](docs/bots.md#running-a-codex-persona) for its Agent Folder and policies.
+- Codex Bots support Codex 0.179.0 or later, installed and authenticated. CSCB performs no runtime Codex version check. See [Running a Codex persona](docs/bots.md#running-a-codex-persona) for its Agent Folder and policies.
 - [`agent-director`](https://github.com/gabemahoney/agent-director) 0.20.0 or later (release candidates 0.20.0-rc.N included) must be **installed system-wide** for server start and Bot Launches. Install agent-director 0.21.1 with this release and verify that exact version in the launcher environment. The bundled client is `agent-director@0.21.1`.
 
   Follow [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery) for the current pair and [Downgrading to an earlier release](docs/migration.md#downgrading-to-an-earlier-release) for its way back. Only hosts needing 0.18.x schema preparation also use [Upgrading from 0.18.x](docs/migration.md#upgrading-from-018x).
@@ -151,7 +151,7 @@ The server applies it without a restart. Lines that start `DESTRUCTIVE:` name pe
 | [agent-director](docs/agent-director.md) | Check the agent-director install and size CSCB's agent-director timeout |
 | [Troubleshooting](docs/troubleshooting.md) | Fix a persona that is silent or down, a notice, or a startup error |
 | [Migration](docs/migration.md) | Install this release over an earlier one, including the [manual upgrade from 0.18.x](docs/migration.md#upgrading-from-018x), or roll it back |
-| [CHANGELOG.md](CHANGELOG.md) | See what changed in each release |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | Work on CSCB itself |
+| [CHANGELOG.md](https://github.com/gabemahoney/claude-slack-channel-bots/blob/main/CHANGELOG.md) | See what changed in each release |
+| [CONTRIBUTING.md](https://github.com/gabemahoney/claude-slack-channel-bots/blob/main/CONTRIBUTING.md) | Work on CSCB itself |
 
 The `debug-slack-channel-bots` skill, linked by postinstall into `~/.claude/skills/` and `~/.agents/skills/`, diagnoses a persona that is silent, down or refused: enter `/debug-slack-channel-bots` in a Claude Code session or `$debug-slack-channel-bots` in a Codex session.
