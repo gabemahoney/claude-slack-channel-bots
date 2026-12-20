@@ -58,16 +58,33 @@ interface Call {
 }
 interface OwnedProcess { pid: number; hostPid: number; pgid: number; groupHostPid: number; start: string; groupStart?: string }
 
-// Group shutdown measured ~7.1 s with the old 1 s exit verification. Allow
-// S (1 s) + 5 s TERM grace + the 5 s verification cap, with 4 s host margin;
-// leave another 2 s for output and finally cleanup. Escalation cases only.
-const GROUP_CHILD_BACKSTOP_MS = 15_000
-const GROUP_CASE_BACKSTOP_MS = 17_000
+// Host cost: retry-0 measured p50 0.46 s plain, 2.2–2.5 s under 2-CPU
+// load, and 4.1 s max passing instrumented; the old 4 s default TERMed it.
+// Backstops allow the effective product total plus its 5 s TERM grace and
+// 5 s exit verification, then 2 s more for case output/assertions/teardown.
+const TIMED_TOTAL_SECONDS = 20
+const TIMED_TERM_GRACE_MS = 5_000
+const TIMED_EXIT_VERIFICATION_MS = 5_000
+const TIMED_CHILD_BACKSTOP_MS = 30_000
+const TIMED_CASE_BACKSTOP_MS = TIMED_CHILD_BACKSTOP_MS + 2_000
 
-// R1's pre-repair probe takes about 9 s (4 s share + 5 s TERM grace).
-// Keep its child backstop above that observation and leave 2 s for teardown.
-const RESERVE_CHILD_BACKSTOP_MS = 12_000
-const RESERVE_CASE_BACKSTOP_MS = 14_000
+// Controlled-clock samples still run real GNU timeout: their 100 s and
+// production 540 s totals need the same margins despite subsecond host runs.
+const TIMED_WINDOW_CHILD_BACKSTOP_MS = 110_000
+const TIMED_WINDOW_CASE_BACKSTOP_MS = TIMED_WINDOW_CHILD_BACKSTOP_MS + 2_000
+const TIMED_PRODUCTION_CHILD_BACKSTOP_MS = 550_000
+const TIMED_PRODUCTION_CASE_BACKSTOP_MS = TIMED_PRODUCTION_CHILD_BACKSTOP_MS + 2_000
+
+// Escalation cases measured 5.2–7.1 s here, but configure totals up to 60 s
+// (withheld-KILL case). Keep the backstop above that total plus both margins.
+const GROUP_CHILD_BACKSTOP_MS = 70_000
+const GROUP_CASE_BACKSTOP_MS = GROUP_CHILD_BACKSTOP_MS + 2_000
+
+// The reserve case measured 5.65 s with an 8 s total; its 12 s product total
+// still needs the full 5 s TERM grace plus 5 s exit verification before the
+// child backstop.
+const RESERVE_CHILD_BACKSTOP_MS = 22_000
+const RESERVE_CASE_BACKSTOP_MS = RESERVE_CHILD_BACKSTOP_MS + 2_000
 
 // Ordinary successful installs measured below 0.4 s here. Leave the existing
 // 4 s child hang limit plus 1 s for output/assertions in each new clock/fd case.
@@ -334,15 +351,21 @@ exec "$@"
   }
 
   async function timed(plan: Plan, options: RunOptions = {}) {
+    const totalSeconds = Number(options.env?.CSCB_APT_TOTAL_SECONDS ?? TIMED_TOTAL_SECONDS)
+    const minimumBackstopMs = totalSeconds * 1_000 + TIMED_TERM_GRACE_MS + TIMED_EXIT_VERIFICATION_MS
+    const backstopMs = options.backstopMs ?? Math.max(TIMED_CHILD_BACKSTOP_MS, minimumBackstopMs)
+    if (!Number.isFinite(minimumBackstopMs) || backstopMs < minimumBackstopMs) {
+      throw new Error(`timed() backstop must allow the effective ${totalSeconds} s total plus TERM grace and exit verification`)
+    }
     writeFileSync(join(scratch, 'plan.json'), JSON.stringify(plan))
     const start = performance.now()
     const child = Bun.spawn([join(bin, 'setsid'), join(bin, 'bash'), helper, ...(options.args ?? ['install', 'python3'])], {
-      cwd: scratch, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', timeout: options.backstopMs ?? 4_000,
+      cwd: scratch, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', timeout: backstopMs, killSignal: 'SIGKILL',
       env: hostSafeChildEnv(join(scratch, 'home'), { tools: [], pathDirs: [bin], extras: {
         SLACK_STATE_DIR: join(scratch, 'home/state'), APT_TEST_DIR: scratch, CSCB_APT_ROOT: root,
         CSCB_APT_MIRRORS: mirrors.join(' '),
         ...(options.stallDefaults ? {} : { CSCB_APT_STALL_SECONDS: '1', CSCB_APT_STALL_BYTES: '1024' }),
-        CSCB_APT_TOTAL_SECONDS: '20', CSCB_APT_LOCAL_SECONDS: '10', CSCB_APT_HTTP_SECONDS: '7',
+        CSCB_APT_TOTAL_SECONDS: String(TIMED_TOTAL_SECONDS), CSCB_APT_LOCAL_SECONDS: '10', CSCB_APT_HTTP_SECONDS: '7',
         ...options.env,
       } }),
     })
@@ -554,7 +577,7 @@ read() {
       curl: phases.map(([setup]) => acquisition(setup)),
       update: phases.map(([, update]) => acquisition(update)),
       install: phases.map(([, , install]) => acquisition(install)),
-    }, { args: first[0] ? ['nodesource-20'] : undefined, stallDefaults: true, backstopMs: 12000,
+    }, { args: first[0] ? ['nodesource-20'] : undefined, stallDefaults: true,
       env: { ...livePhases(), CSCB_APT_TOTAL_SECONDS: '540', CSCB_APT_LOCAL_SECONDS: '240', CSCB_APT_MIRRORS: mirrors.slice(0, count).join(' ') } })
     expect(result.code, result.output).toBe(0)
     expectAttempts(result.output, 1, mirrors.slice(0, count))
@@ -565,7 +588,7 @@ read() {
     if (name.startsWith('R3') || name.startsWith('R4')) expectExtension(result.output, 'install')
     if (count === 1) expect(result.output).not.toContain('result=share-extended')
     expect(result.liveAtExit).toEqual([])
-  }, 14000)
+  }, TIMED_PRODUCTION_CASE_BACKSTOP_MS)
 
   test.each(['update', 'install'] as const)('b.ief progressing %s extends once in the same apt process', async phase => {
     const result = await timed({ [phase]: [acquisition(330)] }, { stallDefaults: true,
@@ -587,7 +610,7 @@ read() {
     expect(new Set(liveTrace().map(sample => sample.pid))).toEqual(new Set([commands[0]!.pid]))
     expect(completedActivities()).toContain(commands[0]!.pid)
     expect(result.output).not.toContain('CSCB-APT switch')
-  }, CLOCK_CASE_BACKSTOP_MS)
+  }, TIMED_PRODUCTION_CASE_BACKSTOP_MS)
 
   test('b.ief a 50 KiB/s mirror with an unfit ETA rotates at its share and retains reusable indexes', async () => {
     writeFileSync(join(root, 'etc/apt/sources.list.d/nodesource.list'), 'deb https://deb.nodesource.com/node_20.x nodistro main\n')
@@ -608,7 +631,7 @@ read() {
     expect(updates[1]!.sources).toEqual(updates[0]!.sources)
     expect(updates[1]!.livePids).not.toContain(updates[0]!.pid)
     expect(liveTrace().at(-1)!.elapsed).toBe(270)
-  }, CLOCK_CASE_BACKSTOP_MS)
+  }, TIMED_PRODUCTION_CASE_BACKSTOP_MS)
 
   test('b.ief download share retains completed and partial archives and indexes for strict refresh', async () => {
     const result = await timed({ install: [acquisition(330, { estimate: 1100 }), 0] }, { stallDefaults: true,
@@ -621,7 +644,7 @@ read() {
     expect(next.lists).toHaveProperty('partial/mirror+file_index', 'retained partial/mirror+file_index')
     expect(next.archives).toMatchObject({ 'saved.deb': 'completed download', 'partial/saved.deb': 'partial download' })
     expect(result.liveAtExit).toEqual([])
-  }, CLOCK_CASE_BACKSTOP_MS)
+  }, TIMED_PRODUCTION_CASE_BACKSTOP_MS)
 
   test.each([
     ['absent', () => ''],
@@ -647,7 +670,7 @@ read() {
     expect(completedActivities()).not.toContain(aptCalls()[0]!.pid)
     expect(result.liveAtExit).toEqual([])
     expect(existsSync(join(scratch, 'status-evaluated'))).toBe(false)
-  }, CLOCK_CASE_BACKSTOP_MS)
+  }, TIMED_PRODUCTION_CASE_BACKSTOP_MS)
 
   test('b.ief complete status records split across writes still earn one extension', async () => {
     const status = (elapsed: number, fraction: number) => elapsed % 30 === 0
@@ -657,7 +680,7 @@ read() {
     expect(result.code, result.output).toBe(0)
     expectExtension(result.output, 'update')
     expect(aptCalls().filter(call => call.phase === 'update')).toHaveLength(1)
-  }, CLOCK_CASE_BACKSTOP_MS)
+  }, TIMED_PRODUCTION_CASE_BACKSTOP_MS)
 
   test.each(['stall', 'slowdown'] as const)('b.ief an extended acquisition later hitting %s remains bounded', async outcome => {
     const initial = acquisition(330).live!.filter(sample => sample.elapsed <= 270)
@@ -674,7 +697,7 @@ read() {
     expect(liveTrace().at(-1)!.elapsed).toBe(outcome === 'stall' ? 285 : 499)
     expect(aptCalls().filter(call => call.phase === 'update')).toHaveLength(2)
     expect(result.liveAtExit).toEqual([])
-  }, CLOCK_CASE_BACKSTOP_MS)
+  }, TIMED_PRODUCTION_CASE_BACKSTOP_MS)
 
   test.each(['failed', 'stalled', 'explicit cap'] as const)('b.ief %s attempts clear completed and partial indexes before rotation', async outcome => {
     const live = acquisition(330).live!
@@ -688,7 +711,7 @@ read() {
     expect(aptCalls().filter(call => call.phase === 'update')[1]!.lists).toEqual({})
     expect(result.output).not.toContain('result=share-extended')
     expect(result.output).toContain(`next=${mirrors[1]} reason=${outcome === 'stalled' ? 'stalled' : 'failed'}`)
-  }, CLOCK_CASE_BACKSTOP_MS)
+  }, TIMED_PRODUCTION_CASE_BACKSTOP_MS)
 
   test('b.ief failed strict refresh of retained indexes never installs and invalidates retention', async () => {
     const result = await timed({ update: [acquisition(210, { estimate: 1100 }), 100, 0] }, { stallDefaults: true,
@@ -703,7 +726,7 @@ read() {
     expect(calls().filter(call => call.kind !== 'timeout' && mirrorOrder(call)[0] === mirrors[1]).map(call => call.phase)).toEqual(['update'])
     expect(aptCalls().filter(call => call.phase === 'install').map(call => mirrorOrder(call)[0])).toEqual([mirrors[2]!])
     expect(result.liveAtExit).toEqual([])
-  }, CLOCK_CASE_BACKSTOP_MS)
+  }, TIMED_PRODUCTION_CASE_BACKSTOP_MS)
 
   test.each([['equal', 0], ['0.01 seconds beyond', 0.01]] as const)('b.ief ETA %s the hard edge uses centisecond admission', async (_name, excess) => {
     const result = await timed({ update: [acquisition(330, {
@@ -720,7 +743,7 @@ read() {
       expect(result.output).toContain(`next=${mirrors[1]} reason=share`)
       expect(liveTrace().at(-1)!.elapsed).toBe(270)
     }
-  }, CLOCK_CASE_BACKSTOP_MS)
+  }, TIMED_PRODUCTION_CASE_BACKSTOP_MS)
 
   test('b.ief setup has no whole-pipeline estimate despite nearly complete nested apt work', async () => {
     const result = await timed({ curl: [acquisition(330, { status: () => 'dlstatus:1:79.9999:Retrieving file 1 of 1\n' }), 0] }, {
@@ -731,7 +754,7 @@ read() {
     expect(result.output).not.toContain('result=share-extended')
     expect(result.output).toContain('phase=setup result=share-ended share=270.00 elapsed=270.00')
     expect(calls().filter(call => call.kind === 'curl')).toHaveLength(2)
-  }, CLOCK_CASE_BACKSTOP_MS)
+  }, TIMED_PRODUCTION_CASE_BACKSTOP_MS)
 
   test('b.ief one-package 80/20 weighting admits an 80-second download inside a 90-second hard allowance', async () => {
     const result = await timed({ update: [acquisition(368)], install: [acquisition(80)] }, { stallDefaults: true,
@@ -741,7 +764,7 @@ read() {
     expectAttempts(result.output, 1)
     expect(readFileSync(join(scratch, 'phase-clock'), 'utf8')).toBe('548.00\n')
     expect(liveTrace().filter(sample => sample.complete).map(sample => sample.phase)).toEqual(['update', 'install'])
-  }, CLOCK_CASE_BACKSTOP_MS)
+  }, TIMED_PRODUCTION_CASE_BACKSTOP_MS)
 
   test('b.ief a recent slowdown rejects an optimistic lifetime rate before extending', async () => {
     const result = await timed({ update: [acquisition(330, {
@@ -752,7 +775,7 @@ read() {
     expect(result.output).not.toContain('result=share-extended')
     expect(result.output).toContain(`next=${mirrors[1]} reason=share`)
     expect(liveTrace().at(-1)!.elapsed).toBe(270)
-  }, CLOCK_CASE_BACKSTOP_MS)
+  }, TIMED_PRODUCTION_CASE_BACKSTOP_MS)
 
   test('b.ief completed-item credit cannot make an unfit two-item download look finishable', async () => {
     const result = await timed({ configure: [{ durationMs: 0, clockSeconds: 239 }], install: [acquisition(230, {
@@ -764,7 +787,7 @@ read() {
     expect(result.output).toContain('phase=install result=share-ended share=100.33 elapsed=105.00')
     expect(liveTrace().at(-1)!.elapsed).toBe(105)
     expect(aptCalls().filter(call => call.phase === 'install').map(call => mirrorOrder(call)[0])).toEqual(mirrors.slice(0, 2))
-  }, CLOCK_CASE_BACKSTOP_MS)
+  }, TIMED_PRODUCTION_CASE_BACKSTOP_MS)
 
   test.each(['flood', 'item number rollback', 'stale observation'] as const)('b.ief coverage: %s cannot extend mixed or obsolete acquisition history', async fault => {
     const status = (elapsed: number, fraction: number) => {
@@ -786,7 +809,7 @@ read() {
     expect(liveTrace().at(-1)!.elapsed).toBe(270)
     expect(completedActivities()).not.toContain(aptCalls()[0]!.pid)
     expect(result.liveAtExit).toEqual([])
-  }, CLOCK_CASE_BACKSTOP_MS)
+  }, TIMED_PRODUCTION_CASE_BACKSTOP_MS)
 
   test('b.ief coverage: oversized line split before its newline permits a fresh later estimate', async () => {
     // The overlong record is valid except for its length. If admitted at 15 s,
@@ -806,7 +829,7 @@ read() {
     expect(liveTrace().at(-1)!.elapsed).toBe(330)
     expect(completedActivities()).toContain(aptCalls()[0]!.pid)
     expect(result.liveAtExit).toEqual([])
-  }, CLOCK_CASE_BACKSTOP_MS)
+  }, TIMED_PRODUCTION_CASE_BACKSTOP_MS)
 
   test.each(['single', 'last'] as const)('b.ief coverage: %s mirror has no soft extension and obeys the total hard limit', async population => {
     const activity = acquisition(600, { estimate: 330 })
@@ -823,7 +846,7 @@ read() {
     expect(timeoutSeconds(finalTimeout)).toBe(540)
     expect(aptCalls().filter(call => call.phase === 'update').map(call => mirrorOrder(call)[0])).toEqual(configured)
     expect(result.liveAtExit).toEqual([])
-  }, CLOCK_CASE_BACKSTOP_MS)
+  }, TIMED_PRODUCTION_CASE_BACKSTOP_MS)
 
   test.each(['success', 'failure', 'signal'] as const)('b.ief coverage: %s exit removes the private status directory', async outcome => {
     const statusRoot = join(scratch, 'status-tmp')
@@ -851,7 +874,7 @@ read() {
     expect(readdirSync(statusRoot)).toEqual([])
     if (outcome === 'signal') expect(existsSync(join(scratch, 'temp-signal-requested'))).toBe(true)
     expect(result.liveAtExit).toEqual([])
-  }, CLOCK_CASE_BACKSTOP_MS)
+  }, TIMED_PRODUCTION_CASE_BACKSTOP_MS)
 
   test('b.ief coverage: reserve consumed at phase start retains lists and schedules a deferred retry', async () => {
     const result = await timed({ update: [{ durationMs: 0, clockSeconds: 269 }, 100, 0],
@@ -869,7 +892,7 @@ read() {
     expect(result.output).toContain(`CSCB-APT switch attempt=2 mirror=${mirrors[1]} next=${mirrors[0]} reason=failed`)
     expect(result.output).toContain(`CSCB-APT attempt=3 mirror=${mirrors[0]} result=success`)
     expect(result.liveAtExit).toEqual([])
-  }, CLOCK_CASE_BACKSTOP_MS)
+  }, TIMED_PRODUCTION_CASE_BACKSTOP_MS)
 
   test.each(['soft', 'hard'] as const)('b.ief supervision: %s edge sends one TERM and preserves its five-second grace', async edge => {
     const env = livePhases()
@@ -953,7 +976,7 @@ writeFileSync(path, time.toFixed(2) + '\n')
       expect(readFileSync(join(scratch, `hard-term-${writer.pgid}`), 'utf8')).toBe('sent')
     }
     expect(result.liveAtExit).toEqual([])
-  }, CLOCK_CASE_BACKSTOP_MS)
+  }, TIMED_PRODUCTION_CASE_BACKSTOP_MS)
 
   test('b.89g reserve: cleanup leaves a turn for the second mirror with a twelve-second total', async () => {
     const result = await timed({ update: [{ durationMs: 20000, bytes: 8192, stubbornGrandchild: true }, 0] }, {
@@ -982,7 +1005,7 @@ writeFileSync(path, time.toFixed(2) + '\n')
     expect(result.output).toContain(`CSCB-APT switch attempt=1 mirror=${mirrors[0]} next=${mirrors[1]} reason=share\n`)
     expect(calls().filter(call => call.kind === 'timeout' && call.argv.includes('--no-download')).map(timeoutSeconds)[0]).toBeLessThan(60)
     expect(result.liveAtExit).toEqual([])
-  })
+  }, TIMED_PRODUCTION_CASE_BACKSTOP_MS)
 
   test('b.89g reserve: uniformly slow adequate nodesource phases succeed on the first mirror', async () => {
     const result = await timed({
@@ -996,7 +1019,7 @@ writeFileSync(path, time.toFixed(2) + '\n')
     expect(result.output).toContain(`CSCB-APT attempt=1 mirror=${mirrors[0]} result=success`)
     expect(readFileSync(join(scratch, 'phase-clock'), 'utf8')).toBe('425.00\n')
     expectPhaseArgv(['nodejs'])
-  })
+  }, TIMED_PRODUCTION_CASE_BACKSTOP_MS)
 
   test('b.89g reserve: baseline sampling cannot start a command on time reserved for the next mirror', async () => {
     const env = controlledPhases()
@@ -1018,7 +1041,7 @@ find() {
     expect(aptCalls().filter(call => mirrorOrder(call)[0] === mirrors[0]).map(call => call.phase)).toEqual(['update'])
     expect(result.output).toContain('CSCB-APT attempt=1 phase=install result=share-ended share=0.00 elapsed=0.00\n')
     expect(result.output).toContain(`CSCB-APT switch attempt=1 mirror=${mirrors[0]} next=${mirrors[1]} reason=share\n`)
-  })
+  }, TIMED_PRODUCTION_CASE_BACKSTOP_MS)
 
   test('b.89g reserve: finishing a phase at the reserve edge defers the next local phase', async () => {
     const result = await timed({
@@ -1032,7 +1055,7 @@ find() {
     expect(calls().filter(call => call.kind !== 'timeout' && mirrorOrder(call)[0] === mirrors[0]).map(call => call.phase)).toEqual(['configure', 'setup', 'update', 'configure', 'install'])
     expect(result.output).toContain('CSCB-APT attempt=1 phase=install-local result=share-ended share=0.00 elapsed=0.00\n')
     expect(result.output).toContain(`CSCB-APT switch attempt=1 mirror=${mirrors[0]} next=${mirrors[1]} reason=share\n`)
-  })
+  }, TIMED_PRODUCTION_CASE_BACKSTOP_MS)
 
   test.each(['update', 'install', 'setup'] as const)('b.89g: slow live %s yields its fair share to the next mirror', async phase => {
     const samples = [
@@ -1051,7 +1074,7 @@ find() {
     expect(result.output).not.toContain('result=stalled')
     expect(windowSamples()).toEqual(samples.slice(0, 2))
     expect(result.liveAtExit).toEqual([])
-  })
+  }, TIMED_PRODUCTION_CASE_BACKSTOP_MS)
 
   test.each([0, 100])('b.89g: share-ended mirror retries only after every other mirror (retry exit %i)', async retry => {
     const samples = [
@@ -1071,7 +1094,7 @@ find() {
     if (retry === 0) expect(result.output).toContain(`CSCB-APT attempt=4 mirror=${mirrors[0]} result=success`)
     else expect(result.stderr).toBe('CSCB-APT result=exhausted attempts=4\n')
     expect(result.liveAtExit).toEqual([])
-  })
+  }, TIMED_PRODUCTION_CASE_BACKSTOP_MS)
 
   test('b.89g: every slow live mirror gets a turn before total-budget exhaustion', async () => {
     const samples = [
@@ -1094,7 +1117,7 @@ find() {
     expect(result.stderr).toContain('CSCB-APT result=exhausted reason=budget elapsed=540\n')
     expect(windowSamples()).toEqual(samples)
     expect(result.liveAtExit).toEqual([])
-  })
+  }, TIMED_PRODUCTION_CASE_BACKSTOP_MS)
 
   test('b.89g: positive sample deltas survive a peak and deletion in setup', async () => {
     const samples = [
@@ -1112,7 +1135,7 @@ find() {
     expectAttempts(result.output, 1)
     expect(result.output).not.toContain('result=stalled')
     expect(windowSamples()).toEqual(samples)
-  })
+  }, TIMED_WINDOW_CASE_BACKSTOP_MS)
 
   test.each(['var/lib/apt/lists/index', 'var/cache/apt/archives/package.deb'])('b.89g: new and same-size changed completed file %s keeps setup active', async path => {
     const samples = [
@@ -1128,7 +1151,7 @@ find() {
     expectAttempts(result.output, 1)
     expect(result.output).not.toContain('result=stalled')
     expect(windowSamples()).toEqual(samples)
-  })
+  }, TIMED_WINDOW_CASE_BACKSTOP_MS)
 
   test('b.89g: completed-file activity expires and a trickling partial still stalls', async () => {
     const samples = [
@@ -1145,7 +1168,7 @@ find() {
     expectAttempts(result.output, 2)
     expectStall(result.output, 'setup', 1024)
     expect(windowSamples()).toEqual(samples.slice(0, 4))
-  })
+  }, TIMED_CASE_BACKSTOP_MS)
 
   function expectSources(call: Call, first: string, codename = 'jammy', configured = mirrors) {
     const start = configured.indexOf(first)
@@ -1437,7 +1460,7 @@ find() {
       expectPhaseArgv()
     }
     expect(result.liveAtExit).toEqual([])
-  })
+  }, TIMED_WINDOW_CASE_BACKSTOP_MS)
 
   test('install splits update, recovery, download and local install with identical package argv', () => {
     const packages = ['--no-install-recommends', 'python3', 'libexample=1.2.3', 'package:amd64']
@@ -1528,7 +1551,7 @@ read() {
     expectPhaseArgv(phase === 'setup' ? ['nodejs'] : ['python3'])
     // A short case proves several complete stall windows, not literal 30/90 s.
     // The defaults case observes effective caps; the scheduled repro is long.
-  })
+  }, TIMED_CASE_BACKSTOP_MS)
 
   function expectStall(output: string, phase: string, floor: number) {
     const records = output.split('\n').filter(line => line.includes(`phase=${phase} result=stalled`))
@@ -1559,14 +1582,14 @@ read() {
     expect(windowSamples()).toEqual(samples.slice(0, 2))
     expect(completedActivities()).not.toContain(commands[0]!.pid)
     expect(result.liveAtExit).toEqual([])
-  })
+  }, TIMED_CASE_BACKSTOP_MS)
 
   test('a trickle below the byte floor stalls and rotates', async () => {
     const result = await timed({ update: [{ durationMs: 2400, bytes: 32 }, 0] }, { env: { CSCB_APT_STALL_BYTES: '4096' } })
     expect(result.code, result.output).toBe(0)
     expect(expectStall(result.output, 'update', 4096)).toBeGreaterThan(0)
     expectAttempts(result.output, 2)
-  })
+  }, TIMED_CASE_BACKSTOP_MS)
 
   test('the rolling window forgets an initial burst and preexisting cache bytes', async () => {
     mkdirSync(join(root, 'var/cache/apt/archives'), { recursive: true })
@@ -1576,7 +1599,7 @@ read() {
     expect(expectStall(result.output, 'update', 1024)).toBe(0)
     expectAttempts(result.output, 2)
     expect(completedActivities()).not.toContain(aptCalls()[0]!.pid)
-  })
+  }, TIMED_CASE_BACKSTOP_MS)
 
   function expectBudget(result: Awaited<ReturnType<typeof timed>>, total: number) {
     expect(result.code, result.output).toBe(1)
@@ -1610,7 +1633,7 @@ read() {
     const writes = calls().find(call => call.phase === phase && call.kind !== 'timeout')!
     const directory = phase === 'install' ? 'var/cache/apt/archives/partial' : 'var/lib/apt/lists/partial'
     expect(readFileSync(join(root, directory, `progress-${writes.pid}`)).length).toBeGreaterThan(1024)
-  })
+  }, TIMED_CASE_BACKSTOP_MS)
 
   test('total clock spans attempts instead of resetting on rotation', async () => {
     const result = await timed({ update: [{ durationMs: 1100, bytes: 8192, code: 100 }, { durationMs: 1800, bytes: 8192 }] }, { env: { CSCB_APT_TOTAL_SECONDS: '2', CSCB_APT_MIRRORS: mirrors.slice(0, 2).join(' ') } })
@@ -1618,14 +1641,14 @@ read() {
     expectAttempts(result.output, 2, mirrors.slice(0, 2))
     expect(aptCalls().filter(call => call.phase === 'update')).toHaveLength(2)
     expect(aptCalls().filter(call => call.phase === 'install')).toEqual([])
-  })
+  }, TIMED_CASE_BACKSTOP_MS)
 
   test.each(['configure', 'local'] as const)('total clock spans network and %s local work', async phase => {
     const result = await timed({ update: [{ durationMs: 1100, bytes: 8192 }], [phase]: [{ durationMs: 1800 }] }, { env: { CSCB_APT_TOTAL_SECONDS: '2', CSCB_APT_MIRRORS: mirrors[0]! } })
     expectBudget(result, 2)
     expectAttempts(result.output, 1, mirrors.slice(0, 1))
     expect(calls().filter(call => call.kind !== 'timeout').map(call => call.phase)).toContain(phase)
-  })
+  }, TIMED_CASE_BACKSTOP_MS)
 
   test.each(['configure', 'local'] as const)('%s is local: no writes for longer than S still succeeds', async phase => {
     const result = await timed({ [phase]: [{ durationMs: 1500 }] })
@@ -1634,7 +1657,7 @@ read() {
     expect(result.output).not.toMatch(/result=(stalled|failed)/)
     expect(calls().filter(call => call.kind !== 'timeout').map(call => call.phase)).toEqual(['update', 'configure', 'install', 'local'])
     expectPhaseArgv()
-  })
+  }, TIMED_CASE_BACKSTOP_MS)
 
   test.each(['configure', 'local'] as const)('%s LOCAL cap times out and rotates even without a progress verdict', async phase => {
     const result = await timed({ [phase]: [{ durationMs: 2400 }, 0] }, { env: { CSCB_APT_LOCAL_SECONDS: '1' } })
@@ -1644,7 +1667,7 @@ read() {
     expectAttempts(result.output, 2)
     const firstOrder = calls().filter(call => call.kind !== 'timeout' && mirrorOrder(call)[0] === mirrors[0]).map(call => call.phase)
     expect(firstOrder).toEqual(phase === 'configure' ? ['update', 'configure'] : ['update', 'configure', 'install', 'local'])
-  })
+  }, TIMED_CASE_BACKSTOP_MS)
 
   test.each(['update', 'install', 'setup'] as const)('explicit %s cap still rotates a progressing phase', async phase => {
     const result = await timed({ [phase === 'setup' ? 'curl' : phase]: [{ durationMs: 2400, bytes: 8192 }, 0] }, {
@@ -1659,7 +1682,7 @@ read() {
     const first = calls().find(call => call.kind === (phase === 'setup' ? 'curl' : 'apt-get') && call.phase === phase)!
     expect(completedActivities()).not.toContain(first.pid)
     expectPhaseArgv(phase === 'setup' ? ['nodejs'] : ['python3'])
-  })
+  }, TIMED_CASE_BACKSTOP_MS)
 
   test('all mirrors stalled exhausts the attempt count with exit 1', async () => {
     const result = await timed({ update: [{ durationMs: 2300 }, { durationMs: 2300 }] }, { env: { CSCB_APT_MIRRORS: mirrors.slice(0, 2).join(' ') } })
@@ -1667,7 +1690,7 @@ read() {
     expectAttempts(result.output, 2, mirrors.slice(0, 2))
     expect(result.output.match(/result=stalled bytes_window=0 seconds=1/g)).toHaveLength(2)
     expect(result.stderr).toMatch(/^CSCB-APT result=exhausted attempts=2\n$/)
-  })
+  }, TIMED_CASE_BACKSTOP_MS)
 
   test.each(['stall', 'budget', 'cap'] as const)('%s kills a TERM-ignoring group before any next mirror starts (stop recovers from two failed post-KILL clock reads)', async reason => {
     const result = await timed({ update: [{ durationMs: 20000, stubbornGrandchild: true }, 0] }, {
@@ -1721,7 +1744,7 @@ read() {
       'args=()',
       'while (($#)); do',
       '  case $1 in',
-      '    -k) args+=(-k 30s); shift 2 ;;',
+      `    -k) args+=(-k ${GROUP_CHILD_BACKSTOP_MS / 1_000 + TIMED_TERM_GRACE_MS / 1_000}s); shift 2 ;;`,
       '    *) args+=("$1"); shift ;;',
       '  esac',
       'done',
@@ -1796,7 +1819,7 @@ kill() {
     // checks and the real same-group heartbeat remain intact. Keep real GNU
     // timeout, but defer its independent KILL beyond the test's own backstop:
     // otherwise that second signal path can hide the helper KILL failure.
-    // Our 15 s backstop and Node cleanup remain independent of both hooks.
+    // Our group backstop and Node cleanup remain independent of both hooks.
     // S + TERM grace + failed-exit verification now needs about 11 s.
     writeFileSync(hook, String.raw`
 kill() {
@@ -1995,7 +2018,7 @@ kill() {
     expect(existsSync(join(scratch, 'clock-read-attempt'))).toBe(false)
     expectAttempts(result.output, 1, mirrors.slice(0, 1))
     expect(result.liveAtExit).toEqual([])
-  })
+  }, TIMED_CASE_BACKSTOP_MS)
 
   test('persistent live-phase clock failure refuses once and preserves that status through cleanup', async () => {
     const result = await timed({ update: [{ durationMs: 20000, stubbornGrandchild: true }] }, {
@@ -2012,7 +2035,7 @@ kill() {
     expect(existsSync(kills) ? readFileSync(kills, 'utf8') : '').toBe(`-KILL -- -${aptCalls()[0]!.pgid}\n`)
     expect(result.output).not.toContain('result=exhausted')
     expect(result.output).not.toContain('result=success')
-  })
+  }, TIMED_CASE_BACKSTOP_MS)
 
   test.each(['closed', 'unreadable', 'null'] as const)('plain install succeeds with %s stdin', stdinMode => {
     const result = run({}, { stdinMode, env: { CSCB_APT_MIRRORS: mirrors[0]! } })

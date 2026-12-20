@@ -4663,6 +4663,7 @@ test('shared registered-hook controls bind the actual row and fail closed withou
     + 'export function auditMetadata() { return failureMetadata() }\n'
   const path = join(scratch, 'controls.ts'); writeFileSync(path, declarations)
   copyFileSync(join(INTEGRATION_DIR, 'fixtures/stub-claude.sh'), join(scratch, 'stub-claude.sh'))
+  copyFileSync(join(INTEGRATION_DIR, 'fixtures/ad-read-retry.ts'), join(scratch, 'ad-read-retry.ts'))
   copyFileSync(join(INTEGRATION_DIR, 'fixtures/stub-submission-audit.ts'), join(scratch, 'stub-submission-audit.ts'))
   copyFileSync(join(INTEGRATION_DIR, 'fixtures/shared-stub-lifecycle.ts'), join(scratch, 'shared-stub-lifecycle.ts'))
   const sentinel = /^SENTINEL="([^"\r\n]+)"$/m.exec(readFileSync(join(scratch, 'stub-claude.sh'), 'utf8'))![1]
@@ -5117,16 +5118,25 @@ test('shared registered-hook controls bind the actual row and fail closed withou
       return { control, write, started: clock.now(), done() { unlinkSync(control); writeFileSync(record, '') } }
     }
     const submitted = hookRecord('submitted', '1794059070.251198'), receipt = hookRecord('receipt', '1794059070.396240')
-    await check('receipt evidence written during the final AD read is read once more before failing', async () => {
+    await check('receipt evidence written during the final in-window AD read is retained diagnostically without a deadline read', async () => {
       const r = receiptFixture()
       r.write(submitted)
-      change = () => { if (existsSync(r.control) && clock.now() - r.started === 19900) r.write(submitted, receipt) }
+      const readAt: number[] = []
+      change = () => { if (existsSync(r.control)) {
+        readAt.push(clock.now() - r.started)
+        if (clock.now() - r.started === 19900) r.write(submitted, receipt)
+      } }
       const logged = captured.length
-      await run()
+      await assert.rejects(run(), /registered hook not observed/)
       expect(clock.now() - r.started).toBe(20000)
       expect(readFileSync(r.control, 'utf8')).toBe(`receipt:${receiptHash}\n`)
-      expect(captured.slice(logged).map(args => JSON.parse(String(args[0])))).toEqual([{
-        instance_id: id, session_id: session, command: 'receipt', state: 'waiting', wake_ended: true, covered: false }])
+      expect(captured.slice(logged)).toEqual([])
+      expect(auditMetadata()).toContain('receipt=1 wake_stops=1')
+      expect(auditMetadata()).toContain(`ad_read_at=${r.started + 19900}`)
+      expect(auditMetadata()).toContain(`records_read_at=${r.started + 20000}`)
+      expect(readAt).toHaveLength(200)
+      expect(readAt.at(-1)).toBe(19900)
+      expect(readAt.every(at => at < 20000)).toBe(true)
       r.done()
     })
     await check('a late submission leaves the receipt observation its own unchanged bound, with one release', async () => {
@@ -5155,7 +5165,7 @@ test('shared registered-hook controls bind the actual row and fail closed withou
       expect(auditFailure()).toEqual({ step: 'registered hook evidence', state: 'waiting' })
       expect(auditMetadata()).toBe('shared-stub-permission: failure metadata command=receipt prior=0 bound=observation ' +
         `deadline_ms=20000 held_read=pair read_instability=0 submitted=1 receipt=0 wake_stops=0 records_read_at=${end} last_record_at=1794059070.251198 ` +
-        `elapsed_ms=20000 ad_read_at=${end} ad_state=waiting`)
+        `elapsed_ms=19900 ad_read_at=${end - 100} ad_state=waiting`)
       r.done()
       const late = receiptFixture()
       late.write({ ...submitted, at: 'PRIVATE RECORD TIME' })

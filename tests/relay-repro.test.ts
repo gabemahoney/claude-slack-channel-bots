@@ -271,6 +271,7 @@ describe('capstone — two-row plural projection end-to-end', () => {
     expect(afterAllowUpdates).toHaveLength(1)
     expect(afterAllowUpdates[0].ts).toBe(POST_TS_A)
     expect(afterAllowUpdates[0].text).toBe('*Permission* — Allowed')
+    expect(afterAllowUpdates[0].blocks).toEqual([(tickNPosts[0]!.blocks as unknown[])[0], { type: 'section', text: { type: 'mrkdwn', text: '*Permission* — Allowed' } }])
     // markHandled landed on TOK_A only
     expect(getLivePermission(INSTANCE_C, TOK_A)?.handled).toBe(true)
     expect(getLivePermission(INSTANCE_C, TOK_B)?.handled).toBe(false)
@@ -294,6 +295,7 @@ describe('capstone — two-row plural projection end-to-end', () => {
     expect(afterDenyUpdates).toHaveLength(2)
     expect(afterDenyUpdates[1].ts).toBe(POST_TS_B)
     expect(afterDenyUpdates[1].text).toBe('*Permission* — Denied by operator')
+    expect(afterDenyUpdates[1].blocks).toEqual([(tickNPosts[1]!.blocks as unknown[])[0], { type: 'section', text: { type: 'mrkdwn', text: '*Permission* — Denied by operator' } }])
     // markHandled landed on both now
     expect(getLivePermission(INSTANCE_C, TOK_A)?.handled).toBe(true)
     expect(getLivePermission(INSTANCE_C, TOK_B)?.handled).toBe(true)
@@ -328,6 +330,8 @@ describe('capstone — two-row plural projection end-to-end', () => {
     // wrong sibling's ts.
     for (const u of tickNPlus1Updates) {
       expect(u.ts === POST_TS_A || u.ts === POST_TS_B).toBe(true)
+      const request = (tickNPosts[u.ts === POST_TS_A ? 0 : 1]!.blocks as unknown[])[0]
+      expect(u.blocks).toEqual([request, { type: 'section', text: { type: 'mrkdwn', text: u.text } }])
     }
 
     // Both entries dropped — livePermissions is empty

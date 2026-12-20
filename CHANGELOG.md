@@ -6,6 +6,8 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ## Unreleased
 
+- Permission verdicts and notices now retain each message copy's original tool and input section, including its truncation or short payload-rejection summary, replacing only the buttons or previous status. Requests first seen after relay fallback or a recorded decision include their request section without buttons; rejected posts retry with the short section plus notice. Messages whose request text was already erased by an earlier version are not repaired (b.v34).
+
 - Resume now handles AD's `ErrSessionInUse` refusal with the uncounted `session-in-use` retry cause, preserving the persona's row, conversation and queue. It never kills or attaches to the holder or starts a replacement in response. Covered reconnect defers through its existing retry owner.
 
   This needs AD executing the session guard: older AD retains the duplicate-session defect; older CSCB paired with guarded AD remains non-destructive but covered reconnect can reach its deadline and report `automatic reconnect disabled`. This refusal handling needs no further client-pin or AD-floor change. See [compatibility](docs/agent-director.md#resume-of-a-session-another-row-records) and [recovery](skills/debug-slack-channel-bots/SKILL.md#resume-refused-because-another-row-records-the-session).

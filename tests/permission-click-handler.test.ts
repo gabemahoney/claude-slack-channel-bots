@@ -350,11 +350,13 @@ async function seedLiveEntry(opts: {
   persona?: Persona
   requestToken: string
   requestId?: number
+  toolInput?: string
 }): Promise<{ pending: ManualInterval[] }> {
   const pending = await runSeedTick([[opts.persona ?? h.personaA, [
     cannedPermissionRequest({
       request_token: opts.requestToken,
       request_id: opts.requestId ?? 1,
+      ...(opts.toolInput === undefined ? {} : { tool_input: opts.toolInput }),
     }),
   ]]])
   return { pending }
@@ -414,7 +416,7 @@ const LOST_COPY = { channel: 'C0ORIGINAL', messageTs: '1700000000.000001' }
 const RETRY_COPY_TS = '1700000000.000002'
 const STALE_COPY_TEXT = '*Permission* — Already answered; this copy is stale'
 
-async function duplicatePromptScenario(opts: { dm?: boolean; moved?: boolean; retry?: boolean; pending?: boolean; originalOnly?: boolean; decideWait?: Promise<void> } = {}) {
+async function duplicatePromptScenario(opts: { dm?: boolean; moved?: boolean; retry?: boolean; pending?: boolean; originalOnly?: boolean; shortRetry?: boolean; decideWait?: Promise<void> } = {}) {
   const persona = opts.dm ? h.personaD : h.personaA
   const stub = opts.dm ? h.stubD : h.stubA
   const instance = personaInstanceId(persona.key)
@@ -429,10 +431,10 @@ async function duplicatePromptScenario(opts: { dm?: boolean; moved?: boolean; re
     getPersona: h.getPersona, clientFor: h.clients.clientFor, clock, log: line => log(line),
   })
   let permission: ReturnType<typeof cannedPermissionRequest> & { decision_reason: 'operator' | null } = {
-    ...cannedPermissionRequest({ request_token: TOKEN_A }), decision_reason: null,
+    ...cannedPermissionRequest({ request_token: TOKEN_A, tool_name: 'Bash', tool_input: JSON.stringify({ command: 'printf original-copy-request' }) }), decision_reason: null,
   }
-  const sibling = cannedPermissionRequest({ request_token: TOKEN_B, request_id: 2 })
-  const neighbour = cannedPermissionRequest({ request_token: TOKEN_C })
+  const sibling = cannedPermissionRequest({ request_token: TOKEN_B, request_id: 2, tool_name: 'Edit', tool_input: JSON.stringify({ file_path: '/work/sibling.ts' }) })
+  const neighbour = cannedPermissionRequest({ request_token: TOKEN_C, tool_name: 'Read', tool_input: JSON.stringify({ file_path: '/work/neighbour.ts' }) })
   const decisions: DecideParams[] = []
   const permissionCalls: unknown[] = []
   const accepted: Array<'allow' | 'deny'> = []
@@ -474,7 +476,10 @@ async function duplicatePromptScenario(opts: { dm?: boolean; moved?: boolean; re
   if (opts.dm) stub.script.open.push(openedDm(DM_D))
   stub.script.post.push({ kind: 'network' })
   if (opts.retry === false) stub.script.post.push(...Array.from({ length: 4 }, () => ({ kind: 'network' as const })))
-  else stub.script.post.push({ kind: 'ok', result: { ts: RETRY_COPY_TS } })
+  else {
+    if (opts.shortRetry) stub.script.post.push({ kind: 'platform', error: 'invalid_blocks' })
+    stub.script.post.push({ kind: 'ok', result: { ts: RETRY_COPY_TS } })
+  }
   initOutageState({ getClient: () => client as unknown as Client, notify: () => {} })
   const ivl = startManualPoller({ serverLabelValue: '0123456789ab', getClient: () => client as unknown as Client, clientFor: h.clients.clientFor,
     getPersona: h.getPersona, getPersonaConfig: () => null, destinationHold: hold, emitTrail: trail.emit, log,
@@ -494,15 +499,19 @@ async function duplicatePromptScenario(opts: { dm?: boolean; moved?: boolean; re
       await ivl.tick()
     }
   }
+  const originalBlocks = structuredClone(posts(stub)[0]!.blocks)
+  const originalCopy = { ...lost, messageBlocks: originalBlocks, requestSection: postedRequest(stub) }
+  const retryCopy = { channel: knownChannel, messageTs: RETRY_COPY_TS,
+    get requestSection() { return postedRequest(stub, opts.shortRetry ? 2 : 1) }, messageBlocks: posts(stub)[opts.shortRetry ? 2 : 1]?.blocks }
   const siblingEntry = getLivePermission(instance, TOKEN_B)
   const neighbourEntry = getLivePermission(h.instanceB, TOKEN_C)
   const postCount = posts(stub).length
   const openCount = stub.calls.conversationsOpen.length
   const deps = clickDeps({ receivingPersonaKey: persona.key, emitTrail: trail.emit, log })
   return {
-    stub, instance, persona, lost, knownChannel, trail, logs, clock, hold, ivl,
+    stub, instance, persona, lost: originalCopy, retryCopy, knownChannel, trail, logs, clock, hold, ivl,
     decisions, permissionCalls, accepted, siblingEntry, neighbourEntry, servingStatus, decideStarted,
-    click: (decision: 'allow' | 'deny', context = lost) => handlePermissionClick(encodePermissionActionId(decision, instance, TOKEN_A), deps, context),
+    click: (decision: 'allow' | 'deny', context: Parameters<typeof handlePermissionClick>[2] = originalCopy) => handlePermissionClick(encodePermissionActionId(decision, instance, TOKEN_A), deps, context),
     resolve: (delivery: 'delivered' | 'fallen_back') => { permission = { ...permission, delivery }; mainVisible = false },
     closeProjection: () => { mainVisible = false },
     notFound: () => { mainNotFound = true; mainVisible = false },
@@ -513,7 +522,7 @@ async function duplicatePromptScenario(opts: { dm?: boolean; moved?: boolean; re
       expect(getLivePermission(instance, TOKEN_B)).toBe(siblingEntry)
       expect(getLivePermission(h.instanceB, TOKEN_C)).toBe(neighbourClosed ? undefined : neighbourEntry)
       expect(updatesOn(h.stubB)).toEqual(neighbourClosed
-        ? [copyVerdictUpdate({ channel: CHANNEL_B, messageTs: neighbourEntry!.messageTs }, ALLOWED_TEXT)] : [])
+        ? [copyVerdictUpdate({ channel: CHANNEL_B, messageTs: neighbourEntry!.messageTs, requestSection: postedRequest(h.stubB) }, ALLOWED_TEXT)] : [])
       expect(posts(h.stubB)).toHaveLength(1)
       expect(h.stubB.calls.conversationsOpen).toEqual([])
       expect(posts(stub)).toHaveLength(postCount)
@@ -523,18 +532,29 @@ async function duplicatePromptScenario(opts: { dm?: boolean; moved?: boolean; re
   }
 }
 
-function copyVerdictUpdate(target: { channel: string; messageTs: string }, text: string) {
-  return { channel: target.channel, ts: target.messageTs, text,
-    blocks: [{ type: 'section', text: { type: 'mrkdwn', text } }] }
+/** Capture the actual posted request, independently of any later AD row. */
+function postedRequest(stub: StubSlack, index = 0): unknown {
+  const blocks = posts(stub)[index]!.blocks as unknown[]
+  expect(blocks[0]).toMatchObject({ type: 'section', text: { type: 'mrkdwn' } })
+  return structuredClone(blocks[0])
 }
 
-function expectCopyRepaints(stub: StubSlack, targets: Array<{ channel: string; messageTs: string }>, text: string) {
+type ExpectedCopy = { channel: string; messageTs: string; requestSection: unknown }
+
+function copyVerdictUpdate(target: ExpectedCopy, text: string) {
+  return { channel: target.channel, ts: target.messageTs, text,
+    blocks: [target.requestSection, { type: 'section', text: { type: 'mrkdwn', text } }] }
+}
+
+function expectCopyRepaints(stub: StubSlack, targets: ExpectedCopy[], text: string) {
   const calls = updatesOn(stub)
   expect(calls).toHaveLength(targets.length)
   expect(calls.map(c => [c.channel, c.ts]).sort()).toEqual(targets.map(t => [t.channel, t.messageTs]).sort())
   for (const call of calls) {
-    expect(call.text).toBe(text)
-    expect(call.blocks).toEqual([{ type: 'section', text: { type: 'mrkdwn', text } }])
+    const target = targets.find(t => t.channel === call.channel && t.messageTs === call.ts)!
+    expect(call).toEqual(copyVerdictUpdate(target, text))
+    expectNoMetadata(call)
+    expect(JSON.stringify(call.blocks)).not.toMatch(/<@|<!here>|<!channel>/)
   }
 }
 
@@ -556,6 +576,95 @@ describe('b.sh3 A2 duplicate permission copies', () => {
     expect(s.decisions).toEqual(decisions)
     expect(s.permissionCalls).toEqual([{ request_token: TOKEN_C }])
     assertNoLeak({ logs: s.logs, trail: s.trail.events })
+  })
+
+  test('b.v34 full lost original and short retry keep their own requests after a failed click update and poller retry', async () => {
+    const s = await duplicatePromptScenario({ shortRetry: true, moved: true })
+    expect(posts(s.stub)).toHaveLength(4) // lost full, rejected full, short retry, sibling
+    expect(s.lost.requestSection).not.toEqual(s.retryCopy.requestSection)
+    expect(JSON.stringify(s.lost.requestSection)).toContain('original-copy-request')
+    expect(JSON.stringify(s.retryCopy.requestSection)).toContain('invalid_blocks')
+    expect(JSON.stringify(s.retryCopy.requestSection)).not.toContain('original-copy-request')
+    s.stub.script.update.push({ kind: 'network' }) // the tracked short copy fails first
+    await s.click('allow') // discovers the lost original from its own message.blocks
+    const expected = [copyVerdictUpdate(s.retryCopy, ALLOWED_TEXT), copyVerdictUpdate(s.lost, ALLOWED_TEXT)]
+    expect(s.decisions).toEqual([{ instance_id: s.instance, request_token: TOKEN_A, decision: 'allow' }])
+    expect(updatesOn(s.stub)).toEqual(expected)
+    expect(s.permissionCalls).toEqual([])
+    expect(getLivePermission(s.instance, TOKEN_A)?.handled).toBe(false)
+    s.closeProjection()
+    await s.ivl.tick()
+    expect(updatesOn(s.stub)).toEqual([...expected, expected[0]])
+    expect(s.permissionCalls).toEqual([{ request_token: TOKEN_A }])
+    expect(s.decisions).toHaveLength(1)
+    expect(getLivePermission(s.instance, TOKEN_A)).toBeUndefined()
+    s.checkIsolation()
+  })
+
+  test.each([
+    { delivery: 'delivered', payload: 'missing', drop: false },
+    { delivery: 'delivered', payload: 'missing', drop: true },
+    { delivery: 'delivered', payload: 'different', drop: false },
+    { delivery: 'delivered', payload: 'different', drop: true },
+    { delivery: 'not_confirmed', payload: 'missing', drop: false },
+    { delivery: 'not_confirmed', payload: 'missing', drop: true },
+    { delivery: 'not_confirmed', payload: 'different', drop: false },
+    { delivery: 'not_confirmed', payload: 'different', drop: true },
+  ] as const)('b.v34 CR1-1: delayed $delivery response with $payload payload preserves the short request (closing sweep=$drop)', async ({ delivery, payload, drop }) => {
+    const held = Promise.withResolvers<void>()
+    const pending = delivery === 'not_confirmed'
+    const s = await duplicatePromptScenario({ shortRetry: true, pending, decideWait: held.promise })
+    const target = { channel: s.retryCopy.channel, messageTs: s.retryCopy.messageTs,
+      requestSection: structuredClone(s.retryCopy.requestSection) }
+    const expected = copyVerdictUpdate(target, ALLOWED_TEXT)
+    expect(JSON.stringify(target.requestSection)).toContain('invalid_blocks')
+    expect(target.requestSection).not.toEqual(s.lost.requestSection)
+    const context = { channel: target.channel, messageTs: target.messageTs,
+      ...(payload === 'different' ? { messageBlocks: s.lost.messageBlocks } : {}) }
+    // The raw payload is weaker than the known short copy. Hold the response
+    // after AD records the decision, so a closing sweep can remove that copy.
+    const click = s.click('allow', context)
+    await s.decideStarted
+    try {
+      expect(s.decisions).toEqual([{ instance_id: s.instance, request_token: TOKEN_A, decision: 'allow' }])
+      expect(s.permissionCalls).toEqual([])
+      expect(updatesOn(s.stub)).toEqual([])
+      if (drop) {
+        s.resolve('delivered')
+        await s.ivl.tick()
+        expect(getLivePermission(s.instance, TOKEN_A)).toBeUndefined()
+        expect(updatesOn(s.stub)).toEqual([expected])
+        expect(s.permissionCalls).toEqual([{ request_token: TOKEN_A }])
+      } else {
+        expect(getLivePermission(s.instance, TOKEN_A)).toBeDefined()
+      }
+    } finally {
+      held.resolve()
+      await click
+    }
+    if (pending) {
+      // This delayed response predates the poller's delivered observation.
+      // Reconcile once more to exercise the snapshot it re-registered.
+      expect(updatesOn(s.stub)).toEqual(drop ? [expected] : [])
+      s.resolve('delivered')
+      await s.ivl.tick()
+    }
+    expect(s.decisions).toEqual([{ instance_id: s.instance, request_token: TOKEN_A, decision: 'allow' }])
+    expect(s.accepted).toEqual(['allow'])
+    expect(s.permissionCalls).toEqual(Array.from({ length: Number(drop) + Number(pending) }, () => ({ request_token: TOKEN_A })))
+    // Every edit, including one after entry removal, must use this copy's
+    // original short section. Neither the rejected input nor payload wins.
+    expect(updatesOn(s.stub).at(-1)).toEqual(expected)
+    const expectedUpdates = drop ? [expected, expected] : [expected]
+    expect(updatesOn(s.stub)).toEqual(expectedUpdates)
+    for (const update of updatesOn(s.stub)) {
+      expect(JSON.stringify(update.blocks)).not.toContain('original-copy-request')
+      expectNoMetadata(update)
+    }
+    const renders = s.trail.events.filter(event => event.event === 'cscb.chat_update.attempted')
+    expect(renders.map(event => ({ channel: event.channel, ts: event['message_ts'], text: event['text'], blocks: event['blocks'] })))
+      .toEqual(expectedUpdates)
+    s.checkIsolation()
   })
 
   test.each(['delivered', 'not_confirmed'] as const)('b.sh3 deferred retry post preserves the clicked original and %s delivery state', async delivery => {
@@ -611,7 +720,7 @@ describe('b.sh3 A2 duplicate permission copies', () => {
       expect(pendingReads).toEqual([])
     }
     const originalUpdate = copyVerdictUpdate(s.lost, ALLOWED_TEXT)
-    const retryUpdate = copyVerdictUpdate({ channel: s.knownChannel, messageTs: RETRY_COPY_TS }, ALLOWED_TEXT)
+    const retryUpdate = copyVerdictUpdate(s.retryCopy, ALLOWED_TEXT)
     expect(closureUpdates).toHaveLength(2)
     expect(closureUpdates).toEqual(expect.arrayContaining([originalUpdate, retryUpdate]))
     expect(readsAfterClosure).toEqual([...pendingReads, { request_token: TOKEN_A }])
@@ -699,14 +808,14 @@ describe('b.sh3 A2 duplicate permission copies', () => {
     expect(s.decisions).toEqual([{ instance_id: s.instance, request_token: TOKEN_A, decision }])
     expect(s.accepted).toEqual([decision])
     expect(s.permissionCalls).toEqual([]) // no pre-decide get
-    expectCopyRepaints(s.stub, [s.lost, { channel: s.knownChannel, messageTs: RETRY_COPY_TS }], decision === 'allow' ? ALLOWED_TEXT : DENIED_TEXT)
+    expectCopyRepaints(s.stub, [s.lost, s.retryCopy], decision === 'allow' ? ALLOWED_TEXT : DENIED_TEXT)
     s.checkIsolation()
   })
 
   test.each(['allow', 'deny'] as const)('known retry clicked first (%s): opposing late original click stays stale after live entry drops', async decision => {
     const s = await duplicatePromptScenario()
-    await s.click(decision, { channel: s.knownChannel, messageTs: RETRY_COPY_TS })
-    expectCopyRepaints(s.stub, [{ channel: s.knownChannel, messageTs: RETRY_COPY_TS }], decision === 'allow' ? ALLOWED_TEXT : DENIED_TEXT)
+    await s.click(decision, s.retryCopy)
+    expectCopyRepaints(s.stub, [s.retryCopy], decision === 'allow' ? ALLOWED_TEXT : DENIED_TEXT)
     // No update to the undiscovered timestamp before the event supplies it.
     s.closeProjection()
     await s.ivl.tick()
@@ -717,10 +826,7 @@ describe('b.sh3 A2 duplicate permission copies', () => {
     expect(s.accepted).toEqual([decision])
     expect(s.decisions.map(c => c.decision)).toEqual([decision, decision === 'allow' ? 'deny' : 'allow'])
     expect(s.permissionCalls).toHaveLength(readsBefore)
-    expect(updatesOn(s.stub).slice(before)).toEqual([{
-      channel: s.lost.channel, ts: s.lost.messageTs, text: STALE_COPY_TEXT,
-      blocks: [{ type: 'section', text: { type: 'mrkdwn', text: STALE_COPY_TEXT } }],
-    }])
+    expect(updatesOn(s.stub).slice(before)).toEqual([copyVerdictUpdate(s.lost, STALE_COPY_TEXT)])
     expect(s.trail.events.filter(e => e.event === 'cscb.ad_decide.attempted').map(e => e['result_class'])).toEqual(['ok', 'ErrAlreadyDecided'])
     s.checkIsolation()
   })
@@ -739,7 +845,7 @@ describe('b.sh3 A2 duplicate permission copies', () => {
     s.resolve(delivery)
     await s.ivl.tick()
     expect(s.permissionCalls).toEqual(Array.from({ length: 3 }, () => ({ request_token: TOKEN_A })))
-    expectCopyRepaints(s.stub, [s.lost, { channel: s.knownChannel, messageTs: RETRY_COPY_TS }], delivery === 'delivered' ? ALLOWED_TEXT : RELAY_FALLEN_BACK_TEXT)
+    expectCopyRepaints(s.stub, [s.lost, s.retryCopy], delivery === 'delivered' ? ALLOWED_TEXT : RELAY_FALLEN_BACK_TEXT)
     if (delivery === 'fallen_back') {
       expect(getLivePermission(s.instance, TOKEN_A)).toMatchObject({ handled: false })
       await s.ivl.tick()
@@ -784,10 +890,7 @@ describe('b.sh3 A2 duplicate permission copies', () => {
     s.closeProjection()
     await s.ivl.tick()
     expect(updatesOn(s.stub)).toHaveLength(firstUpdateCount + 1)
-    expect(updatesOn(s.stub).at(-1)).toEqual({
-      channel: s.lost.channel, ts: s.lost.messageTs, text: ALLOWED_TEXT,
-      blocks: [{ type: 'section', text: { type: 'mrkdwn', text: ALLOWED_TEXT } }],
-    })
+    expect(updatesOn(s.stub).at(-1)).toEqual(copyVerdictUpdate(s.lost, ALLOWED_TEXT))
     expect(getLivePermission(s.instance, TOKEN_A)).toBeUndefined()
     expect(s.permissionCalls).toEqual([{ request_token: TOKEN_A }])
     expect(s.decisions).toHaveLength(1)
@@ -800,7 +903,7 @@ describe('b.sh3 A2 duplicate permission copies', () => {
 
   test.each([0, 1])('copy update failure at position %i still tries the other copy and reconciles the failed rendering', async failureIndex => {
     const s = await duplicatePromptScenario()
-    const expected = [{ channel: s.knownChannel, messageTs: RETRY_COPY_TS }, s.lost].map(target => copyVerdictUpdate(target, ALLOWED_TEXT))
+    const expected = [s.retryCopy, s.lost].map(target => copyVerdictUpdate(target, ALLOWED_TEXT))
     s.stub.script.update.push(...Array.from({ length: failureIndex }, () => ({ kind: 'ok' as const })), { kind: 'network' })
     await s.click('allow')
     expect(updatesOn(s.stub)).toHaveLength(2)
@@ -835,7 +938,7 @@ describe('b.sh3 A2 duplicate permission copies', () => {
     s.resolve('delivered')
     if (closure === 'not-found') s.notFound()
     const text = closure === 'not-found' ? '*Permission* — Denied (closed)' : ALLOWED_TEXT
-    const targets = [{ channel: s.knownChannel, messageTs: RETRY_COPY_TS }, s.lost]
+    const targets = [s.retryCopy, s.lost]
     const expected = targets.map(target => copyVerdictUpdate(target, text))
     s.stub.script.update.push(...Array.from({ length: failureIndex }, () => ({ kind: 'ok' as const })), { kind: 'network' })
     await s.ivl.tick()
@@ -870,7 +973,7 @@ describe('b.sh3 A2 duplicate permission copies', () => {
     h.applyPersona({ ...s.persona, permission_prompts: CHANNEL_D, dm: { ...s.persona.dm, enabled: false, contact: CONTACT_D_MOVED } })
     s.resolve('delivered')
     await s.ivl.tick()
-    expectCopyRepaints(s.stub, [s.lost, { channel: DM_D, messageTs: RETRY_COPY_TS }], ALLOWED_TEXT)
+    expectCopyRepaints(s.stub, [s.lost, s.retryCopy], ALLOWED_TEXT)
     s.checkIsolation()
   })
 
@@ -885,7 +988,7 @@ describe('b.sh3 A2 duplicate permission copies', () => {
     s.closeNeighbour()
     await s.ivl.tick()
     expect(s.permissionCalls).toEqual([{ request_token: TOKEN_C }])
-    expectCopyRepaints(h.stubB, [{ channel: CHANNEL_B, messageTs: s.neighbourEntry!.messageTs }], ALLOWED_TEXT)
+    expectCopyRepaints(h.stubB, [{ channel: CHANNEL_B, messageTs: s.neighbourEntry!.messageTs, requestSection: postedRequest(h.stubB) }], ALLOWED_TEXT)
     expect(updatesOn(s.stub)).toEqual([])
     expect(posts(s.stub)).toEqual(originalPosts)
     expect(getLivePermission(s.instance, TOKEN_A)).toBe(entry)
@@ -902,7 +1005,7 @@ describe('b.sh3 A2 duplicate permission copies', () => {
     s.setBringUpOutcome(true)
     await s.ivl.tick()
     expect(s.permissionCalls).toEqual([{ request_token: TOKEN_C }, { request_token: TOKEN_A }])
-    expectCopyRepaints(s.stub, [s.lost, { channel: s.knownChannel, messageTs: RETRY_COPY_TS }], ALLOWED_TEXT)
+    expectCopyRepaints(s.stub, [s.lost, s.retryCopy], ALLOWED_TEXT)
     expect(getLivePermission(s.instance, TOKEN_A)).toBeUndefined()
     expect(s.decisions).toHaveLength(1)
     s.checkIsolation(true)
@@ -928,14 +1031,18 @@ describe('b.sh3 A2 duplicate permission copies', () => {
     ['ErrNoOpenPermissionRequest', errNoOpenPermissionRequest, NO_OPEN_REQUEST_TEXT],
     ['ErrRelayFallenBack', errRelayFallenBack, RELAY_FALLEN_BACK_TEXT],
   ] as const)('%s repaints a clicked untracked copy with no extra AD call or Slack post', async (_name, makeError, text) => {
+    await seedLiveEntry({ requestToken: TOKEN_A, toolInput: JSON.stringify({ command: 'printf old-message-request' }) })
+    const clicked = { ...LOST_COPY, messageBlocks: structuredClone(posts(h.stubA)[0]!.blocks), requestSection: postedRequest(h.stubA) }
+    stopPermissionPoller()
+    _resetPollerState()
     const decide = makeDecideStub({ throwOn: makeError() })
     const trail = makeTrailCapture()
     const logs: unknown[][] = []
     initOutageState({ getClient: () => decide.client as unknown as Client, notify: () => {} })
-    await handlePermissionClick(encodePermissionActionId('deny', h.instanceA, TOKEN_A), clickDeps({ emitTrail: trail.emit, log: (...args) => { logs.push(args) } }), LOST_COPY)
+    await handlePermissionClick(encodePermissionActionId('deny', h.instanceA, TOKEN_A), clickDeps({ emitTrail: trail.emit, log: (...args) => { logs.push(args) } }), clicked)
     expect(decide.calls).toEqual([{ instance_id: h.instanceA, request_token: TOKEN_A, decision: 'deny' }])
-    expectCopyRepaints(h.stubA, [LOST_COPY], text)
-    expect(slackCalls(h.stubA)).toBe(1)
+    expectCopyRepaints(h.stubA, [clicked], text)
+    expect(slackCalls(h.stubA)).toBe(2) // one original post, one repaint
     expect(slackCalls(h.stubB, h.stubD)).toBe(0)
     assertNoLeak({ logs, trail: trail.events, calls: h.stubA.calls })
   })
@@ -957,7 +1064,7 @@ describe('b.sh3 A2 duplicate permission copies', () => {
     initOutageState({ getClient: () => decide.client as unknown as Client, notify: () => {} })
     await s.click('deny')
     expect(decide.calls).toHaveLength(1)
-    const targets = [s.lost, { channel: s.knownChannel, messageTs: RETRY_COPY_TS }]
+    const targets = [s.lost, s.retryCopy]
     expectCopyRepaints(s.stub, targets, text)
     expect(getLivePermission(s.instance, TOKEN_A)).toMatchObject({ handled: false })
     if (name === 'ErrRelayFallenBack') {
@@ -975,7 +1082,20 @@ describe('b.sh3 A2 duplicate permission copies', () => {
       expect(updatesOn(s.stub)).toHaveLength(6)
       for (const call of updatesOn(s.stub).slice(4)) {
         expect(call.text).toBe('*Permission* — Denied (closed)')
-        expect(call.blocks).toEqual([{ type: 'section', text: { type: 'mrkdwn', text: '*Permission* — Denied (closed)' } }])
+        const target = targets.find(t => t.channel === call.channel && t.messageTs === call.ts)!
+        expect(call).toEqual(copyVerdictUpdate(target, '*Permission* — Denied (closed)'))
+      }
+      expect(getLivePermission(s.instance, TOKEN_A)).toBeUndefined()
+      expect(decide.calls).toHaveLength(1)
+    } else {
+      s.notFound()
+      await s.ivl.tick()
+      expect(s.permissionCalls).toEqual([{ request_token: TOKEN_A }])
+      const finalUpdates = updatesOn(s.stub).slice(targets.length)
+      expect(finalUpdates).toHaveLength(targets.length)
+      for (const call of finalUpdates) {
+        const target = targets.find(t => t.channel === call.channel && t.messageTs === call.ts)!
+        expect(call).toEqual(copyVerdictUpdate(target, '*Permission* — Denied (closed)'))
       }
       expect(getLivePermission(s.instance, TOKEN_A)).toBeUndefined()
       expect(decide.calls).toHaveLength(1)
@@ -994,7 +1114,7 @@ describe('b.sh3 A2 duplicate permission copies', () => {
     initOutageState({ getClient: () => decide.client as unknown as Client, notify: () => {} })
     await handlePermissionClick(encodePermissionActionId('allow', h.instanceA, TOKEN_A), clickDeps(), context as never)
     expect(decide.calls).toHaveLength(1)
-    expectCopyRepaints(h.stubA, [{ channel: entry.channelId, messageTs: entry.messageTs }], ALLOWED_TEXT)
+    expectCopyRepaints(h.stubA, [{ channel: entry.channelId, messageTs: entry.messageTs, requestSection: postedRequest(h.stubA) }], ALLOWED_TEXT)
   })
 
   test.each(['invalid-action', 'wrong-persona'] as const)('%s with a valid target discovers and updates nothing', async scenario => {
@@ -1094,7 +1214,7 @@ describe('handlePermissionClick — happy path', () => {
 
   test.each(['delivered', 'fallen_back'] as const)('posted prompt → not_confirmed click → repeated open-row ticks → %s resolution', async (outcome) => {
     let permission = cannedPermissionRequest({ request_token: TOKEN_A, request_id: 1 })
-    const sibling = cannedPermissionRequest({ request_token: TOKEN_B, request_id: 2 })
+    const sibling = cannedPermissionRequest({ request_token: TOKEN_B, request_id: 2, tool_name: 'Edit', tool_input: JSON.stringify({ file_path: '/work/sibling.ts' }) })
     const decideCalls: DecideParams[] = []
     const permissionCalls: unknown[] = []
     const client = {
@@ -1131,7 +1251,7 @@ describe('handlePermissionClick — happy path', () => {
     permission = { ...permission, delivery: outcome }
     await ivl.tick()
     if (outcome === 'fallen_back') {
-      expectCopyRepaints(h.stubA, [{ channel: CHANNEL_A, messageTs: original.messageTs }], RELAY_FALLEN_BACK_TEXT)
+      expectCopyRepaints(h.stubA, [{ channel: CHANNEL_A, messageTs: original.messageTs, requestSection: postedRequest(h.stubA) }], RELAY_FALLEN_BACK_TEXT)
       expect(getLivePermission(h.instanceA, TOKEN_A)).toBe(original)
       expect(original.handled).toBe(false)
       await ivl.tick()
@@ -1141,7 +1261,7 @@ describe('handlePermissionClick — happy path', () => {
       permission = { ...permission, pane_answer: 'sent', decision_reason: 'pane' }
       await ivl.tick()
     }
-    expect(updatesOn(h.stubA).at(-1)).toMatchObject({ channel: CHANNEL_A, ts: original.messageTs, text: ALLOWED_TEXT })
+    expect(updatesOn(h.stubA).at(-1)).toEqual(copyVerdictUpdate({ channel: CHANNEL_A, messageTs: original.messageTs, requestSection: postedRequest(h.stubA) }, ALLOWED_TEXT))
     expect(updatesOn(h.stubA)).toHaveLength(outcome === 'fallen_back' ? 2 : 1)
     expect(posts(h.stubA)).toHaveLength(2)
     expect(getLivePermission(h.instanceA, TOKEN_A)).toBeUndefined()
@@ -1179,6 +1299,7 @@ describe('handlePermissionClick — happy path', () => {
     expect(updates[0]!.channel).toBe(CHANNEL_A)
     expect(updates[0]!.ts).toBe(messageTs)
     expect(updates[0]!.text).toBe(ALLOWED_TEXT)
+    expect(updates[0]!.blocks).toEqual([postedRequest(h.stubA), { type: 'section', text: { type: 'mrkdwn', text: ALLOWED_TEXT } }])
     expectNoMetadata(updates[0]!)
     // Nothing went through persona B's client.
     expect(slackCalls(h.stubB)).toBe(0)
@@ -1208,6 +1329,7 @@ describe('handlePermissionClick — happy path', () => {
     expect(updates[0]!.channel).toBe(CHANNEL_A)
     expect(updates[0]!.ts).toBe(messageTs)
     expect(updates[0]!.text).toBe(DENIED_TEXT)
+    expect(updates[0]!.blocks).toEqual([postedRequest(h.stubA), { type: 'section', text: { type: 'mrkdwn', text: DENIED_TEXT } }])
     expectNoMetadata(updates[0]!)
     expect(slackCalls(h.stubB)).toBe(0)
     expect(getLivePermission(h.instanceA, TOKEN_A)?.handled).toBe(true)
@@ -1298,7 +1420,7 @@ async function seedDmPrompt(
   others: Array<[Persona, ReturnType<typeof cannedPermissionRequest>[]]> = [],
 ): Promise<{ entry: NonNullable<ReturnType<typeof getLivePermission>>; seedCalls: number }> {
   h.stubD.script.open.push(openedDm(DM_D))
-  await runSeedTick([...others, [h.personaD, [cannedPermissionRequest({ request_token: requestToken })]]])
+  await runSeedTick([...others, [h.personaD, [cannedPermissionRequest({ request_token: requestToken, tool_name: 'Bash', tool_input: JSON.stringify({ command: 'printf dm-original-request' }) })]]])
   // Precondition: the prompt lives in the opened DM, posted through D's client.
   expect(h.stubD.callLog.map((c) => c.method)).toEqual(['conversations.open', 'chat.postMessage'])
   expect(h.stubD.calls.conversationsOpen).toEqual([{ users: CONTACT_D }])
@@ -1350,6 +1472,7 @@ describe('handlePermissionClick — a prompt in a persona\'s DM', () => {
     expect(update.channel).toBe(DM_D)
     expect(update.ts).toBe(entry.messageTs)
     expect(update.text).toBe(ALLOWED_TEXT)
+    expect(updatesOn(h.stubD)).toEqual([copyVerdictUpdate({ channel: DM_D, messageTs: entry.messageTs, requestSection: postedRequest(h.stubD) }, ALLOWED_TEXT)])
     expect(h.clients.calls.at(-1)).toBe(h.personaD.key)
     // No other client saw anything.
     expect(h.stubA.callLog).toEqual([])
@@ -1394,6 +1517,9 @@ describe('handlePermissionClick — a prompt in a persona\'s DM', () => {
       { method: 'chat.update', args: expect.objectContaining({ channel: CHANNEL_A, ts: entryA.messageTs, text: ALLOWED_TEXT }) },
     ])
     expect(h.stubB.callLog).toEqual([])
+    expectCopyRepaints(h.stubD, [{ channel: DM_D, messageTs: entryD.messageTs, requestSection: postedRequest(h.stubD) }], DENIED_TEXT)
+    expectCopyRepaints(h.stubA, [{ channel: CHANNEL_A, messageTs: entryA.messageTs, requestSection: postedRequest(h.stubA) }], ALLOWED_TEXT)
+    expect(postedRequest(h.stubD)).not.toEqual(postedRequest(h.stubA))
     expect(getLivePermission(h.instanceD, TOKEN_B)?.handled).toBe(true)
     expect(getLivePermission(h.instanceA, TOKEN_A)?.handled).toBe(true)
   })
@@ -1431,6 +1557,7 @@ describe('handlePermissionClick — a prompt posted before an in-place change', 
     expect(h.stubB.callLog.slice(seedCalls).map((c) => ({ method: c.method, args: c.args }))).toEqual([
       { method: 'chat.update', args: expect.objectContaining({ channel: CHANNEL_B, ts: entry.messageTs, text: ALLOWED_TEXT }) },
     ])
+    expectCopyRepaints(h.stubB, [{ channel: CHANNEL_B, messageTs: entry.messageTs, requestSection: postedRequest(h.stubB) }], ALLOWED_TEXT)
     // No other persona's client saw anything, and the click path posted nothing.
     expect(h.stubA.callLog).toEqual([])
     expect(h.stubD.callLog).toEqual([])
@@ -1629,7 +1756,7 @@ describe('handlePermissionClick — decide-error handling', () => {
 
     expect(result).toBe(true)
     expect(decide.calls).toHaveLength(1)
-    expectCopyRepaints(h.stubA, [{ channel: entry.channelId, messageTs: entry.messageTs }], STALE_COPY_TEXT)
+    expectCopyRepaints(h.stubA, [{ channel: entry.channelId, messageTs: entry.messageTs, requestSection: postedRequest(h.stubA) }], STALE_COPY_TEXT)
     expect(h.stubB.calls.update).toHaveLength(0)
     // markHandled was NOT called: the entry remains pristine.
     expect(getLivePermission(h.instanceA, TOKEN_A)?.handled).toBe(false)
@@ -1833,7 +1960,7 @@ describe('handlePermissionClick — ErrRelayFallenBack', () => {
     expect(updates[0]!.channel).toBe(CHANNEL_A)
     expect(updates[0]!.ts).toBe(messageTs)
     expect(updates[0]!.text).toBe(RELAY_FALLEN_BACK_TEXT)
-    expect(updates[0]!.blocks).toEqual([{ type: 'section', text: { type: 'mrkdwn', text: RELAY_FALLEN_BACK_TEXT } }])
+    expect(updates[0]!.blocks).toEqual([postedRequest(h.stubA), { type: 'section', text: { type: 'mrkdwn', text: RELAY_FALLEN_BACK_TEXT } }])
     expectNoMetadata(updates[0]!)
     // The repaint went through A's client only.
     expect(slackCalls(h.stubB, h.stubD)).toBe(0)
@@ -1930,7 +2057,7 @@ describe('handlePermissionClick — ErrNoOpenPermissionRequest', () => {
     expect(updates[0]!.text).toBe(NO_OPEN_REQUEST_TEXT)
     const blocks = updates[0]!.blocks as Array<{ type: string; text?: { text: string } }>
     expect(blocks.find((b) => b.type === 'actions')).toBeUndefined()
-    expect(blocks.map((b) => b.text?.text)).toEqual([NO_OPEN_REQUEST_TEXT])
+    expect(updates[0]!.blocks).toEqual([postedRequest(h.stubA), { type: 'section', text: { type: 'mrkdwn', text: NO_OPEN_REQUEST_TEXT } }])
     expectNoMetadata(updates[0]!)
     expect(slackCalls(h.stubB)).toBe(0)
 

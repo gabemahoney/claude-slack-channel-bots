@@ -59,6 +59,8 @@ When Claude Code requires tool approval, the permission relay surfaces an intera
 
 The prompt names the tool and shows its input: Bash's command, Edit's or Write's file path, or for any other tool the input as JSON, up to 500 characters. An input too long for Slack's 3000-character limit on a message section is cut to fit and followed by `… (truncated, <shown> of <total> chars shown)`; the rest is not shown in Slack.
 
+Verdicts and notices keep that message copy's original request section when available, including its truncation or short request summary, and replace only the buttons or previous status. A request first seen after its relay falls back or a decision is recorded shows the request followed by the notice, without buttons.
+
 While a persona is not up (broken or retrying), its instance keeps running but its permission prompts are not posted and its already-posted prompts are left as they are. They appear, or get their verdict, on the first poll after the persona comes up.
 
 When a destination stays selected after the persona leaves its channel is in [Permission prompts in both modes](channel-modes.md#permission-prompts-in-both-modes). Posted valid prompts remain answerable in their original conversation after off, destination changes or restart; stale or cross-persona responses are refused. Unavailable posts use the bounded [destination failure handling](../skills/debug-slack-channel-bots/SKILL.md#persona-destination-failed).
