@@ -435,7 +435,14 @@ test('removing diagnostic additions preserves the approved AD-state-only scenari
   // Reversing only that hunk restores the prior approved SHA-256
   // ccdd0e8f8830afc07d85ed5e0f43fddeb325c8b0d3199da2f210c161b28ef2c4.
   // Every other prompt, input, oracle, wait and bound is unchanged.
-  expect(createHash('sha256').update(scenario.replace(caseGate, '').replace(waitGate, '')).digest('hex')).toBe('f9166252e345a707ef8144f1e4fa5dd70e55f3ba6a5da461f3e59e0947db3a42')
+  // b.78g + b.cpb (reviewed separately, approved projection
+  // dc767f26992c8748caded6f330bff1d57ccc4a8f7d8d45d670c7b92ab499b711):
+  // restart socket barriers, reply-post gates and the "sent with reply"
+  // substitution. Batch merge merge-batch-1219 combines both reviewed changes;
+  // on AC11's shared line b.jwm's reply_in clause and b.cpb's substitution
+  // touch disjoint clauses. Reversing b.78g/b.cpb's changes restores b.jwm's
+  // f9166252e345a707ef8144f1e4fa5dd70e55f3ba6a5da461f3e59e0947db3a42.
+  expect(createHash('sha256').update(scenario.replace(caseGate, '').replace(waitGate, '')).digest('hex')).toBe('6ba793ff7de9bdbcbd35f9d400d354fa58321790fb34a87539997e3c3cf9ff34')
 })
 
 function procStat(pid: number, state = 'S', started = '111', comm = 'native ) spaced') {
