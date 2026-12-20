@@ -451,6 +451,7 @@ tests/
                                    # nothing; with the tmux shim in fail-kill, for a pre-persona row seeded on 0.10.0 met at an upgrade's first start, a persona
                                    # removed from the config at a start, a config_dir mismatch, a cwd mismatch and a persona removed while the server runs, each kill
                                    # answers ErrTmuxKillFailed, the row is kept and one alert is routed (see fmk scenario list)
+                                   # On modern AD, P's missing mark uses confirmed store evidence; see scenario 16's row for attribution and optional-tick conditions
     test-15-fmk-prefix-neighbour.sh  # explicit Typed reconnect/neighbor rules; separate covered conditional-pause/resume restart beside the same neighbor
     test-16-fmk-conflict.sh # HO §7 scenarios 4 and 19, fmk: a session holding a persona's name latches it; re-checks retry until the harness removes it
                                    # Built in five phases, one function each, so scenario 19's legs join the same phases: 1. the first life; 2. `stop
@@ -487,8 +488,13 @@ tests/
                                    # line); reuse rounds. (4) A `pending` row beside a leftover (`pendleft`): its first-life row is seeded `pending` beside
                                    # a `seed_leftover` leftover (`ad_store_seed_pending`), then one `ad_store_edit` statement clears its
                                    # session_id (a launch stopped before its create recorded no Claude session); CSCB's own pending-row runs mark
-                                   # it `missing` (reason `tmux_name_held`, one `ad.launch.name_held` record from `ad_find_missing`) no earlier than G and
-                                   # by B plus the settle after its launch start; never `kill`ed; the restart path's reuse spawn is refused as "left over from an earlier
+                                   # it `missing`, confirmed by `get` for that launch with `confirmations.state.status=confirmed`, source `tmux` and
+                                   # `confirmed_at` no earlier than G and by B plus the settle. Every modern-AD path uses `ad_confirmed_mark_callers`
+                                   # to attribute the mark at confirmation time, requiring every candidate to be CSCB's. A complete recovery tick/name-held
+                                   # pair adds tick-time attribution and retains all reason/state/session/caller checks. A partial or contradictory pair
+                                   # fails. Accepting an absent pair also requires unchanged seed/holder identity, completed producers and a final empty
+                                   # snapshot. No external find-missing or CSCB kill is allowed on either path. Before AD 0.18, the strict trail
+                                   # path remains. The restart path's reuse spawn is refused as "left over from an earlier
                                    # life" with one post; rounds are `status` then the reuse spawn. The harness ends the seeded sessions of (2) to (4) by
                                    # their session ids, and each clears at its next round (`pendleft` on a fresh Claude session). (5) Phase 5, the
                                    # restart leg: a plain `stop`, then a start; the bring-up's plain spawn relatches `scanleft` with exactly one new post,
@@ -3840,9 +3846,11 @@ collector runs does not include those later blocks and is deleted with the root.
   current generation first, then rotations in ascending numeric order.
   A partially selected file contributes its tail, with the boundary line
   conservatively withheld even if the cut happens to fall on a line boundary.
-- The original `agent-director-shim.log` has its own 4 MiB allowance. The
+- The original `agent-director-shim.log`, the explicitly supplied scenario
+  AD root's `ad-trail.jsonl`, and that original shim's `.ends` sidecar each
+  have their own 4 MiB recent-byte allowance and fixed-label blocks. The
   current registered `SLACK_STATE_DIR` has first priority, then that shim,
-  then the other registered states in reverse registration order. Without
+  trail and sidecar, then the other registered states in reverse registration order. Without
   a registered current state, the newest registered state goes first.
 - All emitted blocks together are capped at 16 MiB per failed script,
   including framing, indentation and markers. These windows cannot promise
@@ -4358,9 +4366,10 @@ written; complete malformed lines still fail.
   only reads, using the root for the fixture's install stage as described above.
 - `ad_missing_tick <instance-id> [<after-ms>]` prints the first
   `ad.find_missing.tick` record that marked the row missing at or after
-  `<after-ms>`, and returns 1 when there is none. The tick names no caller,
-  so `ad_mark_caller <tick> [<from-mark> [<by>]]` prints every call that
-  could have made it: each shim `call` line after the mark, started before
+  `<after-ms>`, and returns 1 when there is none. The tick names no caller.
+- `ad_mark_caller <tick> [<from-mark> [<by> [<through-mark>]]]` prints
+  every call that could have made the tick: each shim `call` line after the
+  mark, started before
   the tick's millisecond ends (and at or before `<by>`, a time with six
   decimals, when given), whose verb could make a tick of its `source`
   (`ad_find_missing`: `find-missing` or `sweep`; `ad_recovery`: `list`, or
@@ -4371,14 +4380,43 @@ written; complete malformed lines still fail.
   can still be listed: a caller asserts its claim over every line, never one
   picked line. Pass as `<by>` the time a read that returned the row missing
   had ended; a call started after it cannot have made the mark.
+
+  Given `<through-mark>`, include only lines up to that physical cut.
+  Take it after a passive missing observation and before the verifier's get,
+  so delayed tick emission cannot make that later get a marking candidate.
+
   A list must admit the tick's prior state and match every label filter against
   the passive store row. Only a valid paired sidecar end strictly before the
   tick's millisecond excludes a call; missing or unusable ends retain it.
   This assumes a continuous shared wall clock (see the
   [helper contract](../docs/testing-guide.md#asynchronous-ad-recovery-assertions)).
+
   Historical labels are unavailable, and candidates may overlap, so candidates
   from different parents fail as ambiguous when any is not CSCB's. List limits
   and display filters remain an approximation.
+- `ad_confirmed_mark_callers <get-row> <prior-state> <from-mark> <through-mark>`
+  attributes a confirmed missing mark at `confirmations.state.confirmed_at`,
+  with the same physical bounds, selector checks, conservative paired ends
+  and owner-ambiguity rule. A confirmation does not identify its invoking verb
+  family, so eligible calls include both read/pause recovery and explicit
+  find-missing/sweep calls.
+
+  Its seven columns are `<position> TAB <time> TAB <ppid> TAB <verb> TAB
+  <cscb|other> TAB <CLI pid> TAB <end upper bound in microseconds, or ->`.
+  The tick helper retains its five-column output; see the
+  [scenario header contract](integration/lib/scenario.sh) for both helpers.
+- `ad_mark_time_ms <utc-millisecond-stamp>` parses a required UTC timestamp
+  with three fractional digits into epoch milliseconds. Missing or malformed
+  stamps fail rather than being interpreted relative to now.
+- `ad_pending_mark_ticks <instance-id> <from-ms>` returns raw state-bearing
+  recovery ticks for the episode, validating timestamps before the lower-bound
+  comparison. The case checks their count, state, source, reason and identity;
+  filtering only for a desired new state would hide contradictory evidence.
+- `ad_mark_producers_finished <seven-column-callers>` requires each eligible
+  CLI's exact paired end or `ad_mark_producer_gone <cli-pid>` proof of ESRCH or
+  zombie. Live, reused or inaccessible PIDs remain unknown; a missing optional
+  end alone proves nothing. These guarded checks classify unavailable recovery
+  records; they do not establish agent state or successful AD execution.
 
 Call windows (fmk mode; scenario 10; each a harness addition). The marks are `ad_shim_mark`'s (above).
 `cscb_ad_calls_between <from-mark> <to-mark|-> <verb> [<fragment>...]` and
@@ -4652,7 +4690,7 @@ script's header comment is its full specification.
 
 | Scenario | Script | Sites | Outcomes checked | Modes, helpers and settings |
 |---|---|---|---|---|
-| 16 | `test-14-fmk-kill-fails.sh` (leg 0, its first) | Seed legacy rows A, B, P and Q on 0.10.0; end all workers with the old CLI and reconcile every row to `ended` or `missing` before `install_ad_release`. Verify migration preserves identity, session name, labels and exact terminal state, then rebuild released live fixtures with `--reuse-finished` using the migrated ids and session names. P's `pending` state without a launch start is injected only after upgrade | The first start sweep keeps all rows and performs bounded kills; A's current released launch owns its session, so targeted `fail-kill` drives every retry and the orphan-cleanup alert. P latches without a CSCB kill; Q is retired as absent at start. Cleanup ends fixture sessions and reconciles rows before later legs. From AD 0.18.0 the sweep list marks P missing: P is kept without a kill or launch-start latch, then its reuse spawn latches as `leftover` with one CONFLICT notice; the summary is `4 k (4-k) (3-k) 1 0`. | Released live fixtures after quiescent migration; targeted tmux `fail-kill` for A; `at-once` workers for A, B and Q, `silent` for P; no worker crosses the installer |
+| 16 | `test-14-fmk-kill-fails.sh` (leg 0, its first) | Seed legacy rows A, B, P and Q on 0.10.0; end all workers with the old CLI and reconcile every row to `ended` or `missing` before `install_ad_release`. Verify migration preserves identity, session name, labels and exact terminal state, then rebuild released live fixtures with `--reuse-finished` using the migrated ids and session names. P's `pending` state without a launch start is injected only after upgrade | The first start sweep keeps all rows and performs bounded kills; A's current released launch owns its session, so targeted `fail-kill` drives every retry and the orphan-cleanup alert. P latches without a CSCB kill; Q is retired as absent at start. Cleanup ends fixture sessions and reconciles rows before later legs. From AD 0.18.0 the sweep list marks P missing: require a passive missing observation and confirmed tmux store evidence in the start window, with CSCB-only attribution. A retained tick corroborates; its absence requires the same seeded episode, completed producers and a final empty snapshot. P is kept without a kill or launch-start latch, then its reuse spawn latches as `leftover` with one CONFLICT notice; the summary is `4 k (4-k) (3-k) 1 0`. | Released live fixtures after quiescent migration; targeted tmux `fail-kill` for A; `at-once` workers for A, B and Q, `silent` for P; no worker crosses the installer |
 | 2 | `test-14-fmk-kill-fails.sh` | The start sweep (a persona removed while its worker runs); a `config_dir` mismatch, met at the collision ladder's `pending` branch by a start; a `cwd` mismatch, met by a running server's first pending-only retry. `resume_enabled=false` is not driven here: leaves it, with `ErrSpawnNotResumable` with dead evidence, to unit test (dead evidence means the session is gone, so agent-director's kill sends no kill for the shim to fail) | Every kill try answers `ErrTmuxKillFailed`, `KILL_RETRY_TRIES` tries; no CSCB delete or launch (spawn or resume) of the leg's id follows; the row is kept (read afterwards, present). One alert is routed at the start sweep, one `orphan-cleanup` startup-errors entry and one server-log line, nothing to Slack; at a `config_dir` or `cwd` mismatch, one ordinary alert at the persona's destination, quoting agent-director's description, and no second alert through one further retry (no post of any text at the destination for a hold of at least 5 s and at least twice the first alert's latency plus 5 s, and the same count just before the leg's stop). No `tmux-unresponsive` post and no `tmux-unresponsive` started line (for the start sweep, for any persona) | tmux-shim `fail-kill` for the kills checked (`log` while a leg launches); stub modes `startup-trust` (reporting, the start sweep's persona) and `silent` (the mismatch personas, whose rows stay `pending`); the mismatch made by re-pointing a symlinked directory (`repoint_symlink`); agent-director's default settings, no `config.toml`, so `kill_exit_wait_ms` is its default, 5000 ms, measured (slowest exit 603 ms), and the retry makes 3 tries 2 s apart; `health_check_interval` 0; starts on 0.10.0 (`SCENARIO_AD_START=0.10.0`), with scenario 16's seeding quiesced before `install_ad_release` and its live fixtures rebuilt afterwards, so legs 1 to 3 run on the release; values from `fixtures/fmk-texts.ts`; posts from the Slack stub's record |
 | 15 | `test-14-fmk-kill-fails.sh` (leg 4, after scenario 2's legs) | A persona removal's teardown: persona R (a Slack destination, its worker reporting in) is up and its row `waiting`; the operator removes R from `config.json` and confirms the apply by renaming the pending file to the apply file (README "Reload") | R's teardown kill: each of its `KILL_RETRY_TRIES` tries answers `ErrTmuxKillFailed`, its tries ending exhausted; exactly one `persona-teardown-notice` startup-errors entry naming R, carrying the alert's ordinary version with the log-only closing sentence, and one server-log line of it; no CSCB delete; R's row present; R's key in the retired-key record with cause `removed`; nothing about R in the Slack stub's record after the edit, no `tmux-unresponsive` post and no `tmux-unresponsive` started line for R's key | tmux-shim `fail-kill` limited to R's session name, session id and pane id (`tmux_shim_mode fail-kill --targets`), `log` at the leg's end; stub mode `startup-trust`; agent-director's default settings; `health_check_interval` 0; values from `fixtures/fmk-texts.ts`; posts from the Slack stub's record |
 | 6 | `test-18-fmk-wedged.sh` | Original Typed wedge fixtures. Personas A and B (kept) and X1, X2 and X3, each with its own key, credentials, channel (its Slack destination) and directories, launched in `log` until each row reads `waiting`. The harness plays the operator: a plain `stop` (every worker keeps running and every row stays live), X1 to X3 removed from `config.json`, the last-applied record moved aside (so the next start applies `config.json` as it stands), `wedge`, then a live start. Section 1 is that start's sweep (`reconcileOrphans`): the release's `list` is a store read with no tmux call, so it lists all five rows and reaches the kills of X1 to X3's live rows. Section 2 is A's and B's condition: their rows are kept, the start pass's plain spawns collide and route to `get`, and the start pass and each retry run the reconnect (fresh AD row/local guards, then separate reconnect text and Enter), whose tmux verbs are refused; the first refusal starts the persona's `tmux-unresponsive` condition and arms its retry timer, whose retries fall at 30, 90, 210, 450 and 750 s after it. The onset falls due at the first retry at least `TMUX_UNRESPONSIVE_ONSET_FLOOR_MS` after the first refusal and the alert once the threshold has passed; `wedge` is kept until both alerts have posted, so the retry at 450 s is the first after the unwedge. A separate startup leg starts refused R beside supported S in fresh state with faults reset. A subsequent cycle reuses that state after the leg's normal stop, restores R once, then previews/confirms refusal and restoration beside S; no restart follows the final restoration. | Section 1: the sweep's summary line reads 5 listed, none killed, 5 kept with 3 kills failed, 3 keys recorded as retired and none left for a latch; the first swept row gets exactly `KILL_RETRY_TRIES` (3) CSCB `kill` calls, its per-try lines (`killRetryTryLine`) ending `KILL_RETRY_NEXT_AGAIN` and then, on the last, `KILL_RETRY_NEXT_EXHAUSTED`, and each later row exactly 1, its one per-try line ending `KILL_RETRY_NEXT_BUDGET_SPENT` (the pass's retries are spent); the sweep's duration, from its CSCB `list` carrying the `service` label (read from the agent-director shim's log, as the sweep logs no start line) to its summary line, is at most (3 + the later rows) × CSCB's agent-director call timeout + 2 × `KILL_RETRY_SPACING_MS`, 304 s at the defaults (the measured duration is logged); CSCB makes no `delete`, and every X row is present (harness `get`). Section 2, for each of A and B: exactly one `tmux-unresponsive` started line; at most one onset post and none after its alert; exactly one alert, posted more than the alert threshold (360 s at agent-director's defaults) after the first refusal, and exactly one recovery, posted after the unwedge, each at the persona's destination as the persona notifier's prefix and then the printer's body; no restart-cap notice, cap-reached line, retry entry's cap-skip line or retry timer stopped at the cap; CSCB calls naming its id continue after its alert; no CSCB `kill`, `delete`, `resume` or reuse spawn naming its id, and the start pass's one plain spawn is the only `spawn` naming it (no relaunch); its row is present. Logged as `NOTE:` lines, not asserted: each persona's CSCB calls by verb, whether its onset posted, every post at its destination (readiness and notices use AD state and refusals only) and the status reads between the first swept row's tries. Ends with the three closing assertions. The supported peer authenticates, connects, gains MCP admission and completes one uniquely identified Slack delivery with one ACK and exact receipts; the refused persona gets no Slack/socket service, MCP admission or persona-specific CSCB AD call from start through normal stop, with exactly one safe startup-error/log and no Slack refusal post. The cycle checkpoints both AD/session/Conversation and MCP identities, leaves unconfirmed edits inactive, then observes target Slack close and old MCP HTTP 404 while its agent keeps running and S delivers a new uniquely acknowledged item. CSCB target calls are zero from just before refusal confirmation through both releases and throughout the following refused interval; harness observations are excluded by provenance, with no get/status exception. Two refused-time /interject items remain accepted-only until restoration, then drain in order with exact receipts/transcript and no extra input or trigger. Covered restoration makes one rejected plain-spawn probe, one conditional pause and one explicit busy_send resume, with exactly one replacement worker and the same native Conversation; the original Typed retained-worker/zero-resume assertions stay separate. Scenario evidence lives in `refusal-cycle/`; the expected summary is `cycle refused: shim=<before>:<refused>:<restore>; transition-calls=0 confirmed-calls=0 old-MCP=404 peer-receipts=2 queued=2`, followed by the restored FIFO/identity/call summary and measured elapsed time. These are scenario assertions, not a reported live pass or an exactly-once transport guarantee. A separate covered wedge/recovery persona is independent of the earlier covered refuse/restore cycle: its exact two-attempt sequence is spawn, conditional pause, failed resume before unwedge, then spawn and resume after unwedge, with two collision diagnostics and existing retry-1 evidence. It preserves native session/path with exactly one replacement, no reuse/extra pause/raw-key/destructive fallback, and leak-checked evidence under `/test-results/test-18-covered-wedge/`. | tmux-shim `log` while the personas launch, `wedge` (its default 60 s delay, longer than every tmux call timeout at agent-director's defaults) from just before the wedged start until both alerts have posted, then `log`; stub mode `startup-trust`; agent-director's default settings, no `config.toml` (alert threshold `adAlertThresholdMs` of the defaults); CSCB's agent-director call timeout at its default (`DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS`); `health_check_interval` 0 in `config.json`, so no health tick runs; the release start (`SCENARIO_AD_START` unset); live starts against the Slack stub; values from `fixtures/fmk-texts.ts`; posts from the Slack stub's record |
@@ -5739,6 +5777,24 @@ than the session's creation.
 Test 0's stop-line self-check expects two stop lines before AD 0.18.0 and
 one from 0.18.0: the no-launch-start stub stops silently after its status
 marks the row missing, leaving only the status-failure leg's stop line.
+
+For that modern no-launch leg only, the reporting stub receives a copy of its
+registered hook settings with the first SessionStart command routed through
+the scenario's existing AD shim. Other fields and hook arguments are unchanged,
+and the held worker keeps its original settings. The log check accepts only
+the scenario shell or that exact reporting stub's status/hook argv, while
+CSCB call counts remain zero.
+
+The leg first observes missing passively, then requires get's confirmed tmux
+state, explicit null reason and `confirmed_at` between the edit and passive
+observation's return. Every possible marking call must be that stub's status;
+the verifier is excluded by a pre-get physical cut.
+
+A retained tick keeps its checks and attribution; an absent tick requires the
+same seeded episode, completed CLI producers and a final empty snapshot after
+the existing quiet interval. Hooks at or after the confirmation fail, and a
+present tick retains its separate hook cutoff. Stop-line, hook-count and
+live-stub checks still apply.
 
 #### The find-missing loop
 
