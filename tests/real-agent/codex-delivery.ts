@@ -148,7 +148,7 @@ await prepare().catch(startupFailure)
 crashCheckpoint('prepared', { prepared: true })
 // Load only packed production modules after image/scratch/model/auth guards.
 const [engineModule, queueModule, intakeModule, diagnostics, identity, notices, description, evidence, observation, transport, receipts, versionGate, { isAdErrorInstance }, {
-  AgentDirectorError, ErrStoreBusy, ErrTrailWrite, ErrCantSend,
+  AgentDirectorError, ErrStoreBusy, ErrTrailWrite, ErrCantSend, ErrSessionInUse,
   ErrExperimentalAgentDisabled, ErrAgentCapabilityUnsupported, ErrModelMissing, ErrHostCredentialMissing,
   ErrSubmissionUnconfirmed, ErrTooManyIds, ErrInternal, ErrConfigMalformed,
   ErrSchemaMismatch, ErrSchemaMigrationRequired, ErrStoreOpen, ErrClientClosed,
@@ -176,7 +176,7 @@ const [engineModule, queueModule, intakeModule, diagnostics, identity, notices, 
   import(join(pkg, 'src/agent-director-errors.ts')),
 ]).catch(startupFailure)
 failureContext = failure.createCodexFailureContext({
-  AgentDirectorError, ErrStoreBusy, ErrTrailWrite, ErrCantSend,
+  AgentDirectorError, ErrStoreBusy, ErrTrailWrite, ErrCantSend, ErrSessionInUse,
   ErrExperimentalAgentDisabled, ErrAgentCapabilityUnsupported, ErrModelMissing, ErrHostCredentialMissing,
   ErrSubmissionUnconfirmed, ErrTooManyIds, ErrInternal, ErrConfigMalformed,
   ErrSchemaMismatch, ErrSchemaMigrationRequired, ErrStoreOpen, ErrClientClosed,

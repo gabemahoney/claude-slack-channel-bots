@@ -40,7 +40,7 @@ export const IDENTITY_FIELDS = ['instance_id', 'agent', 'labels.tag_prompt', 're
 export const ERROR_CLASSES = ['other', 'ErrDialogMaybeOpen', 'ErrInvalidFlags', 'ErrSendKeysWhileRelayed', 'ErrRelayFallenBack'] as const
 export const AD_ERROR_NAMES = [
   'ErrCallerCwdUnreachable', 'ErrCwdMissing', 'ErrCwdNotAPath', 'ErrSpawnDeniedFlag', 'ErrReservedEnvKey', 'ErrAgentMissing', 'ErrAgentInvalid', 'ErrAgentArgsMismatch', 'ErrPermissionsUnsupported', 'ErrTmuxSessionNameEmpty', 'ErrTmuxSessionNameInvalid', 'ErrTmuxSessionNameTooLong', 'ErrOldLayout', 'ErrUnknownVerb', 'ErrRowChanged', 'ErrTemplateUnreadable', 'ErrTemplateAgentMissing',
-  'ErrStoreBusy', 'ErrTrailWrite', 'ErrCantSend', 'ErrExperimentalAgentDisabled',
+  'ErrStoreBusy', 'ErrTrailWrite', 'ErrCantSend', 'ErrSessionInUse', 'ErrExperimentalAgentDisabled',
   'ErrAgentCapabilityUnsupported', 'ErrModelMissing', 'ErrHostCredentialMissing', 'ErrSubmissionUnconfirmed',
   'ErrTooManyIds', 'ErrInternal', 'ErrConfigMalformed', 'ErrSchemaMismatch',
   'ErrSchemaMigrationRequired', 'ErrStoreOpen', 'ErrClientClosed', 'ErrBunVersionTooOld',
@@ -146,7 +146,7 @@ export function errnoDetail(error: unknown) {
 // Literal constructor references: never infer a declared class from its name.
 function adConstructors({
   ErrCallerCwdUnreachable, ErrCwdMissing, ErrCwdNotAPath, ErrSpawnDeniedFlag, ErrReservedEnvKey, ErrAgentMissing, ErrAgentInvalid, ErrAgentArgsMismatch, ErrPermissionsUnsupported, ErrTmuxSessionNameEmpty, ErrTmuxSessionNameInvalid, ErrTmuxSessionNameTooLong, ErrOldLayout, ErrUnknownVerb, ErrRowChanged, ErrTemplateUnreadable, ErrTemplateAgentMissing,
-  ErrStoreBusy, ErrTrailWrite, ErrCantSend, ErrExperimentalAgentDisabled,
+  ErrStoreBusy, ErrTrailWrite, ErrCantSend, ErrSessionInUse, ErrExperimentalAgentDisabled,
   ErrAgentCapabilityUnsupported, ErrModelMissing, ErrHostCredentialMissing, ErrSubmissionUnconfirmed,
   ErrTooManyIds, ErrInternal, ErrConfigMalformed, ErrSchemaMismatch,
   ErrSchemaMigrationRequired, ErrStoreOpen, ErrClientClosed, ErrBunVersionTooOld,
@@ -180,7 +180,7 @@ function adConstructors({
     ['ErrTemplateUnreadable', ErrTemplateUnreadable],
     ['ErrTemplateAgentMissing', ErrTemplateAgentMissing],
     ['ErrStoreBusy', ErrStoreBusy], ['ErrTrailWrite', ErrTrailWrite],
-    ['ErrCantSend', ErrCantSend], ['ErrExperimentalAgentDisabled', ErrExperimentalAgentDisabled],
+    ['ErrCantSend', ErrCantSend], ['ErrSessionInUse', ErrSessionInUse], ['ErrExperimentalAgentDisabled', ErrExperimentalAgentDisabled],
     ['ErrAgentCapabilityUnsupported', ErrAgentCapabilityUnsupported], ['ErrModelMissing', ErrModelMissing],
     ['ErrHostCredentialMissing', ErrHostCredentialMissing], ['ErrSubmissionUnconfirmed', ErrSubmissionUnconfirmed],
     ['ErrTooManyIds', ErrTooManyIds], ['ErrInternal', ErrInternal],
