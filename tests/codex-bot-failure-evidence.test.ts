@@ -69,7 +69,7 @@ describe('closed Test 78 assertion reasons', () => {
     const hostile = new Error()
     Object.defineProperty(hostile, 'message', { get() { throw new Error(text) } })
     const inputs = [new Error(text), new Error(path), new Error(token), new Error('unreviewed-fixed-reason'),
-      ...['native-not-idle', 'mcp-recovery-log-invalid'].flatMap(reason => [new Error(reason + '\n' + text), new Error(path + reason), new Error(reason + '-suffix')]),
+      ...['native-not-idle', 'mcp-recovery-log-invalid', 'ad-readiness-executable-unavailable'].flatMap(reason => [new Error(reason + '\n' + text), new Error(path + reason), new Error(reason + '-suffix')]),
       { message: 'native-not-idle', text }, 'native-not-idle', null, hostile]
     const output = inputs.map(botEvidenceFailureReason)
     expect(output.every(value => value === 'evidence-unavailable-or-rejected')).toBe(true)
@@ -192,6 +192,49 @@ try { checkRouting() } catch (error) { return { error, journal: observedJournal 
 }
 
 describe('private bounded failure snapshots', () => {
+  test.each([
+    { name: 'current executable', value: 'executable_unavailable', expected: 'executable_unavailable' },
+    { name: 'current goal', value: 'resume_goal', expected: 'resume_goal' },
+    { name: 'legacy version', value: 'version_unqualified', expected: 'version_unqualified' },
+    { name: 'absent', value: undefined, expected: undefined },
+    ...[
+      ['null', null], ['empty', ''], ['number', 1], ['boolean', false],
+      ['benign unknown', 'private-readiness-context: diagnostic-excerpt'],
+      ['credential', fakeToken(BOT_TOKEN_PREFIX)],
+      ['leading space', ' executable_unavailable'], ['trailing space', 'resume_goal '],
+      ['case mismatch', 'VERSION_UNQUALIFIED'], ['decorated executable', 'executable_unavailable: diagnostic-excerpt'],
+      ['array', ['resume_goal']],
+      ['object', { reason: 'executable_unavailable', description: 'diagnostic-excerpt', token: fakeToken(BOT_TOKEN_PREFIX) }],
+    ].map(([name, value]) => ({ name, value, expected: 'unknown' })),
+  ])('actual capture readiness projection: $name', async ({ value, expected }) => {
+    const f = setup()
+    const reads: string[] = []
+    const fields = value === undefined ? {} : { readiness_unavailable: value }
+    // Poisoned source JSON is private input. Check the actual saved tree below.
+    writeFileSync(join(f.bot, 'initial-row.json'), JSON.stringify({ instance_id: 'cscb_codex78', ...fields }))
+    const result = await captureBotFailureEvidence({ ...f.options, row: async id => {
+      reads.push(id)
+      return JSON.stringify({ instance_id: id, agent: 'codex', state: 'pending', session_id: 'own-session', jsonl_path: f.rollout,
+        ...fields, nested: [{ ...fields }],
+      })
+    } }, {})
+    const kept = tree(f.options.directory)
+    for (const name of ['codex-bot/initial-row.json', 'ad-cscb_codex78.json', 'ad-cscb_peer78.json']) {
+      const row = JSON.parse(kept[name])
+      expect(row.instance_id).toBe(name.includes('peer') ? 'cscb_peer78' : 'cscb_codex78')
+      expect(Object.hasOwn(row, 'readiness_unavailable')).toBe(value !== undefined)
+      expect(row.readiness_unavailable).toBe(expected)
+      if (row.nested) expect(row.nested).toEqual([expected === undefined ? {} : { readiness_unavailable: expected }])
+    }
+    expect(result.incomplete).toBe(false)
+    expect(reads).toEqual(['cscb_codex78', 'cscb_peer78'])
+    assertNoLeak({ result, kept })
+    for (const text of Object.values(kept)) {
+      expect(text).not.toContain('private-readiness-context')
+      expect(text).not.toContain('diagnostic-excerpt')
+      if (typeof value === 'string' && expected === 'unknown' && value) expect(text).not.toContain(value)
+    }
+  })
   test('switch evidence retains only known compact and reminder enums, and launch identities without argv', async () => {
     const f = setup()
     const journal = [

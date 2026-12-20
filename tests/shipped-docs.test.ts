@@ -1,7 +1,7 @@
 import { CODEX_BOTS_REQUIRED_PHRASE, CODEX_BOTS_UPGRADE_INSTRUCTION, buildBelowCodexBotsFloorMessage, FOUND_BY_RUNTIME_RECHECK } from '../src/ad-version-gate.ts'
 import { AD_BELOW_CODEX_BOTS_FLOOR } from '../src/install-check-labels.ts'
 import { CI_AD_RUNTIME_VERSION, INSTALL_PAIR_AD_VERSION, PRE_CODEX_BOTS_AD_VERSION } from './test-helpers/agent-director-versions.ts'
-import { CLAUDE_PROFILE, CODEX_PROFILE, SUPPORTED_AGENTS, SUPPORTED_CODEX_VERSION, CODEX_READINESS_VERSION_UNQUALIFIED_LINE, CODEX_READINESS_RESUME_GOAL_LINE, CODEX_READINESS_UNKNOWN_LINE, agentProfileFor } from '../src/agent-profiles.ts'
+import { CLAUDE_PROFILE, CODEX_PROFILE, SUPPORTED_AGENTS, CODEX_READINESS_EXECUTABLE_UNAVAILABLE_LINE, CODEX_READINESS_VERSION_UNQUALIFIED_LINE, CODEX_READINESS_RESUME_GOAL_LINE, CODEX_READINESS_UNKNOWN_LINE, agentProfileFor } from '../src/agent-profiles.ts'
 import { AGENT_DELIVERY_TEMPLATE_NAMES, DEFAULT_STORE_PATH } from '../src/agent-director-client.ts'
 import { deliveryLaunchFailureNameOf, AD_ERROR_CLASS_CONFLICT, AD_ERROR_CLASS_UNAVAILABLE } from '../src/ad-error-class.ts'
 import { errDeliveryMissing, errDeliveryUnsupported, errTmuxKillFailed, KILL_FAILED_DESCRIPTIONS, STUB_SURVIVOR_PIDS } from './test-helpers/agent-director-stub.ts'
@@ -402,7 +402,7 @@ import {
 } from '../src/kill-failure-alert.ts'
 import { ONSET_TEMPLATES, tmuxServerChangedOnset } from '../src/outage-state.ts'
 import { THREAD_MEMORY_LOOKUP_METHODS, type ThreadMemoryLookupMethod } from '../src/thread-memory.ts'
-import { STUCK_LAUNCH_HELD_HEAD, STUCK_LAUNCH_RELAUNCHING_HEAD } from '../src/pending-row.ts'
+import { STUCK_LAUNCH_HELD_HEAD, STUCK_LAUNCH_RELAUNCHING_HEAD, stuckLaunchRelaunchingText } from '../src/pending-row.ts'
 import { renderLogMessageText } from '../src/persona-connection-errors.ts'
 import {
   buildDeliveryDiagnostic, SYSTEM_PROMPT_UNWRITABLE,
@@ -12754,47 +12754,161 @@ const AGENT_REUPGRADE_ELEMENT = 'the re-upgrade from 0.19.5 is the linked one-st
 /** The re-upgrade route by starting release (the re-upgrade line, Task t2.1yd.7f.ob `## Decisions`), read with link targets. */
 const REUPGRADE_FROM_0195 = /\bfrom 0\.19\.5\b[^.]*\bone-step upgrade\b[^.]*\[Upgrading to agent selection\]\(#upgrading-to-agent-selection\)/i
 const REUPGRADE_FROM_0194 = /\bfrom 0\.19\.4 or earlier\b[^.]*\binstall the 0\.19\.4 bridge\b/i
+
+/** Positive content associations only. Negative/preservation predicates use readinessGroup or a direct governed phrase. */
+function readinessClause(a: RegExp, b: RegExp): RegExp {
+  return new RegExp(`(?:${a.source})[^.;!?]*?(?:${b.source})|(?:${b.source})[^.;!?]*?(?:${a.source})`, 'i')
+}
+
+/** A complete noun list under one predicate. Only named members/connectors may occur inside it; order is free. */
+function readinessGroup(prefix: RegExp, members: readonly RegExp[], suffix: RegExp): RegExp {
+  const member = `(?:${members.map(item => `(?:${item.source})`).join('|')})`
+  const separator = '(?:, (?:and |or )?| (?:and|or) |/)'
+  const allMembers = members.map(item =>
+    `(?=(?:${member}${separator})*(?:${item.source})(?=${separator}|(?:${suffix.source})))`).join('')
+  return new RegExp(`(?:${prefix.source})${allMembers}${member}(?:${separator}${member})*(?:${suffix.source})`, 'i')
+}
+
+const NO_RUNTIME_CODEX_CHECK = /\b(?:checks? no runtime Codex version|(?:no|without) (?:normalization or )?runtime Codex version check|(?:does not|never) check(?:s)? (?:the )?runtime Codex version)\b/i
+const NO_CHOICE = /\b(?:no choice|without (?:a |any )?choice)\b/i
+const GOAL_LOOKUP = /\b(?:provider(?: or goal|\/goal)?|goal) lookup\b/i
+const NO_REASON_ECHO = readinessGroup(/\bno raw (?:value|input) or (?:an? )?excerpt reaches /,
+  [/Slack/, /(?:the )?server log/], /(?=[,.;!?]|$)/)
+const NO_REASON_ECHO_ARCHITECTURE = readinessGroup(/\b(?:without echoing input or an excerpt|never echoes raw values or excerpts) to /,
+  [/Slack/, /logs/], /(?=[,.;!?]|$)/)
+const NO_PENDING_INPUT = readinessGroup(/\b(?:sends? no|never sends?|does not send) /,
+  [/first prompt/, /`allow_pending`/], /(?=[,.;!?]|$)/)
+const NO_READ_FALLBACK = readinessGroup(/\b(?:use |uses )?no /,
+  [/Light list row/, /cache/, /extra call/], /(?=[.;!?]|$)/)
+const NO_LAUNCH_AUTHORITY = readinessGroup(/\bno /,
+  [/input/, /abort/, /relaunch/], / authority(?: is (?:added|granted))?(?=[,.;!?]|$)/)
+const PRESERVED_REMEDIES = readinessGroup(/\b(?:does not bypass|preserves?|retains?) (?:the )?/,
+  [/ownership checks/, /attach suppression/], /(?: below)?(?=[.;!?]|$)/)
+const PRESERVED_RECOVERY = readinessGroup(/\b/,
+  [/grace\/bound/, /(?:the )?one owned-launch abort/, /human-only remedies/, /attach suppression/, /episode endings/],
+  / (?:(?:stay|remain|are) )?(?:unchanged|preserved)\b/)
+const NO_AGENT_REASON_LINE = readinessGroup(/\b/,
+  [/Claude/, /(?:an? )?unknown Row Agent/], / (?:supplies?|adds?|renders?) (?:none|no line)\b/)
+const NO_REASON_OR_CLAUDE_LINE = readinessGroup(/\b/,
+  [/(?:(?:an?|the) )?absent reason/, /Claude row/], / (?:adds?|renders?|produces?) no line\b/)
+
+/** Compare the builder's two branches to obtain only the reasonless closing, with no copied runtime quotation. */
+function reasonlessRelaunchEnding(): string {
+  const key = 'readiness-doc-contract'
+  const reasonless = stuckLaunchRelaunchingText(key, DIALOG_READY_TIMEOUT_MS)
+  const reasonBearingHead = stuckLaunchRelaunchingText(key, DIALOG_READY_TIMEOUT_MS, {
+    agent: CODEX_PROFILE.agent, readiness_unavailable: 'resume_goal',
+  }).split('\n')[0]!
+  if (!reasonless.startsWith(reasonBearingHead)) throw new Error('relaunch notice branches no longer share their explanation')
+  return reasonless.slice(reasonBearingHead.length).trim()
+}
+
 const AGENT_DOC_ROWS: readonly (readonly [file: string, row: DocRow])[] = [
   [DEBUG_SKILL_FILE, [
     'Readiness Reason: every profile-owned fix stays in the stuck-launch entry',
     sectionOf(DEBUG_SKILL_FILE, LAUNCH_STUCK_SKILL_HEADING),
-    [CODEX_READINESS_VERSION_UNQUALIFIED_LINE, CODEX_READINESS_RESUME_GOAL_LINE, CODEX_READINESS_UNKNOWN_LINE],
+    [
+      CODEX_READINESS_EXECUTABLE_UNAVAILABLE_LINE, CODEX_READINESS_VERSION_UNQUALIFIED_LINE,
+      CODEX_READINESS_RESUME_GOAL_LINE, CODEX_READINESS_UNKNOWN_LINE,
+      readinessClause(/\bcurrent\b/, /`executable_unavailable`/), readinessClause(/\bcurrent\b/, /`resume_goal`/),
+      readinessClause(/`version_unqualified`/, /\blegacy\b/),
+      readinessClause(/only a retained Launch/, /older Agent Manager/),
+      /prescrib\w* no version|no version is prescribed/i,
+      /does not diagnose a missing program|is not a missing-program diagnosis/i,
+      /absent reason (?:adds?|renders?|produces?) no line|no line is (?:added|rendered) for an absent reason/i,
+      NO_AGENT_REASON_LINE,
+      /including an? empty string, (?:produces?|renders?) only the fixed unknown line|empty strings? (?:produce|render)s? only the fixed unknown line/i,
+      NO_REASON_ECHO,
+      /No trimming or case conversion|neither trimming nor case conversion/i,
+      /no input authority|no authority to send input/i,
+      /sends no first prompt|never sends a first prompt/i,
+      NO_PENDING_INPUT,
+      /reads no screen|no screen is read/i, /no Codex-specific timer/i,
+    ],
   ]],
   [TROUBLESHOOTING_DOC, [
     'Readiness Reason: every profile-owned fix stays in the stuck-launch entry',
     unitOf(TROUBLESHOOTING_DOC, TROUBLESHOOTING_HEADING, '**A persona posts a *Launch stuck* or *Session not starting* notice**', true),
     [
       () => code(codeSpans(CODEX_READINESS_VERSION_UNQUALIFIED_LINE)[0]!),
-      `install ${CODEX_PROFILE.displayName} ${SUPPORTED_CODEX_VERSION}`,
-      code('[launch] codex_path'),
+      () => CODEX_READINESS_VERSION_UNQUALIFIED_LINE.split('. ')[1]!.replace(/\.$/, ''),
+      readinessClause(/`version_unqualified`/, /\blegacy\b/), readinessClause(/`version_unqualified`/, /retained Launch/),
+      /prescrib\w* no version|no version is prescribed/i,
+      () => code(codeSpans(CODEX_READINESS_EXECUTABLE_UNAVAILABLE_LINE)[0]!),
+      readinessClause(/`executable_unavailable`/, /\bcurrent\b/),
+      readinessClause(/`executable_unavailable`/, /\binstallation\b/),
+      readinessClause(/`executable_unavailable`/, /`PATH`/), readinessClause(/`executable_unavailable`/, /`\[launch\] codex_path`/),
       () => code(codeSpans(CODEX_READINESS_RESUME_GOAL_LINE)[0]!),
-      /a human opens the Bot.s pane/i, /answers any resume-goal choice/i, /gives it a first prompt there/i,
-      CODEX_READINESS_UNKNOWN_LINE,
+      readinessClause(/`resume_goal`/, /\bhuman\b/), readinessClause(/`resume_goal`/, /(?:displayed|resume-goal) choice/),
+      readinessClause(/`resume_goal`/, /first prompt/), readinessClause(/`resume_goal`/, /Bot.s pane/),
+      readinessClause(GOAL_LOOKUP, /(?:may|can) fail/), readinessClause(GOAL_LOOKUP, NO_CHOICE),
+      NO_RUNTIME_CODEX_CHECK, readinessClause(/older Codex/, /no version-specific notice/),
+      readinessClause(/Launch stuck/, /relaunches automatically|automatic relaunch/),
+      /no human action only when reasonless|only (?:its |the )?reasonless (?:form )?(?:needs|requires) no human action/i,
+      /checked owner\/session (?:steps|remedies)/i, /attach only if the notice (?:permits|lists|allows)/i,
+      /human-only|for a human only/i,
       docLink(TROUBLESHOOTING_DOC, DEBUG_SKILL_FILE, headingSlug(`Symptom: ${LAUNCH_STUCK_SKILL_HEADING.slice('## '.length)}`)),
+      docLink(TROUBLESHOOTING_DOC, DEBUG_SKILL_FILE, 'codex-executable-and-sign-in'),
     ],
   ]],
   [DEBUG_SKILL_FILE, ['Readiness Reason: grace, bound and human-only instructions remain unchanged', sectionOf(DEBUG_SKILL_FILE, LAUNCH_STUCK_SKILL_HEADING), [
     `the later of ${DIALOG_READY_TIMEOUT_MS / 60_000} minutes`, code('pending_grace_seconds'),
     `plus ${AD_LAUNCH_BOUND_GRACE_ADDEND_SECONDS} s`,
-    /no screen is read and no startup Enter is sent/i,
+    /no screen is read|reads no screen/i, /no startup Enter is sent|sends no startup Enter/i,
     /for a human only|remedies are a human.s/i, /never launches over it/i,
+    /server (?:made|started) it since its last start/i, /row still (?:shows|reports) (?:the same|that) identity/i,
+    /server restart forgets? (?:the )?launches|launches are forgotten (?:on|after) (?:a )?server restart/i,
+    /no `send-keys` (?:on|for) this launch (?:was|is) refused as not interactive/i,
+    /not already (?:the |a )?relaunch/i, /(?:end|abort) (?:runs |happens |occurs )?once per stuck launch/i,
+    () => readinessClause(/no Readiness Reason|reasonless/, new RegExp(escapeRegExp(`"${reasonlessRelaunchEnding()}"`))),
+    /(?:With a reason it|a reason-bearing notice) (?:keeps|retains) the (?:automatic )?(?:abort\/relaunch|automatic relaunch) explanation/i,
+    PRESERVED_REMEDIES,
   ]]],
-  [DEBUG_SKILL_FILE, ['Readiness Reason: supported executable and selected-folder sign-in fixes', sectionOf(DEBUG_SKILL_FILE, '### Codex executable and sign-in'), [
-    `${CODEX_PROFILE.displayName} ${SUPPORTED_CODEX_VERSION}`, 'Supported Codex Version',
-    code('[launch] codex_path'),
+  [DEBUG_SKILL_FILE, ['Readiness Reason: missing executable and selected-folder sign-in fixes', sectionOf(DEBUG_SKILL_FILE, '### Codex executable and sign-in'), [
+    () => code(codeSpans(CODEX_READINESS_EXECUTABLE_UNAVAILABLE_LINE)[0]!),
+    readinessClause(/missing executable|`executable_unavailable`/, /\binstallation\b/),
+    readinessClause(/\binstallation\b/, /`PATH`/), code('[launch] codex_path'),
+    NO_RUNTIME_CODEX_CHECK, readinessClause(/older Codex/, /no version-specific notice/),
+    /legacy reason/i,
     `${CODEX_PROFILE.agentFolder.environmentKey}="<absolute persona Agent Folder>" ${CODEX_PROFILE.signInCommand}`,
-    /bot launcher user/i, /explicitly select the default folder/i,
+    /bot launcher user/i, readinessClause(/explicitly (?:select|set)/, /default folder/),
+    `${CODEX_PROFILE.agentFolder.environmentKey}="$HOME/${CODEX_PROFILE.agentFolder.defaultSubdir}" ${CODEX_PROFILE.signInCommand}`,
+    /(?:Do not|never) use an unrelated inherited `CODEX_HOME`/i,
   ]]],
   [TROUBLESHOOTING_DOC, ['Readiness Reason: sign-in selects the Bot Agent Folder',
     unitOf(TROUBLESHOOTING_DOC, TROUBLESHOOTING_HEADING, 'For Codex,'), [
     code(CODEX_PROFILE.signInCommand), code(CODEX_PROFILE.agentFolder.environmentKey), /explicitly set/i, /persona.s folder/i,
+    /including the default/i,
   ]]],
   [ARCHITECTURE_FILE, ['Adding an Agent item (k) owns Readiness Reason fixes in the profile', text => {
     const section = requiredSection(text, '## Adding an Agent', ARCHITECTURE_FILE)
     const rows = firstTable(section).rows.filter(([fact]) => /\(k\)/.test(fact))
     if (rows.length !== 1) throw new Error('Adding an Agent requires exactly one item (k)')
     return flat(rows[0].join(' '))
-  }, ['readinessReasonLine', 'src/agent-profiles.ts', /Readiness Reason/i, /fix/i, /unknown/i]]],
+  }, [
+    'readinessReasonLine', 'src/agent-profiles.ts', /Readiness Reason/i, /fix/i, /unknown/i,
+    readinessClause(/post-sweep/, /full `get`/), readinessClause(/observation/, /Running Agent/),
+    readinessClause(/Agent Switch/, /pending (?:its )?next Launch/), /after server restart/i,
+    /no configured-Agent fallback|never falls back to the configured Agent/i,
+    NO_READ_FALLBACK,
+    () => code(codeSpans(CODEX_READINESS_EXECUTABLE_UNAVAILABLE_LINE)[0]!),
+    readinessClause(/\bcurrent\b/, /`executable_unavailable`/),
+    readinessClause(/`executable_unavailable`/, /\binstallation\b/),
+    readinessClause(/`executable_unavailable`/, /`PATH`/), readinessClause(/`executable_unavailable`/, /`\[launch\] codex_path`/),
+    () => code(codeSpans(CODEX_READINESS_RESUME_GOAL_LINE)[0]!),
+    readinessClause(/\bcurrent\b/, /`resume_goal`/),
+    readinessClause(/`resume_goal`/, /Bot.s pane/), readinessClause(/`resume_goal`/, /displayed resume-goal choice/),
+    readinessClause(/`resume_goal`/, /first prompt/),
+    readinessClause(GOAL_LOOKUP, /(?:may|can) fail/), readinessClause(GOAL_LOOKUP, NO_CHOICE),
+    readinessClause(/`version_unqualified`/, /\blegacy\b/), readinessClause(/`version_unqualified`/, /retained Launch/),
+    () => CODEX_READINESS_VERSION_UNQUALIFIED_LINE.split('. ')[1]!.replace(/\.$/, ''),
+    /prescrib\w* no version|no version is prescribed/i,
+    NO_REASON_OR_CLAUDE_LINE,
+    /including empty, (?:renders?|produces?) only|empty values? (?:render|produce)s? only/i, CODEX_READINESS_UNKNOWN_LINE,
+    NO_REASON_ECHO_ARCHITECTURE, NO_RUNTIME_CODEX_CHECK,
+    /no normalization|without normalization/i,
+    PRESERVED_RECOVERY, NO_LAUNCH_AUTHORITY,
+  ]]],
   [CONFIGURATION_DOC, ['required supported declaration and per-persona refusal', sectionOf(CONFIGURATION_DOC, '## Personas (config.json)'), [
     code('agent'), /required/i, code('"claude"'), /supported/i,
     /refus/i, /other (?:Bots|personas)/i,
@@ -12953,6 +13067,100 @@ describe('required Agent documentation after the one-step upgrade decision', () 
       expect({ element, item: String(item), rejected: docRowProblems(passage, [item], edited).length > 0 })
         .toEqual({ element, item: String(item), rejected: true })
     }
+  })
+
+  test.each([
+    [DEBUG_SKILL_FILE, 'Readiness Reason: every profile-owned fix stays in the stuck-launch entry',
+      readinessClause(/`version_unqualified`/, /\blegacy\b/), /\blegacy\b/i, 'current'],
+    [TROUBLESHOOTING_DOC, 'Readiness Reason: every profile-owned fix stays in the stuck-launch entry',
+      readinessClause(/`version_unqualified`/, /\blegacy\b/), /\blegacy\b/i, 'current'],
+    [TROUBLESHOOTING_DOC, 'Readiness Reason: every profile-owned fix stays in the stuck-launch entry',
+      readinessClause(GOAL_LOOKUP, NO_CHOICE), NO_CHOICE, 'a required visible choice'],
+    [TROUBLESHOOTING_DOC, 'Readiness Reason: every profile-owned fix stays in the stuck-launch entry',
+      NO_RUNTIME_CODEX_CHECK, /\bno\b/i, 'every'],
+    [DEBUG_SKILL_FILE, 'Readiness Reason: missing executable and selected-folder sign-in fixes',
+      NO_RUNTIME_CODEX_CHECK, /\bno\b/i, 'every'],
+    [ARCHITECTURE_FILE, 'Adding an Agent item (k) owns Readiness Reason fixes in the profile',
+      readinessClause(GOAL_LOOKUP, NO_CHOICE), NO_CHOICE, 'a required visible choice'],
+    [ARCHITECTURE_FILE, 'Adding an Agent item (k) owns Readiness Reason fixes in the profile',
+      NO_RUNTIME_CODEX_CHECK, /\bno\b/i, 'mandatory'],
+  ] as const)('sensitivity: %s rejects reversing %s: %s', (file, element, scope, polarity, replacement) => {
+    const [, passage, required] = AGENT_DOC_ROWS.find(([name, [title]]) => name === file && title === element)![1]
+    const text = operatorText(file)
+    expect(docRowProblems(passage, required, text)).toEqual([])
+    const edited = text.replace(new RegExp(rawGapSource(scope.source), 'gi'), clause => clause.replace(polarity, replacement))
+    expect(edited).not.toBe(text)
+    expect(passage(edited)).not.toBe(passage(text))
+    expect(docRowProblems(passage, required, edited).length).toBeGreaterThan(0)
+  })
+
+  test.each([
+    [TROUBLESHOOTING_DOC, 'Readiness Reason: every profile-owned fix stays in the stuck-launch entry',
+      /Older Codex[^.]*runtime Codex version\./i,
+      'CSCB does not check the runtime Codex version, so older Codex may get no version-specific notice.'],
+    [ARCHITECTURE_FILE, 'Adding an Agent item (k) owns Readiness Reason fixes in the profile',
+      /grace\/bound[^.]*stay unchanged/i,
+      'human-only remedies, episode endings, grace/bound, attach suppression and the one owned-launch abort remain preserved'],
+    [DEBUG_SKILL_FILE, 'Readiness Reason: every profile-owned fix stays in the stuck-launch entry',
+      /The current reasons[^.]*\./i,
+      '`resume_goal` and `executable_unavailable` are the current reasons.'],
+    [ARCHITECTURE_FILE, 'Adding an Agent item (k) owns Readiness Reason fixes in the profile',
+      /no input[^.;]*relaunch authority is added/i,
+      'no relaunch, input or abort authority is added, but the notice wording can change'],
+  ] as const)('positive rewording: %s: %s tolerates reordered policy clauses', (file, element, pattern, replacement) => {
+    const [, passage, required] = AGENT_DOC_ROWS.find(([name, [title]]) => name === file && title === element)![1]
+    const text = operatorText(file)
+    const edited = text.replace(new RegExp(rawGapSource(pattern.source), 'i'), () => replacement)
+    expect(edited).not.toBe(text)
+    expect(passage(edited)).not.toBe(passage(text))
+    expect(docRowProblems(passage, required, edited)).toEqual([])
+  })
+
+  test.each(([
+    ...['input', 'abort', 'relaunch'].map(authority => [ARCHITECTURE_FILE,
+      'Adding an Agent item (k) owns Readiness Reason fixes in the profile',
+      /no input[^.;]*relaunch authority(?: is added)?/i, `adds no ${authority} authority`, `only ${authority} authority denied`] as const),
+    [DEBUG_SKILL_FILE, 'Readiness Reason: grace, bound and human-only instructions remain unchanged',
+      /does not bypass[^.;]*attach suppression below/i,
+      'preserves the ownership checks but bypasses attach suppression below', 'second remedy bypassed'],
+    [ARCHITECTURE_FILE, 'Adding an Agent item (k) owns Readiness Reason fixes in the profile',
+      /grace\/bound[^.;]*stay unchanged/i,
+      'grace/bound unchanged, the one owned-launch abort is removed, human-only remedies, attach suppression and episode endings stay unchanged', 'owned abort removed'],
+    [ARCHITECTURE_FILE, 'Adding an Agent item (k) owns Readiness Reason fixes in the profile',
+      /use no Light list row[^.;]*extra call/i,
+      'use no Light list row, but use a cache and an extra call', 'cache and extra call allowed'],
+    [DEBUG_SKILL_FILE, 'Readiness Reason: every profile-owned fix stays in the stuck-launch entry',
+      /CSCB sends no first prompt or `allow_pending`/i,
+      'CSCB sends no first prompt but uses `allow_pending`', 'allow_pending allowed'],
+    [DEBUG_SKILL_FILE, 'Readiness Reason: every profile-owned fix stays in the stuck-launch entry',
+      /no raw value or excerpt reaches Slack or the server log/i,
+      'no raw value or excerpt reaches Slack, but it reaches the server log', 'reason reaches server log'],
+    [DEBUG_SKILL_FILE, 'Readiness Reason: every profile-owned fix stays in the stuck-launch entry',
+      /Claude or an unknown Row Agent supplies none/i,
+      'Claude supplies none, but an unknown Row Agent supplies a reason line', 'unknown Agent gains a reason line'],
+    [ARCHITECTURE_FILE, 'Adding an Agent item (k) owns Readiness Reason fixes in the profile',
+      /An absent reason or Claude row adds no line/i,
+      'An absent reason adds no line, but a Claude row adds a line', 'Claude gains a reason line'],
+  ] as const).map(([file, element, pattern, replacement, label]) => ({ file, element, pattern, replacement, label })))(
+    'policy predicate counterexample: $label', ({ file, element, pattern, replacement }) => {
+    const [, passage, required] = AGENT_DOC_ROWS.find(([name, [title]]) => name === file && title === element)![1]
+    const text = operatorText(file)
+    expect(docRowProblems(passage, required, text)).toEqual([])
+    const edited = text.replace(new RegExp(rawGapSource(pattern.source), 'i'), () => replacement)
+    expect(edited).not.toBe(text)
+    expect(passage(edited)).not.toBe(passage(text))
+    expect(docRowProblems(passage, required, edited).length).toBeGreaterThan(0)
+  })
+
+  test('the source-derived reasonless check rejects an obsolete reasonless ending in memory', () => {
+    const [, passage, required] = AGENT_DOC_ROWS.find(([, [title]]) => title === 'Readiness Reason: grace, bound and human-only instructions remain unchanged')![1]
+    const text = operatorText(DEBUG_SKILL_FILE)
+    expect(docRowProblems(passage, required, text)).toEqual([])
+    const quotedEnding = `"${reasonlessRelaunchEnding()}"`
+    const edited = text.replace(rawLiteral(quotedEnding), () => '"Obsolete closing for this probe."')
+    expect(passage(edited)).not.toBe(passage(text))
+    const sourceRule = required.find(item => typeof item === 'function')!
+    expect(docRowProblems(passage, required, edited)).toContain(`lacks ${String(resolveItem(sourceRule))}`)
   })
 
   test('the shipped required note links the maintained procedure and survives publishing, with no bridge note', () => {

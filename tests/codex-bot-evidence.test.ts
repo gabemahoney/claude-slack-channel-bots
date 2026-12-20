@@ -1,5 +1,5 @@
 /** Synthetic refusal controls, never native acceptance or native execution. */
-import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
+import { expectRejection, expectRejectionToThrow, expectResolution } from './test-helpers/promise-assertions.ts'
 import { describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -1779,7 +1779,60 @@ bot_leg n3 echo independent
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
-test('stop-start records only server presence and a closed reason, and both AD rows must have stopped', async () => {
+test.each([
+  { name: 'current executable', value: 'executable_unavailable', projected: 'executable_unavailable', failure: 'ad-readiness-executable-unavailable' },
+  { name: 'current goal', value: 'resume_goal', projected: 'resume_goal', failure: 'ad-readiness-resume-goal' },
+  { name: 'legacy version', value: 'version_unqualified', projected: 'version_unqualified', failure: 'ad-readiness-version-unqualified' },
+  { name: 'absent', value: undefined, projected: null, failure: null },
+  ...[
+    ['benign unknown', 'private-readiness-context: diagnostic-excerpt'],
+    ['credential', fakeToken(BOT_TOKEN_PREFIX)],
+    ['leading space', ' executable_unavailable'],
+    ['trailing space', 'resume_goal '],
+    ['case mismatch', 'VERSION_UNQUALIFIED'],
+    ['decorated executable', 'executable_unavailable: diagnostic-excerpt'],
+    ['empty', ''], ['null', null], ['number', 1], ['boolean', false],
+    ['array', ['resume_goal']],
+    ['object', { reason: 'executable_unavailable', description: 'diagnostic-excerpt', token: fakeToken(BOT_TOKEN_PREFIX) }],
+  ].map(([name, value]) => ({ name, value, projected: 'unknown', failure: 'ad-readiness-unknown' })),
+])('actual stopped/ready readiness projection: $name', async ({ value, projected, failure }) => {
+  const before = transitionFixture().before
+  const stopped = new Function('row', 'args', 'save', 'json', 'join', 'dir', 'proof',
+    `return (async()=>{${observationBranch('stopped', 'row')}})()`)
+  const saved: Record<string, unknown> = {}, reads: (string | undefined)[] = []
+  await expectResolution(stopped(async (id?: string) => {
+    reads.push(id)
+    return id ? { agent: 'claude', state: 'missing' }
+      : { ...before, state: 'ended', readiness_unavailable: value, description: 'private-readiness-context', argv: [LEAK_SENTINEL] }
+  }, ['true', 'true'], (name: string, output: unknown) => { saved[name] = output }, () => before, join, '/private', botProof))
+  expect(reads).toEqual([undefined, 'cscb_peer78'])
+  expect(saved).toEqual({ 'stop-start.json': { serverPresent: true, readiness: projected } })
+
+  const ready = new Function('row', 'remember', 'proof', 'args', `const command = 'ready'; return (async()=>{${observationBranch('ready', 'expect-input')}})()`)
+  const errors: unknown[] = [], diagnostics: string[] = []
+  for (const state of ['pending', 'waiting']) {
+    const reads: string[] = []
+    const result = ready(async (id: string) => {
+      reads.push(id)
+      return { ...before, state, labels: { tag_prompt: '1' }, ...(value === undefined ? {} : { readiness_unavailable: value }) }
+    }, () => {}, botProof, [instance])
+    if (failure === null && state === 'waiting') await expectResolution(result)
+    else {
+      const error = await expectRejection(result)
+      errors.push(error)
+      expect(error).toBeInstanceOf(Error)
+      expect((error as Error).message).toBe(failure ?? 'ad-not-ready')
+      diagnostics.push(`FAIL: codex-bot ${botEvidenceFailureReason(error)}`)
+      expect(diagnostics.at(-1)).toBe(`FAIL: codex-bot ${failure ?? 'ad-not-ready'}`)
+    }
+    expect(reads).toEqual([instance])
+  }
+  assertNoLeak({ saved, errors, diagnostics })
+  const captured = JSON.stringify({ saved, diagnostics })
+  for (const excerpt of ['private-readiness-context', 'diagnostic-excerpt']) expect(captured).not.toContain(excerpt)
+})
+
+test('stop-start requires server presence, an empty tmux and both stopped AD rows', async () => {
   const before = transitionFixture().before, peer = { agent: 'claude', state: 'missing' }
   const branch = new Function('row', 'args', 'save', 'json', 'join', 'dir', 'proof',
     `return (async()=>{${observationBranch('stopped', 'row')}})()`)
@@ -1794,11 +1847,7 @@ test('stop-start records only server presence and a closed reason, and both AD r
   await expectRejectionToThrow(run(true, 'ended', 'missing', false), 'stop-start-bots-not-stopped')
   await expectRejectionToThrow(run(true, 'waiting'), 'stop-start-bots-not-stopped')
   await expectRejectionToThrow(run(true, 'ended', 'working'), 'stop-start-bots-not-stopped')
-  const ready = new Function('row', 'remember', 'proof', 'args', `const command = 'ready'; return (async()=>{${observationBranch('ready', 'expect-input')}})()`)
-  for (const state of ['pending', 'waiting']) {
-    const row = { ...before, state, labels: { tag_prompt: '1' }, readiness_unavailable: 'resume_goal' }
-    await expectRejectionToThrow(ready(async () => row, () => {}, botProof, [instance]), 'ad-readiness-resume-goal')
-  }
+  assertNoLeak(saved)
 })
 
 test('guarded private tmux setup retains the empty server identity and cleanup targets its socket', async () => {

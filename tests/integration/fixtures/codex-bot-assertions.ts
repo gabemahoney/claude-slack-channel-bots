@@ -253,6 +253,7 @@ async function main() {
       } else if (command === 'ready') {
         if (value.readiness_unavailable !== undefined) {
           const reason = proof.botReadinessReason(value.readiness_unavailable)
+          if (reason === 'executable_unavailable') throw new Error('ad-readiness-executable-unavailable')
           if (reason === 'resume_goal') throw new Error('ad-readiness-resume-goal')
           if (reason === 'version_unqualified') throw new Error('ad-readiness-version-unqualified')
           throw new Error('ad-readiness-unknown')

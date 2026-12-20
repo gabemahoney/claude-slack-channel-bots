@@ -186,7 +186,7 @@ import {
   type OutageClass,
 } from '../src/outage-state.ts'
 import { STUCK_LAUNCH_HUMAN_ONLY_LINE, stuckLaunchAttachRemedyLine, stuckLaunchHeldText, stuckLaunchRelaunchingText, type StuckLaunchReadinessFields } from '../src/pending-row.ts'
-import { CLAUDE_PROFILE, CODEX_PROFILE, CODEX_READINESS_VERSION_UNQUALIFIED_LINE, CODEX_READINESS_RESUME_GOAL_LINE, CODEX_READINESS_UNKNOWN_LINE } from '../src/agent-profiles.ts'
+import { CLAUDE_PROFILE, CODEX_PROFILE, CODEX_READINESS_EXECUTABLE_UNAVAILABLE_LINE, CODEX_READINESS_VERSION_UNQUALIFIED_LINE, CODEX_READINESS_RESUME_GOAL_LINE, CODEX_READINESS_UNKNOWN_LINE } from '../src/agent-profiles.ts'
 import { buildPromptPostedWithoutTsLine, buildWedgeWarningText } from '../src/permission-poller.ts'
 import { describeThrownValue, MAX_LOGGED_MESSAGE_LENGTH, describeSlackCallFailure } from '../src/persona-connection-errors.ts'
 import { buildHoldSettleFailedLine } from '../src/persona-destination-hold.ts'
@@ -652,23 +652,26 @@ const STUCK_LAUNCH_FORMS = [
 const UNKNOWN_READINESS_INPUTS: readonly (readonly [label: string, reason: string])[] = [
   ['benign unknown', 'READINESS-RAW-SENTINEL-7f3a'],
   ['token-bearing unknown', fakeToken(BOT_TOKEN_PREFIX, 'readiness')],
-  ['known prefix', 'prefix-version_unqualified'],
+  ['known prefix', 'prefix-executable_unavailable'],
   ['known suffix', 'resume_goal-suffix'],
-  ['leading whitespace', ' version_unqualified'],
+  ['leading whitespace', ' executable_unavailable'],
   ['trailing whitespace', 'resume_goal '],
-  ['case change', 'VERSION_UNQUALIFIED'],
+  ['case change', 'EXECUTABLE_UNAVAILABLE'],
   ['empty string', ''],
   ['markup', '<!channel>&<@U0READINESS>'],
   ['newline', 'resume_goal\nREADINESS-INJECTED-LINE'],
+  ['long benign unknown', 'READINESS-LONG-RAW-SENTINEL-7f3a'.repeat(200)],
 ]
 const STUCK_LAUNCH_READINGS: readonly {
   label: string; row?: StuckLaunchReadinessFields; expected?: string; raw?: string
 }[] = [
   { label: 'legacy no row' },
+  { label: 'executable_unavailable', row: { agent: CODEX_PROFILE.agent, readiness_unavailable: 'executable_unavailable' }, expected: CODEX_READINESS_EXECUTABLE_UNAVAILABLE_LINE },
   { label: 'version_unqualified', row: { agent: CODEX_PROFILE.agent, readiness_unavailable: 'version_unqualified' }, expected: CODEX_READINESS_VERSION_UNQUALIFIED_LINE },
   { label: 'resume_goal', row: { agent: CODEX_PROFILE.agent, readiness_unavailable: 'resume_goal' }, expected: CODEX_READINESS_RESUME_GOAL_LINE },
   ...UNKNOWN_READINESS_INPUTS.map(([label, raw]) => ({ label, raw, row: { agent: CODEX_PROFILE.agent, readiness_unavailable: raw }, expected: CODEX_READINESS_UNKNOWN_LINE })),
   { label: 'absent reason', row: { agent: CODEX_PROFILE.agent } },
+  { label: 'Claude executable reason', row: { agent: CLAUDE_PROFILE.agent, readiness_unavailable: 'executable_unavailable' } },
   { label: 'Claude version reason', row: { agent: CLAUDE_PROFILE.agent, readiness_unavailable: 'version_unqualified' } },
   { label: 'Claude resume reason', row: { agent: CLAUDE_PROFILE.agent, readiness_unavailable: 'resume_goal' } },
   { label: 'Claude unknown reason', row: { agent: CLAUDE_PROFILE.agent, readiness_unavailable: fakeToken(BOT_TOKEN_PREFIX, 'claude-readiness') } },
@@ -1513,13 +1516,13 @@ describe('a Slack notice quoting agent-director escapes its description exactly 
 })
 
 describe('the notice catalogue is complete (to, and every named Slack notice)', () => {
-  test('every stuck-launch form covers both reasons, every unknown boundary and every no-line control', () => {
+  test('every stuck-launch form covers current and legacy reasons, every unknown boundary and every no-line control', () => {
     // Independent required dimensions: deleting a form or reading from the
     // catalogue generator cannot silently shrink its completeness assertion.
     const required = ['relaunching', 'held with attach', 'held without attach'].flatMap(form => [
-      'legacy no row', 'version_unqualified', 'resume_goal', 'benign unknown', 'token-bearing unknown',
+      'legacy no row', 'executable_unavailable', 'version_unqualified', 'resume_goal', 'benign unknown', 'token-bearing unknown',
       'known prefix', 'known suffix', 'leading whitespace', 'trailing whitespace', 'case change',
-      'empty string', 'markup', 'newline', 'absent reason', 'Claude version reason', 'Claude resume reason',
+      'empty string', 'markup', 'newline', 'long benign unknown', 'absent reason', 'Claude executable reason', 'Claude version reason', 'Claude resume reason',
       'Claude unknown reason', 'missing Agent', 'unsupported Agent',
     ].map(reason => `${form}: ${reason}`))
     const variants = (entries: readonly NoticeEntry[]) => entries.filter(e => e.group === 'stuck-launch').map(e => e.variant).sort()
@@ -1652,6 +1655,7 @@ describe('profile-owned Readiness Reason in the catalogued stuck-launch notices'
       // input must not cross this boundary either. Compare full unknown output.
       expect(text.includes(reading.raw)).toBe(false)
       expect(text.includes(escapeSlackControlCharacters(reading.raw))).toBe(false)
+      if (reading.label === 'long benign unknown') expect(text).not.toContain(reading.raw.slice(0, 20))
       expect(reasonLines).toEqual([CODEX_READINESS_UNKNOWN_LINE])
       expect(text).not.toContain(REDACTED_TOKEN_PLACEHOLDER)
     }

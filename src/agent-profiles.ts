@@ -95,11 +95,13 @@ export const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
 export const CODEX_EFFORT_LEVELS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'] as const
 export const MODEL_INVALID_REASON = 'model must be a non-empty string with no control characters when set.'
 
-export const SUPPORTED_CODEX_VERSION = '0.166.0'
+export const CODEX_READINESS_EXECUTABLE_UNAVAILABLE_LINE =
+  "Readiness Reason: `executable_unavailable`. For a human: the Codex program could not be found; check the installation, PATH or agent-director's `[launch] codex_path`."
+/** Legacy reason retained on Launches prepared by an older Agent Manager. */
 export const CODEX_READINESS_VERSION_UNQUALIFIED_LINE =
-  `Readiness Reason: \`version_unqualified\`. For a human: install Codex ${SUPPORTED_CODEX_VERSION} (the Supported Codex Version), or point agent-director's \`[launch] codex_path\` at it.`
+  'Readiness Reason: `version_unqualified`. Codex version not supported.'
 export const CODEX_READINESS_RESUME_GOAL_LINE =
-  "Readiness Reason: `resume_goal`. For a human: open the Bot's pane, answer any resume-goal choice Codex shows, and give it a first prompt there."
+  "Readiness Reason: `resume_goal`. For a human: open the Bot's pane, answer any resume-goal choice Codex shows, and give it a first prompt there. The provider or goal lookup can fail even when no choice appears on screen."
 export const CODEX_READINESS_UNKNOWN_LINE = 'Readiness Reason: unknown.'
 
 const modelRule = {
@@ -162,6 +164,7 @@ export const CODEX_PROFILE = {
   readinessReasonLine(reason: GetResult['readiness_unavailable']): string | undefined {
     if (reason === undefined) return undefined
     switch (reason) {
+      case 'executable_unavailable': return CODEX_READINESS_EXECUTABLE_UNAVAILABLE_LINE
       case 'version_unqualified': return CODEX_READINESS_VERSION_UNQUALIFIED_LINE
       case 'resume_goal': return CODEX_READINESS_RESUME_GOAL_LINE
       default: return CODEX_READINESS_UNKNOWN_LINE

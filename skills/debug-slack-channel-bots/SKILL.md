@@ -4019,21 +4019,29 @@ repair, see [Codex executable and sign-in](#codex-executable-and-sign-in).
 **Readiness Reason.** A notice for a pending Codex launch can add one of
 these lines, exactly as rendered:
 
-> Readiness Reason: `version_unqualified`. For a human: install Codex 0.166.0 (the Supported Codex Version), or point agent-director's `[launch] codex_path` at it.
+> Readiness Reason: `executable_unavailable`. For a human: the Codex program could not be found; check the installation, PATH or agent-director's `[launch] codex_path`.
 
-> Readiness Reason: `resume_goal`. For a human: open the Bot's pane, answer any resume-goal choice Codex shows, and give it a first prompt there.
+> Readiness Reason: `resume_goal`. For a human: open the Bot's pane, answer any resume-goal choice Codex shows, and give it a first prompt there. The provider or goal lookup can fail even when no choice appears on screen.
+
+> Readiness Reason: `version_unqualified`. Codex version not supported.
 
 > Readiness Reason: unknown.
+
+The current reasons are `executable_unavailable` and `resume_goal`.
+`version_unqualified` is legacy: only a retained Launch prepared by an older
+Agent Manager carries it. It prescribes no version and does not diagnose a
+missing program.
 
 The same line applies in all three forms: *Launch stuck* (relaunching),
 *Session not starting* with attach, and *Session not starting* without
 attach after a not-interactive refusal, including a later held fallback
-after the server's one abort. An absent reason adds no line; Claude supplies
-none. Only the two exact documented values get their named fixes.
+after the server's one abort. An absent reason adds no line; Claude or an
+unknown Row Agent supplies none.
 
-Every other value produces only the fixed unknown line: no raw value or excerpt
-reaches Slack or the server log, and operators must not publish it. No
-trimming or case conversion turns an unknown value into a known one.
+Every other present value, including an empty string, produces only the fixed
+unknown line: no raw value or excerpt reaches Slack or the server log, and
+operators must not publish it. No trimming or case conversion turns an
+unknown value into a known one.
 
 A reason changes notice content only, with no immediate notification or
 extra agent-director read. It grants no input authority: CSCB sends no first
@@ -4207,12 +4215,14 @@ grep -E 'pending-row: ("[^"]*" \(key=<key>\)|persona=<key> )|the pending-row rul
 
 ### Codex executable and sign-in
 
-For a missing executable or `version_unqualified`, install Codex 0.166.0
-(the Supported Codex Version) using the Agent install reference in
-[Prerequisites](../../README.md#prerequisites). Make it available to the
-bot launcher user, or point agent-director's `[launch] codex_path` at that
-executable. For a sign-in failure, the operator runs this in their own
-terminal for this persona's selected Agent Folder:
+For a missing executable or `executable_unavailable`, check the installation
+and the bot launcher user's `PATH`, or point agent-director's `[launch] codex_path`
+at the executable. Use the Agent install reference in
+[Prerequisites](../../README.md#prerequisites). CSCB checks no runtime Codex
+version, so an older Codex can receive no version-specific notice. Interpret
+the legacy reason through the [Readiness Reason lines](#a-persona-posts-a-launch-stuck-or-session-not-starting-notice).
+For a sign-in failure, the operator runs this in their own terminal for
+this persona's selected Agent Folder:
 
 ```sh
 CODEX_HOME="<absolute persona Agent Folder>" codex login
@@ -9721,9 +9731,10 @@ ignore hooks with `ad.hook.ignored`, reason `pid_mismatch`, leaving the row
 
 For Codex, a missing executable or signed-out selected account can leave AD
 `pending`/`unreported` or `missing`; use [Codex executable and sign-in](#codex-executable-and-sign-in),
-including the Supported Codex Version and `[launch] codex_path` remedy for
-`version_unqualified`. For `resume_goal`, follow the human-only pane/first-prompt
-fix in [the stuck-launch entry](#a-persona-posts-a-launch-stuck-or-session-not-starting-notice).
+including the installation, `PATH` and `[launch] codex_path` remedy for
+`executable_unavailable`. For the legacy `version_unqualified` line or
+`resume_goal`'s human-only pane/first-prompt fix, use
+[the stuck-launch entry](#a-persona-posts-a-launch-stuck-or-session-not-starting-notice).
 Keep the existing stuck-launch/restart rules rather than inferring readiness.
 
 An unsupported host can cause agent-director installation or execution to

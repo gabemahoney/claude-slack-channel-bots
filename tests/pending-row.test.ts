@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { AD_ERROR_CLASS_UNAVAILABLE, LAUNCH_TIMEOUT_FORM_CALL_TIMEOUT } from '../src/ad-error-class.ts'
-import { CLAUDE_PROFILE, CODEX_PROFILE, CODEX_READINESS_VERSION_UNQUALIFIED_LINE, CODEX_READINESS_RESUME_GOAL_LINE, CODEX_READINESS_UNKNOWN_LINE, ROW_AGENT_MATCH } from '../src/agent-profiles.ts'
+import { CLAUDE_PROFILE, CODEX_PROFILE, CODEX_READINESS_EXECUTABLE_UNAVAILABLE_LINE, CODEX_READINESS_VERSION_UNQUALIFIED_LINE, CODEX_READINESS_RESUME_GOAL_LINE, CODEX_READINESS_UNKNOWN_LINE, ROW_AGENT_MATCH } from '../src/agent-profiles.ts'
 import type { StuckLaunchReadinessFields } from '../src/pending-row.ts'
 import { recordSendKeysNotInteractive } from '../src/session-manager.ts'
 import { makeNotifierHarness, teardownNoticeEntry, type NotifierHarness } from './test-helpers/persona-notifier.ts'
@@ -2680,22 +2680,23 @@ function scriptReadinessRound(
 const readinessRelaunchPosts = (h: RecoveryHarness, p: string): string[] =>
   h.episodeNotices.filter(n => n.key === p && n.text.startsWith(STUCK_LAUNCH_RELAUNCHING_HEAD)).map(n => n.text)
 
-const CODEX_REASON = { agent: CODEX_PROFILE.agent, readiness_unavailable: 'resume_goal' } as const
+const CODEX_REASON = { agent: CODEX_PROFILE.agent, readiness_unavailable: 'executable_unavailable' } as const
 const BENIGN_READINESS_SENTINEL = 'untrusted-readiness-payload-should-stay-inside-ad'
 const READINESS_ROWS: ReadonlyArray<readonly [string, StuckLaunchReadinessFields, string | undefined]> = [
+  ['executable unavailable', CODEX_REASON, CODEX_READINESS_EXECUTABLE_UNAVAILABLE_LINE],
   ['version', { ...CODEX_REASON, readiness_unavailable: 'version_unqualified' }, CODEX_READINESS_VERSION_UNQUALIFIED_LINE],
-  ['resume goal', CODEX_REASON, CODEX_READINESS_RESUME_GOAL_LINE],
+  ['resume goal', { ...CODEX_REASON, readiness_unavailable: 'resume_goal' }, CODEX_READINESS_RESUME_GOAL_LINE],
   ['unknown benign payload', { ...CODEX_REASON, readiness_unavailable: BENIGN_READINESS_SENTINEL.repeat(20) }, CODEX_READINESS_UNKNOWN_LINE],
   ['unknown fake credential', { ...CODEX_REASON, readiness_unavailable: fakeToken(BOT_TOKEN_PREFIX, 'readiness') }, CODEX_READINESS_UNKNOWN_LINE],
-  ['near known', { ...CODEX_REASON, readiness_unavailable: 'resume_goal_extra' }, CODEX_READINESS_UNKNOWN_LINE],
+  ['near known', { ...CODEX_REASON, readiness_unavailable: 'executable_unavailable_extra' }, CODEX_READINESS_UNKNOWN_LINE],
   ['case', { ...CODEX_REASON, readiness_unavailable: 'RESUME_GOAL' }, CODEX_READINESS_UNKNOWN_LINE],
   ['whitespace', { ...CODEX_REASON, readiness_unavailable: ' resume_goal ' }, CODEX_READINESS_UNKNOWN_LINE],
   ['empty', { ...CODEX_REASON, readiness_unavailable: '' }, CODEX_READINESS_UNKNOWN_LINE],
   ['markup/newline', { ...CODEX_REASON, readiness_unavailable: `<@U123>\n${BENIGN_READINESS_SENTINEL}&` }, CODEX_READINESS_UNKNOWN_LINE],
   ['omitted reason', { agent: CODEX_PROFILE.agent }, undefined],
-  ['Claude', { agent: CLAUDE_PROFILE.agent, readiness_unavailable: 'resume_goal' }, undefined],
-  ['omitted Agent', { readiness_unavailable: 'resume_goal' }, undefined],
-  ['unsupported Agent', { agent: 'future-agent', readiness_unavailable: 'resume_goal' }, undefined],
+  ['Claude', { ...CODEX_REASON, agent: CLAUDE_PROFILE.agent }, undefined],
+  ['omitted Agent', { readiness_unavailable: CODEX_REASON.readiness_unavailable }, undefined],
+  ['unsupported Agent', { ...CODEX_REASON, agent: 'future-agent' }, undefined],
 ]
 
 describe('current readiness through production pending recovery dependencies', () => {
@@ -2777,7 +2778,7 @@ describe('current readiness through production pending recovery dependencies', (
     wrapModelKnob(h, 'getFn', model => params => {
       const result = model(params)
       if (!result || result instanceof Error || params.instance_id !== row.instanceId) return result
-      return cannedGetResult({ ...result, agent: CODEX_PROFILE.agent, readiness_unavailable: omit ? undefined : 'resume_goal' })
+      return cannedGetResult({ ...result, ...CODEX_REASON, readiness_unavailable: omit ? undefined : CODEX_REASON.readiness_unavailable })
     })
     await retryUntilB(h, p, row)
     expect(h.episodeNotices).toEqual([])
@@ -2808,7 +2809,7 @@ describe('current readiness through production pending recovery dependencies', (
       const row = started.row ?? await ORIGIN_START_PASS.begin(h, p, {})
       if (own) await launchOwnPending(h, row)
       await retryUntilB(h, p, row)
-      scriptReadinessRound(h, row, CODEX_REASON, { agent, readiness_unavailable: 'resume_goal' })
+      scriptReadinessRound(h, row, CODEX_REASON, { ...CODEX_REASON, agent })
       await retryDriven(h, p)
       expect(own ? readinessRelaunchPosts(h, p) : heldPostsOf(h, p)).toEqual([
         own ? stuckLaunchRelaunchingText(p, adLaunchBoundMsInEffect()) : stuckLaunchHeldText(p, row.launchStartedAt(), false),
@@ -2919,7 +2920,7 @@ describe('current readiness through production pending recovery dependencies', (
       expect(requireSupportedPersona(run.controller.applied()!.config.personas[0]!).agent).toBe(afterAgent)
       // The ordinary reload machinery has confirmed authority; it has not launched an agent.
       const { h, p } = ruleHarnessOf({ appliedConfig: () => run.controller.applied()!.config })
-      const fields = { agent: beforeAgent, readiness_unavailable: 'resume_goal' }
+      const fields = { ...CODEX_REASON, agent: beforeAgent }
       const row = await ORIGIN_START_PASS.begin(h, p, { row: fields })
       await retryUntilB(h, p, row)
       await retryDriven(h, p)

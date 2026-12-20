@@ -495,7 +495,7 @@ export function botSelector(value: any) {
 
 export function botReadinessReason(value: unknown) {
   if (value === undefined) return null
-  return value === 'version_unqualified' || value === 'resume_goal' ? value : 'unknown'
+  return value === 'executable_unavailable' || value === 'resume_goal' || value === 'version_unqualified' ? value : 'unknown'
 }
 
 // Mark bytes, not just counts or timestamps. Neither the AD trail nor the
@@ -636,6 +636,7 @@ export const BOT_EVIDENCE_FAILURE_REASONS = [
   'ad-not-ready',
   'ad-not-waiting',
   'ad-observation-failed',
+  'ad-readiness-executable-unavailable',
   'ad-readiness-resume-goal',
   'ad-readiness-unknown',
   'ad-readiness-version-unqualified',
