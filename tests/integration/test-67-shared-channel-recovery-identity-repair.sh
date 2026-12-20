@@ -301,7 +301,8 @@ file_fault "${memory_path}" >> "${EVIDENCE}/faults"
 ts="$(scenario_ts)"; text="$(scenario_text notice-loss-queued)"
 ack "$(push p "${A}" "${ts}" "${text}")"
 accepted p "${A}" "${ts}" receive_all_shared "${text}"
-notice_post="$(slack_wait_messages_waiting "${LABEL[p]}" "${NOTICE}" "${mark}" "${NAME[p]}" "${KEY[p]}" 1)"
+notice_grace_s="$(printed DEFAULT_MESSAGES_WAITING_GRACE_PERIOD)"
+notice_post="$(RECORD_WAIT_S="$(( notice_grace_s + 30 ))" slack_wait_messages_waiting "${LABEL[p]}" "${NOTICE}" "${mark}" "${NAME[p]}" "${KEY[p]}" 1)"
 notice_root="$(jq -er .ts <<< "${notice_post}")"
 wait_for_count "${notice_match}" "$((before + 1))" 30 'notice-only failure did not leave its log line'
 [[ "$(record_after "${mark}" api "label=${LABEL[p]}" method=chat.postMessage "channel=${NOTICE}" answer=ok | jq length)" == 1 ]] || fail 'notice-only failure recursively posted an outage notice'

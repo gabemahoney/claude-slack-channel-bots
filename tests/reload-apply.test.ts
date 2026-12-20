@@ -6175,7 +6175,8 @@ describe('a changed inherited default leaves every instance undisturbed and reac
 })
 
 describe('a changed server-wide setting is recorded and takes effect at the next server start (the server-wide row)', () => {
-  test.each<{ setting: 'port' | 'reply_chunk_limit'; before: number; after: number }>([
+  test.each<{ setting: 'port' | 'reply_chunk_limit' | 'messages_waiting_grace_period'; before: number; after: number }>([
+    { setting: 'messages_waiting_grace_period', before: 120, after: 0 },
     { setting: 'port', before: 3101, after: 3102 },
     { setting: 'reply_chunk_limit', before: 3000, after: 1200 },
   ])('$setting changed is listed in the preview; confirmed, it makes no lifecycle call, is recorded, counts as an effective change, and the running server keeps its start-time value until a fresh start over the same directories runs the new one', async ({ setting, before, after }) => {

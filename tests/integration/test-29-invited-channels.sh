@@ -1872,6 +1872,7 @@ write_persona_config() {
   "port": ${SCENARIO_PORT},
   "health_check_interval": 0,
   "session_restart_delay": 0,
+  "messages_waiting_grace_period": 0,
   "exit_timeout": 5,
   "mcp_config_path": "${MCP_CONFIG}"
 }

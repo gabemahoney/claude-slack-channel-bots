@@ -8,7 +8,7 @@ import { makeEngineHarness, type EngineHarness } from './delivery-engine.ts'
 import { makeDeliveryNoticeHarness, type DeliveryNoticeHarness } from './delivery-notices.ts'
 import { createFakeClock } from './fake-clock.ts'
 
-export async function makeStallOracleHarness(options: Parameters<typeof makeEngineHarness>[0] = {}) {
+export async function makeStallOracleHarness(options: Parameters<typeof makeEngineHarness>[0] = {}, reporting: { messagesWaitingGracePeriod?: number } = {}) {
   let notices: DeliveryNoticeHarness | undefined
   const clock = options.clock ?? createFakeClock()
   const engine = await makeEngineHarness({ ...options, clock,
@@ -29,7 +29,7 @@ export async function makeStallOracleHarness(options: Parameters<typeof makeEngi
     },
   })
   async function buildNotices() {
-    notices = await makeDeliveryNoticeHarness({ queue: engine.queue, clock })
+    notices = await makeDeliveryNoticeHarness({ queue: engine.queue, clock, ...reporting, reportingStatus: key => engine.engine.reportingStatus(key) })
   }
   await buildNotices()
   return {

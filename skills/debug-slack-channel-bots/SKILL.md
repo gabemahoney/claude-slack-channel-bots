@@ -2644,6 +2644,23 @@ States: `down`, `down at its restart limit`, `down with automatic restarts off`,
 The persona must be up for this notice; a live bot with automatic restarts off or
 at the restart limit alone does not qualify.
 
+For `down`, `down at its restart limit`, `down with automatic restarts off`,
+`waiting on an old life` and `waiting for its upgrade replacement`, the first
+notice waits for the server-wide `messages_waiting_grace_period` (120 seconds,
+or 2 minutes, by default), so a short restart can finish silently. Set it to
+`0` to post at once; [confirm the change and restart the server](../../docs/reload.md#when-next-launch-and-server-wide-changes-take-effect)
+because this setting takes effect at the next server start.
+
+The grace starts when this server run first sees queued work in one of those
+states, regardless of the oldest message's age. A server restart starts it
+again; if the bot comes up before posting and goes down again, its grace starts
+again too. Changes between the five delayed states keep the same clock.
+`latched`, `held on invalid flags` and `held after a failed kill` need operator
+action and still post immediately, including when they replace a delayed state.
+After posting, the wording and episode rule above still apply. A grace longer
+than five minutes can allow [Delivery stuck](#delivery-stuck) to appear first;
+the grace does not delay other notices or reminders.
+
 ### Queue record unreadable
 
 ```text
@@ -7798,6 +7815,7 @@ This is retained provenance, not an operator-supplied exception flag; only a con
 | Server-wide type and range errors: `<key> must be a non-negative number.`, `<key> is invalid. Allowed values are: ….`, `<key> must be a boolean.`, `<key> must be a non-empty string when set.`, `<key> must be a string when set.`, `<key> must be a positive integer (>= 1) when set.`, `agent_director_poll_interval_ms must be a positive integer in [200, 3600000].`, `agent_director_call_timeout_ms must be a positive integer in [1000, 3600000].`, `cron_table_path must be a non-empty string.`, `cron_log_path must be a non-empty string.` | A server-wide setting has the wrong type or is out of range. | Correct the named key. |
 | `box_admin_channel must be a Slack channel ID matching ^[CG][A-Z0-9]+$ when set.` | The optional server-wide alert channel is not a channel ID; the rejected value is never echoed. | Set a `C…` or `G…` channel ID, or remove the field; confirm the edit and restart the server. |
 | `channel_mode is invalid. Allowed values are: strict, open.` | Unsupported channel mode. | Use `"strict"` or `"open"`; absence defaults to strict. |
+| `messages_waiting_grace_period must be a finite non-negative number.` | The server-wide grace is not a finite number of seconds at least zero. | Set a non-negative number (`120` is the default, `0` posts at once); confirm the edit and restart the server. A persona entry cannot set it. |
 
 ### Persona entries
 
