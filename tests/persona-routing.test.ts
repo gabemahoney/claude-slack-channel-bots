@@ -19,7 +19,7 @@ import { createDeliveryReporting, MESSAGE_NOT_SAVED, buildMessageNotSavedNotice 
 import { createOriginalConversationPoster } from '../src/notice-correction.ts'
 import { renderPersonaRef } from '../src/persona-identity.ts'
 import { formatPersonaNotice } from '../src/persona-notifier.ts'
-import { buildThreadMemoryChangedWhileStoppedNotice } from '../src/thread-memory-reports.ts'
+import { buildThreadMemoryChangedWhileStoppedLine } from '../src/thread-memory-reports.ts'
 import { LIVENESS_READING_DEAD_ENDED } from '../src/liveness-reading.ts'
 import { sanitizeFilename } from '../src/lib.ts'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
@@ -41,7 +41,7 @@ import { OWN_ROOT_CLOCK_SKEW_MS, THREAD_REPLY_HOLD_MS } from '../src/delivery-co
 import { createChannelDeliveryStore } from '../src/channel-delivery.ts'
 import { configBytes, makeSharedAuthority, makeMembershipHarness, membershipPage, sharedRecoveryRequest } from './test-helpers/shared-channels.ts'
 import { makeReloadHarness } from './test-helpers/reload-harness.ts'
-import { formatPersonaDiagnostic, PERSONA_OPEN_CHANNEL, openChannelCause, PERSONA_THREAD_STAMP_UNDECIDED, threadStampUndecidedCause } from '../src/persona-diagnostics.ts'
+import { formatPersonaDiagnostic, PERSONA_OPEN_CHANNEL, openChannelCause, PERSONA_THREAD_STAMP_UNDECIDED, threadStampUndecidedCause, THREAD_MEMORY_CHANGED_WHILE_STOPPED } from '../src/persona-diagnostics.ts'
 import { createPersonaEpisodes } from '../src/persona-episodes.ts'
 import { makeMultiPersonaConfig, type PersonaSpec } from './test-helpers/persona-config.ts'
 import { makeQueue, withoutItemIds } from './test-helpers/delivery-queue.ts'
@@ -1274,7 +1274,7 @@ test.each(['strict', 'open'] as const)('%s staged restoration holds thread-depen
     assertNoLeak({ logs, captured: run.captured() })
     // Owned restoration is reviewed on the next start; it is never activated
     // by the running owner's ordinary detection tick.
-    // The recovery warning below requires an actual unclean stop. A refused
+    // The log-only unclean-stop report below requires an actual crash. A refused
     // review start now leaves durable state untouched and cannot dirty a seal.
     await preparation.stop(); await run.crash()
     const review = await h.start({ threadMemory: {} })
@@ -1303,12 +1303,10 @@ test.each(['strict', 'open'] as const)('%s staged restoration holds thread-depen
     expect(restart.launches).toEqual([])
     expect(['alpha', 'beta'].map(isRestartPendingOrActive)).toEqual([false, false])
     expect(notices).toEqual([])
-    expect(run.slackPosts()).toEqual([{ method: 'chat.postMessage', args: {
-      channel: CB,
-      text: formatPersonaNotice({ name: 'alpha', key: 'alpha' },
-        buildThreadMemoryChangedWhileStoppedNotice(renderPersonaRef('alpha', 'alpha'), [CA], 'unclean')),
-      metadata: SERVER_POST_METADATA,
-    } }])
+    expect(run.slackPosts()).toEqual([])
+    expect(run.logs.filter(line => line.startsWith(`[slack] ${THREAD_MEMORY_CHANGED_WHILE_STOPPED}:`))).toEqual([
+      buildThreadMemoryChangedWhileStoppedLine('alpha', [CA], 'unclean-stop', 'unclean'),
+    ])
     assertNoLeak({ logs, captured: run.captured() })
   } finally { await preparation?.stop(); await h.cleanup() }
 })
