@@ -20,7 +20,7 @@ import {
   ErrDeliveryUnsupported, ErrDeliveryMissing, ErrSendAcceptedForceFailed, ErrSpawnNotPausable,
   ErrPauseTimeout, ErrListInvalidLabel, ErrTemplateNameUnsafe, ErrTemplateNotFound, ErrTemplateUnreadable,
   ErrTemplateMalformed, ErrTemplateExists, ErrTemplateAgentMissing, ErrProbeUnsupported,
-  ErrSpawnNotResumable, ErrNoSessionId, ErrJsonlMissing, ErrJsonlNeverWritten,
+  ErrSpawnNotResumable, ErrResumeFromMismatch, ErrSessionInUse, ErrNoSessionId, ErrJsonlMissing, ErrJsonlNeverWritten,
   ErrRelayModeOff, ErrRelayFallenBack, ErrPaneChanged, ErrPaneAnswerInProgress,
   ErrClaimTooSoon, ErrDialogMaybeOpen, ErrCodexTurnErrored, ErrInvalidDecision,
   ErrNoOpenPermissionRequest, ErrAlreadyDecided, ErrPermissionRequestNotFound, ErrAmbiguousRequest,
@@ -53,7 +53,7 @@ const transport = {
   ErrDeliveryUnsupported, ErrDeliveryMissing, ErrSendAcceptedForceFailed, ErrSpawnNotPausable,
   ErrPauseTimeout, ErrListInvalidLabel, ErrTemplateNameUnsafe, ErrTemplateNotFound, ErrTemplateUnreadable,
   ErrTemplateMalformed, ErrTemplateExists, ErrTemplateAgentMissing, ErrProbeUnsupported,
-  ErrSpawnNotResumable, ErrNoSessionId, ErrJsonlMissing, ErrJsonlNeverWritten,
+  ErrSpawnNotResumable, ErrResumeFromMismatch, ErrSessionInUse, ErrNoSessionId, ErrJsonlMissing, ErrJsonlNeverWritten,
   ErrRelayModeOff, ErrRelayFallenBack, ErrPaneChanged, ErrPaneAnswerInProgress,
   ErrClaimTooSoon, ErrDialogMaybeOpen, ErrCodexTurnErrored, ErrInvalidDecision,
   ErrNoOpenPermissionRequest, ErrAlreadyDecided, ErrPermissionRequestNotFound, ErrAmbiguousRequest,
@@ -959,7 +959,7 @@ ErrTmuxSessionNameEmpty ErrTmuxSessionNameInvalid ErrTmuxSessionNameTooLong ErrS
 ErrTmuxSendKeys ErrTmuxCaptureFailed ErrTmuxUnresponsive ErrTmuxSessionConflict ErrTmuxKillFailed ErrSpawnNotInteractive
 ErrRowChanged ErrSubmissionUnconfirmed ErrSendKeysWhileRelayed ErrCantSend ErrDeliveryUnsupported ErrDeliveryMissing ErrSendAcceptedForceFailed
 ErrSpawnNotPausable ErrPauseTimeout ErrListInvalidLabel ErrTemplateNameUnsafe ErrTemplateNotFound ErrTemplateUnreadable ErrTemplateMalformed
-ErrTemplateExists ErrTemplateAgentMissing ErrProbeUnsupported ErrSpawnNotResumable ErrNoSessionId ErrJsonlMissing ErrJsonlNeverWritten
+ErrTemplateExists ErrTemplateAgentMissing ErrProbeUnsupported ErrSpawnNotResumable ErrResumeFromMismatch ErrSessionInUse ErrNoSessionId ErrJsonlMissing ErrJsonlNeverWritten
 ErrRelayModeOff ErrRelayFallenBack ErrPaneChanged ErrPaneAnswerInProgress ErrClaimTooSoon ErrDialogMaybeOpen ErrCodexTurnErrored
 ErrInvalidDecision ErrNoOpenPermissionRequest ErrAlreadyDecided ErrPermissionRequestNotFound ErrAmbiguousRequest ErrStoreBusy
 ErrMissingRequestToken ErrInvalidFlags ErrInvalidNotes ErrTooManyIds ErrConfigMalformed ErrStoreOpen ErrSchemaMismatch ErrSchemaMigrationRequired
@@ -971,6 +971,7 @@ function adError(name: string): unknown {
   if (name === 'hostile-getters') return Object.defineProperties({}, Object.fromEntries(['name', 'constructor', 'message', 'stack', 'reason', 'code', 'errName', 'errDetails', 'toJSON'].map(key => [key, { get() { throw new Error(wrongValue) } }])))
   if (name === 'hostile-toJSON') return { toJSON() { throw new Error(wrongValue) } }
   if (name === 'ErrCallTimeout') return new transport.ErrCallTimeout('get', 30000, 30000)
+  if (name === 'ErrConsumerSignal') return new transport.ErrConsumerSignal('get', 'SIGTERM')
   if (name === 'ErrUnknownErrorName') return new transport.ErrUnknownErrorName('PRIVATE_UNKNOWN_AD_CLASS', { description: wrongValue, path: wrongValue, session })
   if (name === 'ErrSystemInstallNotFound') return new transport.ErrSystemInstallNotFound([{ kind: 'PATH', detail: wrongValue }] as any)
   if (name === 'ErrSystemInstallUnreachable') return new transport.ErrSystemInstallUnreachable(wrongValue, 'probe-nonzero-exit', { exitCode: 2, diagnostic: wrongValue })
