@@ -10,7 +10,7 @@ PRINTER="${SCENARIO_FIXTURES}/fmk-texts.ts"
 LAUNCHES="${SCENARIO_BIN}/stub-claude-launches.jsonl"
 mkdir -p "${HOME}/.claude" "${SCENARIO_ROOT}/slack-stub"
 printf '{}\n' | write_file "${HOME}/.claude/.claude.json" 600
-declare -A NAME KEY ID WORK SID TEMPLATE COVERAGE COUNT CONNECTIONS COLLISIONS
+declare -A NAME KEY ID WORK SID TEMPLATE COVERAGE COUNT CONNECTIONS COLLISIONS ORDINARY_SERVER_READS
 for choice in typed busy_send; do
     label="${choice//_/}"
     NAME[${choice}]="${SCENARIO_TAG}_${choice}"
@@ -71,13 +71,16 @@ t72_mark() {
     for choice in typed busy_send; do COLLISIONS[${choice}]="$(t72_collision_count "${choice}")"; done
 }
 t72_check() {
-    local leg="$1" choice="$2" kind="$3" row sid calls pos at ppid verb id args launches=0 probes=0 record word reuse predicate words=()
+    local leg="$1" choice="$2" kind="$3" row sid calls pos at ppid verb id args launches=0 probes=0 bound=0 record word reuse predicate words=()
+    local i expected_count wants_source seen_flags
     wait_until 150 "${leg}: ${choice} not live/connected with its coverage" t72_ready "${choice}"
     ad_capture get --instance-id "${ID[${choice}]}"
     (( AD_RC == 0 )) || fail 'authoritative get failed'
     row="$(cat "${AD_OUT}")"; sid="$(jq -r .session_id <<< "${row}")"
     if [[ "${kind}" == replace ]]; then
         [[ -n "${SID[${choice}]}" && "${sid}" != "${SID[${choice}]}" ]] || fail "${leg}: conversation was not replaced"
+    elif [[ "${kind}" == handoff ]]; then
+        [[ "${sid}" == "${SOURCE_SID}" && "${sid}" != "${SID[${choice}]}" ]] || fail "${leg}: Source session was not adopted"
     elif [[ "${kind}" != fresh ]]; then
         [[ -n "${SID[${choice}]}" && "${sid}" == "${SID[${choice}]}" ]] || fail "${leg}: conversation changed"
     fi
@@ -86,6 +89,31 @@ t72_check() {
     while IFS=$'\t' read -r pos at ppid verb id args; do
         [[ "${verb}" == spawn || "${verb}" == resume ]] || continue
         [[ " ${args} " == *" --delivery ${choice} "* ]] || fail "${leg}: ${choice} Launch omitted its delivery"
+        if [[ "${verb}" == resume ]]; then
+            _scenario_eval_words words "${args}" || fail "${leg}: cannot decode resume arguments"
+            # ad_cscb_calls has already separated the verb and removed global
+            # selectors. Validate every remaining flag/value pair using Bash
+            # builtins, also used by the existing extracted observer controls.
+            expected_count=4; wants_source=false; seen_flags=' '
+            if [[ ( "${kind}" == handoff || "${kind}" == refusal ) && "${bound}" == 0 ]]; then
+                expected_count=6; wants_source=true
+                bound=$(( bound + 1 ))
+            fi
+            [[ "${#words[@]}" == "${expected_count}" ]] || fail "${leg}: unexpected resume parameter count"
+            for ((i=0; i<${#words[@]}; i+=2)); do
+                [[ "${seen_flags}" != *" ${words[i]} "* ]] || fail "${leg}: duplicate resume parameter"
+                seen_flags+="${words[i]} "
+                case "${words[i]}" in
+                    --instance-id) [[ "${words[i+1]}" == "${ID[${choice}]}" ]] || fail "${leg}: wrong resume target" ;;
+                    --delivery) [[ "${words[i+1]}" == "${choice}" ]] || fail "${leg}: wrong resume delivery" ;;
+                    --resume-from) [[ "${wants_source}" == true && "${words[i+1]}" == "${SOURCE_ID}" ]] || fail "${leg}: replayed/wrong Source" ;;
+                    *) fail "${leg}: unexpected resume parameter" ;;
+                esac
+            done
+            if [[ "${kind}" == refusal && "${bound}" == 1 && "${launches}" == 0 && " ${args} " == *' --resume-from '* ]]; then
+                continue # a real refused call cannot start a worker
+            fi
+        fi
         if [[ "${verb}" == spawn ]]; then
             [[ " ${args} " == *" --template ${TEMPLATE[${choice}]} "* ]] || fail "${leg}: wrong Template"
         fi
@@ -113,7 +141,7 @@ t72_check() {
             fi
         fi
         launches=$(( launches + 1 ))
-        if [[ "${kind}" == resume ]]; then [[ "${verb}" == resume ]] || fail "${leg}: fresh fallback"; fi
+        if [[ "${kind}" == resume || "${kind}" == handoff || "${kind}" == refusal ]]; then [[ "${verb}" == resume ]] || fail "${leg}: fresh fallback"; fi
         if [[ "${kind}" == replace ]]; then [[ "${verb}" == spawn ]] || fail "${leg}: resumed with resume disabled"; fi
         printf 'recorded: Agent Delivery Launch leg=%s bot=%s caller=%s at=%s verb=%s delivery=%s template=%s\n' \
             "${leg}" "${ID[${choice}]}" "${ppid}" "${at}" "${verb}" "${choice}" \
@@ -121,6 +149,9 @@ t72_check() {
     done <<< "${calls}"
     [[ "$(t72_collision_count "${choice}")" == "$(( COLLISIONS[${choice}] + probes ))" ]] \
         || fail "${leg}: collision probe lacks its exact own-persona refusal diagnostic"
+    if [[ "${kind}" == handoff || "${kind}" == refusal ]]; then
+        [[ "${bound}" == 1 ]] || fail "${leg}: missing bound resume"
+    fi
     if [[ "${kind}" == reconnect && "${choice}" == typed ]]; then
         [[ "${launches}" == 0 && "${calls}" == *'/mcp'*'reconnect'* ]] || fail 'Typed reconnect did not use its live session'
     else
@@ -310,6 +341,209 @@ t72_confirm() {
     wait_until 30 'ACK fixture preview not cleared' test ! -e "${SLACK_STATE_DIR}/config.json.pending"
 }
 
+# The source is always a newly created, harness-owned row, never a Persona.
+# Keep raw gets/logs/transcripts private; diagnostics below contain only fixed
+# facts. The existing trap still stops the private tmux server on any failure.
+HANDOFF_ROOT="${SCENARIO_ROOT}/handoff"
+mkdir -m 700 "${HANDOFF_ROOT}"
+SOURCE_ID=''; SOURCE_SID=''; SOURCE_OWNED=0
+t72_source_cleanup() {
+    [[ "${SOURCE_OWNED}" == 1 ]] || return 0
+    ad_capture kill --instance-id "${SOURCE_ID}"
+    (( AD_RC == 0 )) || fail 'owned handoff Source cleanup failed'
+    SOURCE_OWNED=0
+}
+on_exit t72_source_cleanup
+t72_handoff_leaks() {
+    local files=() file
+    # Raw AD rows may contain the fixture's intentionally fake saved env;
+    # they are inputs, not published diagnostics. Scan every output instead.
+    for file in "${HANDOFF_ROOT}"/*.out "${HANDOFF_ROOT}"/*.log "${HANDOFF_ROOT}"/*.evidence; do
+        [[ ! -f "${file}" ]] || files+=("${file}")
+    done
+    [[ ${#files[@]} == 0 || "$(count_token_like "${files[@]}")" == 0 ]] || fail 'handoff evidence contains token-like output (withheld)'
+}
+on_exit t72_handoff_leaks
+t72_handoff_failure() {
+    local file
+    # After provider refusals, generic log tails could repeat Source holder
+    # details. Retain only the checked projection; raw inputs die with HOME.
+    for file in "${HANDOFF_ROOT}"/*.evidence; do
+        [[ -f "${file}" ]] || continue
+        jq -ce 'select((.request|type=="string" and test("^[a-f0-9-]{36}$")) and
+            (.kind=="accepted" or .kind=="failed") and (.completed|type=="boolean") and .logs==2) |
+            {request:.request,kind:.kind,completed:.completed,logs:.logs}' "${file}" 2>/dev/null \
+            | sed 's/^/recorded: Handoff failure evidence /'
+    done
+}
+on_failure t72_handoff_failure
+t72_source_ready() {
+    ad_capture get --instance-id "${SOURCE_ID}"
+    (( AD_RC == 0 )) || return 1
+    jq -e --arg id "${SOURCE_ID}" --arg cwd "${WORK[typed]}" --arg sid "${SID[typed]}" \
+        '.instance_id==$id and .agent=="claude" and .cwd==$cwd and .labels.service!="cscb" and .state=="waiting"
+        and (.session_id|type=="string" and length>0) and .session_id!=$sid
+        and (.jsonl_path|type=="string" and length>0)' "${AD_OUT}" >/dev/null || return 1
+    [[ -s "$(jq -r .jsonl_path "${AD_OUT}")" ]]
+}
+t72_source_ended() {
+    ad_capture get --instance-id "${SOURCE_ID}"
+    (( AD_RC == 0 )) && jq -e '.state=="ended" or .state=="missing"' "${AD_OUT}" >/dev/null
+}
+t72_source_life() {
+    require_ci_image t72_source_life
+    require_scenario_home t72_source_life
+    # Reuse the bounded ended-life barrier without a new fixture entrypoint,
+    # driver seam, timer override, pane read or AD state mutation.
+    bun -e '
+      const { existsSync, realpathSync, readFileSync, writeFileSync } = await import("node:fs");
+      try {
+        if (!existsSync("/etc/cscb-ci-image")) throw 0;
+        const root = realpathSync(process.env.SCENARIO_ROOT);
+        if (!realpathSync(process.env.HOME).startsWith(root + "/")) throw 0;
+        const [fixture, mode, input, output] = process.argv.slice(-4);
+        if (![input, output].every(p => p.startsWith(root + "/"))) throw 0;
+        const { captureLiveLife, waitForLifeExit } = await import(fixture);
+        const data = JSON.parse(readFileSync(input, "utf8"));
+        if (mode === "capture") writeFileSync(output, JSON.stringify(captureLiveLife(data)), { mode: 0o600, flag: "wx" });
+        else if (mode === "exit") await waitForLifeExit(data);
+        else throw 0;
+      } catch { console.error("FAIL: handoff Source process/session barrier unavailable"); process.exit(1); }
+    ' "${SCENARIO_FIXTURES}/ended-life.ts" "$1" "$2" "${3:-${HANDOFF_ROOT}/source.life}"
+}
+t72_source_spawn() {
+    local leg="$1"
+    SOURCE_ID="${SCENARIO_TAG}_source_${leg}"
+    # Native AD supplies the registered hooks. A Bot Template would also
+    # attach this unmanaged Source to CSCB's MCP stream for the shared cwd.
+    ad_capture spawn --instance-id "${SOURCE_ID}" --agent claude --cwd "${WORK[typed]}" \
+        --delivery typed --extra-env "CLAUDE_CONFIG_DIR=${HOME}/.claude"
+    (( AD_RC == 0 )) || fail 'could not create the private Source'
+    SOURCE_OWNED=1
+    wait_until 150 'Source did not report in with a distinct transcript' t72_source_ready
+    cp "${AD_OUT}" "${HANDOFF_ROOT}/${leg}.source-row"
+    SOURCE_SID="$(jq -r .session_id "${AD_OUT}")"
+}
+
+# Attribute calls through the existing process-start-aware shim projection.
+# No total-call ceiling is widened for the CLI-owned final observation.
+t72_cli_regions() {
+    local choice="$1" from="$2" to="$3" kind="$4" source="${5:--}"
+    local pos at parent verb id argv calls cli='' gets=0 panes=0 pauses=0 statuses=0 source_gets=0 last='' stage=precheck reads=''
+    calls="$(_scenario_cscb_ad_rows t72_cli_regions '' '' "${from}" "${to}")"
+    while IFS=$'\t' read -r pos at parent verb id argv; do
+        [[ -n "${pos}" ]] || continue
+        if [[ "${parent}" == "${SERVER_PID}" ]]; then
+            [[ "${id}" != "${source}" ]] || fail 'server looked up the Source'
+            if [[ "${id}" == "${ID[${choice}]}" && ( "${verb}" == get || "${verb}" == status ) ]]; then reads+="${verb} "; fi
+            continue
+        fi
+        [[ "${id}" == "${ID[${choice}]}" || "${id}" == "${source}" ]] || continue
+        [[ -z "${cli}" || "${cli}" == "${parent}" ]] || fail 'ambiguous CLI call provenance'
+        cli="${parent}"
+        if [[ "${id}" == "${source}" ]]; then
+            [[ "${kind}" == handoff && "${stage}" == source && "${verb}" == get ]] || fail 'Source was reread or changed by CSCB'
+            source_gets=$(( source_gets + 1 )); stage=teardown
+            continue
+        fi
+        case "${verb}" in
+            get)
+                gets=$(( gets + 1 ))
+                case "${stage}" in
+                    precheck) stage=pane ;;
+                    teardown) stage=pause ;;
+                    waiting) [[ "${kind}" == handoff ]] || fail 'ordinary restart added a final get'; stage=final ;;
+                    *) fail 'extra/out-of-order CLI get' ;;
+                esac ;;
+            read-pane)
+                [[ "${stage}" == pane ]] || fail 'extra/out-of-order CLI precheck probe'
+                panes=$(( panes + 1 )); stage=teardown
+                [[ "${kind}" != handoff ]] || stage=source ;;
+            pause)
+                [[ "${stage}" == pause ]] || fail 'extra/out-of-order CLI pause'
+                pauses=$(( pauses + 1 )); stage=waiting ;;
+            status)
+                [[ "${stage}" == waiting ]] || fail 'CLI added a post-observation wait'
+                statuses=$(( statuses + 1 )) ;;
+            *) fail 'unexpected CLI operation in successful ordinary teardown' ;;
+        esac
+        last="${verb}"
+    done <<< "${calls}"
+    [[ "${panes}" == 1 && "${pauses}" == 1 && "${statuses}" -gt 0 ]] || fail 'missing ordinary precheck/teardown/wait'
+    if [[ "${kind}" == handoff ]]; then
+        [[ "${gets}" == 3 && "${source_gets}" == 1 && "${last}" == get && "${stage}" == final ]] || fail 'missing separate single final Original get'
+        [[ "${reads}" == "${ORDINARY_SERVER_READS[${choice}]}" ]] || fail 'handoff added a server read or wait'
+    else
+        [[ "${gets}" == 2 && "${source_gets}" == 0 && "${last}" == status ]] || fail 'ordinary restart changed CLI reads'
+        ORDINARY_SERVER_READS[${choice}]="${reads}"
+    fi
+    printf 'recorded: Handoff call regions kind=%s original_gets=%s source_gets=%s precheck_probes=%s pauses=%s final_gets=%s\n' \
+        "${kind}" "${gets}" "${source_gets}" "${panes}" "${pauses}" "$(if [[ "${kind}" == handoff ]]; then echo 1; else echo 0; fi)"
+}
+t72_handoff() {
+    local leg="$1" kind="$2" old_sid="${SID[typed]}" peer_count peer_mcp clean_mark server_mark end rc
+    local mcp worker mcp_pid stat rest state parent calls pos at caller verb id argv call_pid successful_at='' trail_mark
+    peer_count="$(t72_count busy_send)"; peer_mcp="$(t72_peer_mcp busy_send)"
+    clean_mark="$(wc -l < "${SLACK_STATE_DIR}/clean_restart.log")"
+    server_mark="$(wc -l < "${SLACK_STATE_DIR}/server.log")"
+    trail_mark="$(wc -l < "${SCENARIO_AD_ROOT}/ad-trail.jsonl")"
+    t72_mark
+    # Production's whole operation bound, not a handoff-specific new wait.
+    local bound
+    bound="$(bun "${PRINTER}" namedHandoffCommandBoundS "${SLACK_STATE_DIR}/config.json" \
+        2> "${HANDOFF_ROOT}/${leg}.bound-errors-input")" || fail 'handoff command bound unavailable'
+    _scenario_cscb_bounded "${bound}" "${HANDOFF_ROOT}/${leg}.out" run env \
+        -u SLACK_BOT_TOKEN -u SLACK_APP_TOKEN -u CSCB_PERSONA -u SLACK_DRY_RUN \
+        "${SCENARIO_CLI}" clean_restart "${KEY[typed]}" --from-agent "${SOURCE_ID}"
+    rc="${_SCENARIO_BOUNDED_RC}"
+    _scenario_cscb_after || fail 'handoff CLI provenance capture failed'
+    if [[ "${kind}" == accepted ]]; then [[ "${rc}" == 0 ]] || fail 'handoff CLI did not report completion'; else
+        [[ "${rc}" == 1 ]] || fail 'refused adoption falsely completed or CLI timed out'
+    fi
+    if [[ "${kind}" == accepted ]]; then t72_check "${leg}" typed handoff; else t72_check "${leg}" typed refusal; fi
+    end="$(ad_shim_mark)"
+    t72_cli_regions typed "${MARK}" "${end}" handoff "${SOURCE_ID}"
+    ad_capture get --instance-id "${ID[typed]}"
+    (( AD_RC == 0 )) || fail 'final Original observation failed'
+    cp "${AD_OUT}" "${HANDOFF_ROOT}/${leg}.final-row"
+    t72_source_life capture "${HANDOFF_ROOT}/${leg}.final-row" "${HANDOFF_ROOT}/${leg}.original.life"
+    worker="$(jq -r .pid "${HANDOFF_ROOT}/${leg}.original.life")"
+    mcp="$(t72_peer_mcp typed)"; mcp_pid="$(jq -r .latest.pid <<< "${mcp}")"
+    read -r stat < "/proc/${mcp_pid}/stat"
+    rest="${stat##*) }"; read -r state parent _ <<< "${rest}"
+    [[ "${parent}" == "${worker}" && -n "$(_scenario_proc_starttime "${worker}")" ]] \
+        || fail 'new MCP connection does not belong to the reported-in worker'
+    # Pair the successful server invocation with AD's real move trail. A
+    # refused adoption has no move; only its ordinary fallback has one.
+    calls="$(ad_cscb_calls "${ID[typed]}" "${MARK}" "${end}" with-pid)"
+    while IFS=$'\t' read -r pos at caller verb id argv call_pid; do
+        [[ "${caller}" == "${SERVER_PID}" && "${verb}" == resume ]] || continue
+        if [[ "${kind}" == failed && " ${argv} " == *' --resume-from '* ]]; then continue; fi
+        [[ -z "${successful_at}" ]] || fail 'extra successful resume candidate'
+        successful_at="${at}"
+    done <<< "${calls}"
+    [[ -n "${successful_at}" ]] || fail 'missing server resume invocation'
+    tail -n "+$(( trail_mark + 1 ))" "${SCENARIO_AD_ROOT}/ad-trail.jsonl" > "${HANDOFF_ROOT}/${leg}.trail-input"
+    jq -es --arg sid "${SID[typed]}" --arg target "${ID[typed]}" \
+        '[.[]|select(.instance_id==$target)] as $events |
+        ([$events[]|select(.event=="ad.resume.moved_to_pending" and .source=="ad_resume" and .session_id==$sid)]|length)==1
+        and ([$events[]|select(.event=="ad.resume.restored")]|length)==0' \
+        "${HANDOFF_ROOT}/${leg}.trail-input" >/dev/null || fail 'missing unique AD move to the reported-in session'
+    # t72_check bound the actual resumed argv and fresh MCP connection to
+    # this AD session. Its peer check also retains the original worker PID.
+    t72_peer_unchanged busy_send "${peer_count}" "${peer_mcp}"
+    t72_binding absent typed "${SOURCE_ID}"
+    tail -n "+$(( clean_mark + 1 ))" "${SLACK_STATE_DIR}/clean_restart.log" > "${HANDOFF_ROOT}/${leg}.clean.log"
+    tail -n "+$(( server_mark + 1 ))" "${SLACK_STATE_DIR}/server.log" > "${HANDOFF_ROOT}/${leg}.server.log"
+    bun "${PRINTER}" handoffScenarioEvidence "${kind}" "${KEY[typed]}" "${NAME[typed]}" "${SOURCE_ID}" \
+        "${old_sid}" "${SOURCE_SID}" "${HANDOFF_ROOT}/${leg}.final-row" "${HANDOFF_ROOT}/${leg}.clean.log" \
+        "${HANDOFF_ROOT}/${leg}.server.log" "${HANDOFF_ROOT}/${leg}.out" > "${HANDOFF_ROOT}/${leg}.evidence" \
+        2> "${HANDOFF_ROOT}/${leg}.printer-errors-input" || fail 'handoff observed evidence did not match the production builders'
+    t72_handoff_leaks
+    printf 'recorded: Handoff Restart leg=%s cli_status=%s ' "${leg}" "${rc}"
+    cat "${HANDOFF_ROOT}/${leg}.evidence"
+}
+
 t72_mark
 start_server --live
 t72_pair fresh fresh
@@ -330,8 +564,54 @@ for choice in typed busy_send; do
     t72_mark
     t72_cli clean_restart "${KEY[${choice}]}"
     t72_check "named-${choice}" "${choice}" resume
+    t72_cli_regions "${choice}" "${MARK}" "$(ad_shim_mark)" ordinary
     t72_peer_unchanged "${peer}" "${old_peer}" "${old_peer_mcp}"
 done
+if [[ "${HANDOFF_SUPPORTED}" == true ]]; then
+    SCENARIO_LOG_TAIL_LINES=0 # private provider/log inputs; fixed failure projection above
+    # The image checker already validated the installed record against the
+    # runtime/client bytes. Retain actual identity, not a version-only claim.
+    jq -e '.commit|type=="string" and test("^[0-9a-f]{40}$")' "${SCENARIO_INSTALLED_AD_RECORD}" >/dev/null \
+        || fail 'handoff runtime lacks a validated AD commit identity'
+    jq -e '.client_tarball_sha256|type=="string" and test("^[0-9a-f]{64}$")' "${SCENARIO_INSTALLED_AD_RECORD}" >/dev/null \
+        || fail 'handoff runtime lacks a validated client identity'
+    jq -c '{version,commit,client_version,client_tarball_sha256,candidate_overlay}' "${SCENARIO_INSTALLED_AD_RECORD}" \
+        | sed 's/^/recorded: Handoff runtime /'
+    t72_source_spawn adopted
+    t72_source_life capture "${HANDOFF_ROOT}/adopted.source-row"
+    t72_source_cleanup
+    wait_until 30 'owned Source row did not finish' t72_source_ended
+    t72_source_life exit "${HANDOFF_ROOT}/source.life"
+    t72_handoff adopted accepted
+    # Ordinary restart and explicit own-ID both keep the adopted session and
+    # have no final lookup. The spent binding cannot be replayed.
+    for control in no-replay own-id; do
+        old_peer="$(t72_count busy_send)"; old_peer_mcp="$(t72_peer_mcp busy_send)"
+        t72_mark
+        if [[ "${control}" == own-id ]]; then t72_cli clean_restart "${KEY[typed]}" --from-agent "${ID[typed]}"; else
+            t72_cli clean_restart "${KEY[typed]}"
+        fi
+        t72_check "${control}" typed resume
+        t72_cli_regions typed "${MARK}" "$(ad_shim_mark)" ordinary
+        t72_binding absent typed "${SOURCE_ID}"
+        t72_peer_unchanged busy_send "${old_peer}" "${old_peer_mcp}"
+    done
+    # A new compatible Source remains alive throughout this request: AD's
+    # real provider must mark its refusal. No shim fault or seeded result.
+    t72_source_spawn refused
+    t72_handoff refused failed
+    t72_source_ready || fail 'refusal control interrupted its live Source'
+    [[ "$(jq -r .session_id "${AD_OUT}")" == "${SOURCE_SID}" ]] || fail 'refusal changed its Source session'
+    # Explicitly clean this owned Source, with the same process/session proof.
+    # Use a second exclusive life file; never overwrite a prior barrier.
+    mv "${HANDOFF_ROOT}/source.life" "${HANDOFF_ROOT}/adopted.life"
+    t72_source_life capture "${HANDOFF_ROOT}/refused.source-row"
+    t72_source_cleanup
+    wait_until 30 'refused Source did not finish on cleanup' t72_source_ended
+    t72_source_life exit "${HANDOFF_ROOT}/source.life"
+else
+    printf 'recorded: Handoff Restart UNAVAILABLE runtime=%s (below exported feature floor); no adoption proof\n' "${RUNTIME_VERSION}"
+fi
 t72_mark
 t72_cli clean_restart --server
 t72_pair clean-server resume

@@ -662,9 +662,11 @@ tests/
                                    # covered stub uses counted pre-admission unknown; native Test 106 qualifies retained-copy/native-intake limits, with no cancel/resend
     test-72-fmk-agent-delivery.sh  # two Bots, Typed/Busy Send: fresh start, actual resume, CSCB reconnect, each named clean_restart,
                                    # clean_restart --server and server restart; own Launch delivery/Template and authoritative coverage;
-                                   # same native Conversation on resume, new MCP connection; named restart keeps peer MCP identity/count
-                                   # and rejects peer spawn/resume/pause/kill/send-keys
+                                   # ordinary resumes keep their Conversation, with a new MCP connection; named restart keeps peer MCP identity/count
+                                   # and rejects peer spawn/resume/pause/kill/send-keys; zero-AD-call ACK cuts remain
                                    # at most one refused plain collision probe is separate from the actual worker Launch; reuse flags are rejected
+                                   # test-1 prerequisite, Scheduler Lane 1, no model: stopped-Source adoption, ordinary/no-replay/own-ID controls,
+                                   # genuine live-Source refusal with one ordinary fallback; independent session/worker/MCP/log/CLI evidence
     test-73-fmk-busy-kill-resume.sh # AD-only covered busy kill/resume: 20 delays over 0–500 ms (legacy watch registration / matcher first poll), fixed 200 ms kill; 10 ms wake stat, 30 s of verbatim lookup evidence;
                                    # one force probe plus 20 s of lookups if non-final; fails missing delivery before force; no model/CSCB server, Leg B deferred
     test-74-fmk-agent-delivery-switch.sh # one real AD/stub-worker conversation across Busy Send -> Typed -> Busy Send;
@@ -711,6 +713,7 @@ tests/
       fmk-texts.ts                 # the one value printer of the fmk scenarios and Tests 29, 31 and 50: prints the installed package's own export (a constant, or a builder's output for
                                    # the given arguments) by entry name, so no script retypes a value src/ exports; refuses to run without the image marker
                                    # /etc/cscb-ci-image and imports the package only after that check (see The value printer)
+                                   # Test 72 adds handoffScenarioEvidence and namedHandoffCommandBoundS using installed outcome/CLI/bound exports
       ad-version-stand-in.sh       # scenarios 8 and 23's agent-director version stand-in, behind the shim: reports a chosen version (or none a client parses), can turn the
                                    # reuse flag into one the release does not define, and hands every other call to the image's release binary; refuses without
                                    # the image marker or its settings file (see Scenario helper)
@@ -784,6 +787,22 @@ estimate**, allowing two production-timed receipt/retype windows, successor
 delivery and setup/cleanup.
 
 Replace it with the scheduler run's measurement.
+
+Test 72's [handoff evidence and runtime qualification](../docs/testing-guide.md#busy-send-integration-and-candidate-ad)
+describe adoption, real refusal/fallback and no replay in the existing script.
+The [call-budget map](../docs/testing-guide.md#agent-director-call-budget-checks)
+separates CLI precheck/Source get, ordinary teardown/status wait and the one
+logical final Original get from server and harness observations; ordinary
+and own-ID requests add no final lookup. Supported ordinary runtimes execute
+the same legs without a candidate option; below-floor ordinary adoption is
+explicitly unavailable, and a below-floor candidate fails.
+
+See the existing [candidate artifact procedure](../docker/README.md#candidate-agent-director-dist)
+for paired runtime/client artifacts, immutable identities and image-only use.
+Candidate/selected evidence is SELECTIVE/non-gate, PASS-reader exit 3;
+collab1 Codex stays outside the candidate, and ordinary full-gate/native/operator
+acceptance remain separate. Extending Test 72 adds no lane, kit registration
+or duration estimate.
 
 A new scenario script needs no runner edit, but this layout names every
 `tests/integration/test-*.sh` on disk and no other script:
@@ -5385,8 +5404,28 @@ builder's output for the given arguments.
   and one-function tables (`ARGS_ENTRIES`, `FN_ENTRIES`) some scenarios'
   entries were built in, and a name in two tables fails every run. A
   scenario that needs another value adds a named entry there; there is never
-  a second printer. The table below lists scenarios 8, 23 and 24's entries;
-  the printer's header lists every entry.
+  a second printer. The floor/settings table below lists scenarios 8, 23 and 24's entries;
+  the [printer entry definitions](integration/fixtures/fmk-texts.ts) give each
+  entry's argument contract in its `synopsis` field.
+
+Test 72's handoff entries read private scenario observations after independent
+shell session/report-in, worker/MCP, call/trail and exit checks. Expected
+verdicts come from those observations; the production result builder checks
+the printed line afterwards. Accepted alone supplies no report-in proof.
+
+| Entry | Installed exports used |
+|---|---|
+| `handoffScenarioEvidence` | `src/handoff-outcome.ts` prefixes, `handoffAcceptedLine`, `handoffFailedLine` and `parseHandoffOutcomeLine` correlate the actual request in both logs; `src/cli-teardown.ts`'s `handoffResultOf` checks CLI result text. Only validated request/kind/completed/log-count facts are printed. |
+| `namedHandoffCommandBoundS` | `src/config.ts`'s `agentDirectorCallTimeoutMsOf`, `src/cli-teardown.ts` precheck/teardown/relaunch/final-get bound exports and `src/clean-restart-intent.ts`'s `NAMED_RESTART_WAIT_MS` derive the outer harness deadline; this adds no production wait. |
+| `resumeFromSupported`, `RESUME_FROM_MIN_VERSION` | Existing feature qualification uses the floor from `src/covered-delivery.ts` and `meetsAdFeatureVersion` from `src/ad-version-gate.ts`; ordinary serving floors remain separate. |
+
+Existing namedRestart request/answer/store predicates and the immutable runtime
+record are reused. The image-marker-before-import and scratch-HOME guards
+remain; `fmk-driver.ts` is unchanged. Raw AD rows, transcript references,
+provider descriptions, CLI/log captures and printer errors stay in private
+scenario scratch and are removed by cleanup. Public success/failure evidence
+uses only validated metadata, never credentials, saved environment, holder
+details or Conversation text; see [Test 72's retained evidence boundaries](../docs/testing-guide.md#busy-send-integration-and-candidate-ad).
 
 | Entry | Prints | `src/` |
 |---|---|---|

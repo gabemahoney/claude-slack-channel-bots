@@ -536,7 +536,8 @@ under [Integration scripts run only in docker CI](#integration-scripts-run-only-
 | `src/row-read-rules.ts`, `src/conflict-latch.ts`, `src/session-manager.ts` | `test-27-fmk-unusable-name.sh` | After the unusable-name latch, server calls naming that row are status-only rounds at the recheck cadence; separately checks driver calls and that the unrelated row receives no CSCB call. |
 | `src/delivery-engine.ts`, `src/session-manager.ts`, `src/conflict-latch.ts`, `src/live-row-sequence.ts` | `test-28-fmk-provenance.sh` | Typed provenance windows forbid resume/kill/delete and allow at most the restart's one refused plain spawn; healthy sibling windows permit only their scheduled reads. |
 | `src/agent-director-template.ts`, `src/server.ts` (boot) | Tests 16/17/18/20/22/23/26/27/28/32, the current displayed-state helper (42), and `test-72-fmk-agent-delivery.sh` | The separate `assert_paired_boot_templates` oracle requires each recorded server lifetime (PID plus start identity, with matching state binding) to have a boot pair in `busy_send` then `typed` order; later applied-refresh pairs use `typed` then `busy_send`, with exact names/deliveries and no incomplete or extra calls. Version-only refusals have no install. Both boot calls are outside Test 32's measured delivery windows and enlarge no sliding-window, turn-end-get, empty-queue, receipt/FIFO or sample-population limit. |
-| `src/session-manager.ts` Launch wiring and reconnect; `src/agent-director-template.ts`; `src/clean-restart-intent.ts` / `src/server.ts` acknowledgement | `test-72-fmk-agent-delivery.sh` | HTTP-only ACK windows require zero AD calls across all verbs/personas and unchanged target/peer/server identities; [runtime and disabled/restored-start coverage](#busy-send-integration-and-candidate-ad) below. Own-Bot shim records require explicit current delivery and the matching Template on each spawn, with authoritative coverage and exact worker Launch counts. Same-session native resume and typed reconnect with zero Launches are checked separately. Each named restart preserves the peer's MCP connection count and latest session/PID identity, with zero peer spawn/resume/pause/kill/send-keys calls. Retain Test 32 and the mapped companions above. |
+| `src/session-manager.ts` Launch wiring and reconnect; `src/agent-director-template.ts`; `src/clean-restart-intent.ts` / `src/server.ts` acknowledgement | `test-72-fmk-agent-delivery.sh` | HTTP-only ACK windows require zero AD calls across all verbs/personas and unchanged target/peer/server identities; [runtime, handoff and disabled/restored-start coverage](#busy-send-integration-and-candidate-ad) below. Own-Bot calls retain explicit current delivery, matching spawn Template, authoritative coverage and exact worker Launch counts, separate from refused probes. Ordinary resume keeps its Conversation; Typed reconnect has zero Launches. A binding adds only `resume_from` at the first eligible actual resume, spends it there and permits at most one guarded ordinary fallback after a genuine Adoption Refusal. Server own-row get/status sequences match the ordinary baseline; no Source lookup or added handoff read/poll/wait. Named restarts retain peer MCP count/latest session/PID and zero peer spawn/resume/pause/kill/send-keys calls. Retain Test 32 and the mapped companions above. |
+| `src/cli.ts`, `src/cli-teardown.ts`; named and whole-server restart consumers | Tests 13/21/49/72/74 and `lib/covered-regressions.sh` | Ordinary named consumers retain precheck, checked teardown and the stopped-subset status wait; whole-server paths retain their existing budgets. Test 72 separately observes a distinct-source CLI's one Source get before teardown and one logical final Original get after that wait; a successful read is one physical call, with only the existing UNAVAILABLE retry policy. Its healthy-service legs require exactly three Original gets (precheck, teardown, final), one Source get and no Source reread or post-final status. Ordinary/no-replay/own-ID controls require two Original gets and no handoff final read. Harness calls are separate; no server or total-call ceiling is widened. |
 | `src/session-manager.ts`, `src/covered-delivery.ts`, `src/conflict-latch.ts`; CLI teardown | Tests 15/18/21/23/28, separate covered legs | Test 15 requires exactly one successful conditional pause and explicit Busy Send resume, same native Conversation and one replacement worker, beside an untouched prefix neighbor. Test 18's covered restore cycle requires one plain collision probe, conditional pause, explicit Busy Send resume and one replacement in the same native Conversation; its independent wedge leg requires exactly spawn/conditional-pause/failed-resume before unwedge, then spawn/resume after it, with two collision diagnostics and existing retry-1 evidence, no reuse/extra pause and one replacement. Tests 21/23/28 retain checked teardown failure, read-only latch cadence/authority and external-rename safety, then the documented covered recovery where admitted. No raw-key/destructive fallback or successful-pause survivor window is substituted. |
 
 Test 26 starts with `fixtures/settle-window.ts`, a contained, no-model production-module composition using real AD and registered SessionStart barriers. At settle 1500 and 0, fresh launch and ended-row resume must produce no transient latch or notice, and one exact transcript receipt plus a durable engine delivered event per queued item.
@@ -876,7 +877,8 @@ frozen RC binary and matching client in disposable candidate images, with
 Compile, Unit Tests and commit checks on an uncommitted client overlay recorded
 on Epic 3 Progress. The branch now Compiles against its committed lockfile.
 
-`test-72-fmk-agent-delivery.sh` (test-1 prerequisite) runs one Typed and one
+`test-72-fmk-agent-delivery.sh` (test-1 prerequisite, Scheduler Lane 1, no
+model calls) runs one Typed and one
 Busy Send Bot on one server through fresh start, actual resume, CSCB reconnect,
 each Bot's named `clean_restart`, `clean_restart --server` and server restart.
 Own-Bot production shim calls require explicit delivery and each spawn's matching
@@ -894,16 +896,17 @@ observations outside the measured window. Every window requires zero CSCB AD
 calls across all verbs and personas, with target/peer rows, worker Launch counts,
 MCP connection/session/PID identities and server lifetime unchanged.
 
-The committed pin covers ordinary acceptance, body/key/source refusals and
-below-floor handoff refusal. A qualifying candidate additionally covers exact
+Below the feature floor, ordinary runs retain acceptance, body/key/source
+refusals and below-floor handoff refusal, and explicitly record adoption
+`UNAVAILABLE`; this supplies no adoption proof. Qualifying ordinary and
+candidate runtimes additionally cover exact
 handoff echo/UUID and persisted binding, refusal preserving that binding,
 ordinary clear, resume-disabled refusal and ordinary compatibility, plus a
 Typed recorded-retired-key refusal through the real lifecycle. Accepted bindings are
-cleared before the existing restart legs: these cases cover acknowledgement,
-not Resume From completion. Runtime/client/candidate identity is retained;
-a candidate below the feature floor fails rather than skipping acceptance.
+cleared before the existing restart legs: these HTTP cases cover
+acknowledgement, separately from the completion legs below.
 
-The candidate starts a new server with resume disabled before the resume-disabled
+The qualifying runtime starts a new server with resume disabled before the resume-disabled
 checks, then another with resume restored before retirement. Outside ACK
 windows, the disabled start requires one collision probe followed by one reuse
 Launch per delivery into a new Conversation, without native `--resume`; the
@@ -915,7 +918,67 @@ explicit delivery/Template and one additional exact own-persona collision
 diagnostic; the probe launches no worker. Decode its arguments and reject
 `--reuse-finished` and every `--reuse-finished=*` form, including quoted forms.
 Direct resume remains valid; exact worker count, same native session and unique
-native `--resume` argv reject fresh fallback or extra/out-of-order probes.
+native `--resume` argv in ordinary retention legs reject fresh fallback or
+extra/out-of-order probes.
+
+The added Handoff Restart legs use the installed production
+`clean_restart <key> --from-agent <Source>` through real AD and registered-hook
+stub workers. The distinct harness-owned Source has no `service=cscb` label
+and shares the Typed Original's exact cwd and explicit account folder.
+AD supplies its native hooks; it omits the Bot Template so it cannot attach
+to the Bot's MCP stream. Before adoption, a checked kill, finished row and
+the existing `ended-life.ts` process/session exit barrier prove the earlier
+Source launch is gone; `ended`/`missing` alone is insufficient.
+
+One bound resume must spend the binding and produce the request-correlated
+accepted builder/parser event in both `clean_restart.log` and `server.log`.
+Independent final authoritative Original `get`, waiting/coverage/session,
+exactly one replacement worker with native `--resume` argv, its child MCP
+connection and one unique AD pending-move trail event without restoration
+must establish report-in in the saved Source session, beside CLI
+completed/exit 0. An accepted diagnostic alone proves no report-in.
+
+A later ordinary restart and an explicit own-ID request keep the adopted
+Conversation without replay or a final handoff lookup. A second compatible
+owned Source stays live for a genuine marked Adoption Refusal: one bound
+call, one ordinary fallback, a spent binding, one replacement Original worker
+in its prior session, a failed ordinary-fallback continuation in both logs
+and CLI not-completed/exit 1. The Source stays uninterrupted until checked
+cleanup proves its process/session exit. The [call-budget map](#agent-director-call-budget-checks)
+separates CLI, server and harness regions without widening ordinary budgets.
+
+The installed printer's `resumeFromSupported` uses `RESUME_FROM_MIN_VERSION`
+(`0.22.0`, `src/covered-delivery.ts`) and the production feature comparator;
+same-base rc versions qualify independently of ordinary serving floors.
+Supported ordinary runs execute adoption and its nearby controls even
+without `--ad-candidate-dist`. Explicit candidate runs fail on a low runtime,
+missing validated identity or missing evidence, rather than skip these legs.
+
+Use paired runtime/client artifacts from the same recorded AD source
+revision through the existing [Candidate agent-director dist procedure](../docker/README.md#candidate-agent-director-dist),
+with image-only builds and execution. Retain the full CSCB and AD commits,
+runtime/client versions and artifact digests, invocation, verdict and run
+directory through that procedure's immutable records.
+
+Candidate and selected results remain SELECTIVE/non-gate, with PASS-reader
+exit 3 and collab1 Codex outside the candidate. This finite transport proof
+does not replace the ordinary full gate, native Claude/model coverage,
+operator real-box acceptance or the unit classification, retry,
+parser and finality matrices. The finished [server handoff](architecture.md#server-handoff-on-relaunch)
+and [named CLI restart](architecture.md#clean_restart-bot-the-named-bots)
+references retain those behavior contracts.
+
+Safe output uses `recorded: Handoff runtime`, `recorded: Handoff call regions`
+and `recorded: Handoff Restart`, with validated request/kind/completed/log-count
+facts. Private `handoff/{adopted,refused}.{source-row,final-row,original.life,trail-input,clean.log,server.log,out,evidence}`
+and `handoff/{source,adopted}.life` files are scratch inputs removed by
+scenario cleanup, never raw published artifacts. Once these legs begin,
+generic raw log tails are withheld; failures emit only the checked
+`recorded: Handoff failure evidence` projection. Output leak scans,
+provenance, ownership cleanup and all three fmk closing assertions remain.
+The [value-printer reference](../tests/README.md#the-value-printer) describes
+the installed exports; no new script, fixture path, lane/kit registration
+or duration estimate is introduced.
 
 Test 20's actual-old-runtime leg acquires and verifies the real 0.18.8 release
 binary/admin/installer into a separate fresh contained HOME/store, retaining

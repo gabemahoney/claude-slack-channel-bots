@@ -115,6 +115,8 @@ import * as reloadFingerprint from '../src/reload-fingerprint.ts'
 import * as replyReminder from '../src/reply-reminder.ts'
 import * as restart from '../src/restart.ts'
 import * as retiredKeys from '../src/retired-keys.ts'
+import * as handoffOutcome from '../src/handoff-outcome.ts'
+import * as cliTeardown from '../src/cli-teardown.ts'
 import * as rowReadRules from '../src/row-read-rules.ts'
 import * as serverPost from '../src/server-post.ts'
 import * as sessionManager from '../src/session-manager.ts'
@@ -349,6 +351,8 @@ const MODULES: Readonly<Record<string, Readonly<Record<string, unknown>>>> = {
   'clean-restart-intent.ts': cleanRestartIntent,
   'covered-delivery.ts': coveredDelivery,
   'retired-keys.ts': retiredKeys,
+  'handoff-outcome.ts': handoffOutcome,
+  'cli-teardown.ts': cliTeardown,
   'backoff.ts': backoff,
   'channel-delivery.ts': channelDelivery,
   'channel-membership-readiness.ts': channelMembershipReadiness,

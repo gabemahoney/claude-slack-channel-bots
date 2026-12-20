@@ -1450,6 +1450,10 @@
  *   namedRestartBindingPredicate <present|absent|retired>: jq over those facts.
  *   agentDeliveryFreshArgvPredicate: jq requiring no native --resume argument
  *     for the disabled-resume setup's replacement Launches.
+ *   handoffScenarioEvidence <accepted|failed> <key> <name> <source> <old-session>
+ *     <source-session> <final-row> <clean-log-window> <server-log-window> <cli-output>:
+ *     require the real request's builder/parser event in both logs and the
+ *     result builder's line/status. Only fixed verdicts/request ID are printed.
  *
  * An entry is one `Entry` in `ENTRIES`: its argument synopsis, the export it
  * prints and a `print` function from its arguments to the value. Constants
@@ -1700,6 +1704,88 @@ const namedRestartBindingPredicate: Entry = {
       case 'present': return '.retired==false and .handoffs==1 and .binding.fromAgent==$agent and .binding.requestId==$request and (.binding.acknowledgedAt|type=="string" and length>0) and (.binding.windowMs|type=="number" and .>0)'
       default: return usageFail('namedRestartBindingPredicate: unknown binding kind')
     }
+  },
+}
+
+// Read only private observations. This never calls the completion predicate
+// to select a verdict: the shell independently requires session/report-in,
+// worker/call evidence and exit 0 for acceptance, or the unchanged Original
+// session, real live Source, two calls and exit 1 for refusal.
+const handoffScenarioEvidence: Entry = {
+  synopsis: '<accepted|failed> <key> <name> <source> <old-session> <source-session> <final-row> <clean-log-window> <server-log-window> <cli-output>',
+  async print(args, context) {
+    expectArguments('handoffScenarioEvidence', args, ['kind', 'key', 'name', 'source', 'old-session', 'source-session', 'final-row', 'clean-log-window', 'server-log-window', 'cli-output'])
+    const [kind, key, name, fromAgent, originalSessionId, sourceSessionId] = args
+    const need = (ok: unknown) => { if (!ok) throw new PrinterFailure('handoff scenario evidence mismatch', PRINTER_FAIL_EXIT) }
+    need(kind === 'accepted' || kind === 'failed')
+    const root = realpathSync(process.env.SCENARIO_ROOT!)
+    need(realpathSync(process.env.HOME!).startsWith(root + sep))
+    const read = (path: string) => {
+      need(realpathSync(path).startsWith(root + sep))
+      return readFileSync(path, 'utf8')
+    }
+    const complete = (path: string) => {
+      const text = read(path)
+      need(text.endsWith('\n'))
+      return text.slice(0, -1).split('\n')
+    }
+    const parse = await packageFunction<typeof import('../../../src/handoff-outcome.ts').parseHandoffOutcomeLine>(context, 'handoff-outcome.ts', 'parseHandoffOutcomeLine')
+    const accepted = await packageFunction<typeof import('../../../src/handoff-outcome.ts').handoffAcceptedLine>(context, 'handoff-outcome.ts', 'handoffAcceptedLine')
+    const failed = await packageFunction<typeof import('../../../src/handoff-outcome.ts').handoffFailedLine>(context, 'handoff-outcome.ts', 'handoffFailedLine')
+    const prefix = kind === 'accepted'
+      ? await packageString(context, 'handoff-outcome.ts', 'HANDOFF_ACCEPTED_PREFIX')
+      : await packageString(context, 'handoff-outcome.ts', 'HANDOFF_FAILED_PREFIX')
+    const clean = complete(args[7]), server = complete(args[8])
+    // UUID discovery is not an outcome grammar: only the production parser
+    // can recognize the first request field, whole line and complete detail.
+    const found = clean.flatMap(line => [...line.matchAll(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/g)]
+      .flatMap(([id]) => { const outcome = parse(line, id); return outcome ? [{ line, outcome }] : [] }))
+    need(found.length === 1)
+    const { line, outcome } = found[0]!
+    need(outcome.kind === kind)
+    // These builders use just the identity fields; window/timestamp values
+    // have no effect on their text and are not represented as observations.
+    const binding = { requestId: outcome.requestId, fromAgent, acknowledgedAt: '', windowMs: 0 }
+    const payload = line.slice(line.indexOf(prefix))
+    if (kind === 'accepted') need(payload === accepted(key, binding))
+    else {
+      // Derive both delimiters from the real builder. Keep the provider's
+      // description private and require the ordinary-fallback continuation.
+      const slot = 'fixture-description-slot'
+      const [head, tail] = failed(key, binding, slot, 'adoption-refusal').split(slot)
+      need(head && tail && payload.startsWith(head) && payload.endsWith(tail))
+      const description = payload.slice(head.length, -tail.length)
+      need(description.length > 0 && payload === failed(key, binding, description, 'adoption-refusal'))
+    }
+    need(server.filter(record => parse(record, outcome.requestId) !== undefined).length === 1)
+    need(server.filter(record => record.endsWith(payload)).length === 1)
+    const row = JSON.parse(read(args[6]))
+    need(row.state === 'waiting' && sourceSessionId && sourceSessionId !== originalSessionId)
+    need(row.session_id === (kind === 'accepted' ? sourceSessionId : originalSessionId))
+    const build = await packageFunction<typeof import('../../../src/cli-teardown.ts').handoffResultOf>(context, 'cli-teardown.ts', 'handoffResultOf')
+    const result = build({ key, name }, { originalSessionId, sourceSessionId, seenLive: true, final: { row }, outcome })
+    need(result.completed === (kind === 'accepted'))
+    need(complete(args[9]).filter(record => record === result.line).length === 1)
+    need(clean.filter(record => record.endsWith(result.line)).length === 1)
+    return JSON.stringify({ request: outcome.requestId, kind, completed: kind === 'accepted', logs: 2 })
+  },
+}
+
+const namedHandoffCommandBoundS: Entry = {
+  synopsis: '<config-path>',
+  async print(args, context) {
+    expectArguments('namedHandoffCommandBoundS', args, ['config-path'])
+    const config = JSON.parse(readFileSync(args[0], 'utf8'))
+    const timeout = await packageFunction<typeof import('../../../src/config.ts').agentDirectorCallTimeoutMsOf>(context, 'config.ts', 'agentDirectorCallTimeoutMsOf')
+    const precheck = await packageFunction<typeof import('../../../src/cli-teardown.ts').precheckBoundMs>(context, 'cli-teardown.ts', 'precheckBoundMs')
+    const get = await packageFunction<typeof import('../../../src/cli-teardown.ts').handoffGetBoundMs>(context, 'cli-teardown.ts', 'handoffGetBoundMs')
+    const teardown = await packageFunction<typeof import('../../../src/cli-teardown.ts').teardownBoundMs>(context, 'cli-teardown.ts', 'teardownBoundMs')
+    const wait = await packageFunction<typeof import('../../../src/cli-teardown.ts').cleanRestartRelaunchWaitMs>(context, 'cli-teardown.ts', 'cleanRestartRelaunchWaitMs')
+    const ack = await packageExport(context, 'clean-restart-intent.ts', 'NAMED_RESTART_WAIT_MS') as number
+    const call = timeout(config)
+    // Discovery, precheck, Source get, ACK, teardown, ordinary relaunch wait
+    // and its last status, final get. No sleep or additional production wait.
+    return String(Math.ceil((call + precheck(call) + 2 * get(call) + ack + teardown(config.exit_timeout, call) + wait(config.session_restart_delay) + call) / 1000))
   },
 }
 
@@ -6372,6 +6458,8 @@ const ENTRIES: Readonly<Record<string, Entry>> = joinEntryTables({
   namedRestartAnswerPredicate,
   namedRestartStoredFacts,
   namedRestartBindingPredicate,
+  handoffScenarioEvidence,
+  namedHandoffCommandBoundS,
   preAgentDeliveryRelease,
   preAgentDeliveryClientIntegrity,
   AD_BELOW_PHASE1_FLOOR: constantEntry('install-check-labels.ts', 'AD_BELOW_PHASE1_FLOOR'),
