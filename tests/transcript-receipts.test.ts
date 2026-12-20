@@ -1174,17 +1174,29 @@ test.each([
   else await expectRejectionToThrow(verdict, reason)
 })
 
-test('real-case-assertions selfcheck retains exit-1 rejections and background-sleep terminal controls', async()=>{
-  const h=await fixture(false),fixtures=join(import.meta.dir,'integration/fixtures')
-  // Run only the synthetic control CLI. Relocate its image marker and packed
-  // module path into scratch, retaining every assertion and child invocation.
-  const cli=join(h.options.stateDir,'tests/integration/fixtures/real-case-assertions.ts'),marker=join(h.options.stateDir,'ci-image')
-  mkdirSync(dirname(cli),{recursive:true});mkdirSync(join(h.options.stateDir,'tests/fixtures'),{recursive:true})
-  writeFileSync(marker,'')
-  writeFileSync(join(h.options.stateDir,'tests/fixtures/claude-covered-versions.ts'),readFileSync(join(import.meta.dir,'fixtures/claude-covered-versions.ts')))
-  writeFileSync(join(dirname(cli),'transcript-receipts.ts'),readFileSync(join(fixtures,'transcript-receipts.ts'),'utf8').replaceAll("'/etc/cscb-ci-image'",JSON.stringify(marker)))
-  writeFileSync(cli,readFileSync(join(fixtures,'real-case-assertions.ts'),'utf8').replaceAll("'/etc/cscb-ci-image'",JSON.stringify(marker))
-    .replaceAll("'./busy-proof.ts'",JSON.stringify(join(fixtures,'busy-proof.ts'))))
+// The AD gate stages tests/ without ci-live/. Keep busy-proof and its imports
+// local so an eager detector load fails here even with a full checkout nearby.
+function stageRecoveryCli(stateDir: string) {
+  const tests = join(stateDir, 'tests'), marker = join(stateDir, 'ci-image')
+  writeFileSync(marker, '')
+  for (const file of [
+    'fixtures/claude-covered-versions.ts', 'integration/fixtures/busy-proof.ts',
+    'real-agent/ai-failure-diagnostics.ts', 'real-agent/native-task-notification.ts',
+    'real-agent/codex-failure-snapshot.ts', 'real-agent/codex-failure.ts',
+  ]) {
+    mkdirSync(dirname(join(tests, file)), { recursive: true })
+    fs.copyFileSync(join(import.meta.dir, file), join(tests, file))
+  }
+  for (const file of ['transcript-receipts.ts', 'real-case-assertions.ts']) {
+    const source = readFileSync(join(import.meta.dir, 'integration/fixtures', file), 'utf8')
+    writeFileSync(join(tests, 'integration/fixtures', file), source.replaceAll("'/etc/cscb-ci-image'", JSON.stringify(marker)))
+  }
+  expect(existsSync(join(stateDir, 'ci-live/lib/credential-text.ts'))).toBe(false)
+  return join(tests, 'integration/fixtures/real-case-assertions.ts')
+}
+
+test('real-case-assertions selfcheck retains exit-1 rejections and background-sleep terminal controls without ci-live', async()=>{
+  const h=await fixture(false),cli=stageRecoveryCli(h.options.stateDir)
   const child=runInFakeHome({scriptPath:cli,args:['selfcheck',h.options.stateDir],home:h.options.stateDir,
     stateDir:h.options.stateDir,env:{CSCB_PKG_DIR:dirname(import.meta.dir)},tools:['bun']})
   expect(child.observedHomedir).toBe(h.options.stateDir)
@@ -2358,18 +2370,8 @@ test.each(['complete','store-prefix','posted-text-cli','send-ahead','before-prov
     const args=['covered-unknown-recovery-proof',h.options.stateDir,'alpha',h.shimLog,h.options.stateDir,'1','0',notices]
     const passes=['complete','store-prefix','posted-text-cli','send-ahead','raw-body','foreign-label','pre-fault-notice'].includes(mode)
     if(mode==='posted-text-cli') {
-      // Complete CLI with only marker/import relocation; actual package policy
-      // loader, native wrapper parser and shared FIFO receipt audit all run.
-      const fixtures=join(import.meta.dir,'integration/fixtures'),cli=join(h.options.stateDir,'tests/integration/fixtures/recovery-proof.ts')
-      const marker=join(h.options.stateDir,'ci-image')
-      mkdirSync(dirname(cli),{recursive:true});mkdirSync(join(h.options.stateDir,'tests/fixtures'),{recursive:true})
-      writeFileSync(join(h.options.stateDir,'tests/fixtures/claude-covered-versions.ts'),readFileSync(join(import.meta.dir,'fixtures/claude-covered-versions.ts')))
-      writeFileSync(marker,'')
-      writeFileSync(join(dirname(cli),'transcript-receipts.ts'),readFileSync(join(fixtures,'transcript-receipts.ts'),'utf8')
-        .replaceAll("'/etc/cscb-ci-image'",JSON.stringify(marker)))
-      writeFileSync(cli,readFileSync(join(fixtures,'real-case-assertions.ts'),'utf8')
-        .replaceAll("'/etc/cscb-ci-image'",JSON.stringify(marker))
-        .replaceAll("'./busy-proof.ts'",JSON.stringify(join(fixtures,'busy-proof.ts'))))
+      // Run the actual package policy loader, native wrapper parser and FIFO receipt audit.
+      const cli=stageRecoveryCli(h.options.stateDir)
       const r=Bun.spawnSync([process.execPath,cli,...args],{
         env:hostSafeChildEnv(h.options.stateDir,{extras:{CSCB_PKG_DIR:dirname(import.meta.dir),SLACK_STATE_DIR:h.options.stateDir}}),
         stdout:'pipe',stderr:'pipe',timeout:3000})
@@ -3690,6 +3692,8 @@ const sites = {
   pending: readonly string[]; done: readonly string[] }>
 const readyPasses = (calls: readonly string[]) => calls.filter(call => call === 'ready:0').length
 const siteNames = Object.keys(sites) as Site[]
+// Exercise all three AD projections through the actual watchdog CLI.
+const watchdogStatus = { test39: {}, test104: { family_state: 'waiting' }, ai106: { transcript_status: 'present' } }
 
 /** Each `real_dm` in the slice accepts and delivers the site's next original
  * input. AD saw working after the first, so a later waiting observation accepts
@@ -3727,6 +3731,7 @@ async function raceSite(site: Site, e: SiteEvidence, race: { inject?(): Promise<
     await race.settle?.()
   }
   const result = await runRealSlice(SITE_SLICES[site], e.h.options.stateDir, {
+    adStatus: watchdogStatus[site],
     dm: async words => { e.dms.push(words); await e.deliver() },
     afterAudit: async (command, code) => {
       if (injected || code !== 0 || e.sent < sites[site].count) return
@@ -3800,6 +3805,7 @@ function expectSiteWatchdog(site: Site, e: SiteEvidence, outcome: Awaited<Return
   const calls = [...sites[site].pending, ...Array.from({ length: polls }, () => ['ready:1', 'progress:0']).flat(),
     'diagnostic:0', `${join(e.h.options.stateDir, 'real-delivery-status.json')}:0`]
   expect(result).toMatchObject({ code: 1, signal: null, polls, ready: readyPasses(calls), calls, errors })
+  expect(result.outputs.at(-1)).toBe(`recorded: AD state ${JSON.stringify({ state: 'waiting', ...watchdogStatus[site] })}`)
   expect(result.stderr).toBe(`real persona alpha has open/unconfirmed deliveries (no-progress watchdog; receipts=${receipts}; idle bound=3s; overall bound=5s)\n`)
 }
 

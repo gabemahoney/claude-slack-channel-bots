@@ -153,12 +153,12 @@
  * SPDX-License-Identifier: MIT
  */
 
-import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
+import { expectRejection, expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, renameSync, truncateSync, linkSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
@@ -166,20 +166,31 @@ import semver from 'semver'
 import ts from 'typescript'
 import { hostAgentDirectorBinary, selectAgentDirectorBinary, type BinaryProbe } from '../ci-live/lib/agent-director-binary.ts'
 import { AGENT_DIRECTOR_BINARY_OPTION } from '../ci-live/lib/args.ts'
+import { CODEX_LOGIN_RECOVERY, CODEX_LOGIN_TARGET, assertLiveCodexMounts } from '../ci-live/lib/codex-login.ts'
+import { GUIDED_NATIVE_ROOT } from '../ci-live/lib/guided-setup.ts'
 import { CODEX_NATIVE, CODEX_RELEASE, CODEX_VERIFIER } from '../ci-live/lib/codex-scratch.ts'
 import { BOOT_DONE_FILE, bootProblem, bootReached, parseBootDone, type BootRecord } from '../ci-live/lib/container-boot.ts'
 import { HELPERS_PATH, TestContainer } from '../ci-live/lib/container.ts'
 import { CONTAINER_LOGS_URGENT_WAIT_MS, CONTAINER_LOGS_WAIT_MS } from '../ci-live/lib/container-logs.ts'
 import {
+  assertLiveBuildInputs,
+  stageLiveBuildContext,
+  readGuidedSources,
+  GUIDED_DRIVER_FILES,
   assertSafeRunArgs,
+  assertGuidedContainer,
   BASE_IMAGE,
   buildExecArgs,
   buildImageArgs,
   buildRunArgs,
   claudeChildEnv,
   claudeEnvProblem,
+  CONTAINER_CREDENTIALS_DIR,
+  CONTAINER_MEMORY,
   CONTAINER_OWNER_LABEL_KEY,
+  CONTAINER_PIDS_LIMIT,
   CONTAINER_STATS_FORMAT,
+  CONTAINER_TARBALL,
   containerName,
   describeContainerEnd,
   DockerCli,
@@ -196,12 +207,15 @@ import {
 import { CHILD_ENV_ALLOWLIST, minimalChildEnv, type ProcResult, type SpawnOptions } from '../ci-live/lib/proc.ts'
 import { isLiveRunnerPid, lockHolder, lockPid, nodeLockDeps, RunLock, type LockDeps } from '../ci-live/lib/run-lock.ts'
 import { AD_CLIENT_CHECK, AD_CLIENT_CHECK_SOURCE } from '../ci-live/lib/ad-client-check.ts'
-import { NotRunnableError } from '../ci-live/lib/secrets.ts'
+import { packDirectory, packedTarballName, withPackedTarball, UNSAFE_ENTRY_REASON } from '../ci-live/lib/strict-names.ts'
+import { credentialsFileName } from '../ci-live/lib/personas.ts'
+import { assertLiveCredentials, assertSeparateLiveInputs, LIVE_LOGIN_OVERLAP, UNSAFE_LIVE_CREDENTIALS, NotRunnableError } from '../ci-live/lib/secrets.ts'
 import { DEBUG_SKILL_PATH, meetsPhase1Floor, PHASE1_FLOOR_VERSION } from '../src/ad-version-gate.ts'
 import { LEGACY_DISPLAYED_STATE_AD_VERSION, LEGACY_DISPLAYED_STATE_AD_COMMIT, LIVE_CLAUDE_CODE_VERSION, MIN_CLAUDE_CODE_VERSION, OLD_AD_VERSION, PHASE1_RC_VERSION } from './test-helpers/agent-director-versions.ts'
 import { CI_AD_CLIENT_VERSION, CI_AD_RUNTIME_COMMIT, CI_AD_RUNTIME_VERSION } from './test-helpers/ci-agent-director-versions.ts'
+import { splitFences } from './test-helpers/markdown.ts'
 import { balancedAfter, callArguments, callsOf, indicesOf, objectProperties, onlyCallArguments, shellScriptCommands, splitTopLevel, stripComments } from './test-helpers/source-audit.ts'
-import { APP_TOKEN_PREFIX, assertNoLeak, BOT_TOKEN_PREFIX, fakeToken, LEAK_SENTINEL, writtenFile } from './test-helpers/credentials.ts'
+import { APP_TOKEN_PREFIX, assertNoLeak, BOT_TOKEN_PREFIX, fakeToken, LEAK_SENTINEL, writeCredentialsFile, writtenFile } from './test-helpers/credentials.ts'
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -266,11 +280,498 @@ function recordingSpawn(result: Partial<ProcResult> = {}) {
   return { calls, spawn }
 }
 
+function expectRefusal(run: () => unknown, message: string) {
+  let error: unknown
+  try { run() } catch (e) { error = e }
+  assertNoLeak(error)
+  expect(error).toBeInstanceOf(Error)
+  expect((error as Error).message).toBe(message)
+}
+
+// Compile just these public methods. Importing the runtime would load the browser.
+function containerMethods(home: string, overrides: Record<string, unknown> = {}) {
+  const source = code('runtime/container-run.ts')
+  const methods = ['pack', 'start', 'restart'].map(name => {
+    const at = source.indexOf('async ' + name + '(')
+    const body = source.slice(...balancedAfter(source, name === 'start' ? source.indexOf('Promise<TestContainer>', at) : at, '{', '}'))
+    return 'async function ' + name + '(options) {' + body + '}'
+  })
+  const bindings = { homedir: () => home, tmpdir: () => home, join, mkdtempSync, rmSync, chmodSync, NotRunnableError,
+    packDirectory, packedTarballName, withPackedTarball, assertLiveBuildInputs, assertLiveCredentials, TestContainer,
+    CONTAINER_CREDENTIALS_DIR, CONTAINER_TARBALL, CONTAINER_OWNER_LABEL_KEY, CONTAINER_MEMORY, CONTAINER_PIDS_LIMIT,
+    CODEX_LOGIN_TARGET, assertLiveCodexMounts, buildRunArgs, assertSafeRunArgs,
+    assertSeparateLiveInputs: (selected: string, paths: string[]) => assertSeparateLiveInputs(selected, paths, join(home, '.codex')),
+    ...overrides }
+  const js = new Bun.Transpiler({ loader: 'ts' }).transformSync(methods.join('\n'))
+  return new Function(...Object.keys(bindings), js + '; return { pack, start, restart }')(...Object.values(bindings))
+}
+
+describe('F8 explicit live build inputs', () => {
+  let root: string
+  beforeEach(() => { root = realpathSync(mkdtempSync(join(tmpdir(), 'live-inputs-'))) })
+  afterEach(() => { rmSync(root, { recursive: true, force: true }) })
+  const inputs = ['docker/Dockerfile.live', 'docker/install-real-codex.sh', 'docker/live/entrypoint.sh',
+    'docker/live/cscb-live-helpers.sh', 'docker/live/cscb-live-preflight.sh']
+  function checkout() {
+    const repo = join(root, 'repo'), stage = join(root, 'stage'), loginHome = join(root, 'login')
+    mkdirSync(join(repo, 'docker/live'), { recursive: true })
+    for (const file of inputs) writeFileSync(join(repo, file), 'synthetic ' + file)
+    for (const file of GUIDED_DRIVER_FILES) {
+      const path = join(repo, file === 'guided-native.ts' ? 'docker/live' : 'ci-live/lib', file)
+      mkdirSync(dirname(path), { recursive: true })
+      writeFileSync(path, 'synthetic ' + file)
+    }
+    mkdirSync(stage)
+    mkdirSync(loginHome)
+    return { repo, stage, loginHome }
+  }
+  function inventory(path: string, prefix = ''): string[] {
+    return readdirSync(path, { withFileTypes: true }).flatMap(e => e.isDirectory() ? inventory(join(path, e.name), prefix + e.name + '/') : [prefix + e.name]).sort()
+  }
+  const allInputs = [...inputs, ...GUIDED_DRIVER_FILES.map(file =>
+    (file === 'guided-native.ts' ? 'docker/live/' : 'ci-live/lib/') + file)]
+  function expectBuildRefusal(f: ReturnType<typeof checkout>, operation: 'snapshot' | 'stage', message: string) {
+    let error: unknown
+    try {
+      if (operation === 'snapshot') readGuidedSources(f.repo, f.loginHome)
+      else stageLiveBuildContext(f.repo, f.stage, f.loginHome)
+    } catch (e) { error = e }
+    assertNoLeak({ error, staged: writtenFile(f.stage) })
+    expect(error instanceof Error).toBe(true)
+    expect(String(error)).toBe('Error: ' + message)
+    expect(readdirSync(f.stage)).toEqual([])
+  }
+  test.each(['snapshot', 'stage'] as const)('r5 F2 %s rejects every reverse source alias and invalid leaf before staging', operation => {
+    const f = checkout(), login = join(f.loginHome, 'auth.json'), ordinary = join(root, 'ordinary')
+    const secret = fakeToken('', 'reverse-source-g1z')
+    writeFileSync(login, secret, { mode: 0o600 })
+    writeFileSync(ordinary, 'ordinary source', { mode: 0o600 })
+    // Begin with a file this operation never reads. Only the complete
+    // inventory can reject an image-only input during snapshot or vice versa.
+    const other = operation === 'snapshot' ? inputs[0]! : allInputs.at(-1)!
+    const late = operation === 'snapshot' ? allInputs.at(-1)! : inputs.at(-1)!
+    for (const file of [other, ...allInputs.filter(p => p !== other)]) {
+      const path = join(f.repo, file), original = readFileSync(path)
+      const kinds = ['symlink', 'hardlink']
+      if (file === late) kinds.push('unrelated link', 'missing', 'directory')
+      for (const kind of kinds) {
+        rmSync(path)
+        if (kind === 'symlink' || kind === 'unrelated link') symlinkSync(kind === 'symlink' ? login : ordinary, path)
+        if (kind === 'hardlink') linkSync(ordinary, path)
+        if (kind === 'directory') mkdirSync(path)
+        expect(statSync(login).nlink).toBe(1)
+        expectBuildRefusal(f, operation, kind === 'symlink' ? 'Codex login home must be separate from all build inputs.'
+          : 'Live build source is not a regular single-link file')
+        expect(readFileSync(login, 'utf8') === secret).toBe(true)
+        rmSync(path, { recursive: true, force: true })
+        writeFileSync(path, original)
+      }
+    }
+  })
+  test.each(['snapshot', 'stage'] as const)('r5 F2 %s refuses a bounded-read failure without leaving a partial context', operation => {
+    const f = checkout()
+    const path = join(f.repo, operation === 'snapshot' ? 'ci-live/lib/personas.ts' : 'docker/live/cscb-live-preflight.sh')
+    // A sparse over-limit source is regular and single-link, so the bounded
+    // reader, rather than the inventory's type check, refuses it.
+    writeFileSync(path, fakeToken('', 'bounded-source'))
+    truncateSync(path, 64 * 1024 * 1024 + 1)
+    expectBuildRefusal(f, operation, 'Guided Setup evidence file unavailable or invalid')
+  })
+  test('r5 F2 captured driver and verifier bytes survive every source being swapped after snapshot', () => {
+    const f = checkout(), login = join(f.loginHome, 'auth.json')
+    writeFileSync(login, fakeToken('', 'snapshot-private-g1z'), { mode: 0o600 })
+    const files = [...GUIDED_DRIVER_FILES, 'install-real-codex.sh'] as const
+    const expected = new Map(files.map(file => {
+      const path = join(f.repo, file === 'install-real-codex.sh' ? 'docker' : file === 'guided-native.ts' ? 'docker/live' : 'ci-live/lib', file)
+      const text = `synthetic ${file} ../../ci-live/lib/guided-login.ts`
+      writeFileSync(path, text)
+      return [file, file === 'install-real-codex.sh' ? text : text.replaceAll('../../ci-live/lib/', './')] as const
+    }))
+    const source = readGuidedSources(f.repo, f.loginHome)
+    for (const file of files) {
+      const path = join(f.repo, file === 'install-real-codex.sh' ? 'docker' : file === 'guided-native.ts' ? 'docker/live' : 'ci-live/lib', file)
+      rmSync(path)
+      symlinkSync(login, path)
+    }
+    const captured: string[] = []
+    let error: unknown
+    try { for (const file of files) captured.push(source(file)) } catch (e) { error = e }
+    assertNoLeak({ error, captured })
+    expect(error).toBeUndefined()
+    expect(captured).toEqual(files.map(file => expected.get(file)!))
+    expect(readdirSync(f.stage)).toEqual([])
+  })
+  test('dirty inputs stage exactly the five reviewed files and keep login, tests and arbitrary files outside the context', () => {
+    const { repo, stage, loginHome } = checkout()
+    mkdirSync(join(repo, 'tests/.codex'), { recursive: true })
+    writeFileSync(join(repo, 'tests/.codex/auth.json'), fakeToken('', 'untracked-private'))
+    writeFileSync(join(repo, 'untracked'), fakeToken('', 'dirty-private'))
+    const context = stageLiveBuildContext(repo, stage, loginHome)
+    expect(inventory(context)).toEqual([...inputs].sort())
+    expect(inputs.every(f => readFileSync(join(context, f)).equals(readFileSync(join(repo, f))))).toBe(true)
+    expect(buildImageArgs({ repoRoot: context, agentDirectorDir: join(stage, 'bin'), loginHome, uid: 1000, gid: 1000 }).at(-1)).toBe(context)
+    assertNoLeak(writtenFile(context))
+  })
+  test.each(['nested', 'equal', 'parent', 'repo alias', 'login alias', 'missing leaf', 'dangling', 'source alias', 'stage', 'named binary'] as const)(
+    'refuses %s overlap before copying any input', fault => {
+      const f = checkout()
+      let repo = f.repo, home = f.loginHome
+      if (fault === 'nested') home = join(repo, 'tests/.codex')
+      if (fault === 'equal') home = repo
+      if (fault === 'parent') home = root
+      if (fault === 'missing leaf') home = join(repo, 'missing/deeper/login')
+      if (fault === 'repo alias') { repo = join(root, 'alias'); symlinkSync(f.repo, repo); home = join(f.repo, 'private') }
+      if (fault === 'login alias') { home = join(root, 'alias'); symlinkSync(f.repo, home) }
+      if (fault === 'dangling') { home = join(root, 'dangling'); symlinkSync(join(root, 'missing'), home) }
+      if (fault === 'source alias') {
+        rmSync(join(repo, 'docker/live'), { recursive: true })
+        symlinkSync(home, join(repo, 'docker/live'))
+      }
+      if (fault === 'stage') home = join(f.stage, 'private')
+      const before = inventory(f.stage)
+      const action = fault === 'named binary'
+        ? () => buildImageArgs({ repoRoot: repo, agentDirectorDir: home, loginHome: home, uid: 1000, gid: 1000 })
+        : () => stageLiveBuildContext(repo, f.stage, home)
+      let error: unknown
+      try { action() } catch (e) { error = e }
+      expect(String(error)).toBe('Error: Codex login home must be separate from all build inputs.')
+      expect(inventory(f.stage)).toEqual(before)
+      assertNoLeak({ error, stage: writtenFile(f.stage) })
+    })
+  test.each(['leaf symlink', 'hard link', 'link then parent', 'normalized path'] as const)(
+    'R3 %s is refused before pack or any staging copy', async fault => {
+      const f = checkout(), packedCalls: unknown[] = [], effects: string[] = []
+      const secret = fakeToken('', 'build-alias'), target = join(f.repo, inputs[0]!)
+      writeFileSync(target, secret)
+      let home = f.loginHome
+      if (fault === 'leaf symlink') symlinkSync(target, join(home, 'auth.json'))
+      if (fault === 'hard link') linkSync(target, join(home, 'auth.json'))
+      if (fault === 'link then parent' || fault === 'normalized path') {
+        mkdirSync(join(f.repo, 'alias-parent'))
+        mkdirSync(join(root, 'elsewhere/child'), { recursive: true })
+        symlinkSync(join(root, 'elsewhere/child'), join(f.repo, 'alias-parent/link'))
+        symlinkSync(join(f.repo, 'alias-parent'), join(root, 'outside-alias'))
+        home = root + '/outside-alias/link/..'
+        if (fault === 'normalized path') home = resolve(home)
+      }
+      const { pack } = containerMethods(root, {
+        mkdtempSync() { effects.push('temporary directory'); return f.stage },
+        rmSync() { effects.push('remove') },
+      })
+      const error = await expectRejection(pack.call({ loginHome: home, repoRoot: f.repo, runId: 'synthetic',
+        host: async (...args: unknown[]) => { packedCalls.push(args); return { code: 0, stdout: 'package.tgz' } } }))
+      assertNoLeak({ error, packedCalls, effects })
+      expect(String(error)).toBe('Error: Codex login home must be separate from all build inputs.')
+      expect(packedCalls).toEqual([])
+      expect(effects).toEqual([])
+      expectRefusal(() => stageLiveBuildContext(f.repo, f.stage, home), 'Codex login home must be separate from all build inputs.')
+      expect(inventory(f.stage)).toEqual([])
+      expect(readFileSync(target, 'utf8') === secret).toBe(true)
+      assertNoLeak(writtenFile(f.stage))
+    })
+
+  test('ordinary sibling inputs are independent of the login lease', () => {
+    const f = checkout()
+    expect(() => assertLiveBuildInputs(f.loginHome, [f.repo, f.stage])).not.toThrow()
+    // No auth, config or lock file exists at the otherwise accepted home.
+    expect(inventory(f.loginHome)).toEqual([])
+    stageLiveBuildContext(f.repo, f.stage, f.loginHome)
+    expect(inventory(f.loginHome)).toEqual([])
+  })
+})
+
 // ---------------------------------------------------------------------------
 // docker run
 // ---------------------------------------------------------------------------
 
+describe('live non-login mounts', () => {
+  let root: string
+  beforeEach(() => { root = realpathSync(mkdtempSync(join(tmpdir(), 'live-mounts-'))) })
+  afterEach(() => { rmSync(root, { recursive: true, force: true }) })
+
+  const file = 'fixture-1.2.3.tgz'
+  function replace(path: string) {
+    writeFileSync(path + '.new', 'replaced')
+    renameSync(path + '.new', path)
+  }
+
+  function livePack(fault = '') {
+    const loginHome = join(root, 'login')
+    const credentialsDir = join(root, 'credentials'), source = join(loginHome, 'auth.json')
+    const repoRoot = join(root, 'repo'), logs: string[] = [], hosts: string[][] = []
+    for (const dir of [loginHome, repoRoot, credentialsDir]) mkdirSync(dir, { recursive: true, mode: 0o700 })
+    for (const letter of ['a', 'b', 'c'] as const) writeCredentialsFile(credentialsDir, credentialsFileName(letter))
+    writeFileSync(source, fakeToken('', 'private-mount'), { mode: 0o600 })
+    // A second, unrelated sensitive file keeps a link refusal independent
+    // of the selected login's own link count and mount overlap checks.
+    const outside = join(root, 'outside')
+    writeFileSync(outside, fakeToken('', 'other-login'), { mode: 0o600 })
+    const { calls, spawn } = recordingSpawn({ stdout: 'a'.repeat(64) })
+    let dir = ''
+    let advanceCtime = false
+    const methods = containerMethods(root, {
+      withPackedTarball: ((parentDir, parent, name, use) => withPackedTarball(parentDir, parent, name, (fd, st) => {
+        if (advanceCtime) st.ctimeMs += 1
+        const result = use(fd, st)
+        if (fault === 'during callback') replace(join(parentDir, name))
+        return result
+      })) satisfies typeof withPackedTarball,
+    })
+    const context = { name: NAME, loginHome, repoRoot, runId: 'synthetic', docker: new DockerCli(spawn, {}),
+      log: { info: (line: string) => logs.push(line) },
+      // Skip only the native retirement and UID probes. Run the last
+      // preflight and keep the packer's verifier across start and restart.
+      starting: { async start(checks: (() => Promise<void>)[], run: () => Promise<ProcResult>) { await checks.at(-1)!(); return run() } },
+      async verifyGuided() {}, async waitBoot() {}, async lastBoot() { return { boot: 1 } },
+      async host(argv: string[]) {
+        hosts.push(argv)
+        if (argv[0] !== 'npm') return { code: 0, stdout: '' }
+        dir = argv.at(-1)!
+        if (fault === 'parent') { renameSync(dir, dir + '.original'); mkdirSync(dir, { mode: 0o700 }) }
+        const path = join(dir, file)
+        if (fault === 'hard link') linkSync(outside, path)
+        else if (fault === 'symlink') symlinkSync(outside, path)
+        else if (fault === 'directory') mkdirSync(path)
+        else writeFileSync(path, 'original')
+        if (fault === 'extra entry') writeFileSync(join(dir, 'extra'), 'other')
+        if (fault === 'sibling') mkdirSync(join(root, 'sibling.tgz'))
+        const stdout = fault === 'sibling' ? '../sibling.tgz' : fault === 'multiple lines' ? 'unexpected\n' + file
+          : file + (fault === 'LF' ? '\n' : fault === 'CRLF' ? '\r\n' : '')
+        return { code: 0, stdout, timedOut: fault === 'timeout' }
+      } }
+    return { calls, source, credentialsDir, outside, context, logs, get dir() { return dir },
+      advancePackageCtime() { advanceCtime = true },
+      pack: (): Promise<{ tarball: string; remove(): void }> => methods.pack.call(context),
+      start: (tarball: string, guided = false, credentials = credentialsDir) => methods.start.call(context,
+        { tarball, credentialsDir: credentials, withClaude: false, codex: guided ? { source: join(realpathSync(context.loginHome), 'auth.json'), model: 'fixture', hostConfigKeys: '[]' } : undefined }),
+      restart: () => methods.restart.call(context),
+      async allowed<T>(run: Promise<T>): Promise<T> {
+        const outcome = await run.then(value => ({ value }), error => ({ error }))
+        assertNoLeak({ outcome, calls, logs, hosts })
+        expect('value' in outcome).toBe(true)
+        if ('error' in outcome) throw outcome.error
+        return outcome.value
+      },
+      async denied(run: Promise<unknown>, message: string) {
+        const error = await expectRejection(run)
+        assertNoLeak({ error, calls, logs, hosts })
+        expect(calls).toEqual([])
+        expect(error).toBeInstanceOf(NotRunnableError)
+        expect((error as Error).message).toBe(message)
+      } }
+  }
+
+  test.each(['../sibling.tgz', './name.tgz', '-flag.tgz', 'one.tgz\ntwo.tgz', 'name.tgz\n\n', 'name.tgz '])(
+    'pack output must be exactly one plain basename, refusing %j', output => {
+      expect(packedTarballName(output)).toBeNull()
+    })
+
+  test.each(['sibling', 'multiple lines', 'extra entry', 'parent', 'hard link', 'symlink', 'directory', 'during callback', 'timeout'])(
+    'live pack refuses %s before returning a bind source', async fault => {
+      const f = livePack(fault)
+      await f.denied(f.pack().then(packed => f.start(packed.tarball)), 'npm pack failed: run npm install in the repo and rerun')
+      expect(statSync(f.outside).mode & 0o777).toBe(0o600)
+      if (fault === 'parent') expect(readdirSync(f.dir)).toEqual([file])
+      else expect(existsSync(f.dir)).toBe(false)
+      if (fault === 'sibling') expect(statSync(join(root, 'sibling.tgz')).isDirectory()).toBe(true)
+    })
+
+  test.each(['LF', 'CRLF'])('live pack accepts %s and binds a verified package and Slack alias on both routes', async ending => {
+    const f = livePack(ending), packed = await f.allowed(f.pack()), alias = join(root, 'legacy')
+    symlinkSync(f.credentialsDir, alias)
+    expect(packed.tarball).toBe(join(f.dir, file))
+    for (const guided of [false, true]) {
+      await f.allowed(f.start(packed.tarball, guided, alias))
+      expect(f.calls).toHaveLength(1)
+      const args = f.calls.pop()!.argv
+      expect(args.slice(0, 2)).toEqual(['docker', 'run'])
+      expect(args).toContain('type=bind,source=' + packed.tarball + ',target=' + CONTAINER_TARBALL + ',readonly')
+      expect(args).toContain('type=bind,source=' + alias + ',target=' + CONTAINER_CREDENTIALS_DIR + ',readonly')
+      expect(args.filter(arg => arg.includes(f.source))).toEqual(guided ? ['type=bind,source=' + f.source + ',target=' + CODEX_LOGIN_TARGET] : [])
+    }
+    packed.remove()
+    expect(existsSync(f.dir)).toBe(false)
+  })
+
+  test.each(['single replacement', 'parent', 'ctime change', 'changed bytes', 'different path', 'extra entry', 'restart'])(
+    'live package check stops a late %s before binding', async fault => {
+      const f = livePack(), packed = await f.allowed(f.pack())
+      if (fault === 'restart') {
+        await f.allowed(f.start(packed.tarball))
+        expect(f.calls.splice(0)).toHaveLength(1)
+      }
+      let path = packed.tarball
+      if (fault === 'parent') {
+        renameSync(f.dir, f.dir + '.original')
+        mkdirSync(f.dir, { mode: 0o700 })
+        renameSync(join(f.dir + '.original', file), path)
+      } else if (fault === 'different path') {
+        path = join(root, file)
+        writeFileSync(path, 'original')
+      } else if (fault === 'ctime change') f.advancePackageCtime()
+      else if (fault === 'changed bytes') writeFileSync(path, 'larger than the original')
+      else if (fault === 'extra entry') writeFileSync(join(f.dir, 'extra'), 'extra')
+      else replace(path)
+      if (fault !== 'extra entry') expect(readdirSync(f.dir)).toEqual([file])
+      await f.denied(fault === 'restart' ? f.restart() : f.start(path, true), 'The live package is missing, unsafe or changed since npm pack.')
+      if (fault === 'parent') {
+        expectRefusal(packed.remove, UNSAFE_ENTRY_REASON)
+        expect(readdirSync(f.dir)).toEqual([file])
+      }
+    })
+
+  test.each(['ordinary', 'Guided'])('live start and restart recheck the Slack inventory and login separation (%s)', async route => {
+    const guided = route === 'Guided'
+    const f = livePack(), packed = await f.allowed(f.pack())
+    const d = writeCredentialsFile(f.credentialsDir, credentialsFileName('d'))
+    await f.denied(f.start(packed.tarball, guided), UNSAFE_LIVE_CREDENTIALS)
+    rmSync(d)
+    await f.allowed(f.start(packed.tarball, guided))
+    await f.allowed(f.restart())
+    writeCredentialsFile(f.credentialsDir, credentialsFileName('d'))
+    await f.allowed(f.restart())
+    expect(f.calls.splice(0).map(c => c.argv[1])).toEqual(['run', 'restart', 'restart'])
+
+    // The selected login stays separate, but the default home now aliases the valid A–D mount.
+    const fallback = join(root, '.codex')
+    const inputs = () => [f.source, packed.tarball, ...readdirSync(f.credentialsDir).sort().map(name => join(f.credentialsDir, name))]
+    const before = new Map(inputs().map(path => [path, readFileSync(path)]))
+    symlinkSync(f.credentialsDir, fallback)
+    await f.denied(f.restart(), LIVE_LOGIN_OVERLAP)
+    expect(inputs()).toEqual([...before.keys()])
+    for (const [path, bytes] of before) expect(readFileSync(path).equals(bytes)).toBe(true)
+    rmSync(fallback)
+
+    writeFileSync(d, fakeToken('', 'invalid-d'))
+    await f.denied(f.restart(), UNSAFE_LIVE_CREDENTIALS)
+    rmSync(d)
+    rmSync(join(f.credentialsDir, credentialsFileName('a')))
+    await f.denied(f.restart(), UNSAFE_LIVE_CREDENTIALS)
+  })
+
+  test.each(['same directory', 'login ancestor', 'login descendant', 'login alias', 'credentials alias',
+    'package alias', 'default home alias'] as const)('checks %s before ordinary and Guided launches', async kind => {
+      const f = livePack(), { tarball } = await f.allowed(f.pack()), alias = join(root, 'alias')
+      let dir = f.credentialsDir
+      if (kind === 'same directory') dir = f.context.loginHome
+      if (kind === 'login ancestor') { dir = join(f.context.loginHome, 'nested'); mkdirSync(dir) }
+      if (kind === 'login descendant') { f.context.loginHome = join(dir, 'nested'); mkdirSync(f.context.loginHome) }
+      if (kind === 'login alias') { symlinkSync(dir, alias); f.context.loginHome = alias }
+      if (kind === 'credentials alias') { symlinkSync(f.context.loginHome, alias); dir = alias }
+      if (kind === 'default home alias') symlinkSync(dir, join(root, '.codex'))
+      if (kind === 'package alias') { rmSync(tarball); symlinkSync(f.source, tarball) }
+      for (const guided of [false, true]) {
+        await f.denied(f.start(tarball, guided, dir), LIVE_LOGIN_OVERLAP)
+        expect(f.logs).toEqual([])
+      }
+    })
+})
+
 describe('buildRunArgs and assertSafeRunArgs', () => {
+  const login = { source: HOME + '/.codex/auth.json', target: CODEX_LOGIN_TARGET, readOnly: false }
+  const mounts = [...runSpec().mounts, login]
+  const scratch = GUIDED_NATIVE_ROOT
+  const options = `rw,nosuid,nodev,exec,mode=0700,uid=${process.getuid!()},gid=${process.getgid!()}`
+  const labels = { 'cscb-live': '1', 'cscb-live-owner': '4242', 'cscb.codex-login': 'true' }
+  const guided = () => buildRunArgs(runSpec({ codex: true, mounts, labels: { ...runSpec().labels, 'cscb.codex-login': 'true' } }))
+
+  test('Guided Setup adds only the leased login, private executable tmpfs, core limit and survivor label', () => {
+    const args = guided(), ordinary = buildRunArgs(runSpec())
+    expect(scratch).toBe('/home/testuser/cscb-live/guided')
+    expect(CODEX_LOGIN_TARGET).toBe('/run/codex-login/auth.json')
+    ordinary.splice(ordinary.indexOf('--memory'), 0, '--label', 'cscb.codex-login=true')
+    ordinary.splice(ordinary.indexOf('--mount'), 0, '--ulimit', 'core=0', '--tmpfs', scratch + ':' + options)
+    ordinary.splice(ordinary.indexOf('--env'), 0, '--mount', `type=bind,source=${login.source},target=${login.target}`)
+    expect(args).toEqual(ordinary)
+    assertSafeRunArgs(args, HOME, lexical)
+    assertLiveCodexMounts(mounts, login.source)
+    assertNoLeak(args)
+  })
+
+  test.each(['missing tmpfs', 'duplicate tmpfs', 'wrong root', 'writable by others', 'read-only storage', 'missing core',
+    'missing login', 'read-only login', 'writable package', 'writable Slack', 'scratch bind', 'account bind', 'config bind'] as const)(
+    'Guided Setup refuses %s before run', fault => {
+      const args = guided(), tmp = args.indexOf('--tmpfs'), bind = args.lastIndexOf('--mount')
+      if (fault === 'missing tmpfs') args.splice(tmp, 2)
+      if (fault === 'duplicate tmpfs') args.splice(tmp, 0, ...args.slice(tmp, tmp + 2))
+      if (fault === 'wrong root') args[tmp + 1] = '/tmp:' + options
+      if (fault === 'writable by others') args[tmp + 1] = args[tmp + 1]!.replace('0700', '0777')
+      if (fault === 'read-only storage') args[tmp + 1] = args[tmp + 1]!.replace(':rw', ':ro')
+      if (fault === 'missing core') args.splice(args.indexOf('--ulimit'), 2)
+      if (fault === 'missing login') args.splice(bind, 2)
+      if (fault === 'read-only login') args[bind + 1] += ',readonly'
+      if (fault === 'writable package' || fault === 'writable Slack') {
+        const i = bind - (fault === 'writable package' ? 3 : 1)
+        args[i] = args[i]!.replace(',readonly', '')
+      }
+      if (fault === 'scratch bind') args[bind + 1] = args[bind + 1]!.replace(login.target, scratch + '/bot-home/auth.json')
+      if (fault === 'account bind' || fault === 'config bind') {
+        const source = HOME + '/.codex' + (fault === 'config bind' ? '/config.toml' : '')
+        args.splice(bind, 0, '--mount', `type=bind,source=${source},target=${scratch}/extra,readonly`)
+        expectRefusal(() => assertLiveCodexMounts([...mounts.slice(0, 2), { ...login, source }], login.source),
+          'Live Codex container must have exactly one read-write login file mount')
+      }
+      expectRefusal(() => assertSafeRunArgs(args, HOME, lexical), CODEX_LOGIN_RECOVERY)
+      assertNoLeak(args)
+    })
+
+  test('restricted inspection verifies the running ID, both labels and exact storage, with or without a listed tmpfs', () => {
+    const id = 'a'.repeat(64)
+    const binds = mounts.map(m => ({ Type: 'bind', Source: m.source, Destination: m.target, RW: !m.readOnly }))
+    const tmp = { Type: 'tmpfs', Destination: scratch, Source: '', RW: true }
+    const record = (entries: unknown[], storage: unknown = { [scratch]: options }, owner: unknown = labels) =>
+      JSON.stringify([{ Id: id, Config: { Labels: owner }, State: { Running: true }, Mounts: entries, HostConfig: { Tmpfs: storage } }])
+    const verify = (raw: string) => assertGuidedContainer(raw, id, mounts, 4242)
+    verify(record(binds))
+    verify(record([...binds, tmp]))
+    const alter = (index: number, patch: object) => record(binds.map((m, i) => i === index ? { ...m, ...patch } : m))
+    const invalid = [
+      record(binds).replace(id, 'b'.repeat(64)), record(binds).replace('"Running":true', '"Running":false'),
+      record(binds, undefined, { ...labels, 'cscb-live-owner': '7' }), record(binds, undefined, { ...labels, 'cscb.codex-login': 'false' }),
+      record(binds, {}), record(binds, { [scratch]: options, '/extra': options }), record(binds, { [scratch]: 'ro' }),
+      record([...binds, { ...tmp, RW: false }]), record([...binds, { ...tmp, Source: HOME }]),
+      record([...binds, { ...tmp, Destination: '/tmp' }]), record([...binds, tmp, tmp]),
+      record([...binds, { ...binds[2], Destination: scratch + '/bot-home/auth.json' }]),
+      record(binds.slice(0, 2)), record([...binds, binds[2]]), alter(0, { RW: true }), alter(1, { RW: true }),
+      alter(2, { RW: false }), alter(2, { Type: 'volume' }), alter(2, { Source: HOME + '/.codex' }),
+      alter(2, { Source: HOME + '/.codex/config.toml' }), alter(2, { Destination: scratch + '/wizard-home/auth.json' }),
+      record(binds) + '\t' + fakeToken('', 'extra'),
+    ]
+    for (const raw of invalid) {
+      let error: unknown
+      try { verify(raw) } catch (e) { error = e }
+      assertNoLeak(error)
+      expect(String(error)).toBe('Error: ' + CODEX_LOGIN_RECOVERY)
+    }
+  })
+
+  test.each(['Id', 'Config', 'Labels', 'live label', 'owner label', 'login label', 'Env', 'State', 'Running', 'Mounts', 'HostConfig', 'Tmpfs',
+    'non-array', 'empty', 'two rows', 'raw tabs', 'bad JSON'] as const)('F9 sanitized Guided inspection refuses mutated %s', fault => {
+    const id = 'a'.repeat(64)
+    const row: any = { Id: id, Config: { Labels: { ...labels } }, State: { Running: true },
+      Mounts: mounts.map(m => ({ Type: 'bind', Source: m.source, Destination: m.target, RW: !m.readOnly })),
+      HostConfig: { Tmpfs: { [scratch]: options } } }
+    if (fault === 'Id') row.Id = 'b'.repeat(64)
+    if (fault === 'Config') delete row.Config
+    if (fault === 'Labels') row.Config.Labels = null
+    if (fault === 'live label') delete row.Config.Labels['cscb-live']
+    if (fault === 'owner label') row.Config.Labels['cscb-live-owner'] = '7'
+    if (fault === 'login label') delete row.Config.Labels['cscb.codex-login']
+    if (fault === 'Env') row.Config.Env = []
+    if (fault === 'State') row.State = null
+    if (fault === 'Running') row.State.Running = 'true'
+    if (fault === 'Mounts') delete row.Mounts
+    if (fault === 'HostConfig') row.HostConfig = null
+    if (fault === 'Tmpfs') row.HostConfig.Tmpfs = {}
+    const raw = fault === 'non-array' ? JSON.stringify(row) : fault === 'empty' ? '[]' : fault === 'two rows' ? JSON.stringify([row, row])
+      : fault === 'raw tabs' ? [id, JSON.stringify(labels), 'true', JSON.stringify(row.Mounts), JSON.stringify(row.HostConfig.Tmpfs)].join('\t')
+      : fault === 'bad JSON' ? 'not JSON' : JSON.stringify([row])
+    let error: unknown
+    try { assertGuidedContainer(raw, id, mounts, 4242) } catch (e) { error = e }
+    expect(String(error)).toBe('Error: ' + CODEX_LOGIN_RECOVERY)
+    assertNoLeak(error)
+  })
+
   test('the run argv: detached with init, named, labelled with its owner, capped at 8g of memory with no swap on top and 2048 processes, read-only bind mounts, secrets by name only, the image last; the guard accepts it', () => {
     const args = buildRunArgs(runSpec())
     expect(args).toEqual([
@@ -381,10 +882,10 @@ describe('buildRunArgs and assertSafeRunArgs', () => {
     } catch (e) {
       err = e
     }
+    assertNoLeak(err)
     expect(err).toBeInstanceOf(Error)
     expect((err as Error).message).toStartWith(reason)
     expect((err as Error).message).not.toContain(HOME)
-    assertNoLeak(err)
   })
 
   test.each([
@@ -444,9 +945,9 @@ describe('buildRunArgs and assertSafeRunArgs', () => {
     } catch (e) {
       err = e
     }
+    assertNoLeak(err)
     expect(err).toBeInstanceOf(Error)
     expect((err as Error).message).toBe(reason)
-    assertNoLeak(err)
   })
 
   test.each([
@@ -476,9 +977,9 @@ describe('buildRunArgs and assertSafeRunArgs', () => {
     const links: Record<string, string> = { '/tmp/innocent': `${HOME}/.claude`, [`${HOME}/.claude`]: '/data/claude-real' }
     const realPath = (p: string) => links[resolve(p)] ?? resolve(p)
     const mount = (source: string) => [...base, '--mount', `type=bind,source=${source},target=/x`, 'img']
-    expect(() => assertSafeRunArgs(mount('/tmp/innocent'), HOME, realPath)).toThrow(CLAUDE)
-    expect(() => assertSafeRunArgs(mount('/data/claude-real/projects'), HOME, realPath)).toThrow(CLAUDE)
-    expect(() => assertSafeRunArgs(mount('/data'), HOME, realPath)).toThrow(HOLDS_CLAUDE)
+    expectRefusal(() => assertSafeRunArgs(mount('/tmp/innocent'), HOME, realPath), CLAUDE)
+    expectRefusal(() => assertSafeRunArgs(mount('/data/claude-real/projects'), HOME, realPath), CLAUDE)
+    expectRefusal(() => assertSafeRunArgs(mount('/data'), HOME, realPath), HOLDS_CLAUDE)
   })
 
   test("a mount whose path only starts like ~/.claude (a sibling) is not the host's ~/.claude", () => {
@@ -1474,6 +1975,73 @@ describe('shellScriptCommands (the runner-wiring audit\'s bash -c collector)', (
  * comments or matching text elsewhere, and exercise this audit with mutations
  * of in-memory source copies below. ci-live-guided-setup.test.ts exercises
  * the shared proof checks and projections with injected I/O. */
+function guidedInspectionProblems(source: string) {
+  const text = stripComments(source), start = text.indexOf('private async verifyGuided()')
+  if (start < 0) return ['Guided inspection']
+  const body = text.slice(...balancedAfter(text, start, '{', '}')).replace(/\s+/g, ' ').trim()
+  const expected = `const g = this.guided
+    if (!g) throw new Error(CODEX_LOGIN_RECOVERY)
+    try {
+      const r = await this.host(['bun', 'scripts/safe-docker-inspect.ts', 'docker', 'container', 'inspect', g.id], 30_000, this.repoRoot)
+      if (r.timedOut || r.code !== 0 || r.stderr) throw new Error()
+      assertGuidedContainer(r.stdout, g.id, g.mounts)
+      g.login.postcheck()
+      return g
+    } catch { return g.login.fail() }`.replace(/\s+/g, ' ').trim()
+  return body === expected ? [] : ['Guided inspection']
+}
+
+// Follow the cleanup arrow through cleaning ??= to the immediately invoked
+// function. A guard outside that function can skip its entire body.
+function guidedCleanupBody(run: ts.Block): ts.Block | undefined {
+  const cleanup = run.statements.filter(ts.isVariableStatement).flatMap(s => s.declarationList.declarations)
+    .find(d => ts.isIdentifier(d.name) && d.name.text === 'cleanup')?.initializer
+  if (!cleanup || !ts.isArrowFunction(cleanup)) return
+  const assignment = ts.isParenthesizedExpression(cleanup.body) ? cleanup.body.expression : cleanup.body
+  if (!ts.isBinaryExpression(assignment) || assignment.operatorToken.kind !== ts.SyntaxKind.QuestionQuestionEqualsToken
+    || !ts.isIdentifier(assignment.left) || assignment.left.text !== 'cleaning') return
+  const call = assignment.right
+  if (!ts.isCallExpression(call) || call.questionDotToken || call.arguments.length || !ts.isParenthesizedExpression(call.expression)) return
+  const work = call.expression.expression
+  if (ts.isArrowFunction(work) && work.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword)
+    && !work.parameters.length && ts.isBlock(work.body)) return work.body
+}
+
+function guidedCleanupProblems(main: string): string[] {
+  const sf = ts.createSourceFile('main.ts', main, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+  const body = sf.statements.find((n): n is ts.FunctionDeclaration =>
+    ts.isFunctionDeclaration(n) && n.name?.text === 'runFull')?.body
+  if (!body) return ['missing runFull']
+  const text = (node: ts.Node) => node.getText(sf).replace(/\s+/g, ' ')
+  const run = text(body)
+  const cleanup = guidedCleanupBody(body)
+  const active = objectProperties(run.slice(run.indexOf('signals.setActive({')))
+  const problems: string[] = []
+  if (!cleanup) problems.push('conditional cleanup')
+  else {
+    // Pin the direct statements from entry through removal, including the
+    // start of the try block, so an early return cannot bypass either call.
+    const [stop, halt, attempt] = cleanup.statements
+    const steps = attempt && ts.isTryStatement(attempt) ? attempt.tryBlock.statements.slice(0, 4).map(text) : []
+    if (!stop || text(stop) !== 'const watchdogStopped = watchdog.stop()'
+      || !halt || text(halt) !== 'state.promptGuard?.halt()'
+      || steps[0] !== 'const chromeClosed = cause?.memory === true ? closeChrome() : Promise.resolve()'
+      || steps[1] !== 'await collectLogs(cause?.memory === true)'
+      || steps[2] !== 'ended.container = await container.stopAndRemove(env.options.keepContainer, cause?.memory === true)'
+      || steps[3] !== 'await admission?.catch(() => undefined)') problems.push('conditional removal')
+  }
+  const end = run.slice(run.lastIndexOf('await watchdog.sample()'))
+  if (!end.startsWith('await watchdog.sample() await watchdog.stop() if (withGuided) { try { await cleanup() } catch { '
+    + "record(runnerRow('codex-cleanup', 'Codex retirement and closing scan', CODEX_LOGIN_RECOVERY, Date.now())) "
+    + '} } return finish(env, ws, state)')) problems.push('missing cleanup failure')
+  if (active.get('finishInterrupted') !== '(cause) => { if (state.finished) return '
+    + 'state.results.unshift(runnerRow(cause.rowId, cause.rowTitle, cause.reason, Date.now())) '
+    + 'if (codex && !guidedScanComplete) state.runNotes.push(CODEX_LOGIN_RECOVERY) '
+    + 'state.runNotes.push(stopNote(cause, ended, container.name)) finish(env, ws, state, true) }')
+    problems.push('missing interrupted recovery')
+  return problems
+}
+
 function guidedNativeDiagnosticProblems(source: string): string[] {
   const sf = ts.createSourceFile('guided-native.ts', stripComments(source), ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
   const problems: string[] = []
@@ -1485,7 +2053,11 @@ function guidedNativeDiagnosticProblems(source: string): string[] {
     if (root) visit(root)
     return out
   }
-  const body = (name: string) => sf.statements.find((n): n is ts.FunctionDeclaration => ts.isFunctionDeclaration(n) && n.name?.text === name)?.body
+  const scenario = sf.statements.find((n): n is ts.FunctionDeclaration =>
+    ts.isFunctionDeclaration(n) && n.name?.text === 'createScenario')?.body
+  const body = (name: string, parent: ts.Block | ts.SourceFile | undefined = scenario) =>
+    (['createGuidedNative', 'save', 'checkpoint', 'scan'].includes(name) ? sf : parent)?.statements.find(
+      (n): n is ts.FunctionDeclaration => ts.isFunctionDeclaration(n) && n.name?.text === name)?.body
   const exact = (label: string, node: ts.Node | undefined, expected: string) => {
     if (text(node) !== compact(expected)) problems.push(label)
   }
@@ -1509,57 +2081,119 @@ function guidedNativeDiagnosticProblems(source: string): string[] {
       at = next
     }
   }
-  const main = body('guidedNativeMain')
-  const operation = main?.statements.find(ts.isTryStatement)
-  const evidence = descendants(main).find((n): n is ts.VariableDeclaration => ts.isVariableDeclaration(n) && text(n.name) === 'evidence')?.initializer
-  exact('refreshed-secret export gate', evidence, `() => {
-    const diagnostics = guidedFailureMetadata({ ...state, wizardState: state?.wizard?.state }, input.secrets)
-    try {
-      if (contained && state) return guidedDiagnosticExport(state, collectSecrets(input.secrets))
-    } catch { }
-    return { diagnostics, stateProjection: undefined }
+  const main = body('createGuidedNative')
+  const operation = body('run', main)?.statements.find(ts.isTryStatement)
+  exact('refreshed-secret export gate', body('exported', main), `{
+    const secrets = await login.refresh()
+    const text = JSON.stringify(value)
+    if (rawViolations(text, secrets)) { uncertified = true; throw safeFailure() }
+    return new Response(text, { status })
   }`)
   exact('native failure envelope', operation?.catchClause?.block, `{
-    throw new NativeFailure(error instanceof Error && error.message === SKILL_UNAVAILABLE ? 'skill_unavailable' : 'operation_failed', evidence())
+    failed = true
+    try {
+      await scenario.cleanup()
+      if (!uncertified && !scenario.unsafe && phase !== 'cleanup') {
+        const evidence = guidedDiagnosticExport(scenario.state, await login.refresh())
+        return await exported({ error_code: error instanceof Error && error.message === SKILL_UNAVAILABLE
+          ? 'skill_unavailable' : 'operation_failed', ...evidence }, 422)
+      }
+    } catch { }
+    uncertified = true
+    return withhold()
   }`)
-  const failureClass = sf.statements.find((n): n is ts.ClassDeclaration => ts.isClassDeclaration(n) && n.name?.text === 'NativeFailure')
-  exact('failure envelope fields', failureClass, `class NativeFailure extends Error {
-    constructor(readonly error_code: 'skill_unavailable' | 'operation_failed', readonly evidence: ReturnType<typeof guidedDiagnosticExport>) {
-      super('Guided Setup contained operation failed; no raw output exported')
+  exact('successful response', operation?.tryBlock, `{
+    login.collectSecrets(input.secrets)
+    if (phase === 'prepare') await login.refresh()
+    const result = phase === 'diagnostics' ? {} : await scenario.run(phase as GuidedPhase, input)
+    if (uncertified || scenario.unsafe) return withhold()
+    if (phase === 'cleanup') return await exported(result, 200)
+    const evidence = guidedDiagnosticExport(scenario.state, await login.refresh())
+    return await exported({ ...result, ...evidence }, 200)
+  }`)
+  exact('seal after all consumers', body('seal', main), `{
+    for (const scenario of scenarios.values()) {
+      try { await scenario.cleanup() } catch { uncertified = true }
     }
+    if (login.active || login.failed || uncertified) return withhold()
+    await requestCodexLogin(GUIDED_NATIVE_ROOT, 'seal', GUIDED_NATIVE_ROOT)
+    return new Response('{"sealed":true}')
   }`)
   const entry = sf.statements.find((n): n is ts.IfStatement => ts.isIfStatement(n) && text(n.expression) === 'import.meta.main')
   const entryTry = entry && ts.isBlock(entry.thenStatement) ? entry.thenStatement.statements.find(ts.isTryStatement) : undefined
-  exact('executable failure response', entryTry?.catchClause?.block, `{
-    console.log(JSON.stringify({ error: 'Guided Setup contained operation failed; no raw output exported',
-      error_code: error instanceof NativeFailure ? error.error_code : 'operation_failed',
-      ...(error instanceof NativeFailure ? error.evidence : {}) }))
-    process.exitCode = 1
-  }`)
-  sequence('executable dispatch', entryTry?.tryBlock, ["guidedNativeMain(process.argv[2] ?? '', input)", 'console.log(JSON.stringify(result))'])
+  exact('executable failure response', entryTry?.catchClause?.block, '{ process.exitCode = 1 }')
+  sequence('executable dispatch', entryTry?.tryBlock, [
+    "const phase = process.argv[2] ?? ''", "phase === 'serve'", 'const driver = createGuidedNative()',
+    'serveGuidedSession(driver.run, driver.stop)', "if (![...GUIDED_PHASES, 'diagnostics', 'seal'].includes(phase)) throw safeFailure()",
+    'const result = await callGuidedSession(phase, await Bun.stdin.text())', 'console.log(result.text)', 'if (!result.ok) process.exitCode = 1',
+  ])
   const control = body('control')?.statements.find(ts.isReturnStatement)?.expression
   const controlOptions = control && ts.isCallExpression(control) && text(control.expression) === 'guidedAgent' ? control.arguments[0] : undefined
   const observer = controlOptions && ts.isObjectLiteralExpression(controlOptions)
     ? controlOptions.properties.find((n): n is ts.PropertyAssignment => ts.isPropertyAssignment(n) && text(n.name) === 'observe')?.initializer : undefined
   exact('AD observation persistence', observer, `row => {
     if (!state) return
-    if (row.instance_id === \`guided_\${s.agent}_\${s.nonce}\`) state.wizard = row
+    if (row.instance_id === s.name) state.wizard = row
     else if (row.instance_id === \`cscb_\${s.name}\`) state.bot = row
     else return
     save(state)
   }`)
   exact('checkpoint persistence', body('checkpoint'), '{ state.step = step save(state) }')
-  exact('saved state image', body('save'), `{
-    state.updatedAt = new Date().toISOString()
-    writeFileSync(join(dirname(state.spec.home), 'state.json'), JSON.stringify(state), { mode: 0o600 })
-  }`)
+  exact('saved state image', body('save'), '{ state.updatedAt = new Date().toISOString() }')
   exact('observed waiting', body('waiting'), '{ return control(s, state).waiting(id, deadline) }')
-  exact('observed retirement', body('retire'), '{ if (r) await control(s, state).retire(r.instance_id) }')
+  exact('observed retirement', body('stopWriter'), `{
+    const bot = role === 'bot', c = bot ? botLogin : wizardLogin
+    if (attempted !== role && (unsafe || login.active !== c)) return
+    const row = bot ? botLaunch?.row : state.wizard
+    if (attempted === role && (row?.instance_id !== c.instance || row.agent !== (bot ? 'codex' : spec.agent))) {
+      attempted = undefined
+      unsafe = true
+      if (login.active === c) await login.finish(c, false)
+      throw safeFailure()
+    }
+    const result = await retireGuidedWriter({
+      started: attempted === role,
+      stopServer: bot ? () => command(spec, ['claude-slack-channel-bots', 'stop', '--stop-bots'], undefined, 120_000) : undefined,
+      retire: () => control(spec).retire(row!.instance_id),
+      finish: login.active === c ? stopped => login.finish(c, stopped) : undefined,
+    })
+    attempted = undefined
+    if (!result.ok) { unsafe = true; throw safeFailure() }
+  }`)
+  exact('private folder preparation', body('prepareFolder'), `{
+    mkdirSync(home, { mode: 0o700 })
+    mkdirSync(join(dirname(spec.home), \`guard-\${tag}\`), { mode: 0o700 })
+    if (tag === 'bot') login.prepare(botLogin)
+    else if (spec.agent === 'codex') login.prepare(wizardLogin)
+    else wizardLogin.guard.check('prepare')
+  }`)
+  exact('cleanup dispatch checkpoint', body('cleanup'), `{
+    await stopWriter('bot')
+    await stopWriter('wizard')
+    return checkedScan(login.collectSecrets())
+  }`)
+  sequence('private scan coverage', body('checkedScan'), [
+    'if (unsafe || login.failed || login.active || attempted || baseline() !== state.baseline) throw safeFailure()',
+    "botLogin.guard.check('cleanup')", "wizardLogin.guard.check('cleanup')", 'const scans = scan(spec, secrets)',
+    'for (const output of commands) { scans.sources++ scans.violations += rawViolations(output, secrets) }',
+    'if (scans.violations) throw safeFailure()', 'return scans', 'unsafe = true', 'throw safeFailure()',
+  ])
+  exact('scan exclusions', body('scan'), `{
+    const root = dirname(s.home)
+    return scanGuidedFiles(root, new Set([
+      join(s.home, '.bun'), join(s.home, '.agents/skills'), join(s.home, '.claude/skills'),
+      join(s.home, '.claude.json'), s.credentials,
+      join(root, 'tmux'),
+    ]), secrets)
+  }`)
   // The library tests inject these operations. The contained driver must
   // supply real image reads, the launch PATH and the checked command result.
   for (const [name, module] of [
     ['guidedCodexChecks', '../../ci-live/lib/guided-setup.ts'], ['validGuidedCodex', '../../ci-live/lib/guided-setup.ts'],
-    ['privateText', '../../ci-live/lib/guided-files.ts'],
+    ['privateText', '../../ci-live/lib/guided-files.ts'], ['validGuidedAuth', '../../ci-live/lib/guided-setup.ts'],
+    ['createGuidedLogin', '../../ci-live/lib/guided-login.ts'], ['retireGuidedWriter', '../../ci-live/lib/guided-login.ts'], ['requestCodexLogin', '../../ci-live/lib/codex-login-bridge.ts'],
+    ['guidedDiagnosticExport', '../../ci-live/lib/guided-diagnostics.ts'], ['serveGuidedSession', '../../ci-live/lib/guided-session.ts'],
+    ['callGuidedSession', '../../ci-live/lib/guided-session.ts'],
   ]) {
     const bound = sf.statements.some(n => {
       if (!ts.isImportDeclaration(n) || !ts.isStringLiteral(n.moduleSpecifier) || n.moduleSpecifier.text !== module) return false
@@ -1568,7 +2202,7 @@ function guidedNativeDiagnosticProblems(source: string): string[] {
     })
     if (!bound) problems.push('Codex library binding')
   }
-  const adapters = sf.statements.find(n => ts.isVariableStatement(n) && n.declarationList.declarations.some(d =>
+  const adapters = scenario?.statements.find(n => ts.isVariableStatement(n) && n.declarationList.declarations.some(d =>
     d.initializer && ts.isCallExpression(d.initializer) && text(d.initializer.expression) === 'guidedCodexChecks'))
   exact('Codex native adapters', adapters, `const { checkVerifier, checkSelector, verifyGuidedInstall, codexLaunches } = guidedCodexChecks({
     readVerifier: path => readFileSync(path),
@@ -1581,7 +2215,7 @@ function guidedNativeDiagnosticProblems(source: string): string[] {
   sequence('Codex command result', body('command')?.parent, [
     'allowedCodes = [0]',
     'const [code, out, err] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()])',
-    'if (!allowedCodes.includes(code)) throw safeFailure()', 'return out',
+    'commands.push(out, err)', 'if (!allowedCodes.includes(code)) throw safeFailure()', 'return out',
   ])
   // Require consecutive statements in the actual block. A check nested in
   // an unused function or disabled branch must not qualify a launch.
@@ -1590,23 +2224,32 @@ function guidedNativeDiagnosticProblems(source: string): string[] {
     if (!statements.some((_, start) => wanted.every((line, i) => statements[start + i] === line))) problems.push(label)
   }
   direct('wizard selector', body('wizard'), [
-    "checkpoint(state, 'wizard-spawn')", 'checkSelector(s)', "if (s.agent === 'codex') guard.beforeSpawn()",
-    'state.wizard = await spawnGuidedWizard({ ad: args => ad(s, args) }, s)',
+    "checkpoint(state, 'wizard-spawn')", 'checkSelector(s)',
+    "if (s.agent === 'codex') { await login.activate(wizardLogin) await login.beforeSpawn(wizardLogin) }",
+    'checkOpen()', "attempted = 'wizard'", 'state.wizard = await spawnGuidedWizard({ ad: args => ad(s, args) }, s)',
+    'save(state)', "if (s.agent === 'codex') await login.launched(wizardLogin, state.wizard.instance_id)",
   ])
   direct('Bot selector', body('wizard'), [
-    "checkpoint(state, 'server-start')", 'checkSelector(s)', 'botGuard.beforeSpawn()',
+    "if (s.agent === 'codex') await login.idle(wizardLogin)", "await stopWriter('wizard')", 'checkedScan(login.collectSecrets())',
+    "if (inspect(s, state, login.collectSecrets()).violations) { unsafe = true; checkpoint(state, 'token-boundary'); throw safeFailure() }",
+    "checkOpen()", "checkpoint(state, 'server-start')", 'checkSelector(s)', 'await login.activate(botLogin)',
+    'await login.beforeSpawn(botLogin)', 'checkOpen()', "attempted = 'bot'",
+    'botLaunch = { spec: s, requestedAt: Date.now() }',
     "await command(s, ['claude-slack-channel-bots', 'start'], undefined, 180_000)",
   ])
   direct('saved Codex launches', body('wizard'), [
-    'botGuard.afterSpawn(bot.instance_id)', 'state.codex = codexLaunches(s, state, collectSecrets(secrets))', 'save(state)', 'return state',
+    'await login.launched(botLogin, bot.instance_id)', 'await login.idle(botLogin)',
+    'state.codex = codexLaunches(s, state, await login.refresh())',
+    "if (!validGuidedAuth(s, state.auth, 'wizard')) throw safeFailure()", 'save(state)', 'return state',
   ])
   const finish = body('finish')
   direct('fresh Codex launches', finish, [
-    'const secrets = collectSecrets(known)', 'if (!validGuidedCodex(s, state.codex)) throw safeFailure()',
-    'const codex = codexLaunches(s, state, secrets)',
+    "await stopWriter('bot')", 'const secrets = login.collectSecrets()', 'if (!validGuidedAuth(s, state.auth)) throw safeFailure()',
+    'if (!validGuidedCodex(s, state.codex)) throw safeFailure()', 'const codex = codexLaunches(s, state, secrets)',
   ])
   const result = finish?.statements.find(ts.isReturnStatement)?.expression
   if (!result || !ts.isObjectLiteralExpression(result) || result.properties.some(ts.isSpreadAssignment)
+    || !result.properties.some(p => text(p) === 'auth: state.auth')
     || !result.properties.some(p => ts.isShorthandPropertyAssignment(p) && p.name.text === 'codex')) problems.push('fresh Codex response')
   exact('observed submission deadline', body('submitWizard'), `{
     try { return await control(s, state).submit(id, text, deadline) }
@@ -1616,14 +2259,14 @@ function guidedNativeDiagnosticProblems(source: string): string[] {
     }
   }`)
   sequence('prepare checkpoints', body('prepare'), [
-    'checkpoint:prepare', "prepareFolder(s, s.folder, 'bot')", 'checkpoint:prepare-install', 'command:bun install',
+    'checkpoint:prepare', "prepareFolder(wizardHome, 'wizard')", "prepareFolder(s.folder, 'bot')", 'checkpoint:prepare-install', 'command:bun install',
     'checkpoint:prepare-trust', 'command:bun pm', 'checkpoint:skill', 'installedSkill(s)', 'checkpoint:prepare',
   ])
   sequence('wizard checkpoints and facts', body('wizard'), [
     'checkpoint:wizard-spawn', 'spawnGuidedWizard', 'save(state)',
     'state.turn = turn + 1', 'checkpoint:wizard-turn', 'submitWizard(s, state, id, text, deadline)', 'state.wizard = after', 'save(state)',
-    'inspect(s, state, secrets)', "for (const key of ['skillUsed', 'credentialHandoff', 'loginHandoff', 'recommendedPolicy'] as const) state.readiness[key] = facts[key]",
-    "if (facts.violations) { checkpoint(state, 'token-boundary'); throw safeFailure() }",
+    'inspect(s, state, await login.refresh())', "for (const key of ['skillUsed', 'credentialHandoff', 'loginHandoff', 'recommendedPolicy'] as const) state.readiness[key] = facts[key]",
+    "if (facts.violations) { unsafe = true; checkpoint(state, 'token-boundary'); throw safeFailure() }",
     'state.readiness.generatedSetupReady = !!generated && generatedSetupReady(generated)', 'save(state)', 'checkpoint:not-ready',
     "if (!skillUsed) { checkpoint(state, 'skill'); throw new Error(SKILL_UNAVAILABLE) }",
     "if (!state.wizardReady) { checkpoint(state, 'turn-limit'); throw safeFailure() }",
@@ -1632,32 +2275,71 @@ function guidedNativeDiagnosticProblems(source: string): string[] {
     'checkpoint:bot-waiting', 'waiting(s, `cscb_${s.name}`, Date.now() + 180_000, state)', 'checkpoint:bot-agent',
     "if (bot.agent !== 'codex') throw safeFailure()", 'state.bot = bot', 'save(state)',
   ])
-  sequence('saved state recovery', operation?.tryBlock, [
-    "state = JSON.parse(privateText(dirname(s.home), join(dirname(s.home), 'state.json'))) as NativeState",
-    "if (JSON.stringify(state.spec) !== JSON.stringify(s)) { state = undefined; throw safeFailure() }",
-    "if (commandName === 'diagnostics') return evidence()", 'state.phase = commandName as GuidedPhase',
+  sequence('saved state recovery', body('run', main), [
+    "if (phase === 'seal') return seal()",
+    'const expected = guidedSpec(s.run, s.agent, s.nonce, s.model, s.channels, s.botUser, s.botId)',
+    'if (JSON.stringify(expected) !== JSON.stringify(s) || !under(GUIDED_NATIVE_ROOT, dirname(s.home))) throw safeFailure()',
+    'if (scenarios.has(s.home) || [...scenarios.values()].some(other => !other.finished || other.state.spec.agent === s.agent)) throw safeFailure()',
+    'scenarios.set(s.home, createScenario(s, login, checkOpen))', 'const scenario = scenarios.get(s.home)',
+    'if (!scenario || JSON.stringify(scenario.state.spec) !== JSON.stringify(s)) throw safeFailure()',
+    "const result = phase === 'diagnostics' ? {} : await scenario.run(phase as GuidedPhase, input)",
   ])
-  for (const [phase, wanted] of [
-    ['prepare', ["phase: 'prepare'", "step: 'prepare'", 'turn: 0', 'turnLimit: GUIDED_TURN_LIMIT', 'prepare(s, state)', 'save(state)', 'return { prepared: true, ...evidence() }']],
-    ['wizard', ['checkpoint:wizard-spawn', 'wizard(s, state, collectSecrets(input.secrets))', 'evidence()']],
-    ['finish', ['checkpoint:finish', 'return { ...await finish(s, state, input.secrets, input.replies ?? []), ...evidence() }']],
-    ['cleanup', ['checkpoint:cleanup', 'command:claude-slack-channel-bots stop', 'retire(s, state.bot, state)', 'retire(s, state.wizard, state)']],
-  ] as const) {
-    const branch = operation?.tryBlock.statements.find((n): n is ts.IfStatement => ts.isIfStatement(n) && text(n.expression) === `commandName === '${phase}'`)
-    sequence(`${phase} dispatch checkpoint`, branch?.thenStatement, [...wanted])
-    if (phase === 'prepare') direct('prepare Codex verification', branch?.thenStatement, [
-      'await prepare(s, state)', 'await verifyGuidedInstall(s, input.verifierSha256)', 'save(state)', 'return { prepared: true, ...evidence() }',
-    ])
-    if (phase === 'wizard') direct('wizard Codex verification', branch?.thenStatement, [
-      'checkVerifier(input.verifierSha256)', 'const next = await wizard(s, state, collectSecrets(input.secrets))',
-      "return { instance: next.bot!.instance_id, session: next.bot!.session_id ?? '', codex: next.codex, ...evidence() }",
-    ])
-  }
+  sequence('state initialization', scenario, ["phase: 'prepare'", "step: 'prepare'", 'turn: 0', 'turnLimit: GUIDED_TURN_LIMIT'])
+  const dispatch = body('run', scenario)
+  direct('cleanup dispatch checkpoint', dispatch, ["if (phase === 'cleanup') return cleanup()", 'checkOpen()', 'state.phase = phase'])
+  const branch = (condition: string) => dispatch?.statements.find((n): n is ts.IfStatement =>
+    ts.isIfStatement(n) && text(n.expression) === condition)?.thenStatement
+  direct('prepare Codex verification', branch("phase === 'prepare' && !prepared"), [
+    'await prepare(spec, state)', 'checkOpen()', 'await verifyGuidedInstall(spec, input.verifierSha256)', 'prepared = true',
+    "if (!validGuidedAuth(spec, state.auth, 'prepare')) throw safeFailure()", 'return { prepared: true, auth: state.auth }',
+  ])
+  direct('wizard Codex verification', branch("phase === 'wizard' && prepared && !ready"), [
+    "checkpoint(state, 'wizard-spawn')", 'checkVerifier(input.verifierSha256)',
+    'const next = await wizard(spec, state, login.collectSecrets())', 'ready = true',
+    "return { instance: next.bot!.instance_id, session: next.bot!.session_id ?? '', codex: next.codex, auth: next.auth }",
+  ])
+  direct('finish dispatch checkpoint', branch("phase === 'finish' && ready && !finished"), [
+    "checkpoint(state, 'finish')", 'const result = await finish(spec, state, input.replies ?? [])', 'finished = true',
+    'if (result.scans.violations) { unsafe = true; throw safeFailure() }', 'return result',
+  ])
   return problems
 }
 
 describe('runner wiring (source audit of ci-live/)', () => {
   const nativeSource = () => readFileSync(join(CI_LIVE, '../docker/live/guided-native.ts'), 'utf8')
+  test('F9 Guided inspection uses only the bounded wrapper and poisons the login on every failed check', () => {
+    expect(guidedInspectionProblems(code(join('runtime', 'container-run.ts')))).toEqual([])
+  })
+  test.each([
+    ['wrapper', "'scripts/safe-docker-inspect.ts'", "'other.ts'"],
+    ['immutable ID', "'inspect', g.id", "'inspect', this.name"],
+    ['timeout bound', 'g.id], 30_000, this.repoRoot', 'g.id], 0, this.repoRoot'],
+    ['repository cwd', 'g.id], 30_000, this.repoRoot', 'g.id], 30_000'],
+    ['timeout gate', 'r.timedOut || r.code !== 0 || r.stderr', 'r.code !== 0 || r.stderr'],
+    ['exit gate', 'r.timedOut || r.code !== 0 || r.stderr', 'r.timedOut || r.stderr'],
+    ['stderr gate', 'r.timedOut || r.code !== 0 || r.stderr', 'r.timedOut || r.code !== 0'],
+    ['validator', 'assertGuidedContainer(r.stdout, g.id, g.mounts)', 'void r.stdout'],
+    ['postcheck', 'g.login.postcheck()', 'void g.login'],
+    ['poison latch', 'return g.login.fail()', 'return g'],
+  ])('F9 inspection audit rejects missing %s', (_name, from, to) => {
+    expect(guidedInspectionProblems(planted(code(join('runtime', 'container-run.ts')), from!, to!))).toEqual(['Guided inspection'])
+  })
+  test('F8 source admission, binary selection, package and staging checks precede Docker and input reads', () => {
+    const main = code('main.ts'), runtime = code(join('runtime', 'container-run.ts'))
+    expectInOrder(main.slice(main.indexOf('async function runFull(')), [
+      "const loginHome = process.env.CODEX_HOME || join(homedir(), '.codex')",
+      'assertLiveBuildInputs(loginHome, [REPO_ROOT])',
+      'new ContainerRun(bunSpawn, env.log, env.runId, REPO_ROOT, env.options.agentDirectorBinary, loginHome)',
+      'container.agentDirectorBinary()', 'await container.assertDocker()',
+    ])
+    expectInOrder(runtime.slice(runtime.indexOf('async pack()')), [
+      'assertLiveBuildInputs(this.loginHome, [this.repoRoot])', 'const dir = mkdtempSync(', "this.host(['npm', 'pack'",
+    ])
+    expectInOrder(runtime.slice(runtime.indexOf('agentDirectorBinary():')), [
+      'selectAgentDirectorBinary(', 'assertLiveBuildInputs(this.loginHome, [this.givenAgentDirectorBinary ?? selected.path, selected.path])',
+      'return { path: selected.path, source: selected.source }',
+    ])
+  })
   test('native diagnostics and Codex proofs connect contained operations to the executable response', () => {
     expect(guidedNativeDiagnosticProblems(nativeSource())).toEqual([])
   })
@@ -1666,42 +2348,60 @@ describe('runner wiring (source audit of ci-live/)', () => {
     ['image verifier bytes', 'readVerifier: path => readFileSync(path)', "readVerifier: () => ''", 'Codex native adapters'],
     ['launch PATH', 'PATH: nativeEnvironment(s).PATH', 'PATH: process.env.PATH', 'Codex native adapters'],
     ['resolved executable', 'realpath: realpathSync', 'realpath: path => path', 'Codex native adapters'],
-    ['private proof reads', 'privateText,\n  mode:', "privateText: () => '',\n  mode:", 'Codex native adapters'],
+    ['private proof reads', 'privateText,\n    mode:', "privateText: () => '',\n    mode:", 'Codex native adapters'],
     ['selector permissions', 'mode: path => lstatSync(path).mode', 'mode: () => 0o700', 'Codex native adapters'],
-    ['verifier command', '  command,\n})', "  command: async () => '',\n})", 'Codex native adapters'],
+    ['verifier command', '    command,\n  })', "    command: async () => '',\n  })", 'Codex native adapters'],
     ['command exit default', 'allowedCodes = [0]', 'allowedCodes = [0, 1]', 'Codex command result'],
     ['command exit check', 'if (!allowedCodes.includes(code)) throw safeFailure()', '', 'Codex command result'],
     ['awaited preparation', 'await verifyGuidedInstall(', 'void verifyGuidedInstall(', 'prepare Codex verification'],
-    ['transmitted digest', 'verifyGuidedInstall(s, input.verifierSha256)', 'verifyGuidedInstall(s, undefined)', 'prepare Codex verification'],
+    ['transmitted digest', 'verifyGuidedInstall(spec, input.verifierSha256)', 'verifyGuidedInstall(spec, undefined)', 'prepare Codex verification'],
     ['wizard verifier recheck', 'checkVerifier(input.verifierSha256)', '', 'wizard Codex verification'],
-    ['wizard selection', 'checkSelector(s)\n  if (s.agent', 'if (s.agent', 'wizard selector'],
-    ['Bot selection', 'checkSelector(s)\n  botGuard', 'if (false) checkSelector(s)\n  botGuard', 'Bot selector'],
-    ['wizard proof producer', 'codexLaunches(s, state, collectSecrets(secrets))', 'state.codex', 'saved Codex launches'],
-    ['wizard proof persistence', 'save(state)\n  return state', 'return state', 'saved Codex launches'],
+    ['wizard selection', 'checkSelector(s)\n    if (s.agent', 'if (s.agent', 'wizard selector'],
+    ['Bot selection', 'checkSelector(s)\n    await login.activate(botLogin)', 'if (false) checkSelector(s)\n    await login.activate(botLogin)', 'Bot selector'],
+    ['wizard proof producer', 'codexLaunches(s, state, await login.refresh())', 'state.codex', 'saved Codex launches'],
+    ['wizard proof persistence', 'save(state)\n    return state', 'return state', 'saved Codex launches'],
     ['wizard proof response', 'codex: next.codex', 'codex: []', 'wizard Codex verification'],
     ['saved proof validation', 'if (!validGuidedCodex(s, state.codex)) throw safeFailure()', '', 'fresh Codex launches'],
     ['fresh proof reads', 'const codex = codexLaunches(s, state, secrets)', 'const codex = state.codex', 'fresh Codex launches'],
     ['fresh proof response', 'nonce: s.nonce, codex,', 'nonce: s.nonce, codex: state.codex,', 'fresh Codex response'],
-    ['finish response', '...await finish(s, state, input.secrets, input.replies ?? [])', 'codex: state.codex', 'finish dispatch checkpoint'],
-    ['executable evidence forwarding', '...(error instanceof NativeFailure ? error.evidence : {})', '', 'executable failure response'],
-    ['executable error code forwarding', 'error_code: error instanceof NativeFailure ? error.error_code :', "error_code: true ? 'operation_failed' :", 'executable failure response'],
-    ['failure envelope evidence', ": 'operation_failed', evidence())", ": 'operation_failed', {})", 'native failure envelope'],
-    ['failure envelope skill code', "? 'skill_unavailable' : 'operation_failed', evidence())", "? 'operation_failed' : 'operation_failed', evidence())", 'native failure envelope'],
-    ['constructor evidence property', 'readonly evidence: ReturnType', 'evidence: ReturnType', 'failure envelope fields'],
-    ['checkpoint disk persistence', 'state.step = step\n  save(state)', 'state.step = step', 'checkpoint persistence'],
+    ['finish response', 'await finish(spec, state, input.replies ?? [])', 'state', 'finish dispatch checkpoint'],
+    ['executable evidence forwarding', 'console.log(result.text)', '', 'executable dispatch'],
+    ['executable error code forwarding', 'if (!result.ok) process.exitCode = 1', '', 'executable dispatch'],
+    ['failure envelope evidence', "'operation_failed', ...evidence", "'operation_failed'", 'native failure envelope'],
+    ['failure envelope skill code', "? 'skill_unavailable' : 'operation_failed'", "? 'operation_failed' : 'operation_failed'", 'native failure envelope'],
+    ['failure before cleanup', 'await scenario.cleanup()\n        if (!uncertified', 'if (!uncertified', 'native failure envelope'],
+    ['suppressed executable error', 'catch { process.exitCode = 1 }', 'catch { console.log(error) }', 'executable failure response'],
+    ['Bot launch binding', 'botLaunch = { spec: s, requestedAt: Date.now() }', '', 'Bot selector'],
+    ['stale diagnostic row', 'bot ? botLaunch?.row : state.wizard', 'state[role]', 'observed retirement'],
+    ['writer stop authority', 'retire(row!.instance_id)', 'retire(c.instance)', 'observed retirement'],
+    ['returned row guard', "row?.instance_id !== c.instance || row.agent !== (bot ? 'codex' : spec.agent)", 'false', 'observed retirement'],
+    ['unconfirmed launch latch', 'attempted = undefined\n      unsafe = true', 'attempted = undefined', 'observed retirement'],
+    ['negative finish', 'if (login.active === c) await login.finish(c, false)', '', 'observed retirement'],
+    ['unknown exit', 'stopped => login.finish(c, stopped)', 'stopped => login.finish(c, true)', 'observed retirement'],
+    ['wizard handoff', "await stopWriter('wizard')", '', 'Bot selector'],
+    ['Bot activation', 'await login.activate(botLogin)', '', 'Bot selector'],
+    ['inactive home', 'login.prepare(botLogin)', 'login.activate(botLogin)', 'private folder preparation'],
+    ['Bot completion', "await stopWriter('bot')", '', 'fresh Codex launches'],
+    ['fresh auth response', 'codex, auth: state.auth', 'codex, auth: []', 'fresh Codex response'],
+    ['raw command streams', 'commands.push(out, err)', 'commands.push(out)', 'Codex command result'],
+    ['raw checkpoint files', "join(root, 'tmux'),\n  ]", "join(root, 'tmux'), spec.folder,\n  ]", 'scan exclusions'],
+    ['raw command scan', 'rawViolations(output, secrets)', '0', 'private scan coverage'],
+    ['final credential observation', 'const secrets = await login.refresh()', 'const secrets = []', 'refreshed-secret export gate'],
+    ['driver seal', "await requestCodexLogin(GUIDED_NATIVE_ROOT, 'seal', GUIDED_NATIVE_ROOT)", '', 'seal after all consumers'],
+    ['checkpoint timestamp', 'state.step = step\n  save(state)', 'state.step = step', 'checkpoint persistence'],
     ['checkpoint recorded step', 'state.step = step\n  save(state)', 'save(state)', 'checkpoint persistence'],
-    ['current state serialization', "'state.json'), JSON.stringify(state)", "'state.json'), JSON.stringify({})", 'saved state image'],
-    ['AD observer persistence', 'else return\n    save(state)', 'else return', 'AD observation persistence'],
+    ['current state stays private', 'state.updatedAt = new Date().toISOString()', 'writeFileSync(path, JSON.stringify(state))', 'saved state image'],
+    ['AD observer persistence', 'else return\n      save(state)', 'else return', 'AD observation persistence'],
     ['AD observer row assignment', 'state.wizard = row', 'state.wizard = undefined', 'AD observation persistence'],
     ['AD observer supplied to controller', 'return guidedAgent({', 'return unobservedAgent({', 'AD observation persistence'],
     ['submission observer connection', 'control(s, state).submit(id, text, deadline)', 'control(s).submit(id, text, deadline)', 'observed submission deadline'],
-    ['refreshed-secret read', 'guidedDiagnosticExport(state, collectSecrets(input.secrets))', 'guidedDiagnosticExport(state, input.secrets)', 'refreshed-secret export gate'],
-    ['unreadable-secret refusal', 'return { diagnostics, stateProjection: undefined }', 'return guidedDiagnosticExport(state, input.secrets)', 'refreshed-secret export gate'],
-    ['turn checkpoint order', "state.turn = turn + 1\n    checkpoint(state, 'wizard-turn')", "checkpoint(state, 'wizard-turn')\n    state.turn = turn + 1", 'wizard checkpoints and facts'],
-    ['readiness persistence', 'state.readiness.generatedSetupReady = !!generated && generatedSetupReady(generated)\n    save(state)',
+    ['refreshed-secret read', 'guidedDiagnosticExport(scenario.state, await login.refresh())', 'guidedDiagnosticExport(scenario.state, input.secrets)', 'successful response'],
+    ['unreadable-secret refusal', 'if (uncertified || scenario.unsafe) return withhold()', '', 'successful response'],
+    ['turn checkpoint order', "state.turn = turn + 1\n      checkpoint(state, 'wizard-turn')", "checkpoint(state, 'wizard-turn')\n      state.turn = turn + 1", 'wizard checkpoints and facts'],
+    ['readiness persistence', 'state.readiness.generatedSetupReady = !!generated && generatedSetupReady(generated)\n      save(state)',
       'state.readiness.generatedSetupReady = !!generated && generatedSetupReady(generated)', 'wizard checkpoints and facts'],
     ['readiness fact population', "['skillUsed', 'credentialHandoff', 'loginHandoff', 'recommendedPolicy'] as const", "['skillUsed', 'credentialHandoff', 'recommendedPolicy'] as const", 'wizard checkpoints and facts'],
-    ['saved state recovery', "if (commandName === 'diagnostics') return evidence()", "if (commandName === 'diagnostics') return {}", 'saved state recovery'],
+    ['saved state recovery', "phase === 'diagnostics' ? {}", "phase === 'diagnostics' ? state", 'saved state recovery'],
   ])('native diagnostics audit rejects removed or broken %s', (_name, from, to, finding) => {
     expect(guidedNativeDiagnosticProblems(planted(nativeSource(), from!, to!))).toContain(finding!)
   })
@@ -1711,32 +2411,58 @@ describe('runner wiring (source audit of ci-live/)', () => {
     ['token-boundary', 'wizard checkpoints and facts'], ['not-ready', 'wizard checkpoints and facts'], ['turn-limit', 'wizard checkpoints and facts'],
     ['credentials-terminal', 'wizard checkpoints and facts'], ['credentials-file', 'wizard checkpoints and facts'], ['wizard-summary', 'wizard checkpoints and facts'],
     ['server-start', 'wizard checkpoints and facts'], ['bot-waiting', 'wizard checkpoints and facts'], ['bot-agent', 'wizard checkpoints and facts'],
-    ['finish', 'finish dispatch checkpoint'], ['cleanup', 'cleanup dispatch checkpoint'],
+    ['finish', 'finish dispatch checkpoint'],
   ])('native diagnostics audit rejects a %s checkpoint replaced by comment or string text', (step, finding) => {
     const call = `checkpoint(state, '${step}')`
     for (const replacement of [`/* ${call} */`, JSON.stringify(call)]) {
       expect(guidedNativeDiagnosticProblems(planted(nativeSource(), call, replacement))).toContain(finding!)
     }
   })
+  test('cleanup dispatch does not overwrite the failed phase and must stop both writers', () => {
+    for (const from of ["if (phase === 'cleanup') return cleanup()", "await stopWriter('bot')\n    await stopWriter('wizard')"]) {
+      expect(guidedNativeDiagnosticProblems(planted(nativeSource(), from, JSON.stringify(from)))).toContain('cleanup dispatch checkpoint')
+    }
+  })
+  test.each([
+    ['conditional cleanup', 'const cleanup = (cause?: StopCause): Promise<void> =>', '$& codex && !guidedScanComplete ? Promise.resolve() :'],
+    ['conditional removal', 'ended.container = await container.stopAndRemove(', 'if (!codex || guidedScanComplete) $&'],
+    ['missing cleanup failure', "record(runnerRow('codex-cleanup', 'Codex retirement and closing scan', CODEX_LOGIN_RECOVERY, Date.now()))", ''],
+    ['missing interrupted recovery', 'if (codex && !guidedScanComplete) state.runNotes.push(CODEX_LOGIN_RECOVERY)', ''],
+  ] as const)('Guided host cleanup audit rejects %s', (problem, from, to) => {
+    const pattern = new RegExp(escapeRegExp(from).replaceAll(' ', '\\s+'))
+    expect(guidedCleanupProblems(planted(code('main.ts'), pattern, to))).toEqual([problem])
+  })
   test('Guided Setup stages only contained helpers; admission precedes launch and cleanup precedes lease release', () => {
     const main = code('main.ts'), driver = stripComments(readFileSync(join(CI_LIVE, '../docker/live/guided-native.ts'), 'utf8'))
     expectInOrder(main.slice(main.indexOf('async function runFull(')), [
       'needsGuidedSetup(dry, env.options.only)', 'if (withGuided && env.options.keepContainer)',
+      'const guidedSource = withGuided ? readGuidedSources(REPO_ROOT, loginHome) : undefined',
       'if (withGuided) {', 'admission = acquireCodexLogin(', 'await admission\n', 'started = await container.start(',
     ])
-    expectInOrder(main.slice(main.indexOf('guided = codex ? createGuidedService(')), [
-      'source: file => {', "if (file === 'install-real-codex.sh') return readFileSync(join(REPO_ROOT, 'docker', file), 'utf8')",
-      "file === 'guided-native.ts' ? 'docker/live' : 'ci-live/lib'",
+    expect(main.slice(main.indexOf('guided = codex ? createGuidedService('))).toContain('source: guidedSource!')
+    expectInOrder(code('lib/docker.ts'), [
+      'function driverPath(', "if (file === 'install-real-codex.sh') return join('docker', file)",
+      "file === 'guided-native.ts' ? 'docker/live' : 'ci-live/lib'", 'export function readGuidedSources(',
+      'assertLiveSources(repo, loginHome)', 'privateBytes(repo, join(repo, driverPath(file)))',
     ])
+    expect(guidedCleanupProblems(main)).toEqual([])
     expectInOrder(main.slice(main.indexOf('const cleanup = (cause?: StopCause)')), [
       'await collectLogs(cause?.memory === true)', 'ended.container = await container.stopAndRemove(',
       'await admission?.catch(', 'await codex.finish({', 'await container.assertCodexRetired()',
-      'scan: async () => guidedScanComplete && scanOutputs(',
+      'scan: async () => {', 'if (!guidedScanComplete) return false', 'const clean = () => scanOutputs([env.resultsDir],',
+      "[{ source: 'docker logs', text: guidedDockerLog }], env.redactor.knownSecrets()).total === 0",
+      'if (!clean()) return false', 'copies.publish()', 'state.containerLog = guidedDockerLog',
+      'copies.withhold()', 'guidedScanComplete = false', "state.containerLog = ''", 'if (codexFailure) throw codexFailure',
     ])
+    expect(main).toMatch(/if \(!clean\(\)\) return false\s+copies\.publish\(\)\s+if \(!clean\(\)\) return false/)
+    expectInOrder(main.slice(main.indexOf('const retainSecrets = (values: readonly string[])')), ['const retainSecrets = (values: readonly string[])', 'env.redactor.addSecret(value)',
+      'admission = acquireCodexLogin(', 'retainSecrets,', 'new LiveCodexLease(login, retainSecrets)',
+      'connect: (cancelled, allowActivation) => container.connectGuided(cancelled, allowActivation)', 'refresh: () => codex!.refreshScanInputs(),\n            secretValues:',
+      'if (guided && !(await guided.close())) throw new Error(CODEX_LOGIN_RECOVERY)', 'await container.restart()'])
     expect(driver).not.toMatch(/read-pane|capture-pane|allow_pending|busy_send|kill-session/)
     expect((driver.match(/\bBun\.spawn\(/g) ?? []).length).toBe(1)
     expect(driver).toContain('Bun.spawn(argv, { env: nativeEnvironment(s), cwd: s.home,')
-    expect(driver).toContain("if (!existsSync('/etc/cscb-ci-image') || !process.env.CSCB_LIVE_TEST_HOST || process.getuid?.() === 0)")
+    expect(driver).toContain("if (!existsSync('/etc/cscb-ci-image') || !process.env.CSCB_LIVE_TEST_HOST || !process.getuid?.())")
     expect(driver).toContain('state.wizard = await spawnGuidedWizard({ ad: args => ad(s, args) }, s)')
     expect(driver).not.toContain("['spawn'")
     expect(driver).toContain("control(s, state).submit(id, text, deadline)")
@@ -1747,7 +2473,7 @@ describe('runner wiring (source audit of ci-live/)', () => {
     expect(driver).toContain('generated && generatedSetupReady(generated) && facts.skillUsed')
     expect(driver).not.toContain('Object.values(generated)')
     expectInOrder(driver.slice(driver.indexOf('async function finish(')), [
-      'const scans = scan(s, secrets)', 'scans.violations += rawViolations(text, secrets)',
+      'const scans = checkedScan(secrets)', 'scans.violations += rawViolations(text, secrets)',
       'const instructionsReview = safeInstructionsReview(instructionText, scans, secrets)',
       'generated, instructionsReview, replies, scans',
     ])
@@ -1777,7 +2503,12 @@ describe('runner wiring (source audit of ci-live/)', () => {
       }
       if (rel === 'main.ts') {
         expect((text.match(/process\.env\.CODEX_HOME/g) ?? []).length).toBe(1)
-        text = text.replace('CODEX_HOME: process.env.CODEX_HOME', 'CODEX_HOME: <login-selector>')
+        expect(text).toContain("const loginHome = process.env.CODEX_HOME || join(homedir(), '.codex')")
+        text = text.replace("process.env.CODEX_HOME || join(homedir(), '.codex')", '<login-selector>')
+      }
+      if (rel === join('runtime', 'container-run.ts')) {
+        expect(text).toContain("private readonly loginHome = process.env.CODEX_HOME || join(homedir(), '.codex')")
+        text = text.replace("process.env.CODEX_HOME || join(homedir(), '.codex')", '<login-selector>')
       }
       if (rel === join('lib', 'codex-login.ts')) {
         expect(text).toContain("import { spawnSync } from 'node:child_process'")
@@ -1806,24 +2537,37 @@ describe('runner wiring (source audit of ci-live/)', () => {
     expect(calls[0]).toContain('{ env: minimalChildEnv(process.env),')
     expect(calls[1]).toBe('argv, { env, timeoutMs: 30_000 }')
     expect(text).toContain('const env = minimalChildEnv(process.env)\n  return {\n    run: (argv: readonly string[]) => bunSpawn(argv, { env, timeoutMs: 30_000 }),')
-    expect(text).toContain('new ContainerRun(bunSpawn, env.log, env.runId, REPO_ROOT, env.options.agentDirectorBinary)')
+    expect(text).toContain('new ContainerRun(bunSpawn, env.log, env.runId, REPO_ROOT, env.options.agentDirectorBinary, loginHome)')
   })
 
-  test('ContainerRun runs on the host only npm pack, git rev-parse and git status, and only these docker commands', () => {
+  test('ContainerRun host commands are npm pack, git and the Guided inspection wrapper; Docker commands stay pinned', () => {
     const text = code(join('runtime', 'container-run.ts'))
     const hostArgv = [...text.matchAll(/\bthis\.host\(\s*(\[[^\]]*\])/g)].map((m) => m[1])
     expect(hostArgv).toEqual([
       "['npm', 'pack', '--ignore-scripts', '--pack-destination', dir]",
       "['git', 'rev-parse', '--short', 'HEAD']",
       "['git', 'status', '--porcelain']",
+      "['bun', 'scripts/safe-docker-inspect.ts', 'docker', 'container', 'inspect', g.id]",
     ])
-    expect((text.match(/\bthis\.host\(/g) ?? []).length).toBe(3)
+    expect((text.match(/\bthis\.host\(/g) ?? []).length).toBe(4)
     expect((text.match(/\bthis\.spawn\(/g) ?? []).length).toBe(1)
     const dockerFirst = [...text.matchAll(/\bthis\.docker\.run\(/g)].map((m) => {
       const first = callArguments(text, m.index!).trim()
       return first.startsWith('[') ? /^\[\s*'([a-z]+)'/.exec(first)?.[1] : /^[A-Za-z]+/.exec(first)?.[0]
     })
-    expect([...new Set(dockerFirst)].sort()).toEqual(['args', 'buildImageArgs', 'codexLoginContainerListArgs', 'image', 'info', 'inspect', 'logs', 'ps', 'restart', 'rm', 'run', 'stats', 'stop'])
+    expect([...new Set(dockerFirst)].sort()).toEqual(['args', 'buildImageArgs', 'codexLoginContainerListArgs', 'image', 'info', 'inspect', 'logs', 'ps', 'restart', 'rm', 'run', 'stats', 'stop', 'top'])
+    expect([...text.matchAll(/\[\s*'(?:top|logs)'[^\]]*\]/g)].map(m => m[0])).toEqual([
+      "['top', id, '-eo', 'pid,uid,comm']", "['logs', this.guided?.id ?? this.name]",
+    ])
+    expectInOrder(text.slice(text.indexOf('private async verifyGuided(')), [
+      "['bun', 'scripts/safe-docker-inspect.ts', 'docker', 'container', 'inspect', g.id], 30_000, this.repoRoot)",
+      'if (r.timedOut || r.code !== 0 || r.stderr) throw new Error()', 'assertGuidedContainer(r.stdout, g.id, g.mounts)', 'g.login.postcheck()',
+      'catch { return g.login.fail() }', 'async connectGuided(', 'const { login, id } = await this.verifyGuided()',
+      'return serveCodexLogin(login, GUIDED_NATIVE_ROOT, {', "['top', id, '-eo', 'pid,uid,comm']",
+      'if (r.timedOut || r.code !== 0) throw new Error(CODEX_LOGIN_RECOVERY)', 'return codexLoginPids(r.stdout)',
+      "['logs', this.guided?.id ?? this.name]", 'if (this.guided && (r.code !== 0 || r.timedOut)) throw new Error(CODEX_LOGIN_RECOVERY)',
+      'return `${r.stdout}${r.stderr}`',
+    ])
     expect([...text.matchAll(/\[\s*'run'[^\]]*\]/g)].map(m => m[0].replace(/\s+/g, ' '))).toEqual(["['run', '--rm', '--memory', CONTAINER_MEMORY, '--memory-swap', CONTAINER_MEMORY, '--pids-limit', String(CONTAINER_PIDS_LIMIT), '--entrypoint', 'id', LIVE_IMAGE, '-u', 'testuser']"])
     // The watchdog's one reading: this run's container only, one sample (never a stream), in the fixed format.
     expect([...text.matchAll(/\[\s*'stats'[^\]]*\]/g)].map((m) => m[0])).toEqual(["['stats', '--no-stream', '--format', CONTAINER_STATS_FORMAT, this.name]"])
@@ -1875,12 +2619,14 @@ describe('runner wiring (source audit of ci-live/)', () => {
     inOrder(bodyOf('private async removeOwn('), [
       'const owner = await this.ownership()',
       "if (owner.kind !== 'ours') return owner.kind",
+      "if (this.guided && owner.id !== this.guided.id) return 'foreign'",
       "this.docker.run(['rm', '-f', owner.id]",
+      "if (this.guided && (r.timedOut || gone.timedOut || !/No such (container|object)/i.test(gone.stderr))) return 'failed'",
       "return r.code === 0 && gone.code !== 0 ? 'removed' : 'failed'",
     ])
     expect([...text.matchAll(/\[\s*'rm'[^\]]*\]/g)].map((m) => m[0])).toEqual(["['rm', '-f', name]", "['rm', '-f', owner.id]"])
     // No container left of ours (removed, or none there) is success; a foreign or unknown owner is not.
-    inOrder(bodyOf('async remove('), ['const outcome = await this.removeOwn()', "return outcome === 'removed' || outcome === 'absent'"])
+    inOrder(bodyOf('async remove('), ['const outcome = await this.removeOwn()', "if (outcome === 'removed' || outcome === 'absent') return true", 'this.guided?.login.fail()', 'return false'])
     const stop = bodyOf('async stopAndRemove(')
     inOrder(stop, ["if (!(await this.starting.stop())) return 'none-started'", 'if (keep) {', 'if (stopKept) return this.stopKeptContainer()', 'await this.remove()'])
     expect(text).toContain('private readonly starting = new ContainerStart()')
@@ -1930,7 +2676,15 @@ describe('runner wiring (source audit of ci-live/)', () => {
       }
       if (rel === join('lib', 'guided-agent.ts')) {
         expect((text.match(/\['send-keys'/g) ?? []).length).toBe(1)
-        expect(text).not.toMatch(/Bun\.|child_process|tmux|read-pane|allow_pending/)
+        // Only these two references to AD session metadata are exempt from the command ban.
+        const declaration = 'tmux_session_name?: string'
+        const comparison = 'row.tmux_session_name !== undefined && row.tmux_session_name !== `slack_bot_${spec.name}`'
+        expect(text).toContain(declaration)
+        expect(text).toContain(comparison)
+        const withoutMetadata = (source: string) => source.replace(declaration, '').replace(comparison, '')
+        const forbidden = /Bun\.|child_process|tmux|read-pane|allow_pending/
+        expect(withoutMetadata(text)).not.toMatch(forbidden)
+        expect(withoutMetadata(planted(text, comparison, `${comparison} || exec('tmux ls')`))).toMatch(forbidden)
         expect((text.match(/\bspawn\b/g) ?? []).length).toBe(1)
         expect(text).toContain("io.ad(['spawn', '--agent', s.agent, '--instance-id', id, '--cwd', s.home,")
         expect(text).toContain("...(s.agent === 'claude' ? ['--delivery', 'typed'] : []), '--', ...args]")
@@ -1991,6 +2745,22 @@ describe('runner wiring (source audit of ci-live/)', () => {
       'async function seedDryRunContainerLogs(tc: ContainerExec, redactor: Redactor): Promise<ContainerLogsSeed> {',
       "const logsSeed = dry ? await seedDryRunContainerLogs(tc, env.redactor).catch((err: unknown) => `planting the container's logs failed: ${describeError(err)}`) : null",
     ])
+  })
+
+  test('r5 F4 HOST and interrupt verdict reads keep checked adapters and never overwrite an unsafe verdict', () => {
+    const main = code('main.ts')
+    // The function name can change; the HOST reader binding itself is fixed.
+    expect(main).toContain('readFile: readHostFile,')
+    const verdict = main.slice(...balancedAfter(main, main.indexOf('function hasVerdict('), '{', '}'))
+    expect(verdict).toContain("return !!lstatSync(path, { throwIfNoEntry: false }) && nodeScanFs.readFile(path).trim() !== ''")
+    expect(verdict).not.toContain('catch')
+    const stop = main.slice(...balancedAfter(main, main.indexOf('const stopRun = (cause: StopCause): void =>'), '{', '}'))
+    expectInOrder(stop, [
+      'try {\n        if (!hasVerdict(env)) writeVerdict(env, `FAIL: ${cause.rowId}: ${cause.reason}`)',
+      '} catch { env.log.error(UNSAFE_ENTRY_REASON) }', 'lock?.release()',
+    ])
+    const scan = main.slice(main.indexOf('const clean = () => scanOutputs('))
+    expect(scan).toContain('if (!clean()) return false\n            copies.publish()\n            if (!clean()) return false')
   })
 
   test("signals: Playwright's own handlers are off; SIGINT, SIGTERM and SIGHUP, and the memory watchdog's abort, all go through the one stopRun(cause), which cleans up, writes the results with the cause's FAIL row, releases the lock and exits 1, once", () => {
@@ -2078,7 +2848,7 @@ describe('runner wiring (source audit of ci-live/)', () => {
     ])
     // Its end: a last sample, the watchdog stopped (its line in), then the results with the peaks.
     const runFull = main.slice(...balancedAfter(main, main.indexOf('async function runFull('), '{', '}'))
-    expectInOrder(runFull.slice(runFull.lastIndexOf('await watchdog.sample()')), ['await watchdog.sample()', 'await watchdog.stop()', 'return finish(env, ws, state)'])
+    expectInOrder(runFull.slice(runFull.lastIndexOf('await watchdog.sample()')), ['await watchdog.sample()', 'await watchdog.stop()', 'if (withGuided) {', 'try { await cleanup() }', 'return finish(env, ws, state)'])
     expectInOrder(main.slice(main.indexOf('function finish(')), ['const memory = state.watchdog ? stopWatchdog(env, state.watchdog) : undefined', 'memory,', 'writeResults(summary'])
     // The workspace's close closes Chrome first, then waits for the drivers (a sign-in in progress then fails at once).
     const workspace = code(join('runtime', 'workspace.ts'))
@@ -2090,10 +2860,12 @@ describe('runner wiring (source audit of ci-live/)', () => {
     const main = code('main.ts')
     const runFull = main.slice(...balancedAfter(main, main.indexOf('async function runFull('), '{', '}'))
     // The one copy per run: its sink in the results dir, the stub's tokens registered first, and its waits (a memory watchdog stop's short one).
+    expectInOrder(runFull, ['const sink = containerLogsSink(env.resultsDir)',
+      'const copies = guidedLogCopies(sink, () => env.redactor.knownSecrets())', 'const containerLogs = new ContainerLogCollector('])
     const collector = objectProperties(runFull.slice(runFull.indexOf('{', runFull.indexOf('const containerLogs = new ContainerLogCollector('))))
     expect([...collector]).toEqual([
       ['redactor', 'env.redactor'],
-      ['sink', 'containerLogsSink(env.resultsDir)'],
+      ['sink', 'withGuided ? copies.sink : sink'],
       ['log', 'env.log'],
       // The real cap; only a dry run, whose self-test plants a log over its cap, uses the smaller one.
       ['maxBytes', 'dry ? DRY_RUN_CONTAINER_LOG_MAX_BYTES : CONTAINER_LOG_MAX_BYTES'],
@@ -2109,8 +2881,11 @@ describe('runner wiring (source audit of ci-live/)', () => {
     expect(objectProperties(runFull.slice(runFull.indexOf('{', runFull.indexOf('const guidedLogs = new GuidedClose('))))).toEqual(new Map([
       ['close', 'signal => guided ? guided.close(signal) : Promise.resolve(true)'],
       ['refresh', '() => codex!.refreshScanInputs()'],
-      ['collect', '(certified, waitMs) => { registerStubTokens(env, ws) return containerLogs.collect(certified ? container.container : null, waitMs) }'],
-      ['withhold', '() => containerLogs.seal()'],
+      ['collect', 'async (certified, waitMs) => { registerStubTokens(env, ws) const source = container.container '
+        + 'if (!certified || !source) throw new Error(CODEX_LOGIN_RECOVERY) '
+        + 'const [logs] = await Promise.all([container.logs(), containerLogs.collect(copies.source(source), waitMs)]) '
+        + 'copies.check(logs) if (!containerLogs.outcomes) throw new Error(CODEX_LOGIN_RECOVERY) guidedDockerLog = logs }'],
+      ['withhold', "() => { containerLogs.seal(); copies.withhold(); guidedDockerLog = '' }"],
     ]))
     // The two waits are container-logs.ts's, imported and never redeclared here: 60 s, and 15 s on a memory watchdog stop.
     expect([CONTAINER_LOGS_WAIT_MS, CONTAINER_LOGS_URGENT_WAIT_MS]).toEqual([60_000, 15_000])
@@ -2139,13 +2914,13 @@ describe('runner wiring (source audit of ci-live/)', () => {
     // The failed start: the docker logs, the copy, then the removal.
     expectInOrder(runFull, [
       "record(runnerRow('container', 'The live image and the test container',",
-      "state.containerLog = await container.logs().catch(() => '')",
+      "if (!withGuided) state.containerLog = await container.logs().catch(() => '')",
       'await collectLogs()',
       'await container.stopAndRemove(env.options.keepContainer).catch(() => undefined)',
     ])
     // Teardown: copied whether the container is kept (--keep-container) or removed.
     const removeContainer = runFull.slice(...balancedAfter(runFull, runFull.indexOf('removeContainer: async () =>'), '{', '}'))
-    expectInOrder(removeContainer, ["state.containerLog = await container.logs().catch(() => '')", 'await collectLogs()', 'if (env.options.keepContainer) {', 'return true', 'return container.remove()'])
+    expectInOrder(removeContainer, ["if (!withGuided) state.containerLog = await container.logs().catch(() => '')", 'await collectLogs()', 'if (env.options.keepContainer) {', 'return true', 'return container.remove()'])
     // The run's end: anything not copied yet is copied before the results (a no-op after Teardown's copy).
     expectInOrder(runFull.slice(runFull.lastIndexOf('await collectLogs()')), ['await collectLogs()', 'await watchdog.sample()', 'await watchdog.stop()', 'return finish(env, ws, state)'])
     // The dry run plants its fixture logs after the plan's checks (S2 and 29a read the state dir), checks Teardown's copy after it.
@@ -2243,7 +3018,7 @@ describe('runner wiring (source audit of ci-live/)', () => {
     // The workspace launches that one Chrome once, and each account's driver is a context in it.
     const workspace = code(join('runtime', 'workspace.ts'))
     expect(workspace).toContain("(host ??= import('../browser/driver.ts')")
-    expect(workspace).toContain('const driver = await (await chrome()).openDriver(')
+    expect(workspace).toContain('const driver = await (await chrome()).openDriver({ urls, domain, identity, storage, redactor: o.redactor,')
     expect(indicesOf(/\blaunchDriver\b/g, workspace).length).toBe(0)
   })
 
@@ -2286,7 +3061,15 @@ describe('runner wiring (source audit of ci-live/)', () => {
     expect(mounts).toContain('{ source: options.tarball, target: CONTAINER_TARBALL, readOnly: true }')
     expect(mounts).toContain('{ source: options.credentialsDir, target: CONTAINER_CREDENTIALS_DIR, readOnly: true }')
     expect(mounts).toContain('...(options.codex ? [{ source: options.codex.source, target: CODEX_LOGIN_TARGET, readOnly: false }] : [])')
-    expectInOrder(text.slice(text.indexOf('const mounts =')), ['assertLiveCodexMounts(mounts, options.codex.source)', '() => this.assertCodexRetired()', 'uid.stdout.trim() !== String(process.getuid?.())', 'buildRunArgs({', 'assertSafeRunArgs(args, homedir())', 'this.starting.start(preflight,'])
+    expectInOrder(text.slice(text.indexOf('const mounts =')), [
+      'assertSeparateLiveInputs(this.loginHome, mounts.filter(m => m.target !== CODEX_LOGIN_TARGET).map(m => m.source))',
+      'if (options.codex) assertLiveCodexMounts(mounts, options.codex.source)', '() => this.assertCodexRetired()',
+      'uid.stdout.trim() !== String(process.getuid?.())', 'this.checkTarball(tarball)', 'assertLiveCredentials(credentialsDir, restart)',
+      'preflight.push(async () => checkBinds(false))', 'this.checkRestart = () => checkBinds(true)',
+      'buildRunArgs({', 'assertSafeRunArgs(args, homedir())', 'this.starting.start(preflight,',
+    ])
+    expect(spec).toContain('codex: options.codex !== undefined')
+    expectInOrder(text.slice(run), ['if (options.codex) {', 'const id = r.stdout.trim()', 'if (r.timedOut || !/^[0-9a-f]{64}$/.test(id)) options.codex.fail()', 'this.guided = { id, mounts, login: options.codex }', 'await this.verifyGuided()'])
     expect([spec.includes('mounts,'), spec.includes('/test-results')]).toEqual([true, false])
     expect(text.includes('new DockerCli(spawn, minimalChildEnv(process.env))')).toBe(true)
     expect(runnerSources().filter((p) => /\bbuildRunArgs\(/.test(stripComments(readFileSync(p, 'utf-8')))).map((p) => relative(CI_LIVE, p)).sort()).toEqual([
@@ -2325,11 +3108,12 @@ describe('runner wiring (source audit of ci-live/)', () => {
         .sort()
     expect(linesIn(/\boptions\.agentDirectorBinary\b/g)).toEqual([
       `${join('lib', 'args.ts')}: options.agentDirectorBinary = value`,
-      'main.ts: const container = new ContainerRun(bunSpawn, env.log, env.runId, REPO_ROOT, env.options.agentDirectorBinary)',
+      'main.ts: const container = new ContainerRun(bunSpawn, env.log, env.runId, REPO_ROOT, env.options.agentDirectorBinary, loginHome)',
     ])
     expect([...text.matchAll(/\bgivenAgentDirectorBinary\b[^\n]*/g)].map((m) => m[0])).toEqual([
       'givenAgentDirectorBinary?: string,',
       'givenAgentDirectorBinary, homedir(), minimalChildEnv(process.env).PATH)',
+      'givenAgentDirectorBinary ?? selected.path, selected.path])',
     ])
     // The selection runs twice: main.ts's precondition (its answer dropped) and buildImage's, which stages it.
     expect(linesIn(/\.agentDirectorBinary\(\)/g)).toEqual(['main.ts: container.agentDirectorBinary()', `${join('runtime', 'container-run.ts')}: const binary = this.agentDirectorBinary()`])
@@ -2340,9 +3124,13 @@ describe('runner wiring (source audit of ci-live/)', () => {
       'const staged = mkdtempSync(join(tmpdir(), `cscb-ci-live-ad-${this.runId}-`))',
       'this.stageDir = staged',
       'try {',
-      "copyFileSync(binary.path, join(staged, 'agent-director'))",
-      "chmodSync(join(staged, 'agent-director'), 0o755)",
-      'buildImageArgs({ repoRoot: this.repoRoot, uid, gid, agentDirectorDir: staged })',
+      'assertLiveBuildInputs(this.loginHome, [this.repoRoot, binary.path, staged])',
+      'const context = stageLiveBuildContext(this.repoRoot, staged, this.loginHome)',
+      "const agentDirectorDir = join(staged, 'agent-director-bin')",
+      'mkdirSync(agentDirectorDir, { mode: 0o700 })',
+      "copyFileSync(binary.path, join(agentDirectorDir, 'agent-director'))",
+      "chmodSync(join(agentDirectorDir, 'agent-director'), 0o755)",
+      'buildImageArgs({ repoRoot: context, uid, gid, agentDirectorDir, loginHome: this.loginHome })',
       'finally {',
     ])
     expect(build.slice(...balancedAfter(build, build.indexOf('finally {'), '{', '}')).trim()).toBe('this.removeStage()')
@@ -2350,26 +3138,27 @@ describe('runner wiring (source audit of ci-live/)', () => {
     const linesWith = (re: RegExp) => build.split('\n').filter((l) => re.test(l)).map((l) => l.trim())
     expect(linesWith(/\bbinary\b/)).toEqual([
       'const binary = this.agentDirectorBinary()',
-      "copyFileSync(binary.path, join(staged, 'agent-director'))",
+      'assertLiveBuildInputs(this.loginHome, [this.repoRoot, binary.path, staged])',
+      "copyFileSync(binary.path, join(agentDirectorDir, 'agent-director'))",
       "const how = binary.source === 'given' ? `given with ${AGENT_DIRECTOR_BINARY_OPTION}` : `found on this host (none was given with ${AGENT_DIRECTOR_BINARY_OPTION})`",
       'this.log.info(`container: building the live image with the agent-director binary ${binary.path}, ${how}`)',
     ])
     expect(linesWith(/\bstaged\b/)).toEqual([
       'const staged = mkdtempSync(join(tmpdir(), `cscb-ci-live-ad-${this.runId}-`))',
       'this.stageDir = staged',
-      "copyFileSync(binary.path, join(staged, 'agent-director'))",
-      "chmodSync(join(staged, 'agent-director'), 0o755)",
-      'const r = await this.docker.run(buildImageArgs({ repoRoot: this.repoRoot, uid, gid, agentDirectorDir: staged }), { timeoutMs: 600_000, cwd: this.repoRoot })',
+      'assertLiveBuildInputs(this.loginHome, [this.repoRoot, binary.path, staged])',
+      'const context = stageLiveBuildContext(this.repoRoot, staged, this.loginHome)',
+      "const agentDirectorDir = join(staged, 'agent-director-bin')",
     ])
     // The file system: these four calls only, and the two temp dirs (the pack's, the binary's) are fresh ones under tmpdir().
-    expect(text).toMatch(/^import \{ chmodSync, copyFileSync, mkdtempSync, rmSync \} from 'node:fs'$/m)
+    expect(text).toMatch(/^import \{ chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync \} from 'node:fs'$/m)
     expect(indicesOf(/from 'node:fs|from 'fs/g, text).length).toBe(1)
     expect(callsOf(text, 'mkdtempSync').map((at) => callArguments(text, at))).toEqual(['join(tmpdir(), `cscb-ci-live-pack-${this.runId}-`)', 'join(tmpdir(), `cscb-ci-live-ad-${this.runId}-`)'])
     expect([callsOf(text, 'copyFileSync').length, callsOf(text, 'chmodSync').length]).toEqual([1, 1])
     // No spawn, host argv or docker argv names the binary; the staged dir only as buildImageArgs' named context.
     const spawned = indicesOf(/\bthis\.(host|spawn|docker\.run)\(/g, text).map((at) => callArguments(text, at).replace(/\s+/g, ' ').trim())
     expect(spawned.filter((args) => /\bbinary\b|AgentDirectorBinary|\bselected\b/.test(args))).toEqual([])
-    expect(spawned.filter((args) => /\bstaged\b/.test(args))).toEqual(['buildImageArgs({ repoRoot: this.repoRoot, uid, gid, agentDirectorDir: staged }), { timeoutMs: 600_000, cwd: this.repoRoot }'])
+    expect(spawned.filter((args) => /\bagentDirectorDir\b/.test(args))).toEqual(['buildImageArgs({ repoRoot: context, uid, gid, agentDirectorDir, loginHome: this.loginHome }), { timeoutMs: 600_000, cwd: this.repoRoot }'])
   })
 
   test("the staged binary's temp dir is removed only by removeStage, once: buildImage's finally and the run's one cleanup (a signal's or the memory watchdog's stop mid-build) call it", () => {
@@ -2391,7 +3180,10 @@ describe('runner wiring (source audit of ci-live/)', () => {
       'rmSync(this.stageDir, { recursive: true, force: true })',
       'this.stageDir = null',
     ])
-    // The file's removals: the failed pack's dir and the staged dir, nothing else.
+    // Both the failure path and run cleanup use the captured directory identity.
+    const pack = text.slice(...balancedAfter(text, text.indexOf('async pack()'), '{', '}'))
+    expectInOrder(pack, ['const parent = packDirectory(dir)', 'const remove = () => {', 'packDirectory(dir, parent)',
+      'rmSync(dir, { recursive: true, force: true })', 'return { tarball, remove, version, commit }', 'try { remove() }'])
     expect(callsOf(text, 'rmSync').map((at) => callArguments(text, at))).toEqual(['dir, { recursive: true, force: true }', 'this.stageDir, { recursive: true, force: true }'])
     // Its callers: buildImage's finally and runFull's cleanup, once each.
     const callers = runnerSources()
@@ -2406,14 +3198,27 @@ describe('runner wiring (source audit of ci-live/)', () => {
     const runFull = main.slice(...balancedAfter(main, main.indexOf('async function runFull('), '{', '}'))
     const cleanup = runFull.slice(...balancedAfter(runFull, runFull.indexOf('const cleanup = (cause?: StopCause): Promise<void> =>'), '{', '}'))
     const cleanupTry = cleanup.slice(...balancedAfter(cleanup, cleanup.indexOf('try {'), '{', '}'))
-    expect(cleanupTry).toMatch(/\n\s*if \(state\.packed\) rmSync\(state\.packed\.dir, \{ recursive: true, force: true \}\)\n\s*container\.removeStage\(\)\n/)
+    expect(indicesOf(/\bstate\.packed\?\.remove\(/g, runFull)).toHaveLength(1)
+    expect(cleanupTry).toMatch(/\n\s*state\.packed\?\.remove\(\)\n\s*container\.removeStage\(\)\n/)
+
     // That cleanup is the run's only one, the one setActive hands the stop path (a signal's stopRun and the memory watchdog's abort run it).
     expect(indicesOf(/\bconst cleanup = /g, runFull).length).toBe(1)
     expect(objectProperties(runFull.slice(runFull.indexOf('{', runFull.indexOf('signals.setActive(')))).get('cleanup')).toBe('cleanup')
   })
 
+  test('Check 25 validates staged D before moving its credentials into the live mount', () => {
+    const main = code('main.ts')
+    const moveD = main.slice(...balancedAfter(main, main.indexOf('moveDIntoMount()'), '{', '}'))
+    expectInOrder(moveD, ["const staged = hostCredentialsFile(paths, 'd')", 'assertPersonaFile(staged)', "store.move(staged, mountedCredentialsFile(paths, 'd'))"])
+  })
+
   test("a dry run's secret store gets no environment, the dry-run flag and the real config dir to refuse", () => {
     const text = code(join('runtime', 'workspace.ts'))
+    expectInOrder(text, ['paths: livePathsIn(realConfigDir), env: process.env', 'store.assertLayoutPrivate()', 'store.ensureConfigDir()', 'store.readLiveConfig()'])
+    const main = code('main.ts')
+    expectInOrder(main.slice(main.indexOf('async function runFull(')), [
+      'if (dry) assertSeparateLiveInputs(loginHome, [ws.store.paths.configDir])', 'ws.store.hasPassword()', 'await provision(env, ws)',
+    ])
     const stores = callsOf(text, 'SecretStore').map((at) => callArguments(text, at))
     const dry = stores.filter((args) => /dryRun: true/.test(args))
     expect(dry.length).toBe(1)
@@ -2453,19 +3258,23 @@ describe('runner wiring (source audit of ci-live/)', () => {
     expect([humanMailbox.get('open'), humanMailbox.get('testEmail')]).toEqual(['openMailbox', 'live.testEmail'])
     const secondMailbox = objectProperties(text.slice(text.indexOf('const secondMailbox =')))
     expect([secondMailbox.get('open'), secondMailbox.get('testEmail')]).toEqual(['openMailbox', 'cfg.email'])
+    expectInOrder(text, ["o.redactor.addSecret(password, 'slack-password')", 'store.seedDryRun({'])
     // The two calls of launch (not its declaration): who signs in, and the mailbox the code is read from.
     const launches = callsOf(text, 'launch')
       .map((at) => splitTopLevel(callArguments(text, at)))
       .filter((args) => args[0] === 'o')
-    expect(launches.map((args) => [args[1], args.at(-1)])).toEqual([
-      ["'human'", 'humanMailbox'],
-      ["'second'", 'secondMailbox'],
+    expect(launches.map((args) => [args[1], args[5], args.at(-1)])).toEqual([
+      ["'human'", '() => ({ email: live.testEmail, password: store.readPassword() })', 'humanMailbox'],
+      ["'second'", '() => ({ email: cfg.email, password: store.readSecondPassword(cfg) })', 'secondMailbox'],
     ])
   })
 
   test("login answers an emailed code from the mailbox with the signing-in account's email first, and asks on the terminal only after", () => {
     const text = code('main.ts')
     const login = text.slice(...balancedAfter(text, text.indexOf('async function runLogin('), '{', '}'))
+    expect(login.replace(/\s+/g, ' ')).toContain("const identity = who === 'second' && second " +
+      '? () => ({ email, password: store.readSecondPassword(second) }) : () => ({ email, password: store.readPassword() })')
+    expect(objectProperties(onlyCallArguments(login, 'launchDriver')).get('identity')).toBe('identity')
     expect(login).toContain("const email = who === 'second' && second ? second.email : ws.live.testEmail")
     const answer = objectProperties(onlyCallArguments(login, 'answerSignInCodeFromMailbox'))
     expect([answer.get('openMailbox'), answer.get('testEmail'), answer.get('submitCode')]).toEqual(['ws.openMailbox', 'email', '(code) => signIn.submitSignInCode(code)'])
@@ -2475,8 +3284,11 @@ describe('runner wiring (source audit of ci-live/)', () => {
   test('an account with no password asks for an emailed code on the email sign-in page; one with a password signs in with it', () => {
     const driver = code(join('browser', 'driver.ts'))
     const signIn = driver.slice(...balancedAfter(driver, driver.indexOf('async ensureSignedIn('), '{', '}'))
-    expect(signIn).toContain('if (password === null) outcome = await signInWithEmailedCode(await this.usablePage(), this.o.urls, this.o.domain, email)')
-    expect(signIn).toContain('else outcome = await signInWithPassword(')
+    expect(indicesOf(/\bthis\.o\.identity\(/g, signIn)).toHaveLength(1)
+    expectInOrder(signIn, ["if (await this.adoptSessionToken()) return 'signed-in'", 'const { email, password } = this.o.identity()',
+      "this.o.redactor.addSecret(password, 'slack-password')",
+      'if (password === null) outcome = await signInWithEmailedCode(await this.usablePage(), this.o.urls, this.o.domain, email)',
+      'else outcome = await signInWithPassword(await this.usablePage(), this.o.urls, this.o.domain, email, password)'])
     const flow = code(join('browser', 'login.flow.ts'))
     const emailed = flow.slice(...balancedAfter(flow, flow.indexOf('export async function signInWithEmailedCode('), '{', '}'))
     expectInOrder(emailed, ['gotoWithRetry(page, urls.codeSignIn(domain))', 'emailField.fill(email)', 'submit.click()', 'captcha:', "if (state === 'captcha') {", 'throw new NotRunnableError(', 'return outcomeAfterSubmit(page)'])
@@ -3051,6 +3863,35 @@ function baseLayoutProblems(text: string): string[] {
   return problems
 }
 
+// Pin the complete readers, including their output and failure branches.
+// Matching individual fragments would also admit a second source of pins.
+const baseVersionReader = String.raw`AD_VERSION="$(bun --no-env-file -e '
+    import { realpathSync } from "node:fs"
+    import { resolve } from "node:path"
+    import { readCodexConfig as readCheckedText } from "./ci-live/lib/codex-auth.ts"
+    const recipe = "${BASE_DOCKERFILE}"
+    if (realpathSync.native(recipe) !== resolve(recipe)) process.exit(1)
+    const pins = readCheckedText(recipe, 1024 * 1024).split("\n").filter(line => /^\s*ARG\s+AD_VERSION(?:=|\s|$)/i.test(line))
+    if (pins.length !== 1 || !/^ARG AD_VERSION=\d+\.\d+\.\d+$/.test(pins[0])) process.exit(1)
+    process.stdout.write(pins[0].split("=")[1])
+  ' 2>/dev/null)" || AD_VERSION=""`
+const livePinReader = `if ! read -r AD_VERSION AD_SHA256 < <(bun --no-env-file -e '
+     import { privateText } from "./ci-live/lib/guided-files.ts"
+     import { parseAdPins } from "./scripts/lib/ad-latest.ts"
+     const root = process.cwd()
+     const read = path => privateText(root, root + "/" + path)
+     const pins = parseAdPins({ dockerfile: read("${BASE_DOCKERFILE}"),
+       packageJson: read("package.json"), lockfile: read("bun.lock") })
+     if (pins.ok) console.log(pins.value.version, pins.value.binarySha256)
+   ' 2>/dev/null); then`
+
+function singlePinReader(text: string, reader: string): boolean {
+  const lines = text.split('\n').map(line => line.trim()).join('\n')
+  const parts = lines.split(reader.split('\n').map(line => line.trim()).join('\n'))
+  return parts.length === 2 && parts[0]!.endsWith('\n') && parts[1]!.startsWith('\n')
+    && !/\bAD_(?:VERSION|SHA256)=|\bread\b[^\n]*\bAD_(?:VERSION|SHA256)\b/.test(parts.join('\n'))
+}
+
 /**
  * What is wrong with a /ci base-build step text: empty when it reads the release from
  * the base's `ARG AD_VERSION` (never typed), extracts install.sh at the
@@ -3061,8 +3902,7 @@ function baseLayoutProblems(text: string): string[] {
 function ciSkillProblems(text: string): string[] {
   const problems: string[] = []
   const assigned = (name: string) => [...text.matchAll(new RegExp(`^\\s*${name}=(.*)$`, 'gm'))].map((m) => m[1]!)
-  const sed = `"$(sed -n 's/^ARG AD_VERSION=//p' ${BASE_DOCKERFILE})"`
-  if (JSON.stringify(assigned('AD_VERSION')) !== JSON.stringify([sed])) problems.push(`AD_VERSION is assigned ${JSON.stringify(assigned('AD_VERSION'))}, not only ${sed}`)
+  if (!singlePinReader(text, baseVersionReader)) problems.push('AD_VERSION must come only from the checked base recipe')
   if (JSON.stringify(assigned('AD_TAG')) !== JSON.stringify(['"v${AD_VERSION}"'])) problems.push(`AD_TAG is assigned ${JSON.stringify(assigned('AD_TAG'))}, not only "v\${AD_VERSION}"`)
   const shows = [...text.matchAll(/\bgit -C "\$\{CSCB_AD_SRC_DIR\}" show "([^"]*)"/g)].map((m) => m[1])
   if (JSON.stringify(shows) !== JSON.stringify(['${AD_TAG}:skills/install-agent-director/install.sh'])) problems.push(`install.sh is extracted with ${JSON.stringify(shows)}, not at the release tag`)
@@ -3085,18 +3925,15 @@ function ciSkillProblems(text: string): string[] {
  */
 function ciLiveSkillProblems(text: string): string[] {
   const problems: string[] = []
-  for (const arg of ['AD_VERSION', 'AD_SHA256']) {
-    const assigned = [...text.matchAll(new RegExp(`^\\s*${arg}=(.*)$`, 'gm'))].map((m) => m[1])
-    const sed = `"$(sed -n 's/^ARG ${arg}=//p' ${BASE_DOCKERFILE})"`
-    if (JSON.stringify(assigned) !== JSON.stringify([sed])) problems.push(`${arg} is assigned ${JSON.stringify(assigned)}, not only ${sed}`)
-  }
+  if (!singlePinReader(text, livePinReader)) problems.push('AD_VERSION and AD_SHA256 must come only from the checked release pins')
   const downloads = [...text.matchAll(/\bcurl\s[^\n]*?-o\s+"\$\{AD_BIN\}"\s+"([^"]+)"/g)].map((m) => m[1])
   const asset = 'https://github.com/${AD_REPO}/releases/download/v${AD_VERSION}/agent-director-linux-amd64'
   if (JSON.stringify(downloads) !== JSON.stringify([asset])) problems.push(`the binary is downloaded from ${JSON.stringify(downloads)}, not only ${asset}`)
-  if (!/^\s*AD_BIN_DIR="\$\(mktemp -d\s/m.test(text)) problems.push('the binary is not downloaded into a fresh scratch directory')
-  if (!text.includes('!= "${AD_SHA256}"')) problems.push('the downloaded binary is not checked against AD_SHA256')
-  const allowed = [/\bcurl -fsSL -o "\$\{AD_BIN\}" /, /\bsha256sum "\$\{AD_BIN\}"/, /^\s*chmod 0755 "\$\{AD_BIN\}"$/, /^\s*echo "release binary: \$\{AD_BIN\}"$/]
-  const uses = text.split('\n').filter((l) => l.includes('${AD_BIN}') && !/^\s*AD_BIN=/.test(l) && !allowed.some((re) => re.test(l)))
+  if (!/^\s*AD_BIN_DIR="\$\(mktemp -d [^\n]+\)" \|\| exit 2$/m.test(text)) problems.push('the binary is not downloaded into a fresh scratch directory')
+  const digest = 'elif [ "$(sha256sum "${AD_BIN}" | cut -d\' \' -f1)" != "${AD_SHA256}" ]; then'
+  if (!text.includes(digest)) problems.push('the downloaded binary is not checked against AD_SHA256')
+  const allowed = ['elif ! curl -fsSL -o "${AD_BIN}" "' + asset + '"; then', digest, 'chmod 0755 "${AD_BIN}"', 'echo "release binary: ${AD_BIN}"']
+  const uses = text.split('\n').filter(l => /\$\{?AD_BIN\b/.test(l) && !allowed.includes(l.trim()))
   if (uses.length > 0) problems.push(`the binary is used beyond its download, check and execute bit: ${JSON.stringify(uses.map((l) => l.trim()))}`)
   const given = [...text.matchAll(new RegExp(`\\bbun ci-live/run\\.ts\\b[^\\n]*?${escapeRegExp(AGENT_DIRECTOR_BINARY_OPTION)}\\s+['"]?([^\\s'"\`]+)`, 'g'))].map((m) => m[1]!)
   if (given.length < 2 || given.some((g) => g !== '<AD_BIN>')) problems.push(`the runs stage ${JSON.stringify(given)}, not the downloaded <AD_BIN>`)
@@ -3269,6 +4106,11 @@ describe('the /ci images (source audit)', () => {
       .toContain(`COPY --chmod=0755 ${AD_CLIENT_CHECK_SOURCE} ${AD_CLIENT_CHECK}`)
   })
 
+  test.each(['test', 'test.candidate', 'real-agent'])('the %s image stages exactly the login helpers and the credential detector', image => {
+    const copies = dockerInstructions('docker/Dockerfile.' + image).filter(line => /^COPY .*ci-live\//.test(line))
+    expect(copies).toEqual(['COPY ci-live/lib/codex-auth.ts ci-live/lib/codex-login-bridge.ts ci-live/lib/credential-text.ts /ci-live/lib/'])
+  })
+
   const TAGGED = [
     join('docker', 'Dockerfile.test'),
     join('docker', 'Dockerfile.test.candidate'),
@@ -3399,10 +4241,14 @@ describe('the /ci images (source audit)', () => {
 
   test("the /ci base-build step extracts install.sh at the release tag it reads from the base's ARG AD_VERSION, passes only that context, fetches nothing and types no commit; a planted release-candidate context, typed commit or fetch is refused", () => {
     const step = repoFile(CI_BASE_BUILD_STEP)
-    // What the step's `sed -n 's/^ARG AD_VERSION=//p'` prints: that ARG's default, once.
-    const sedOutput = repoFile(BASE_DOCKERFILE).split('\n').flatMap((l) => l.startsWith('ARG AD_VERSION=') ? [l.slice('ARG AD_VERSION='.length)] : [])
-    expect(sedOutput).toEqual([baseImage().args.AD_VERSION!])
+    for (const arg of ['AD_VERSION', 'AD_SHA256']) {
+      const lines = repoFile(BASE_DOCKERFILE).split('\n').filter(line => line.startsWith('ARG ' + arg + '='))
+      expect(lines).toEqual(['ARG ' + arg + '=' + baseImage().args[arg]])
+    }
     expect(ciSkillProblems(step)).toEqual([])
+    expect(ciSkillProblems(planted(step, 'readCheckedText(recipe,', 'readFileSync(recipe,'))).toEqual(['AD_VERSION must come only from the checked base recipe'])
+    expect(ciSkillProblems(planted(step, 'pins[0].split("=")[1]', '"other"'))).toEqual(['AD_VERSION must come only from the checked base recipe'])
+    expect(ciSkillProblems(planted(step, 'AD_TAG="v${AD_VERSION}"', 'AD_TAG="other"'))[0]).toContain('AD_TAG is assigned')
 
     const context = `--build-context ${INSTALL_CONTEXT}=`
     expect(ciSkillProblems(planted(step, context, `--build-context agent-director-rc="\${CSCB_AD_RC_DIR}" \\\n    ${context}`))).toEqual(['the build contexts are ["agent-director-rc","agent-director-install"], not only agent-director-install'])
@@ -3419,10 +4265,112 @@ describe('the /ci images (source audit)', () => {
   test("the /ci-live skill downloads the release's linux-amd64 asset into a scratch directory, checks it against the base's AD_SHA256, never runs it, and stages it in both runs; a planted run of it or a release-candidate binary is refused", () => {
     const skill = repoFile(CI_LIVE_SKILL)
     expect(ciLiveSkillProblems(skill)).toEqual([])
+    for (const [from, to] of [['pins.value.version', '"other"'], ['pins.value.binarySha256', 'pins.value.adminSha256'],
+      ['privateText(root,', 'readFileSync('], ['if (pins.ok)', 'console.log("other"); if (pins.ok)'],
+      ['if ! read -r', 'AD_SHA256=other\n   if ! read -r']] as const) {
+      expect(ciLiveSkillProblems(planted(skill, from, to))).toEqual(['AD_VERSION and AD_SHA256 must come only from the checked release pins'])
+    }
+    expect(ciLiveSkillProblems(planted(skill, '!= "${AD_SHA256}"', '!= "other"'))[0]).toContain('not checked against AD_SHA256')
+    expect(ciLiveSkillProblems(planted(skill, 'download/v${AD_VERSION}', 'download/latest'))[0]).toContain('the binary is downloaded from')
     expect(ciLiveSkillProblems(planted(skill, '       chmod 0755 "${AD_BIN}"', '       chmod 0755 "${AD_BIN}"\n       "${AD_BIN}" version'))).toEqual([
       'the binary is used beyond its download, check and execute bit: ["\\"${AD_BIN}\\" version"]',
     ])
     expect(ciLiveSkillProblems(planted(skill, `--dry-run ${AGENT_DIRECTOR_BINARY_OPTION} <AD_BIN>`, `--dry-run ${AGENT_DIRECTOR_BINARY_OPTION} "\${CSCB_AD_RC_DIR}/agent-director-linux-amd64"`))[0]).toContain('not the downloaded <AD_BIN>')
+  })
+
+  describe('live release recipe with a recording download', () => {
+    let home: string
+    let root: string
+    beforeEach(() => {
+      home = realpathSync(mkdtempSync(join(tmpdir(), 'live-pins-')))
+      root = join(home, 'repo')
+      mkdirSync(root)
+    })
+    afterEach(() => { rmSync(home, { recursive: true, force: true }) })
+
+    const duplicateVersions: Record<string, string> = {
+      'duplicate version': 'ARG AD_VERSION', 'indented version': '  ARG AD_VERSION', 'lowercase version': 'arg ad_version',
+      'mixed case version': 'ArG Ad_Version', 'tabbed version': 'ARG\tAD_VERSION',
+    }
+    test.each(['valid', 'recipe link', 'parent link', 'manifest link', 'lock link', ...Object.keys(duplicateVersions), 'duplicate hash',
+      'allocation failure', 'digest mismatch'])('checks %s before staging the asset', fault => {
+      const blocks = splitFences(repoFile(CI_LIVE_SKILL)).blocks.filter(b => b.body.includes('AD_BIN_DIR='))
+      expect(blocks.map(b => b.info)).toEqual(['bash'])
+      const script = blocks[0]!.body
+      const bin = join(root, 'tools'), scratch = join(root, 'download'), events = join(root, 'events')
+      const asset = join(scratch, 'agent-director-linux-amd64')
+      for (const dir of [bin, scratch, join(root, 'docker')]) mkdirSync(dir)
+      for (const tool of ['bun', 'sed', 'cut']) symlinkSync(Bun.which(tool)!, join(bin, tool))
+      for (const dir of ['ci-live', 'scripts']) symlinkSync(join(REPO, dir), join(root, dir))
+      for (const file of [BASE_DOCKERFILE, BASE_DOCKERFILE + '.dockerignore', 'package.json', 'bun.lock']) copyFileSync(join(REPO, file), join(root, file))
+      const links: Record<string, string> = { 'recipe link': BASE_DOCKERFILE, 'parent link': 'docker',
+        'manifest link': 'package.json', 'lock link': 'bun.lock' }
+      if (links[fault]) {
+        const path = join(root, links[fault]!)
+        renameSync(path, path + '.real')
+        symlinkSync(path + '.real', path)
+      }
+      const pins = baseImage().args
+      const duplicate = duplicateVersions[fault]
+      if (duplicate || fault === 'duplicate hash') {
+        const declaration = duplicate ? duplicate + '=' + pins.AD_VERSION : 'ARG AD_SHA256=' + pins.AD_SHA256
+        writeFileSync(join(root, BASE_DOCKERFILE), repoFile(BASE_DOCKERFILE) + '\n' + declaration + '\n')
+      }
+      // Only the real checked reader, sed and cut are on PATH. Shell
+      // functions record the external operations without fetching or running an asset.
+      function run(body: string) {
+        writeFileSync(events, '')
+        const child = spawnSync('/bin/bash', ['-c', body], {
+          cwd: root, encoding: 'utf8', timeout: 3000,
+          env: hostSafeChildEnv(home, { tools: [], pathDirs: [bin], extras: { TMPDIR: root, CSCB_AD_SRC_DIR: root } }),
+        })
+        assertNoLeak({ error: child.error, stdout: child.stdout, stderr: child.stderr, events: writtenFile(events) })
+        expect(child.error).toBeUndefined()
+        expect(child.signal).toBeNull()
+        return { child, calls: readFileSync(events, 'utf8').split('\n').filter(Boolean) }
+      }
+      if (duplicate || fault === 'valid') {
+        // Exercise the base builder through its first tag lookup on the same recipe as the live skill.
+        const { child, calls } = run(`
+          mktemp() { echo "$PWD/download"; }
+          rm() { :; }
+          git() { echo "git $*" >> events; exit 0; }
+          ${repoFile(CI_BASE_BUILD_STEP)}
+        `)
+        expect(calls).toEqual(duplicate ? [] : [`git -C ${root} rev-parse --verify --quiet refs/tags/v${pins.AD_VERSION}`])
+        expect(child.status).toBe(duplicate ? 1 : 0)
+        expect(child.stdout).toBe('')
+        expect(child.stderr).toBe(duplicate ? 'non-runnable: docker/Dockerfile.test.base sets no ARG AD_VERSION: run /ci from the repo root\n' : '')
+      }
+      const stubs = `
+        git() { echo "git $*" >> events; echo 'readonly RELEASE_REPO_SLUG="fixture/release"'; }
+        mktemp() { echo mktemp >> events; ${fault === 'allocation failure' ? 'return 1' : 'echo "$PWD/download"'}; }
+        curl() { echo "curl $*" >> events; }
+        sha256sum() { echo "sha256sum $*" >> events; echo "${fault === 'digest mismatch' ? 'wrong' : pins.AD_SHA256}  $1"; }
+        chmod() { echo "chmod $*" >> events; }
+        rm() { echo "rm $*" >> events; }
+      `
+      const { child, calls } = run(stubs + '\n' + script)
+      expect(child.status).toBe(fault === 'allocation failure' ? 2 : 0)
+      expect(child.stderr).toBe('')
+      if (links[fault] || duplicate || fault === 'duplicate hash') {
+        expect(calls).toEqual([])
+        expect(child.stdout).toBe('non-runnable: check the base pins and file ownership and links from the repo root\n')
+        return
+      }
+      expect(calls.slice(0, 2)).toEqual([`git -C ${root} show v${pins.AD_VERSION}:skills/install-agent-director/install.sh`, 'mktemp'])
+      if (fault === 'allocation failure') {
+        expect(calls).toHaveLength(2)
+        expect(child.stdout).toBe('')
+        return
+      }
+      expect(calls.slice(2)).toEqual([
+        `curl -fsSL -o ${asset} https://github.com/fixture/release/releases/download/v${pins.AD_VERSION}/agent-director-linux-amd64`,
+        'sha256sum ' + asset, fault === 'valid' ? 'chmod 0755 ' + asset : 'rm -rf ' + scratch,
+      ])
+      expect(child.stdout).toBe(fault === 'valid' ? 'release binary: ' + asset + '\n'
+        : `non-runnable: the downloaded agent-director-linux-amd64 of v${pins.AD_VERSION} does not match the pinned AD_SHA256 in docker/Dockerfile.test.base\n`)
+    })
   })
 
   test("no image file, ci-live/lib module or skill pins a release candidate: no release-candidate version, context, directory variable, swap helper or pin; only the checked kit manifest is allowed, and no commit but the release's AD_COMMIT", () => {
@@ -3800,10 +4748,12 @@ cp "$HOME/download.tar.gz" "$6"`)
     })
   })
 
-  test('the heavy image copies only the checkout verifier, packed package, test tree and entrypoints, and accepts credentials solely at run time', () => {
+  test('the heavy image copies only the checkout verifier, packed package, login helpers, test tree and entrypoints, and accepts credentials solely at run time', () => {
     const instructions = dockerInstructions('docker/Dockerfile.real-agent')
     expect(instructions.filter(i => /^(?:COPY|ADD)\s/.test(i))).toEqual([
-      CODEX_COPY, 'COPY package.tgz /tmp/package.tgz', 'COPY tests /tests',
+      CODEX_COPY, 'COPY package.tgz /tmp/package.tgz', 'COPY package.tgz /opt/cscb-ci/package.tgz',
+      'COPY ci-live/lib/codex-auth.ts ci-live/lib/codex-login-bridge.ts ci-live/lib/credential-text.ts /ci-live/lib/',
+      'COPY scripts/codex-auth-evidence.ts /opt/cscb-ci/', 'COPY tests /tests',
       'COPY docker/real-agent-job.sh /opt/cscb-ci/real-agent-job.sh',
       'COPY docker/real-agent-codex-job.sh /opt/cscb-ci/real-agent-codex-job.sh',
     ])

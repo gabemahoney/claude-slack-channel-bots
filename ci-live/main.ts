@@ -60,7 +60,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync, readFileSync } from 'node:fs'
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 
@@ -73,9 +73,10 @@ import { personaEntry } from './lib/apps-state.ts'
 import { parseArgs, UsageError, USAGE, type RunOptions } from './lib/args.ts'
 import type { BrowserDriver, BrowserStats } from './lib/browser-types.ts'
 import type { ContainerExec } from './lib/container.ts'
-import { acquireCodexLogin, LiveCodexLease, needsGuidedSetup, openCodexLock, realCodexLoginDeps, type CodexLoginLease } from './lib/codex-login.ts'
+import { acquireCodexLogin, CODEX_LOGIN_RECOVERY, LiveCodexLease, needsGuidedSetup, openCodexLock, realCodexLoginDeps, type CodexLoginLease } from './lib/codex-login.ts'
 import { createGuidedService, guidedStateSink, type GuidedService } from './lib/guided-run.ts'
-import { GuidedClose } from './lib/guided-close.ts'
+import { GuidedClose, guidedLogCopies } from './lib/guided-close.ts'
+import { privateText } from './lib/guided-files.ts'
 import {
   claudeProjectSlug,
   CONTAINER_CLAUDE_PROJECTS_DIR,
@@ -95,12 +96,12 @@ import {
   type LogOutcome,
   type PersonaCapture,
 } from './lib/container-logs.ts'
-import { claudeEnvProblem, CONTAINER_CREDENTIALS_DIR, describeContainerEnd, type ContainerEnd, type ContainerStats } from './lib/docker.ts'
+import { assertLiveBuildInputs, claudeEnvProblem, CONTAINER_CREDENTIALS_DIR, describeContainerEnd, readGuidedSources, type ContainerEnd, type ContainerStats } from './lib/docker.ts'
 import { describeError, EXIT_FAIL, EXIT_NOT_RUNNABLE, EXIT_PASS } from './lib/errors.ts'
 import { describeSnapshot, procListener, snapshotHost, type HostSnapshot } from './lib/host-state.ts'
 import { HumanSession } from './lib/human-session.ts'
 import { CONTAINER_STATE_DIR } from './lib/live-config.ts'
-import { createProcessRunLog, type RunLog } from './lib/log.ts'
+import { createProcessRunLog, writeRunOutput, type RunLog } from './lib/log.ts'
 import {
   addressForms,
   describeForwardingMessage,
@@ -119,8 +120,9 @@ import { chromeTreePss } from './lib/proc-tree.ts'
 import { countTokenShaped, REDACTED_SECRET, REDACTED_TOKEN, Redactor } from './lib/redact.ts'
 import { writeResults, type RunSummary } from './lib/results.ts'
 import { isLiveRunnerPid, lockHolder, nodeLockDeps, RunLock } from './lib/run-lock.ts'
-import { describeScan, scanOutputs, scanText } from './lib/secrecy-scan.ts'
-import { isInside, nodeSecureFs, NotRunnableError, SecretStore, SignInCodeNeededError } from './lib/secrets.ts'
+import { describeScan, nodeScanFs, scanOutputs, scanText } from './lib/secrecy-scan.ts'
+import { assertPersonaFile, assertSeparateLiveInputs, isInside, nodeSecureFs, NotRunnableError, readHostFile, SecretStore, SignInCodeNeededError } from './lib/secrets.ts'
+import { readStrictNames, UNSAFE_ENTRY_REASON } from './lib/strict-names.ts'
 import { answerSignInCodeFromMailbox } from './lib/sign-in-code.ts'
 import { realClock } from './lib/wait.ts'
 import { REAL_LOCK_WHAT, runMaintenance } from './maintenance.ts'
@@ -156,15 +158,12 @@ function makeResultsDir(runId: string): string {
 }
 
 function writeVerdict(env: RunEnv, verdict: string): void {
-  writeFileSync(join(env.resultsDir, 'verdict.txt'), `${env.redactor.redact(verdict)}\n`, { mode: 0o600 })
+  writeRunOutput(join(env.resultsDir, 'verdict.txt'), `${env.redactor.redact(verdict)}\n`)
 }
 
 function hasVerdict(env: RunEnv): boolean {
-  try {
-    return readFileSync(join(env.resultsDir, 'verdict.txt'), 'utf-8').trim() !== ''
-  } catch {
-    return false
-  }
+  const path = join(env.resultsDir, 'verdict.txt')
+  return !!lstatSync(path, { throwIfNoEntry: false }) && nodeScanFs.readFile(path).trim() !== ''
 }
 
 // ---------------------------------------------------------------------------
@@ -284,7 +283,9 @@ function installSignalHandlers(env: RunEnv): SignalControl {
       } catch (err) {
         env.log.error(`writing the results after ${cause.label}: ${describeError(err)}`)
       }
-      if (!hasVerdict(env)) writeVerdict(env, `FAIL: ${cause.rowId}: ${cause.reason}`)
+      try {
+        if (!hasVerdict(env)) writeVerdict(env, `FAIL: ${cause.rowId}: ${cause.reason}`)
+      } catch { env.log.error(UNSAFE_ENTRY_REASON) }
       lock?.release()
       env.log.error(`${cause.label}: stopped; results in ${env.resultsDir}`)
       process.exit(EXIT_FAIL)
@@ -809,10 +810,12 @@ function dryRunContainerLogsCheck(env: RunEnv, seed: ContainerLogsSeed | string,
     const outcomes = collector.outcomes
     if (!outcomes) throw new Error("the container's logs were not copied before its removal")
     const dir = join(env.resultsDir, CONTAINER_LOGS_DIR)
-    const mode = (path: string): number => statSync(path).mode & 0o777
-    const files = readdirSync(dir).sort()
+    const mode = (path: string): number => lstatSync(path).mode & 0o777
+    const entries = readStrictNames(dir)
+    if (!entries.ok) throw new Error(entries.reason)
+    const files = entries.names.sort()
     if (mode(dir) !== 0o700 || files.some((f) => mode(join(dir, f)) !== 0o600)) throw new Error(`${CONTAINER_LOGS_DIR}/ is not mode 700 with every copy mode 600`)
-    const copy = (name: string): string => readFileSync(join(dir, name), 'utf-8')
+    const copy = (name: string): string => privateText(dir, join(dir, name))
     const outcome = (name: string) => outcomes.find((o) => o.name === name)
     const server = copy('server.log')
     const trail = copy('permission-trail.jsonl')
@@ -1137,13 +1140,7 @@ function hostProbe() {
   const env = minimalChildEnv(process.env)
   return {
     run: (argv: readonly string[]) => bunSpawn(argv, { env, timeoutMs: 30_000 }),
-    readFile: (path: string) => {
-      try {
-        return readFileSync(path)
-      } catch {
-        return null
-      }
-    },
+    readFile: readHostFile,
     listener: procListener,
   }
 }
@@ -1153,7 +1150,9 @@ function hostCredentials(ws: Workspace): HostCredentials {
   const paths = store.paths
   return {
     moveDIntoMount() {
-      store.move(hostCredentialsFile(paths, 'd'), mountedCredentialsFile(paths, 'd'))
+      const staged = hostCredentialsFile(paths, 'd')
+      assertPersonaFile(staged)
+      store.move(staged, mountedCredentialsFile(paths, 'd'))
     },
     async rewriteBAppToken(appToken) {
       const current = store.readCredentials('b')
@@ -1252,9 +1251,13 @@ async function runFull(env: RunEnv, signals: SignalControl): Promise<number> {
   let codex: LiveCodexLease | undefined
   let guided: GuidedService | undefined
   let guidedScanComplete = false
+  let guidedDockerLog = ''
   let admission: Promise<CodexLoginLease> | undefined
   const mode = dry ? 'dry-run' : 'real'
-  const container = new ContainerRun(bunSpawn, env.log, env.runId, REPO_ROOT, env.options.agentDirectorBinary)
+  const loginHome = process.env.CODEX_HOME || join(homedir(), '.codex')
+  assertLiveBuildInputs(loginHome, [REPO_ROOT])
+  const guidedSource = withGuided ? readGuidedSources(REPO_ROOT, loginHome) : undefined
+  const container = new ContainerRun(bunSpawn, env.log, env.runId, REPO_ROOT, env.options.agentDirectorBinary, loginHome)
   const state: RunState = {
     results: [],
     runNotes: [],
@@ -1271,8 +1274,8 @@ async function runFull(env: RunEnv, signals: SignalControl): Promise<number> {
   }
 
   // Preconditions (exit 2 on any).
-  await container.assertDocker()
   container.agentDirectorBinary()
+  await container.assertDocker()
   if (!dry) {
     const problem = claudeEnvProblem(process.env)
     if (problem) throw new NotRunnableError(problem)
@@ -1281,9 +1284,11 @@ async function runFull(env: RunEnv, signals: SignalControl): Promise<number> {
   // From here to the results: a watchdog sample every 30 s (in a dry run too, so it is exercised).
   const watchdog = startWatchdog(env, signals, { container: () => container.stats(), browserStats: () => ws.browserStats() })
   state.watchdog = watchdog
+  const sink = containerLogsSink(env.resultsDir)
+  const copies = guidedLogCopies(sink, () => env.redactor.knownSecrets())
   const containerLogs = new ContainerLogCollector({
     redactor: env.redactor,
-    sink: containerLogsSink(env.resultsDir),
+    sink: withGuided ? copies.sink : sink,
     log: env.log,
     maxBytes: dry ? DRY_RUN_CONTAINER_LOG_MAX_BYTES : CONTAINER_LOG_MAX_BYTES,
   })
@@ -1291,11 +1296,16 @@ async function runFull(env: RunEnv, signals: SignalControl): Promise<number> {
   const guidedLogs = new GuidedClose({
     close: signal => guided ? guided.close(signal) : Promise.resolve(true),
     refresh: () => codex!.refreshScanInputs(),
-    collect: (certified, waitMs) => {
+    collect: async (certified, waitMs) => {
       registerStubTokens(env, ws)
-      return containerLogs.collect(certified ? container.container : null, waitMs)
+      const source = container.container
+      if (!certified || !source) throw new Error(CODEX_LOGIN_RECOVERY)
+      const [logs] = await Promise.all([container.logs(), containerLogs.collect(copies.source(source), waitMs)])
+      copies.check(logs)
+      if (!containerLogs.outcomes) throw new Error(CODEX_LOGIN_RECOVERY)
+      guidedDockerLog = logs
     },
-    withhold: () => containerLogs.seal(),
+    withhold: () => { containerLogs.seal(); copies.withhold(); guidedDockerLog = '' },
   })
   /**
    * Copy the container's own logs into the results, once, before it is
@@ -1341,13 +1351,27 @@ async function runFull(env: RunEnv, signals: SignalControl): Promise<number> {
             await container.assertCodexRetired()
             return true
           },
-          scan: async () => guidedScanComplete && scanOutputs([env.resultsDir], [], env.redactor.knownSecrets()).total === 0,
-        }) } catch (error) { codexFailure = error }
+          scan: async () => {
+            if (!guidedScanComplete) return false
+            const clean = () => scanOutputs([env.resultsDir],
+              [{ source: 'docker logs', text: guidedDockerLog }], env.redactor.knownSecrets()).total === 0
+            if (!clean()) return false
+            copies.publish()
+            if (!clean()) return false
+            state.containerLog = guidedDockerLog
+            return true
+          },
+        }) } catch (error) {
+          copies.withhold()
+          guidedScanComplete = false
+          state.containerLog = ''
+          codexFailure = error
+        }
         if (!dry) restoreDLogged(ws, env.log)
         await chromeClosed
         await ws.close()
         ended.browserClosed = true
-        if (state.packed) rmSync(state.packed.dir, { recursive: true, force: true })
+        state.packed?.remove()
         container.removeStage()
         if (codexFailure) throw codexFailure
       } finally {
@@ -1362,12 +1386,16 @@ async function runFull(env: RunEnv, signals: SignalControl): Promise<number> {
     finishInterrupted: (cause) => {
       if (state.finished) return
       state.results.unshift(runnerRow(cause.rowId, cause.rowTitle, cause.reason, Date.now()))
+      if (codex && !guidedScanComplete) state.runNotes.push(CODEX_LOGIN_RECOVERY)
       state.runNotes.push(stopNote(cause, ended, container.name))
       finish(env, ws, state, true)
     },
   })
 
   try {
+    // Real workspaces check their layout before provisioning. A dry run
+    // uses a fresh directory under the caller's temporary directory.
+    if (dry) assertSeparateLiveInputs(loginHome, [ws.store.paths.configDir])
     if (!dry && !ws.store.hasPassword() && !ws.store.storageState('human').exists()) {
       throw new NotRunnableError(`no way to sign the test human in: write ${ws.store.paths.passwordFile} (mode 600) or set env CSCB_LIVE_TEST_PASSWORD`)
     }
@@ -1433,13 +1461,16 @@ async function runFull(env: RunEnv, signals: SignalControl): Promise<number> {
     if (ready) {
       const tc = Date.now()
       try {
+        // Recheck after provisioning, before npm can read packaged trees.
+        assertLiveBuildInputs(loginHome, [REPO_ROOT, ...['src', 'scripts', 'docs', 'skills'].map(dir => join(REPO_ROOT, dir))])
         state.packed = await container.pack()
         env.log.info(`package: ${state.packed.version} (${state.packed.commit})`)
         await container.buildImage()
         if (withGuided) {
-          admission = acquireCodexLogin({ env: { HOME: homedir(), CODEX_HOME: process.env.CODEX_HOME },
+          const retainSecrets = (values: readonly string[]) => { for (const value of values) env.redactor.addSecret(value) }
+          admission = acquireCodexLogin({ env: { CODEX_HOME: loginHome }, retainSecrets,
             uid: process.getuid?.() ?? -1, deps: realCodexLoginDeps(openCodexLock), cancelled: () => Boolean(state.interrupted) }).then(login => {
-              codex = new LiveCodexLease(login, values => { for (const value of values) env.redactor.addSecret(value) })
+              codex = new LiveCodexLease(login, retainSecrets)
               return login
             })
           await admission
@@ -1450,7 +1481,7 @@ async function runFull(env: RunEnv, signals: SignalControl): Promise<number> {
       } catch (err) {
         if (err instanceof NotRunnableError) throw err
         record(runnerRow('container', 'The live image and the test container', `container setup failed: ${describeError(err)}`, tc))
-        state.containerLog = await container.logs().catch(() => '')
+        if (!withGuided) state.containerLog = await container.logs().catch(() => '')
         await collectLogs()
         await container.stopAndRemove(env.options.keepContainer).catch(() => undefined)
         ready = false
@@ -1469,15 +1500,16 @@ async function runFull(env: RunEnv, signals: SignalControl): Promise<number> {
       )
       state.promptGuard = promptGuard
       guided = codex ? createGuidedService({ model: codex.login.model, secrets: () => env.redactor.knownSecrets(),
+          login: {
+            connect: (cancelled, allowActivation) => container.connectGuided(cancelled, allowActivation),
+            refresh: () => codex!.refreshScanInputs(),
+            secretValues: () => codex!.login.secretValues(),
+          },
           nonce: () => crypto.randomUUID().replaceAll('-', '').slice(0, 24),
           restoreCredentials: () => restoreD(ws, env.log),
           retainInstructions: (name, text) => writeFileSync(join(env.resultsDir, name), env.redactor.redact(text), { mode: 0o600, flag: 'wx' }),
           retainState: guidedStateSink(env.resultsDir),
-          source: file => {
-            if (file === 'install-real-codex.sh') return readFileSync(join(REPO_ROOT, 'docker', file), 'utf8')
-            return readFileSync(join(REPO_ROOT, file === 'guided-native.ts' ? 'docker/live' : 'ci-live/lib', file), 'utf8')
-              .replaceAll('../../ci-live/lib/', './')
-          } }) : undefined
+          source: guidedSource! }) : undefined
       const ctx: CheckContext = {
         guided,
         mode,
@@ -1496,12 +1528,15 @@ async function runFull(env: RunEnv, signals: SignalControl): Promise<number> {
         setup: buildAppSetupSource(provisionReport, ws),
         shared: {},
         promptGuard,
-        restartContainer: () => container.restart(),
+        restartContainer: async () => {
+          if (guided && !(await guided.close())) throw new Error(CODEX_LOGIN_RECOVERY)
+          await container.restart()
+        },
         hostScan: () => scanOutputs([env.resultsDir], [], env.redactor.knownSecrets()),
         hostBefore,
         hostNow,
         removeContainer: async () => {
-          state.containerLog = await container.logs().catch(() => '')
+          if (!withGuided) state.containerLog = await container.logs().catch(() => '')
           // Kept or removed, the container's own logs are copied first.
           await collectLogs()
           if (env.options.keepContainer) {
@@ -1536,7 +1571,7 @@ async function runFull(env: RunEnv, signals: SignalControl): Promise<number> {
     await watchdog.sample()
     await watchdog.stop()
     if (withGuided) {
-      try { await cleanup() } catch { record(runnerRow('codex-cleanup', 'Codex retirement and closing scan', 'Codex retirement/postcheck/scan failed; login lease retained until runner exit', Date.now())) }
+      try { await cleanup() } catch { record(runnerRow('codex-cleanup', 'Codex retirement and closing scan', CODEX_LOGIN_RECOVERY, Date.now())) }
     }
     return finish(env, ws, state)
   } finally {
@@ -1574,7 +1609,7 @@ function finish(env: RunEnv, ws: Workspace, state: RunState, interruption = fals
   const memory = state.watchdog ? stopWatchdog(env, state.watchdog) : undefined
   const runNotes = [...state.runNotes]
   for (const r of state.results) for (const n of r.notes ?? []) runNotes.push(n)
-  if (state.containerLog) writeFileSync(join(env.resultsDir, 'container.log'), env.redactor.redact(state.containerLog), { mode: 0o600 })
+  if (state.containerLog) writeRunOutput(join(env.resultsDir, 'container.log'), env.redactor.redact(state.containerLog))
   registerStubTokens(env, ws)
   const results = [...state.results]
   const summary: RunSummary = {
@@ -1589,7 +1624,7 @@ function finish(env: RunEnv, ws: Workspace, state: RunState, interruption = fals
     promptGuard: state.promptGuard?.report(),
     memory,
   }
-  const writer = { write: (name: string, content: string) => writeFileSync(join(env.resultsDir, name), content, { mode: 0o600 }) }
+  const writer = { write: (name: string, content: string) => writeRunOutput(join(env.resultsDir, name), content) }
   writeResults(summary, writer, env.redactor)
   // The closing secrecy scan: every output of the run (the copies in container-logs/ included), and the container's docker logs.
   const scan = scanOutputs([env.resultsDir], [{ source: 'docker logs', text: state.containerLog }], env.redactor.knownSecrets())
@@ -1610,7 +1645,7 @@ function finish(env: RunEnv, ws: Workspace, state: RunState, interruption = fals
           title,
           row: null,
           durationMs: 0,
-          ...fail(control ? `${scan.total} token-shaped or secret string(s) in the outputs` : 'the scanner control failed', scanLines),
+          ...fail(scan.refusal ?? (control ? `${scan.total} token-shaped or secret string(s) in the outputs` : 'the scanner control failed'), scanLines),
         }
   summary.results = [...results, scanResult]
   summary.verdict = verdictOf(summary.results)

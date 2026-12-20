@@ -385,6 +385,7 @@ for (( index = 0; index < ${#assigned[@]}; index++ )); do
     write_result_line "${RESULT_WORD_START} ${name}"
     started_us=$(now_us)
     script_status=0
+    cleanup_record_failed=0
     if is_in "${name}" "${fail_names[@]}"; then
         write_file "${name}${SCRIPT_LOG_SUFFIX}" "${FAIL_PREFIX}${name}: ${INJECTED_FAILURE_TEXT}"
         script_status=1
@@ -401,7 +402,8 @@ for (( index = 0; index < ${#assigned[@]}; index++ )); do
     fi
     if (( index == ${#assigned[@]} - 1 )); then daemon_pid=''; daemon_start=''; fi
     if ! verified_cleanup >> "${INTEGRITY_RESULTS_MOUNT_TARGET}/${name}${SCRIPT_LOG_SUFFIX}" 2>&1; then
-        printf '%s%s: unsafe-cleanup\n' "${FAIL_PREFIX}" "${name}" >> "${INTEGRITY_RESULTS_MOUNT_TARGET}/${name}${SCRIPT_LOG_SUFFIX}"
+        # Give the safety record its own line even after unterminated output.
+        printf '\n%s%s: unsafe-cleanup\n' "${FAIL_PREFIX}" "${name}" >> "${INTEGRITY_RESULTS_MOUNT_TARGET}/${name}${SCRIPT_LOG_SUFFIX}" || cleanup_record_failed=1
         unsafe_cleanup=1
         script_status=1
     fi
@@ -431,6 +433,8 @@ done
 daemon_pid=''; daemon_start=''
 if verified_cleanup; then
     flock -u 9 || exit 1
+    # A lost safety record must fail the handoff even if the cleanup retry succeeded.
+    (( ! cleanup_record_failed )) || exit 1
     write_result_line "${RESULT_WORD_DONE}"
 else
     # No normal end marker: the host's existing limit/stop retires this shard

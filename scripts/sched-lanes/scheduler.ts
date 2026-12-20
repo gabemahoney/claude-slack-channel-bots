@@ -1,7 +1,8 @@
 import { randomBytes } from 'node:crypto'
 import { closeSync, fsyncSync, openSync, renameSync, unlinkSync, writeSync } from 'node:fs'
 import { durableWriteFileSync } from '../../src/atomic-write.ts'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { requireOwnedDirectory } from './context.ts'
 import { assertTimingBatch, isTimingJob, selectedJobs, TIMING_POLICY_REFUSAL, type Job, type Plan } from './plan.ts'
 import { BOT, BURST_HOSTS, BURST_HOST_MUTEX, BURST_ISOLATION, BURST_PARALLEL_LIMIT, CHANNEL, CLAUDE_SECRET, CODEX_HOST, type BurstIsolation } from './settings.ts'
 
@@ -74,6 +75,25 @@ function configuredHost(remote: string | null | undefined, hosts: string[]): str
   return typeof remote === 'string' && Array.isArray(hosts) ? hosts.find(host => remote === host || remote.startsWith(host + '.')) : undefined
 }
 
+/** Persist only facts used by the verdict. Scheduler diagnostics, arbitrary
+ * fields and host suffixes have no place in a retained job record. */
+export function evidenceStatus(output: string, state: RunState, key: string, status: Status): Status {
+  const job = selectedJobs(state.plan).find(j => j.key === key)
+  const { id, terminal, exit_code, memory, cpus, cgroups, network, name, context_dir } = status
+  if (!job || id !== state.jobs[key]?.id || terminal !== true || !TERMINAL_STATES.has(status.state) ||
+      !(exit_code === null || Number.isSafeInteger(exit_code)) || memory !== job.memory || cpus !== job.cpus ||
+      cgroups !== job.cgroups || network !== job.network || name !== jobName(state.plan, job) || context_dir !== jobContext(output, job)) {
+    throw new Error('Invalid scheduler status')
+  }
+  const placement = placementProblem(job, status, state)
+  if (placement) throw new Error(placement)
+  return { id, state: status.state, terminal, exit_code, memory, cpus, cgroups, network, name, context_dir,
+    exclusive: status.exclusive === true,
+    requested_host: state.hosts.includes(status.requested_host ?? '') ? status.requested_host : null,
+    remote_host: configuredHost(status.remote_host, state.hosts) ?? null,
+    oom_notes: status.oom_notes?.length || /OOM/i.test(status.reason ?? '') ? ['OOM'] : [] }
+}
+
 /** Execution and final merge enforce the same persisted placement contract. */
 export function placementProblem(job: Job, status: Status, state?: PlacementState): string | null {
   if (!isTimingJob(job)) return null
@@ -99,7 +119,11 @@ export function placementProblem(job: Job, status: Status, state?: PlacementStat
   return null
 }
 export function saveJson(path: string, value: unknown): void {
-  durableWriteFileSync(path, Buffer.from(JSON.stringify(value, null, 2) + '\n'), {
+  saveText(path, JSON.stringify(value, null, 2) + '\n')
+}
+export function saveText(path: string, text: string): void {
+  requireOwnedDirectory(dirname(path))
+  durableWriteFileSync(path, Buffer.from(text), {
     openSync: (file, flags) => openSync(file, flags, 0o600), writeSync, fsyncSync, closeSync, renameSync, unlinkSync,
   })
 }

@@ -9,8 +9,8 @@ export function redactRealObservation(text: string, env: Record<string, string |
 if (import.meta.main) {
   try {
     if (!existsSync('/etc/cscb-ci-image')) throw new Error('CI image required')
-    const { projectFailureState } = await import('../../real-agent/ai-failure-diagnostics.ts')
+    const { checkedDiagnosticText, projectFailureState } = await import('../../real-agent/ai-failure-diagnostics.ts')
     const status = JSON.parse(readFileSync(process.argv[2]!, 'utf8'))
-    console.log(`recorded: AD state ${JSON.stringify(projectFailureState(status))}`)
+    console.log(checkedDiagnosticText(`recorded: AD state ${JSON.stringify(projectFailureState(status))}`))
   } catch { console.error('recorded: AD state diagnostic unavailable'); process.exit(1) }
 }

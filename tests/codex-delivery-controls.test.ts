@@ -9,16 +9,20 @@ import { constants, mkdtempSync, mkdirSync, rmSync, symlinkSync, realpathSync, r
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { spawnSync } from 'node:child_process'
+import { expectCredentialSafeRefusal, syntheticGrants } from './test-helpers/codex-driver-grants.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { writeAgentDirectorConfig } from './test-helpers/ad-settings.ts'
-import { cannedGetResult, makeStubClient } from './test-helpers/agent-director-stub.ts'
+import { cannedGetResult, cannedSpawnResult, makeStubClient } from './test-helpers/agent-director-stub.ts'
 import { codexContainment, codexArguments, configureScratchCodex, createScratchCodexLifecycle, scratchCodexContract, codexRetirementCheckpoint, readCodexCapture, under, verifyCodexInstall, CODEX_NATIVE, CODEX_AUTH_MOUNT, CODEX_NO_REPLY } from './real-agent/codex-guards.ts'
-import { CODEX_RELEASE, hasCodexGateEvidence, shardScriptLogPath } from '../scripts/ci-run.ts'
+import { createCodexScan, loginSummary, type LoginRequest } from './real-agent/codex-guards.ts'
+import { CODEX_LOGIN_RECOVERY, createLoginControl, readCodexLogin, readObservedLogin, TMPFS_MAGIC } from '../ci-live/lib/codex-auth.ts'
+import { CODEX_RELEASE, codexAuthEvidence, codexAuthRecords, trackCodexConsumers, hasCodexGateEvidence, shardScriptLogPath } from '../scripts/ci-run.ts'
 import { checkCodexScratchConfigKeys, encodeCodexHostConfigKeys } from '../src/codex-config-keys.ts'
 import { completedCodexTurn, projectCodexRollout, safeCodexEvents, bindCodexConversation, projectCodexReceiptCapture, CODEX_CAPTURE_MAX_BYTES } from './real-agent/codex-evidence.ts'
 import { assertNoLeak, fakeToken, BOT_TOKEN_PREFIX, writtenFile } from './test-helpers/credentials.ts'
 import { projectCrashProgress, publishCrashProgress, readCrashProgress, waitForCrashBoundary, type CrashProgress } from './real-agent/codex-crash-barrier.ts'
-import { shimSends, readShimLog } from './integration/fixtures/transcript-receipts.ts'
+import { shimSends, readShimLog, transcriptFiles } from './integration/fixtures/transcript-receipts.ts'
+import { projectFailureState, captureFailureEvidence } from './real-agent/ai-failure-diagnostics.ts'
 import { redactRealObservation } from './integration/fixtures/real-observations.ts'
 
 const pinnedTransport = { ErrDialogMaybeOpen, ErrInvalidFlags, ErrSendKeysWhileRelayed, ErrRelayFallenBack }
@@ -48,7 +52,7 @@ describe('Test 41 and heavy Codex preparation (synthetic verifier only)', () => 
   const source = readFileSync(join(import.meta.dir, 'real-agent/codex-delivery.ts'), 'utf8')
   // Exercise the guarded tail and real summary with no access to the entrypoint,
   // package, login or native processes. The caller supplies only the checker reply.
-  const tail = source.match(/^  authContract\('prepare'\)[\s\S]*?(?=^\})/m)![0]
+  const tail = source.match(/^  await authContract\('prepare'\)[\s\S]*?(?=^\})/m)![0]
   const summary = source.match(/^async function summary\([\s\S]*?^\}/m)![0]
   const run = new Function('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(`
     let verifiedInstall
@@ -68,7 +72,7 @@ describe('Test 41 and heavy Codex preparation (synthetic verifier only)', () => 
       authContract: (step: string) => calls.push(step),
       configureScratchCodex: (...args: string[]) => calls.push(args),
       rollout: async () => {}, nativeTotals: () => ({ input: 1, output: 1 }),
-      console: { log: (line: string) => log.push(line) },
+      pendingOutput: log,
       Bun: { spawnSync: (argv: string[], options: unknown) => {
         calls.push({ argv, options })
         // A substituted binary would advertise the expected banner. An intact
@@ -93,7 +97,7 @@ describe('Test 41 and heavy Codex preparation (synthetic verifier only)', () => 
     const dir = makeLogDir(), script = 'test-41-fmk-real-codex.sh'
     writeFileSync(shardScriptLogPath(dir, script), h.log.join('\n') + '\n')
     assertNoLeak(writtenFile(dir))
-    expect(hasCodexGateEvidence(dir, script, model)).toBe(true)
+    expect(hasCodexGateEvidence(dir, script, model)).toBe(false) // preparation alone grants no proof
   })
   test.each([
     ['missing verifier', new Error(token)], ['missing output', ''], ['malformed', token],
@@ -193,7 +197,8 @@ describe('Codex driver late AD readiness (synthetic; no native process)', () => 
       const work = '/synthetic/work', codexHome = '/synthetic/home', key = 'synthetic';
       const sessions = new Set(), liveInstances = new Set(), paths = { model: 'synthetic/model' };
       const tagDescription = 'synthetic instructions', queue = { items: () => [{ accepted: { seq: 7 } }] };
-      const scratchLifecycle = { beforeSpawn() {}, afterSpawn() {} };
+      let activeLogin = false;
+      const scratchLifecycle = { async activate() {}, beforeSpawn() {}, afterSpawn() {} };
       const writeFileSync = () => {}, stopEngine = async () => {};
       ${['poll', 'row', 'waiting', 'start', 'sendWaiting'].map(extract).join('\n')}
       ${begin}
@@ -394,7 +399,8 @@ describe('D1 crash-worker checkpoints and durable-pair boundary (synthetic; no n
       if (kind === 'unreturned text') publishCrashProgress(f.marker, progress())
       if (kind === 'oversize') writeFileSync(f.marker, token.repeat(1000))
       if (kind === 'symlink') { unlinkSync(f.marker); symlinkSync(f.checkpoint, f.marker) }
-      await expectRejectionToThrow(f.run(), /invalid crash protocol|does not match successful text boundary/)
+      await expectCredentialSafeRefusal(f.run(), kind === 'foreign sequence' || kind === 'unreturned text'
+        ? 'crash marker does not match successful text boundary' : 'invalid crash protocol')
       expect(f.order).toEqual(['diagnostic', 'cleanup']); assertNoLeak(f.diagnostics)
     })
   test('checkpoint publication leaves the target absent or complete during a partial temporary write', () => {
@@ -485,10 +491,10 @@ describe('D1 closing enforcement without a CSCB server (synthetic shell evidence
     const root = mkdtempSync(join(tmpdir(), 'codex-driver-path-'))
     try {
       const source = readFileSync(join(import.meta.dir, file), 'utf8')
-      const launch = source.split('\n').find(line => line.includes('codex-delivery.ts') && /\bbun\b/.test(line))!
+      const launch = source.slice(source.indexOf('SCENARIO_LOG_TAIL_LINES=0'), source.indexOf('assert_codex_d1_safety'))
       const script = join(root, 'entry.sh'), shim = join(root, 'tmux-shim')
       mkdirSync(shim)
-      writeFileSync(script, ['set -euo pipefail', 'SCENARIO_TMUX_SHIM_BIN="$1"', 'AI_CRITERION=11',
+      writeFileSync(script, ['set -euo pipefail', 'SCENARIO_TMUX_SHIM_BIN="$1"', 'AI_CRITERION=11', 'on_exit() { :; }', 'fail() { exit 1; }',
         // This shell function never loads the driver or starts Bun, AD or tmux.
         'bun() { [[ "$PATH" == "$SCENARIO_TMUX_SHIM_BIN":* ]] || return 9; echo synthetic-driver-sees-tmux-shim; }', launch].join('\n'))
       const child = spawnSync('bash', [script, shim], {
@@ -501,6 +507,33 @@ describe('D1 closing enforcement without a CSCB server (synthetic shell evidence
       assertNoLeak({ stdout: child.stdout, stderr: child.stderr })
     } finally { rmSync(root, { recursive: true, force: true }) }
   })
+  const shellRoot = suiteScratch('codex-shell-login-')
+  for (const file of ['integration/test-41-fmk-real-codex.sh', 'real-agent/codex-ai-scenario.sh', 'integration/test-78-fmk-real-codex-bot.sh']) {
+    test.each(['absent', 'file', 'dangling', 'failure'])('shell closure of ' + file + ' with %s', kind => {
+      const root = shellRoot(), source = readFileSync(join(import.meta.dir, file), 'utf8')
+      const auth = join(root, '.codex', 'auth.json')
+      mkdirSync(dirname(auth), { mode: 0o700 })
+      if (kind === 'file') privateLogin(auth, 'unremoved')
+      if (kind === 'dangling') symlinkSync(join(root, 'missing'), auth)
+      const serving = file.includes('test-78')
+      const body = serving
+        ? source.match(/^bot_close_login\(\) \{[\s\S]*?^\}/m)![0] + '\nbot_close_login finish'
+        : source.slice(source.indexOf('SCENARIO_LOG_TAIL_LINES=0'), source.indexOf('assert_codex_d1_safety'))
+      const script = join(root, 'close.sh')
+      writeFileSync(script, ['set -euo pipefail', 'SCENARIO_TMUX_SHIM_BIN=synthetic AI_CRITERION=11 bot_close_key=private',
+        'on_exit() { [[ "$1" == codex_absent ]]; }', 'fail() { exit 1; }',
+        'bot_assert() { read -r key; [[ "$key" == private ]] || exit 8; return "$rc"; }',
+        'bun() { echo "real-agent-failure-evidence: retained"; return "$rc"; }',
+        'rc=' + (kind === 'failure' ? 7 : 0), body, 'echo certified'].join('\n'))
+      const child = spawnSync('bash', [script], {
+        env: hostSafeChildEnv(root, { tools: ['bash', 'dirname'] }), encoding: 'utf8', timeout: 3000,
+      })
+      assertNoLeak({ stdout: child.stdout, stderr: child.stderr, error: child.error })
+      expect(child.error).toBeUndefined()
+      expect(child.status).toBe(kind === 'absent' ? 0 : kind === 'failure' ? 7 : 1)
+      expect(child.stdout).toBe(kind === 'absent' ? 'certified\n' : '')
+    })
+  }
   function closing(options: { name?: string; before?: string; after?: string; omit?: boolean; subshell?: boolean } = {}) {
     const root = mkdtempSync(join(tmpdir(), 'codex-closing-')), scratch = join(root, 'scenario')
     mkdirSync(scratch)
@@ -573,18 +606,26 @@ describe('D1 closing enforcement without a CSCB server (synthetic shell evidence
     }
   })
 })
-function withScratchLifecycle(run: (fixture: {
+const tmpfs = () => TMPFS_MAGIC
+function privateLogin(path: string, generation: string) {
+  const grant = syntheticGrants(generation)[generation]!
+  writeFileSync(path, JSON.stringify(grant), { flag: 'wx', mode: 0o600 })
+  return grant.tokens.access_token
+}
+
+async function withScratchLifecycle(run: (fixture: {
   root: string; home: string; stateDir: string; config: string; receipt: string
   checks: unknown[]; writeConfig(text: string): void; guard(projection?: string): ReturnType<typeof createScratchCodexLifecycle>
-}) => void) {
+}) => Promise<void>) {
   const root = mkdtempSync(join(tmpdir(), 'codex-lifecycle-')), home = join(root, '.codex'), stateDir = join(root, 'state'), checks: unknown[] = []
   try {
     mkdirSync(home, { mode: 0o700 }); mkdirSync(stateDir, { mode: 0o700 })
-    // This deliberately dangling link proves guards never open login bytes.
-    symlinkSync(CODEX_AUTH_MOUNT, join(home, 'auth.json'))
-    run({ root, home, stateDir, config: join(home, 'config.toml'), receipt: join(stateDir, 'codex-native-spawn.json'), checks,
+    privateLogin(join(home, 'auth.json'), 'config-only')
+    await run({ root, home, stateDir, config: join(home, 'config.toml'), receipt: join(stateDir, 'codex-native-spawn.json'), checks,
       writeConfig: text => writeFileSync(join(home, 'config.toml'), text, { mode: 0o600 }),
       guard: (projection = hostProjection) => createScratchCodexLifecycle({ root, home, stateDir, hostProjection: projection,
+        scan: createCodexScan(), request: async () => {}, _fsType: tmpfs,
+        observeLogin: async () => readCodexLogin(join(home, 'auth.json')),
         checkConfigKeys: checkCodexScratchConfigKeys, onCheck: (checkpoint, check) => checks.push({ checkpoint, ...check }) }),
     })
     assertNoLeak(checks)
@@ -606,6 +647,16 @@ function sample(values = rows()) {
   return { data, window: { session, offset: data.records[0]!.end, sentAt, text, model } }
 }
 function result(values: any[]) { const { data, window } = sample(values); return completedCodexTurn(data, window) }
+
+// One extracted capture harness for the schema controls and private-rename
+// certification controls; neither imports the guarded native entrypoint.
+function driverCapture(deps: Record<string, unknown>) {
+  const source = readFileSync(join(import.meta.dir, 'real-agent/codex-delivery.ts'), 'utf8')
+  const extract = (name: string) => source.match(new RegExp(`^async function ${name}[\\s\\S]*?^\\}`, 'm'))![0]
+  const program = `let lastRow = null, lastRollout = null;
+    ${extract('row')}\n${extract('captureNativeRecords')}\nreturn captureNativeRecords();`
+  return new Function('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(program)} }`)(deps) as Promise<void>
+}
 
 describe('Native receipt projections (synthetic controls; not native provenance)', () => {
   const makeCaptureDir = suiteScratch('codex-capture-driver-')
@@ -742,8 +793,6 @@ describe('Native receipt projections (synthetic controls; not native provenance)
     const root = realpathSync(makeCaptureDir()), codexHome = join(root, 'home/.codex')
     const path = join(codexHome, 'sessions', 'rollout.jsonl'), shimLog = join(root, 'shim.log')
     mkdirSync(join(codexHome, 'sessions'), { recursive: true })
-    const source = readFileSync(join(import.meta.dir, 'real-agent/codex-delivery.ts'), 'utf8')
-    const extract = (name: string) => source.match(new RegExp(`^async function ${name}[\\s\\S]*?^\\}`, 'm'))![0]
     const records: unknown[] = [], token = fakeToken(BOT_TOKEN_PREFIX)
     const own = 'cscb_codex_gate', work = join(root, 'work')
     const value: any = { instance_id: own, agent: 'codex', labels: { tag_prompt: '1' }, relay_mode: 'on', cwd: work,
@@ -759,12 +808,11 @@ describe('Native receipt projections (synthetic controls; not native provenance)
     writeFileSync(shimLog, kind === 'no-send' ? '' : ['call', sentAt / 1000, 20, 10, 'bun',
       `send-keys --instance-id ${kind === 'wrong-case' ? 'cscb_codex_foreign' : own} --text ${quote(text)} --no-enter`].join('\t') + '\n')
     writeFileSync(path, kind === 'damaged' ? token + '\n' : bytes(values))
-    const program = `let lastRow = null, lastRollout = null;
-      ${extract('row')}\n${extract('captureNativeRecords')}\nreturn captureNativeRecords();`
     let error: unknown
     try {
-      await new Function('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(program)} }`)({
+      await driverCapture({
         queue: {}, instance: own, work, codexHome, shimLog, verifiedInstall,
+        scratchLifecycle: { collect: async () => {} }, scan: { check: () => {} },
         failure: failureModule, failureSnapshot, failureContext: failureModule.createCodexFailureContext({}, () => false),
         client: makeStubClient({ getFn: () => cannedGetResult(value) }),
         journal: () => [{ kind: 'fixed', parts: [text] }], receipts: { shimSends, readShimLog }, readCodexCapture,
@@ -854,15 +902,18 @@ describe('Native receipt projections (synthetic controls; not native provenance)
       record: (label: string, value: any) => records.push({ label, value }), console: { error: (s: string) => errors.push(s), log: () => {} },
       client, poll: async (_name: string, fn: () => unknown) => fn(), projectFailureState: () => ({ state: 'working' }),
       join, paths: { root: '/synthetic' }, writeFileSync: () => {}, stopEngine: async () => step('stop'),
-      retired: async () => step('retire'), captureNativeRecords: async () => step('capture'), authContract: () => step('auth'),
+      retired: async () => step('retire'), captureNativeRecords: async () => step('capture'), borrowed: false,
+      finishLogin: async (stopped: boolean) => { step('auth'); if (!stopped) throw privateError },
+      scratchLifecycle: { reject: async () => {} }, publishOutput: async () => step('publish'),
     })
     expect(proc.exitCode).toBe(1); expect(retained[0]).toBe(privateError)
     expect(records[0]!.label).toBe('failure')
     const captureExpected = !['kill', 'retire'].includes(leg)
     expect(order).toEqual(['scenario', 'stop', 'kill', ...(leg === 'kill' ? [] : ['retire']),
-      ...(captureExpected ? ['capture'] : []), 'close', 'auth'])
-    expect(records.at(-1)).toEqual({ label: 'capture-cleanup', value: {
-      engineStopped: leg !== 'stop', nativeRetired: captureExpected, transportClosed: leg !== 'close', authChecked: leg !== 'auth',
+      ...(captureExpected ? ['capture'] : []), 'close', 'auth', ...(captureExpected && leg !== 'auth' ? ['publish'] : [])])
+    if (leg === 'auth' || !captureExpected) expect(records.map(r => r.label)).toEqual(['failure'])
+    else expect(records.at(-1)).toEqual({ label: 'capture-cleanup', value: {
+      engineStopped: leg !== 'stop', nativeRetired: captureExpected, transportClosed: leg !== 'close', authChecked: true,
     } })
     if (leg === 'capture') expect(errors).toContain('FAIL: codex-delivery: receipt capture unavailable or invalid')
     assertNoLeak({ records, errors })
@@ -949,6 +1000,7 @@ describe('D1 scratch preparation and disposable observation cleanup', () => {
       'const rollout = async () => { events.push("retain:rollout"); };',
       'const record = (_label, value) => records.push(value);',
       'const poll = async (_label, check) => { for (let n = 0; n < 3; n++) { const value = await check(); if (value !== undefined) return value; } throw scenarioFailure; };',
+      "let stopUncertain = false; const finishLogin = async stopped => { if (!stopped || stopUncertain) throw scenarioFailure; events.push('persist') };",
       'async function captureNativeRecords() {}', stop, extract('row'), extract('retired'), extract('retire'), gate, 'return gate;',
     ].join('\n')
     const run = new Function('client', 'codexRetirementCheckpoint', 'liveInstances', 'events', 'records', 'scenarioFailure', 'engines', 'preparation', 'lifecycle', 'queue', 'deps',
@@ -971,7 +1023,7 @@ describe('D1 scratch preparation and disposable observation cleanup', () => {
     const error = await result
     if (outcome === 'ended' || outcome === 'missing') {
       expect(error).toBeNull()
-      expect(events.slice(-5)).toEqual([`get:${outcome}`, 'retain:rollout', `get:${outcome}`, 'spawn:gate', 'build:gate'])
+      expect(events.slice(-6)).toEqual([`get:${outcome}`, 'retain:rollout', `get:${outcome}`, 'persist', 'spawn:gate', 'build:gate'])
       expect(live.size).toBe(0)
       expect(records).toEqual([{ label: 'delivery', instance: 'cscb_codex_delivery', method: 'kill-and-find-missing', state: outcome, retired: true }])
     } else {
@@ -1010,18 +1062,22 @@ describe('D1 scratch preparation and disposable observation cleanup', () => {
     assertNoLeak(writtenFile(target))
     expect(readFileSync(target)).toEqual(original)
   })
-  test.each(['valid', 'regular-auth', 'foreign-target', 'config', 'public-home'])('%s auth contract projects only independent metadata booleans', kind => {
+  test.each(['valid', 'symlink', 'foreign-target', 'config', 'public-home'])('%s auth contract projects only independent metadata booleans', async kind => {
     const root = mkdtempSync(join(tmpdir(), 'codex-contract-')), home = join(root, '.codex')
     try {
       mkdirSync(home, { mode: 0o700 })
       const auth = join(home, 'auth.json')
-      if (kind === 'regular-auth') writeFileSync(auth, fakeToken(BOT_TOKEN_PREFIX, 'scratch-auth'))
-      else symlinkSync(kind === 'foreign-target' ? join(root, 'unreadable-synthetic-target') : CODEX_AUTH_MOUNT, auth)
+      if (kind === 'symlink' || kind === 'foreign-target') symlinkSync(kind === 'symlink' ? CODEX_AUTH_MOUNT : join(root, 'foreign'), auth)
+      else privateLogin(auth, kind)
       if (kind === 'config') writeFileSync(join(home, 'config.toml'), '')
       if (kind === 'public-home') chmodSync(home, 0o755)
-      const projection = scratchCodexContract(home)
-      expect(projection).toEqual({ symlink: kind !== 'regular-auth', targetMatches: !['regular-auth', 'foreign-target'].includes(kind),
-        scratchConfigPresent: kind === 'config', privateHome: kind !== 'public-home' })
+      const project = () => scratchCodexContract(home, 'active', tmpfs)
+      if (!['valid', 'config'].includes(kind)) {
+        await expectCredentialSafeRefusal(project, CODEX_LOGIN_RECOVERY)
+        return
+      }
+      const projection = project()
+      expect(projection).toEqual({ authPhase: 'active', privateRegular: true, scratchConfigPresent: kind === 'config', privateHome: true })
       assertNoLeak(projection)
     } finally { rmSync(root, { recursive: true, force: true }) }
   })
@@ -1035,96 +1091,623 @@ describe('D1 scratch preparation and disposable observation cleanup', () => {
 
 })
 
+describe('private Codex login handoff through the actual driver and runner operations', () => {
+  const scratch = suiteScratch('codex-handoff-')
+  const source = readFileSync(join(import.meta.dir, 'real-agent/codex-delivery.ts'), 'utf8')
+  const declaration = (name: string) => source.match(new RegExp(`^(?:async )?function ${name}\\([\\s\\S]*?^\\}`, 'm'))![0]
+  const driver = new Function('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(`
+    let stage, instance = 'cscb_codex_delivery', lastRow, lastRollout, lastKey, activeLogin = false, stopUncertain = false, completedLogins = 0;
+    const liveInstances = new Set(), tagDescription = 'synthetic', borrowed = false, queue = {};
+    let fatalOracle, retainedFailure = false;
+    const waiting = () => authContract('postidle');
+    const retired = async () => {}, row = () => ({ state: 'ended' }), rollout = async () => {}, poll = (_, callback) => callback();
+    ${['start', 'retire', 'authContract', 'finishLogin', 'certifyRecords', 'publishOutput', 'record', 'entryExists', 'currentFailureSnapshot', 'retainCaughtFailure'].map(declaration).join('\n')}
+    return { start, retire, authContract, finishLogin, publishOutput, record, current: () => instance,
+      dispatch: async scenarioError => {
+        const gate = async () => { throw scenarioError }, ai = gate;
+        ${source.slice(source.lastIndexOf('\ntry {\n  const [command, file]'))}
+      } };
+
+  `)} }`)
+  function fixture(fault = '', ac?: number) {
+    const root = scratch(), home = join(root, 'private'), stateDir = join(root, 'state'), mount = join(root, 'mount')
+    mkdirSync(home, { mode: 0o700 }); mkdirSync(stateDir, { mode: 0o700 })
+    const grants = syntheticGrants('original', 'refreshed', 'intermediate', 'current', 'replacement')
+    const original = privateLogin(mount, 'original'), auth = join(home, 'auth.json')
+    const scan = createCodexScan(), events: string[] = [], output: string[] = [], stderr: unknown[][] = [], rawRecords: string[] = [], pendingOutput: string[] = []
+    scan.collect(readCodexLogin(mount))
+    const control = createLoginControl({ uid: process.getuid!(), initial: readCodexLogin(mount), host: () => readCodexLogin(mount), unlock() { events.push('unlock') } })
+    const script = ac ? `real-agent/test-${100 + ac}-fmk-real-codex-ai-ac${ac}.sh` : 'test-41-fmk-real-codex.sh'
+    const trial = ac ? 2 : 0
+    const tracker = trackCodexConsumers({ ...control, model, source: mount, hostConfigKeys: hostProjection }, script, trial)
+    const bridge = tracker.control.start({ mount, home: dir => ({ dir, close() {} }), _fsType: tmpfs },
+      fault === 'interrupted' ? { sync() { throw new Error(original) } } : {})
+    const request: LoginRequest = async (base, op, path, stopped) => {
+      expect(base === '/tmp' && path === home).toBe(true)
+      events.push(op)
+      const label = join(home, '.cscb-consumer')
+      if (op === 'activate') {
+        const st = lstatSync(label)
+        expect(st.isFile() && !st.isSymbolicLink() && st.nlink === 1 && (st.mode & 0o7777) === 0o600).toBe(true)
+        expect(readFileSync(label, 'ascii')).toBe(`${script}:${trial}:${d.current()}`)
+        if (fault === 'missing-label') unlinkSync(label)
+        if (fault === 'wrong-label-script') writeFileSync(label, `test-78-fmk-real-codex-bot.sh:${trial}:${d.current()}`)
+        if (fault === 'wrong-label-trial') writeFileSync(label, `${script}:${trial + 1}:${d.current()}`)
+        if (fault === 'wrong-label-instance') writeFileSync(label, `${script}:${trial}:cscb_codex_gate`)
+      }
+      if (op === 'finish') {
+        bridge.finish(path, stopped!)
+        if (fault === 'lost-ack') throw new Error(original)
+        if (fault === 'cleanup-link') symlinkSync(join(root, 'missing'), auth)
+        if (fault === 'label-removal') { unlinkSync(label); mkdirSync(label) }
+      } else if (op === 'fail') control.fail()
+      else bridge[op](path)
+    }
+    const lifecycle = createScratchCodexLifecycle({ root, home, stateDir, scan, request, _fsType: tmpfs, hostProjection,
+      consumer: () => `${script}:${trial}:${d.current()}`,
+      observeLogin: async (base, path) => {
+        expect(base === '/tmp' && path === home).toBe(true)
+        events.push('observe')
+        return readObservedLogin(auth, async stamp => {
+          if (fault === 'before-ack') refresh()
+          bridge.observe(path, stamp)
+          if (fault === 'mid-read') refresh()
+        })
+      },
+      checkConfigKeys: checkCodexScratchConfigKeys,
+      onCheck: (checkpoint, check) => pendingOutput.push('recorded: codex-auth-contract ' +
+        JSON.stringify({ checkpoint, instance: d.current(), ...check })) })
+    const processStub = { exitCode: 0, argv: ['bun', 'driver', ac ? 'ai' : 'gate', String(ac)], env: { REAL_AGENT_TRIAL: '2' },
+      stdout: { write: (text: string) => output.push(text) } }
+    const evidenceReads: string[] = []
+    const d: any = driver({ join, readFileSync: (path: string) => {
+      evidenceReads.push(path)
+      return readFileSync(path)
+    }, lstatSync, realpathSync, writeFileSync, codexArguments, verifiedInstall,
+      scan, rawRecords, pendingOutput, loginSummary, readCodexCapture, receipts: { transcriptFiles }, failureSnapshot,
+      failure: failureModule, failureContext: failureModule.createCodexFailureContext({}, () => false),
+      client: makeStubClient({ spawnFn: params => {
+        events.push('spawn')
+        if (fault === 'native-config' && !existsSync(join(home, 'config.toml')))
+          writeFileSync(join(home, 'config.toml'), nativeConfig, { mode: 0o600 })
+        return cannedSpawnResult(params.instance_id)
+      },
+        killFn: () => { events.push('kill'); if (fault === 'kill') throw new Error('stop unknown'); return undefined } }),
+      paths: { root, model }, stateDir, work: root, codexHome: home, process: processStub,
+      scratchLifecycle: lifecycle, projectFailureState,
+      crashCheckpoint: () => {}, crashProgress: { stage: 'synthetic', errors: 0 },
+      console: { error: (...args: unknown[]) => stderr.push(args), log: (...args: unknown[]) => output.push(args.join(' ')) },
+      stopEngine: async () => { events.push('engine-stop') }, captureNativeRecords: async () => {},
+      observation: { redactRealObservation: (raw: string) =>
+        raw.includes('"cause"') ? '{"withheld":true}' : redactRealObservation(raw, {}) }, captureFailureEvidence })
+    function refresh(generation = 'refreshed') {
+      const next = join(home, 'new'), value = privateLogin(next, generation)
+      renameSync(next, auth)
+      return value
+    }
+    return { root, stateDir, home, auth, mount, original, grants, d, events, output, stderr, processStub, pendingOutput, lifecycle, refresh, scan, bridge, control, tracker, script, trial, evidenceReads }
+  }
+  test.each([0, 11, 12, 15, 20, 106])('criterion %i uses an absent home, ordered activation, recovery and acknowledged cleanup', async ac => {
+    const f = fixture('', ac)
+    const script = ac ? `real-agent/test-${100 + ac}-fmk-real-codex-ai-ac${ac}.sh` : 'test-41-fmk-real-codex.sh'
+    const multiple = ![15, 106].includes(ac)
+    await f.d.authContract('prepare')
+    expect(existsSync(f.auth)).toBe(false)
+    expect(f.events).toEqual([])
+    f.pendingOutput.push('recorded: codex-native ' + JSON.stringify(CODEX_RELEASE))
+    await f.d.start(ac ? 'ai_' + ac + (multiple ? '_0' : '') : 'delivery')
+    expect(f.events).toEqual(['activate', 'observe', 'observe', 'spawn', 'observe', 'observe', 'observe'])
+    const old = lstatSync(f.auth).ino
+    f.refresh()
+    const fresh = readFileSync(f.auth)
+    expect(lstatSync(f.auth).ino === old).toBe(false)
+    await f.d.authContract('postidle')
+    expect(f.events.filter(e => e === 'activate')).toHaveLength(1)
+    expect(readFileSync(f.auth).equals(fresh)).toBe(true)
+    expect(readFileSync(f.mount).equals(fresh)).toBe(false)
+    if (multiple) {
+      await f.d.retire('first')
+      expect(f.events.slice(-3)).toEqual(['kill', 'observe', 'finish'])
+      expect(existsSync(f.auth)).toBe(false)
+      expect(readFileSync(f.mount).equals(fresh)).toBe(true)
+      const count = ac === 11 ? 15 : ac === 12 ? 6 : 2
+      for (let i = 1; i < count; i++) {
+        await f.d.start(ac ? 'ai_' + ac + '_' + i : 'gate')
+        if (i < count - 1) await f.d.retire('case')
+      }
+      if (!ac) await f.d.authContract('recovery')
+      expect(readFileSync(f.auth).equals(fresh)).toBe(true)
+    }
+    if (!ac || !multiple) await f.d.authContract('final')
+    await f.d.retire('last', () => f.lifecycle.collect())
+    expect(f.output).toHaveLength(0)
+    f.pendingOutput.push('recorded: codex-model ' + model)
+    await f.d.publishOutput()
+    expect(f.tracker.complete()).toBe(true)
+    f.bridge.seal(); f.control.postcheck()
+    expect(existsSync(f.auth)).toBe(false)
+    const lines = f.output.join('').split('\n').filter(line => line.startsWith('recorded: codex-auth-'))
+    const valid = (rows: string[]) => {
+      const parser = codexAuthEvidence(script, ac ? 2 : 0)
+      return rows.every(parser.accept) && parser.complete() && parser.count() === (ac === 11 ? 15 : ac === 12 ? 6 : multiple ? 2 : 1)
+    }
+    assertNoLeak({ lines, output: f.output, events: f.events })
+    expect(valid(lines)).toBe(true)
+    expect(lines.slice(-3)).toEqual(codexAuthRecords(script, ac ? 2 : 0))
+    for (const invalid of [lines.slice(0, -1), ['recorded: codex-auth-symlink true', ...lines.slice(-3)],
+      lines.filter(line => !line.includes('"authPhase":"active"')), lines.filter(line => !line.includes('"persistenceVerified"')),
+      lines.map(line => line.replace('"privateRegular":true', '"privateRegular":false')),
+      lines.map(line => line.replace('"instance":"cscb_', '"instance":"foreign_'))]) expect(valid(invalid)).toBe(false)
+    if (!ac) {
+      const dir = scratch()
+      writeFileSync(shardScriptLogPath(dir, script), f.output.join(''))
+      expect(hasCodexGateEvidence(dir, script, model, 2)).toBe(true)
+      assertNoLeak(writtenFile(dir))
+    }
+  })
+  test('R4 same-home handoff preserves native config and its receipt for the next consumer', async () => {
+    const f = fixture('native-config')
+    await f.d.authContract('prepare')
+    await f.d.start('delivery')
+    await f.d.retire('first')
+    const config = readFileSync(join(f.home, 'config.toml')), receipt = readFileSync(join(f.stateDir, 'codex-native-spawn.json'))
+    expect(existsSync(f.auth)).toBe(false)
+    await f.d.start('gate')
+    await f.d.authContract('recovery'); await f.d.authContract('final')
+    await f.d.retire('last')
+    await f.d.publishOutput()
+    const lines = f.output.join('').split('\n').filter(line => line.startsWith('recorded: codex-auth-'))
+    const proof = codexAuthEvidence(f.script, 0)
+    expect(lines.every(proof.accept) && proof.complete()).toBe(true)
+    const rows = lines.filter(line => line.startsWith('recorded: codex-auth-contract '))
+      .map(line => JSON.parse(line.slice('recorded: codex-auth-contract '.length)))
+    expect(rows.filter(row => row.checkpoint === 'before-activation').map(row =>
+      [row.authPhase, row.scratchConfigPresent, row.nativeSpawnRecorded]))
+      .toEqual([['absent', false, false], ['absent', true, true]])
+    expect(readFileSync(join(f.home, 'config.toml')).equals(config)).toBe(true)
+    expect(readFileSync(join(f.stateDir, 'codex-native-spawn.json')).equals(receipt)).toBe(true)
+    expect(f.events.filter(op => op === 'activate' || op === 'finish')).toEqual(['activate', 'finish', 'activate', 'finish'])
+    expect(f.tracker.complete()).toBe(true)
+    assertNoLeak({ lines, output: f.output, events: f.events })
+  })
+  test.each(['original', 'refreshed'].flatMap(generation =>
+    ['access_token', 'refresh_token', 'id_token'].flatMap(field => [false, true].map(interrupted => ({ generation, field, interrupted })))))
+    ('real failed dispatcher certifies stderr and write-back: $generation $field interrupted=$interrupted', async ({ generation, field, interrupted }) => {
+    const f = fixture(interrupted ? 'interrupted' : '')
+    await f.d.start()
+    f.refresh()
+    const fresh = readFileSync(f.auth), host = readFileSync(f.mount)
+    const primary = failureModule.harnessError('oracle-rejected', {}, f.grants[generation]!.tokens[field as 'access_token'])
+    primary.cause = new Error(f.grants[generation === 'original' ? 'refreshed' : 'original']!.tokens.refresh_token)
+    await f.d.dispatch(primary)
+    expect(f.processStub.exitCode).toBe(1)
+    expect(f.stderr[0]).toEqual(['FAIL: codex-delivery: native evidence incomplete; inspect retained safe observations'])
+    expect(f.stderr).toEqual(interrupted ? [f.stderr[0]!, ['FAIL: codex-delivery: scratch auth/config lifecycle contract failed']] : [f.stderr[0]!])
+    const snapshot = JSON.parse(readFileSync(join(f.stateDir, 'failure-evidence', 'codex-failure-gate.json'), 'utf8'))
+    expect(snapshot.failure.reason).toBe('oracle-rejected')
+    expect(f.pendingOutput.filter(line => line.startsWith('recorded: codex-failure '))).toHaveLength(1)
+    // sync can fail after the in-place write; bytes alone grant no proof.
+    expect(readFileSync(f.mount).equals(fresh)).toBe(true)
+    if (interrupted) {
+      expect(f.output).toEqual([])
+      await expectCredentialSafeRefusal(f.d.start('gate'))
+    } else {
+      expect(existsSync(f.auth)).toBe(false)
+      expect(f.output.join('')).toContain('recorded: codex-failure ')
+      await f.d.start('gate')
+      expect(readFileSync(f.auth).equals(fresh)).toBe(true)
+      await f.d.retire('gate')
+    }
+    assertNoLeak({ stdout: f.output, stderr: f.stderr, records: f.pendingOutput, files: writtenFile(f.stateDir),
+      finalStates: writtenFile(join(f.root, 'real-final-states.jsonl')) })
+  })
+  test.each(['top-level overflow', 'saved-session overflow', 'finite metadata'])(
+    'failed dispatcher finalizes only a valid replacement: %s', async kind => {
+    const f = fixture()
+    await f.d.start()
+    const host = readFileSync(f.mount), before = lstatSync(f.mount)
+    const saved = JSON.stringify({ ...f.grants.intermediate!, session: { last_used_at: '2026-12-19T00:00:00Z' } })
+    const metadata = kind === 'top-level overflow' ? '"extra":1e400'
+      : `"other_sessions":[${saved.slice(0, -1)},"extra":{"values":[${kind === 'saved-session overflow' ? '-3.1e+501' : '1.7976931348623157e308'}]}}],"quoted":"1e400"`
+    const replacement = Buffer.from(JSON.stringify(f.grants.refreshed).slice(0, -1) + ',' + metadata + '}')
+    const next = join(f.home, 'replacement')
+    writeFileSync(next, replacement, { flag: 'wx', mode: 0o600 }); renameSync(next, f.auth)
+    await f.d.dispatch(failureModule.harnessError('oracle-rejected', {}, 'synthetic scenario failed'))
+    expect(f.processStub.exitCode).toBe(1)
+    const snapshot = JSON.parse(readFileSync(join(f.stateDir, 'failure-evidence', 'codex-failure-gate.json'), 'utf8'))
+    expect(snapshot.failure.reason).toBe('oracle-rejected')
+    const finite = kind === 'finite metadata'
+    expect(readFileSync(f.mount).equals(finite ? replacement : host)).toBe(true)
+    expect(lstatSync(f.mount).ino === before.ino && lstatSync(f.mount).dev === before.dev).toBe(true)
+    expect(f.pendingOutput.some(line => line.includes('persistenceVerified'))).toBe(finite)
+    if (finite) {
+      expect(existsSync(f.auth)).toBe(false)
+      expect(f.output.join('')).toContain('recorded: codex-failure ')
+      await f.d.start('gate')
+      expect(readFileSync(f.auth).equals(replacement)).toBe(true)
+      await f.d.retire('gate')
+      f.bridge.seal()
+      await f.control.close({ retire: async () => true, scan: async () => { f.scan.check(f.output.join('')); return true } })
+      expect(f.events.filter(event => event === 'activate')).toHaveLength(2)
+      expect(f.events.filter(event => event === 'unlock')).toHaveLength(1)
+    } else {
+      expect(readFileSync(f.auth).equals(replacement)).toBe(true)
+      await expectCredentialSafeRefusal(f.d.start('gate'))
+      await expectCredentialSafeRefusal(f.d.publishOutput(), 'Codex login cleanup unverified')
+      await expectCredentialSafeRefusal(f.control.close({ retire: async () => true, scan: async () => true }), CODEX_LOGIN_RECOVERY)
+      expect(f.events.filter(event => event === 'activate')).toHaveLength(1)
+      expect(f.events.includes('finish') || f.events.includes('unlock')).toBe(false)
+      expect(f.output).toEqual([])
+      await expectCredentialSafeRefusal(() => f.scan.check('late output'))
+    }
+    assertNoLeak({ stdout: f.output, stderr: f.stderr, records: f.pendingOutput, events: f.events,
+      files: writtenFile(f.stateDir), finalStates: writtenFile(join(f.root, 'real-final-states.jsonl')) })
+  })
+  test.each(['symlink', 'hard link', 'ordinary file'])(
+    'late driver diagnostics after release refuse a successor login through %s', async kind => {
+    const f = fixture()
+    await f.d.start(); await f.d.retire('delivery')
+    f.bridge.seal()
+    await f.control.close({ retire: async () => true, scan: async () => { f.scan.check(f.pendingOutput.join('\n')); return true } })
+    expect(f.events.filter(event => event === 'unlock')).toHaveLength(1)
+    // A different owner writes after release. The old mask cannot protect a
+    // read of this generation; the evidence reader must refuse the alias.
+    writeFileSync(f.mount, JSON.stringify(f.grants.current))
+    for (const value of Object.values(f.grants.current!.tokens)) expect(() => f.scan.check(value)).not.toThrow()
+    const successor = readFileSync(f.mount), path = join(f.root, 'real-final-states.jsonl')
+    if (kind === 'symlink') symlinkSync(f.mount, path)
+    else if (kind === 'hard link') linkSync(f.mount, path)
+    else writeFileSync(path, '{"state":"ended"}\n', { mode: 0o600 })
+    f.evidenceReads.length = 0
+    if (kind === 'ordinary file') {
+      await f.d.publishOutput()
+      expect(f.evidenceReads).toContain(path)
+      expect(f.output.join('')).toContain('"event":"ad-state"')
+    } else {
+      await expectCredentialSafeRefusal(f.d.publishOutput(), 'unsafe failure record')
+      expect(f.evidenceReads).not.toContain(path)
+      expect(f.output).toEqual([])
+    }
+    expect(readFileSync(f.mount).equals(successor)).toBe(true)
+    expect(f.events.filter(event => event === 'unlock')).toHaveLength(1)
+    assertNoLeak({ stdout: f.output, stderr: f.stderr, records: f.pendingOutput, events: f.events })
+  })
+  test.each(['clean', 'access_token', 'refresh_token', 'id_token'])('receipt raw-read rename requires collection and scan before projection: %s', async field => {
+    const f = fixture(), projections: unknown[] = []
+    await f.d.start()
+    const path = join(f.home, 'sessions', 'rollout.jsonl'), shimLog = join(f.root, 'shim.log')
+    mkdirSync(join(f.home, 'sessions'))
+    const values = [rows()[0], native('event_msg', { type: 'user_message', message: text,
+      private: field === 'clean' ? 'safe' : f.grants.refreshed!.tokens[field as 'access_token'] })]
+    // The projection would discard the injected private field. Certification
+    // must reject the raw read first, with the rename observed only afterward.
+    expect(projectCodexReceiptCapture(bytes(values), session, [{ text, sentAt }], sentAt + 100).records).toHaveLength(2)
+    writeFileSync(path, bytes(values))
+    const quote = (s: string) => s.replace(/[^A-Za-z0-9_/-]/g, '\\$&')
+    writeFileSync(shimLog, ['call', sentAt / 1000, 20, 10, 'bun', `send-keys --instance-id ${f.d.current()} --text ${quote(text)} --no-enter`].join('\t') + '\n')
+    const capture = driverCapture({ queue: {}, instance: f.d.current(), work: f.root, codexHome: f.home, shimLog, verifiedInstall,
+      scratchLifecycle: f.lifecycle, scan: f.scan, failure: failureModule, failureSnapshot,
+      failureContext: failureModule.createCodexFailureContext({}, () => false),
+      client: makeStubClient({ getFn: () => cannedGetResult({ instance_id: f.d.current(), agent: 'codex',
+        labels: { tag_prompt: '1' }, relay_mode: 'on', cwd: f.root, state: 'ended', session_id: session, jsonl_path: path }) }),
+      journal: () => [{ kind: 'fixed', parts: [text] }], receipts: { shimSends, readShimLog },
+      readCodexCapture: (home: string, path: string) => { f.refresh(); return readCodexCapture(home, path) },
+      evidence: { bindCodexConversation, projectCodexReceiptCapture: (...args: Parameters<typeof projectCodexReceiptCapture>) => {
+        projections.push('projected'); return projectCodexReceiptCapture(...args)
+      } }, nativeRollouts: new Map(), Date: { now: () => sentAt + 100 },
+      process: { argv: ['bun', 'driver', 'gate'], env: {} }, paths: { model },
+      observation: { redactRealObservation }, record: f.d.record,
+    })
+    if (field === 'clean') {
+      await capture
+      expect(projections).toEqual(['projected'])
+      await f.d.retire('gate'); await f.d.publishOutput()
+      expect(f.output.join('')).toContain('recorded: codex-receipt-projection ')
+    } else {
+      await expectCredentialSafeRefusal(capture)
+      expect(projections).toEqual([])
+      expect(f.pendingOutput.some(line => line.startsWith('recorded: codex-receipt-projection '))).toBe(false)
+      expect(f.output).toEqual([])
+      await expectCredentialSafeRefusal(f.d.publishOutput(), 'Codex login cleanup unverified')
+    }
+    assertNoLeak({ stdout: f.output, stderr: f.stderr, records: f.pendingOutput, files: writtenFile(f.stateDir) })
+  })
+  test('original-only scans miss every later field and the refreshed scan detects its own fields', async () => {
+    const f = fixture()
+    for (const name of ['refreshed', 'intermediate', 'current']) {
+      for (const value of Object.values(f.grants[name]!.tokens)) expect(() => f.scan.check(value)).not.toThrow()
+    }
+    await f.d.start(); f.refresh(); await f.d.retire('delivery')
+    for (const value of Object.values(f.grants.refreshed!.tokens)) {
+      const freshScan = createCodexScan()
+      freshScan.collect(readCodexLogin(f.mount))
+      await expectCredentialSafeRefusal(() => freshScan.check(value))
+    }
+    assertNoLeak({ stdout: f.output, stderr: f.stderr, records: f.pendingOutput })
+  })
+  test.each(['kill', 'unknown', 'interrupted', 'cleanup-link', 'conflict', 'overlap', 'unsafe-idle', 'unsafe-launch',
+    'unsafe-recovery', 'unsafe-removal', 'label-removal', 'hardlink', 'malformed', 'rollback', 'public', 'directory', 'home'])('blocks %s and every subsequent activation', async kind => {
+    const f = fixture(kind)
+    await f.d.start()
+    f.refresh()
+    const { auth, home, root } = f
+    if (kind.startsWith('unsafe-') || kind === 'directory') {
+      unlinkSync(auth)
+      if (kind === 'directory') mkdirSync(auth)
+      else symlinkSync(f.mount, auth)
+    }
+    if (kind === 'rollback') {
+      await f.d.authContract('recovery')
+      writeFileSync(auth, readFileSync(f.mount))
+    }
+    if (kind === 'hardlink') linkSync(auth, join(root, 'alias'))
+    if (kind === 'malformed') writeFileSync(auth, '{')
+    if (kind === 'public') chmodSync(auth, 0o640)
+    if (kind === 'conflict') writeFileSync(f.mount, readFileSync(f.auth))
+    if (kind === 'home') {
+      renameSync(home, join(root, 'original-home')); mkdirSync(home, { mode: 0o700 })
+      privateLogin(auth, 'replacement')
+    }
+    const attempt = async () => {
+      if (kind === 'overlap') return f.d.start('gate')
+      if (kind === 'unsafe-launch') return f.lifecycle.beforeSpawn()
+      if (kind === 'unsafe-idle' || kind === 'unsafe-recovery') return f.d.authContract(kind === 'unsafe-idle' ? 'postidle' : 'recovery')
+      if (kind === 'unknown') return f.d.finishLogin(false)
+      if (kind === 'kill') {
+        await expectCredentialSafeRefusal(f.d.retire('delivery'), 'stop unknown')
+        return f.d.finishLogin(true) // a second cleanup attempt cannot undo uncertainty
+      }
+      return f.d.retire('delivery')
+    }
+    await expectCredentialSafeRefusal(attempt())
+    await expectCredentialSafeRefusal(f.d.start('gate'))
+    await expectCredentialSafeRefusal(() => f.scan.check('late output'))
+    expect(f.events.filter(event => event === 'activate')).toHaveLength(1)
+    expect(f.events.filter(event => event === 'finish').length).toBeLessThanOrEqual(1)
+    expect(f.pendingOutput.some(line => line.includes('persistenceVerified'))).toBe(false)
+    expect(f.output).toHaveLength(0)
+    assertNoLeak({ output: f.output, events: f.events, records: f.pendingOutput })
+  })
+  test.each(['before-ack', 'mid-read'])('rename at %s refuses the start before native spawn', async kind => {
+    const f = fixture(kind)
+    await expectCredentialSafeRefusal(f.d.start('delivery'))
+    expect(f.events).toEqual(['activate', 'observe', 'fail'])
+    expect(f.output).toHaveLength(0)
+    assertNoLeak({ events: f.events })
+  })
+  test.each(['missing-label', 'wrong-label-script', 'wrong-label-trial', 'wrong-label-instance'])('host tracking rejects %s before activation', async kind => {
+    const f = fixture(kind)
+    await expectCredentialSafeRefusal(f.d.start())
+    expect(f.events).toEqual(['activate', 'fail'])
+    expect(existsSync(f.auth)).toBe(false)
+    expect(f.tracker.completed()).toBe(0)
+    expect(f.output).toEqual([])
+    assertNoLeak({ events: f.events, output: f.output })
+  })
+  test.each(['existing', 'symlink', 'hardlink', 'public', 'changed', 'removed', 'replaced'])('driver refuses a %s consumer label and never admits a successor', async kind => {
+    const f = fixture(), label = join(f.home, '.cscb-consumer')
+    if (kind === 'existing') {
+      writeFileSync(label, `${f.script}:0:cscb_codex_delivery`, { mode: 0o600 })
+      await expectCredentialSafeRefusal(f.d.start())
+      expect(f.events).toEqual(['fail'])
+    } else {
+      await f.d.start()
+      const bytes = readFileSync(label)
+      if (kind === 'hardlink') linkSync(label, join(f.root, 'alias'))
+      if (kind === 'public') chmodSync(label, 0o640)
+      if (kind === 'changed') writeFileSync(label, bytes.toString('ascii').replace('delivery', 'gate'))
+      if (['removed', 'symlink', 'replaced'].includes(kind)) {
+        renameSync(label, join(f.root, 'old-label'))
+        if (kind === 'symlink') symlinkSync(join(f.root, 'old-label'), label)
+        if (kind === 'replaced') writeFileSync(label, bytes, { mode: 0o600 })
+      }
+      await expectCredentialSafeRefusal(f.d.authContract('recovery'))
+    }
+    await expectCredentialSafeRefusal(f.d.start('gate'))
+    expect(f.events.includes('finish')).toBe(false)
+    expect(f.pendingOutput.some(line => line.includes('persistenceVerified'))).toBe(false)
+    expect(f.output).toEqual([])
+    assertNoLeak({ events: f.events, records: f.pendingOutput, output: f.output })
+  })
+  test('borrowed observation and same-home relaunch preserve the owner label without a new request', async () => {
+    const f = fixture()
+    await f.d.start()
+    const label = join(f.home, '.cscb-consumer'), before = lstatSync(label), bytes = readFileSync(label)
+    const borrowedRequests: string[] = []
+    const borrowed = createScratchCodexLifecycle({ root: f.root, home: f.home, stateDir: f.stateDir,
+      scan: f.scan, _fsType: tmpfs, hostProjection, checkConfigKeys: checkCodexScratchConfigKeys,
+      request: async (_, op) => { borrowedRequests.push(op) },
+      observeLogin: (_, home) => readObservedLogin(join(home, 'auth.json'), async stamp => f.bridge.observe(home, stamp)) })
+    f.refresh()
+    for (const checkpoint of ['recovery', 'postidle', 'final']) await borrowed.observe(checkpoint)
+    await f.lifecycle.beforeSpawn(); await f.lifecycle.afterSpawn('cscb_codex_delivery')
+    expect(borrowedRequests).toEqual([])
+    expect(readFileSync(label).equals(bytes)).toBe(true)
+    expect(lstatSync(label).ino).toBe(before.ino)
+    expect(f.events.filter(op => op === 'activate')).toHaveLength(1)
+    await f.d.retire('delivery')
+    expect(existsSync(label)).toBe(false)
+    assertNoLeak({ events: f.events, records: f.pendingOutput, borrowedRequests })
+  })
+  test.each(['relaunch', 'finish'])('returning to superseded A after acknowledged B blocks %s and all later use', async point => {
+    const f = fixture()
+    await f.d.start()
+    const a = readFileSync(f.auth)
+    f.refresh()
+    await f.d.authContract('recovery')
+    writeFileSync(f.auth, a)
+    await expectCredentialSafeRefusal(point === 'relaunch' ? f.lifecycle.beforeSpawn() : f.d.retire('delivery'))
+    await expectCredentialSafeRefusal(f.d.start('gate'))
+    expect(f.events.includes('finish')).toBe(false)
+    expect(f.pendingOutput.some(line => line.includes('persistenceVerified'))).toBe(false)
+    expect(f.output).toEqual([])
+    assertNoLeak({ events: f.events, records: f.pendingOutput, output: f.output })
+  })
+  test('host retains intermediate B for late output after C becomes current', async () => {
+    const f = fixture()
+    await f.d.start()
+    const b = f.refresh('intermediate')
+    await f.d.authContract('postidle')
+    f.refresh('current')
+    await f.d.authContract('recovery')
+    // Inspect privately; no credential or mask-set value enters evidence.
+    expect(f.control.secretValues().includes(b)).toBe(true)
+    f.d.record('failure', { cause: b })
+    await expectCredentialSafeRefusal(f.d.retire('delivery'))
+    await expectCredentialSafeRefusal(f.d.start('gate'))
+    expect(f.output).toEqual([])
+    assertNoLeak({ output: f.output, records: f.pendingOutput })
+  })
+  test('lost finish acknowledgement retains the label and forbids a second finish or activation', async () => {
+    const f = fixture('lost-ack')
+    await f.d.start()
+    const label = join(f.home, '.cscb-consumer'), bytes = readFileSync(label)
+    await expectCredentialSafeRefusal(f.d.retire('delivery'))
+    expect(readFileSync(label).equals(bytes)).toBe(true)
+    await f.d.finishLogin(true)
+    await expectCredentialSafeRefusal(f.d.start('gate'))
+    expect(f.events.filter(op => op === 'finish')).toHaveLength(1)
+    expect(f.events.filter(op => op === 'activate')).toHaveLength(1)
+    expect(f.output).toEqual([])
+    await expectCredentialSafeRefusal(() => f.scan.check('late output'))
+    expect(f.pendingOutput.some(line => line.includes('persistenceVerified'))).toBe(false)
+    assertNoLeak({ records: f.pendingOutput, events: f.events, output: f.output })
+  })
+  test('wrong UID, non-tmpfs, a premature seed and a dangling link fail closed', async () => {
+    const invalidOwner = fixture()
+    await expectCredentialSafeRefusal(() => readCodexLogin(invalidOwner.mount, process.getuid!() + 1), CODEX_LOGIN_RECOVERY)
+    await expectCredentialSafeRefusal(() => scratchCodexContract(invalidOwner.home, 'absent', () => 0), CODEX_LOGIN_RECOVERY)
+    for (const kind of ['seed', 'link']) {
+      const f = fixture()
+      if (kind === 'link') symlinkSync(join(f.root, 'missing'), f.auth)
+      else privateLogin(f.auth, 'stale')
+      await expectCredentialSafeRefusal(f.d.start())
+      expect(f.events).toEqual(['fail'])
+      assertNoLeak({ output: f.output })
+    }
+  })
+  for (const [generation, field] of ['original', 'refreshed'].flatMap(generation =>
+    ['access_token', 'refresh_token', 'id_token'].map(field => [generation, field] as const))) {
+    test.each(['record', 'state', 'snapshot', 'checkpoint', 'transcript'])('%s with the ' + generation + ' ' + field + ' cannot escape even when projected away', async kind => {
+      const f = fixture()
+      await f.d.start()
+      const refreshed = f.refresh()
+      await f.d.authContract('postidle')
+      const secret = f.grants[generation]!.tokens[field as 'access_token']
+      const raw = JSON.stringify({ cause: { message: secret } })
+      expect(readFileSync(f.mount).includes(refreshed)).toBe(false)
+      if (kind === 'record') f.d.record('failure', JSON.parse(raw))
+      if (kind === 'record') {
+        expect(f.pendingOutput.at(-1)?.endsWith('{"withheld":true}')).toBe(true)
+        assertNoLeak(f.pendingOutput)
+      }
+      if (kind === 'checkpoint') writeFileSync(join(f.stateDir, 'crash-progress.json'), raw)
+      if (kind === 'state') writeFileSync(join(f.root, 'real-final-states.jsonl'), raw)
+      if (kind === 'snapshot') {
+        const dir = join(f.stateDir, 'failure-evidence')
+        mkdirSync(dir)
+        writeFileSync(join(dir, 'codex-failure-gate.json'), raw)
+      }
+      if (kind === 'transcript') {
+        mkdirSync(join(f.home, 'sessions'))
+        writeFileSync(join(f.home, 'sessions', 'session.jsonl'), raw)
+      }
+      await expectCredentialSafeRefusal((async () => { await f.d.retire('delivery'); await f.d.publishOutput() })())
+      expect(f.output).toHaveLength(0)
+      await expectCredentialSafeRefusal(() => f.scan.check('otherwise safe'))
+      assertNoLeak({ output: f.output })
+    })
+  }
+})
+
 describe(' native scratch config lifecycle', () => {
-  test('first prepare requires absence; only a returned guarded spawn establishes durable provenance', () => withScratchLifecycle(f => {
+  test('first prepare requires absence; only a returned guarded spawn establishes durable provenance', () => withScratchLifecycle(async f => {
     const guard = f.guard()
-    expect(guard.check()).toMatchObject({ scratchConfigPresent: false, keyNames: [], unknownKeyCount: 0, nativeSpawnRecorded: false })
-    expect(() => guard.afterSpawn('synthetic_row')).toThrow('lifecycle contract failed')
-    expect(() => lstatSync(f.receipt)).toThrow()
-    guard.beforeSpawn()
+    expect(await guard.observe('active')).toMatchObject({ scratchConfigPresent: false, keyNames: [], unknownKeyCount: 0, nativeSpawnRecorded: false })
+    await expectCredentialSafeRefusal(f.guard().afterSpawn('synthetic_row'))
+    expect(lstatSync(f.receipt, { throwIfNoEntry: false })).toBeUndefined()
+    await guard.beforeSpawn()
     f.writeConfig(nativeConfig) // simulate native startup, never a real launch
-    expect(guard.afterSpawn('synthetic_row')).toMatchObject({ scratchConfigPresent: true, nativeSpawnRecorded: true,
+    expect(await guard.afterSpawn('synthetic_row')).toMatchObject({ scratchConfigPresent: true, nativeSpawnRecorded: true,
       keyNames: ['tui.screen_reader_detection_done', 'tui'], unknownKeyCount: 0, allowed: true })
     expect(lstatSync(f.receipt).mode & 0o777).toBe(0o400)
-    expect(f.guard().check('prepare').nativeSpawnRecorded).toBe(true)
+    expect((await f.guard().observe('prepare')).nativeSpawnRecorded).toBe(true)
     const secondRow = f.guard()
-    secondRow.beforeSpawn(); secondRow.afterSpawn('synthetic_second_row')
-    expect(f.guard().check('final').allowed).toBe(true)
+    await secondRow.beforeSpawn(); await secondRow.afterSpawn('synthetic_second_row')
+    expect((await f.guard().observe('final')).allowed).toBe(true)
     assertNoLeak(readFileSync(f.receipt, 'utf8'))
   }))
-  test.each(['empty', 'native-marker', 'unknown'])('preexisting %s config never establishes prior native provenance and is retained', kind => withScratchLifecycle(f => {
+  test.each(['empty', 'native-marker', 'unknown'])('preexisting %s config never establishes prior native provenance and is retained', kind => withScratchLifecycle(async f => {
     const value = kind === 'empty' ? '' : kind === 'native-marker' ? nativeConfig : 'model = "synthetic"\n'
     f.writeConfig(value)
-    expect(() => f.guard().check()).toThrow('lifecycle contract failed')
+    await expectCredentialSafeRefusal(f.guard().observe('active'))
     expect(readFileSync(f.config, 'utf8')).toBe(value)
-    expect(() => lstatSync(f.receipt)).toThrow()
+    expect(lstatSync(f.receipt, { throwIfNoEntry: false })).toBeUndefined()
   }))
-  test('a crash during an unconfirmed spawn cannot grant native provenance on recovery', () => withScratchLifecycle(f => {
-    f.guard().beforeSpawn()
+  test('a crash during an unconfirmed spawn cannot grant native provenance on recovery', () => withScratchLifecycle(async f => {
+    await f.guard().beforeSpawn()
     f.writeConfig(nativeConfig)
-    expect(() => f.guard().check()).toThrow('lifecycle contract failed')
+    await expectCredentialSafeRefusal(f.guard().observe('active'))
     expect(readFileSync(f.config, 'utf8')).toBe(nativeConfig)
   }))
-  test('replacing the home during the first spawn cannot transfer its absence proof', () => withScratchLifecycle(f => {
+  test('replacing the home during the first spawn cannot transfer its absence proof', () => withScratchLifecycle(async f => {
     const guard = f.guard()
-    guard.beforeSpawn()
+    await guard.beforeSpawn()
     renameSync(f.home, join(f.root, 'original-home')); mkdirSync(f.home, { mode: 0o700 })
-    symlinkSync(CODEX_AUTH_MOUNT, join(f.home, 'auth.json')); f.writeConfig(nativeConfig)
-    expect(() => guard.afterSpawn('synthetic_row')).toThrow('lifecycle contract failed')
-    expect(() => lstatSync(f.receipt)).toThrow()
+    privateLogin(join(f.home, 'auth.json'), 'replaced'); f.writeConfig(nativeConfig)
+    await expectCredentialSafeRefusal(guard.afterSpawn('synthetic_row'))
+    expect(lstatSync(f.receipt, { throwIfNoEntry: false })).toBeUndefined()
   }))
-  test.each(['prepare', 'prespawn', 'postidle', 'final', 'on-error'])('%s revalidates keys after a durable native spawn', checkpoint => withScratchLifecycle(f => {
+  test.each(['prepare', 'prespawn', 'postidle', 'final', 'on-error'])('%s revalidates keys after a durable native spawn', checkpoint => withScratchLifecycle(async f => {
     const guard = f.guard()
-    guard.beforeSpawn(); guard.afterSpawn('synthetic_row')
+    await guard.beforeSpawn(); await guard.afterSpawn('synthetic_row')
     const secret = fakeToken(BOT_TOKEN_PREFIX, 'codex-config-value')
     f.writeConfig(`unexpected = "${secret}"\n`)
-    expect(() => checkpoint === 'prespawn' ? guard.beforeSpawn() : f.guard().check(checkpoint)).toThrow('lifecycle contract failed')
+    await expectCredentialSafeRefusal(checkpoint === 'prespawn' ? guard.beforeSpawn() : f.guard().observe(checkpoint))
     expect(f.checks.at(-1)).toMatchObject({ keyNames: ['unexpected'], unknownKeyCount: 1, allowed: false })
     expect(JSON.stringify(f.checks)).not.toContain(secret)
   }))
   test.each([
     ['unknown', 'unexpected = true\n'], ['model', 'model = "synthetic"\n'], ['reasoning', 'model_reasoning_effort = "synthetic"\n'],
     ['profile', '[profiles.synthetic]\n'], ['provider', '[model_providers.synthetic]\n'], ['auth', 'auth = {}\n'],
-  ])('%s keys fail without retaining config values', (_kind, config) => withScratchLifecycle(f => {
+  ])('%s keys fail without retaining config values', (_kind, config) => withScratchLifecycle(async f => {
     const guard = f.guard()
-    guard.beforeSpawn(); guard.afterSpawn('synthetic_row')
+    await guard.beforeSpawn(); await guard.afterSpawn('synthetic_row')
     f.writeConfig(config)
-    expect(() => f.guard().check()).toThrow('lifecycle contract failed')
+    await expectCredentialSafeRefusal(f.guard().observe('active'))
     expect(f.checks.at(-1)).toMatchObject({ allowed: false })
     expect(readFileSync(f.config, 'utf8')).toBe(config)
   }))
   test.each([
     [['tui']], [['tui'], ['tui', 'screen_reader_detection_done']], [['tui'], ['tui', 'other_host_setting']],
-  ])('native lifecycle admits the amended host namespace overlap: %j', (...paths) => withScratchLifecycle(f => {
+  ])('native lifecycle admits the amended host namespace overlap: %j', (...paths) => withScratchLifecycle(async f => {
     const guard = f.guard(encodeCodexHostConfigKeys([['model'], ...paths as string[][]]))
-    guard.beforeSpawn()
+    await guard.beforeSpawn()
     f.writeConfig(nativeConfig)
-    guard.afterSpawn('synthetic_row')
+    await guard.afterSpawn('synthetic_row')
     expect(lstatSync(f.receipt).isFile()).toBe(true)
     expect(f.checks.at(-1)).toMatchObject({ allowed: true, unknownKeyCount: 0 })
     f.writeConfig(`${nativeConfig}other_host_setting = true\n`)
-    expect(() => guard.check()).toThrow('lifecycle contract failed')
+    await expectCredentialSafeRefusal(guard.observe('active'))
     expect(f.checks.at(-1)).toMatchObject({ allowed: false, unknownKeyCount: 1 })
   }))
-  test.each(['missing', 'malformed', 'unversioned', 'truncated', 'bad-toml'])('%s metadata or TOML fails with a fixed value-free error', kind => withScratchLifecycle(f => {
+  test.each(['missing', 'malformed', 'unversioned', 'truncated', 'bad-toml'])('%s metadata or TOML fails with a fixed value-free error', kind => withScratchLifecycle(async f => {
     const secret = fakeToken(BOT_TOKEN_PREFIX, 'projection-error')
     const projection = kind === 'missing' ? undefined : kind === 'malformed' ? secret
       : kind === 'unversioned' ? '{}' : kind === 'truncated' ? '{"version":1,"keys":[]}' : hostProjection
     const guard = createScratchCodexLifecycle({ root: f.root, home: f.home, stateDir: f.stateDir,
+      scan: createCodexScan(), request: async () => {}, _fsType: tmpfs,
+      observeLogin: async () => readCodexLogin(join(f.home, 'auth.json')),
       hostProjection: projection, checkConfigKeys: checkCodexScratchConfigKeys })
     if (kind === 'bad-toml') {
-      guard.beforeSpawn(); guard.afterSpawn('synthetic_row')
+      await guard.beforeSpawn(); await guard.afterSpawn('synthetic_row')
       f.writeConfig(`[tui]\nscreen_reader_detection_done = "${secret}`)
     }
-    let error: unknown
-    try { guard.check() } catch (caught) { error = caught }
-    expect(error).toBeInstanceOf(Error)
-    expect((error as Error).message).toBe('scratch Codex auth/config lifecycle contract failed')
-    assertNoLeak(error)
+    await expectCredentialSafeRefusal(guard.observe('active'))
   }))
-  test.each(['symlink', 'dangling-symlink', 'directory', 'hardlink', 'public-writable', 'oversize', 'invalid-utf8'])('unsafe %s config is refused without following or changing it', kind => withScratchLifecycle(f => {
+  test.each(['symlink', 'dangling-symlink', 'directory', 'hardlink', 'public-writable', 'oversize', 'invalid-utf8'])('unsafe %s config is refused without following or changing it', kind => withScratchLifecycle(async f => {
     const guard = f.guard()
-    guard.beforeSpawn(); guard.afterSpawn('synthetic_row')
+    await guard.beforeSpawn(); await guard.afterSpawn('synthetic_row')
     const outside = join(f.root, 'untrusted.toml')
     writeFileSync(outside, nativeConfig)
     if (kind === 'symlink') symlinkSync(outside, f.config)
@@ -1134,12 +1717,12 @@ describe(' native scratch config lifecycle', () => {
     if (kind === 'public-writable') { f.writeConfig(nativeConfig); chmodSync(f.config, 0o666) }
     if (kind === 'oversize') f.writeConfig(' '.repeat(1024 * 1024 + 1))
     if (kind === 'invalid-utf8') writeFileSync(f.config, Buffer.concat([Buffer.from('[tui]\nscreen_reader_detection_done = "'), Buffer.from([0xff]), Buffer.from('"\n')]), { mode: 0o600 })
-    expect(() => f.guard().check('final')).toThrow('lifecycle contract failed')
+    await expectCredentialSafeRefusal(f.guard().observe('final'))
     expect(readFileSync(outside, 'utf8')).toBe(nativeConfig)
   }))
-  test.each(['public-home', 'foreign-auth', 'regular-auth', 'home-symlink', 'state-symlink', 'replaced-home', 'receipt-symlink', 'receipt-hardlink', 'public-receipt', 'partial-receipt'])('recovery refuses %s even beside allowlisted config', kind => withScratchLifecycle(f => {
+  test.each(['public-home', 'foreign-auth', 'regular-auth', 'home-symlink', 'state-symlink', 'replaced-home', 'receipt-symlink', 'receipt-hardlink', 'public-receipt', 'partial-receipt'])('recovery refuses %s even beside allowlisted config', kind => withScratchLifecycle(async f => {
     const guard = f.guard()
-    guard.beforeSpawn(); f.writeConfig(nativeConfig); guard.afterSpawn('synthetic_row')
+    await guard.beforeSpawn(); f.writeConfig(nativeConfig); await guard.afterSpawn('synthetic_row')
     if (kind === 'public-home') chmodSync(f.home, 0o755)
     if (kind === 'foreign-auth' || kind === 'regular-auth') {
       rmSync(join(f.home, 'auth.json'))
@@ -1153,13 +1736,13 @@ describe(' native scratch config lifecycle', () => {
     if (kind === 'replaced-home') {
       // Keep the old inode allocated so replacement cannot reuse it.
       renameSync(f.home, join(f.root, 'old-home')); mkdirSync(f.home, { mode: 0o700 })
-      symlinkSync(CODEX_AUTH_MOUNT, join(f.home, 'auth.json')); f.writeConfig(nativeConfig)
+      privateLogin(join(f.home, 'auth.json'), 'replaced'); f.writeConfig(nativeConfig)
     }
     if (kind === 'receipt-symlink') { const copy = readFileSync(f.receipt); rmSync(f.receipt); writeFileSync(join(f.root, 'receipt'), copy); symlinkSync(join(f.root, 'receipt'), f.receipt) }
     if (kind === 'receipt-hardlink') linkSync(f.receipt, join(f.root, 'receipt'))
     if (kind === 'public-receipt') chmodSync(f.receipt, 0o644)
     if (kind === 'partial-receipt') { chmodSync(f.receipt, 0o600); writeFileSync(f.receipt, '{'); chmodSync(f.receipt, 0o400) }
-    expect(() => f.guard().check('prepare')).toThrow('lifecycle contract failed')
+    await expectCredentialSafeRefusal(f.guard().observe('prepare'))
   }))
 })
 

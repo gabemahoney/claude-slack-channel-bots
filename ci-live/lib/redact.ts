@@ -194,15 +194,18 @@ function applyMasks(text: string, masks: Mask[]): string {
 
 export class Redactor {
   private readonly secrets = new Set<string>()
+  private readonly nonPasswordSecrets = new Set<string>()
   private readonly forms = new Set<string>()
   private ordered: string[] = []
   /** Every MIN_FRAGMENT_LENGTH-character fragment of every form, and the forms shorter than that; rebuilt after a secret is added. */
   private fragments: { windows: Set<string>; short: string[] } | null = null
 
-  /** Register a secret value; later output never shows it. Short or empty values are ignored. */
-  addSecret(value: string | undefined | null): void {
+  /** All secrets are masked alike. Keep Slack passwords separate for sign-in
+   * retries, even if a later credential duplicates an existing mask. */
+  addSecret(value: string | undefined | null, kind: 'slack-password' | 'other' = 'other'): void {
     if (typeof value !== 'string') return
     const trimmed = value.trim()
+    if (trimmed && kind !== 'slack-password') this.nonPasswordSecrets.add(trimmed.replace(/\s+/g, ' '))
     for (const v of new Set([value, trimmed])) {
       if (v.length < MIN_SECRET_LENGTH || this.secrets.has(v)) continue
       this.secrets.add(v)
@@ -211,6 +214,13 @@ export class Redactor {
       this.ordered = [...this.forms].sort((a, b) => b.length - a.length)
       this.fragments = null
     }
+  }
+
+  /** Password checks include known values below the log masking threshold. */
+  containsNonPasswordSecret(text: string): boolean {
+    const folded = text.replace(/\s+/g, ' ')
+    for (const secret of this.nonPasswordSecrets) if (folded.includes(secret)) return true
+    return false
   }
 
   /** How many distinct secret values are registered (never the values). */

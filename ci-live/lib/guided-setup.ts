@@ -93,6 +93,38 @@ export interface GuidedCodexLaunch {
   release: typeof CODEX_RELEASE
 }
 
+export type GuidedCheckpoint = 'prepare' | 'activation' | 'launch' | 'idle' | 'recovery' | 'before-removal' | 'cleanup'
+export interface GuidedAuthProof {
+  instance: string
+  checkpoint: GuidedCheckpoint
+  authPhase: 'absent' | 'active' | 'cleaned'
+  privateRegular: boolean
+  persistenceVerified?: true
+}
+
+/** One ordered timeline. Both homes are prepared first, and a wizard
+ * handoff must be complete before the Bot can have even an activation. */
+export function validGuidedAuth(s: GuidedSpec, value: unknown, stage: 'prepare' | 'wizard' | 'finish' | 'partial' = 'finish'): value is GuidedAuthProof[] {
+  if (!Array.isArray(value)) return false
+  const bot = `cscb_${s.name}`
+  const instances = s.agent === 'codex' ? [s.name, bot] : [bot]
+  const expected = instances.map(instance => [instance, 'prepare'])
+  if (stage !== 'prepare') for (const instance of instances) {
+    const checkpoints = ['activation', 'launch', 'idle']
+    if (instance !== bot || stage !== 'wizard') checkpoints.push('recovery', 'before-removal', 'cleanup')
+    for (const checkpoint of checkpoints) expected.push([instance, checkpoint])
+  }
+  if (stage === 'partial' ? value.length > expected.length : value.length !== expected.length) return false
+  return value.every((p, i) => {
+    const [instance, checkpoint] = expected[i]!
+    const cleaned = checkpoint === 'cleanup'
+    const phase = cleaned ? 'cleaned' : checkpoint === 'prepare' ? 'absent' : 'active'
+    return p?.instance === instance && p.checkpoint === checkpoint && p.authPhase === phase
+      && p.privateRegular === (phase === 'active') && Object.keys(p).length === (cleaned ? 5 : 4)
+      && (!cleaned || p.persistenceVerified === true)
+  })
+}
+
 /** One compact line from --verify, including the final newline. A second
  * record or duplicate JSON key must not disappear in JSON.parse. */
 export function guidedCodexLaunch(s: GuidedSpec, instance: string, output: string): GuidedCodexLaunch {
@@ -556,6 +588,7 @@ export interface GuidedProjection {
   agent: SetupAgent
   nonce: string
   codex?: GuidedCodexLaunch[]
+  auth?: GuidedAuthProof[]
   wizard: { instance: string; session: string; skillTargetCorrect: boolean; facts: ConversationFacts }
   bot: { instance: string; session: string; agent: string; fresh: boolean }
   generated: GeneratedFacts
@@ -571,6 +604,7 @@ export function guidedProblems(s: GuidedSpec, p: GuidedProjection): string[] {
   const session = (v: unknown): boolean => typeof v === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(v)
   if (p.run !== s.run || p.agent !== s.agent || p.nonce !== s.nonce) problems.push('setup identity mismatch')
   if (!validGuidedCodex(s, p.codex)) problems.push('Guided Setup Codex launch verification missing or mismatched')
+  if (!validGuidedAuth(s, p.auth)) problems.push('Guided Setup Codex private login or persistence proof missing or mismatched')
   if (p.wizard.instance !== `guided_${s.agent}_${s.nonce}` || !session(p.wizard.session) || p.wizard.skillTargetCorrect !== true || p.wizard.facts.skillUsed !== true) problems.push('installed user skill discovery/invocation unavailable (Epic 5 design risk)')
   const f = p.wizard.facts
   if (!f.records || !f.assistants || !f.tools || !f.credentialHandoff || !f.loginHandoff || !f.recommendedPolicy) problems.push('wizard conversation or terminal handoff incomplete')

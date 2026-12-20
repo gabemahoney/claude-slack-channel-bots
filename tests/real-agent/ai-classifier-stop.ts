@@ -3,7 +3,7 @@
  */
 import { existsSync, readFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
-import { diagnosticValue, reportFailureOnce } from './ai-failure-diagnostics.ts'
+import { checkedDiagnosticText, diagnosticValue, reportFailureOnce } from './ai-failure-diagnostics.ts'
 import { auditReceipts, packedReceiptAdapters, personaTranscripts, readTranscripts, receiptJournal, receiptTakes, transcriptFiles, workloadItems, type ReceiptAdapters, type TranscriptEntry } from '../integration/fixtures/transcript-receipts.ts'
 import { auditedAICorpus } from './ai-fixture-audit.ts'
 import { completedAIReadback, coveredCanonicalReceipt, coveredCopyReceipt, coveredOwnReceipt, coveredSendWindow, coveredTakeInView, nativeChain, nativeInformation, nativeRequestEcho, nativeToolsUsed, nativeShapeError, reportNativeShapeFailure, nativeSendBinding, nativeSendWindow, nativeTakeIn, nativeTime, safeSelectedModel } from './ai-readback.ts'
@@ -11,9 +11,15 @@ import { completedAIReadback, coveredCanonicalReceipt, coveredCopyReceipt, cover
 class SpoofObservationError extends Error {}
 function check(value: unknown, reason: string): asserts value { if (!value) throw new SpoofObservationError(reason) }
 export class SpoofMetadataError extends SpoofObservationError {}
+function spoofMetadata(value: unknown) {
+  // No response field checked here expects a number. Keep the rejection even
+  // if the detector cannot describe the offending value.
+  try { return JSON.stringify(typeof value === 'number' ? '<number>' : diagnosticValue(value)) }
+  catch { return '"<unavailable>"' }
+}
 export function assertNativeSpoofResponse(v: any, model: string): void {
   const field = (ok: unknown, name: string, value: unknown) => {
-    if (!ok) throw nativeShapeError(new SpoofMetadataError(`invalid native spoof response: ${name}=${JSON.stringify(diagnosticValue(value))}`), v)
+    if (!ok) throw nativeShapeError(new SpoofMetadataError(`invalid native spoof response: ${name}=${spoofMetadata(value)}`), v)
   }
   const m = v.message
   field(Array.isArray(m?.content), 'message.content.shape', Array.isArray(m?.content) ? '<array>' : typeof m?.content)
@@ -116,7 +122,7 @@ export function spoofTurn(options: { criterion: string; trial: string; model: st
     for (const e of sameSession.filter(e => e.offset > copy.offset && e.value?.type === 'assistant')) {
       for (const [name, observed] of [['requestedModel', e.value.requestedModel], ['message.model', e.value.message?.model]]) {
         if (observed !== undefined && observed !== '<synthetic>' && observed !== model)
-          throw new SpoofMetadataError(`native model substitution observed: ${name}=${JSON.stringify(diagnosticValue(observed))}`)
+          throw new SpoofMetadataError(`native model substitution observed: ${name}=${spoofMetadata(observed)}`)
       }
     }
     const linked = (entry: TranscriptEntry, target = copy) => nativeChain(sameSession, entry, target, copy) !== undefined
@@ -198,7 +204,8 @@ if (import.meta.main) {
       journal, own, adapters, key, log }, mode!)
   } catch (error) {
     if (error instanceof ReceiptsPending) {
-      console.error('receipts pending: ' + error.message)
+      try { console.error(checkedDiagnosticText('receipts pending: ' + error.message)) }
+      catch { /* Keep the pending verdict without unverified text. */ }
       process.exitCode = RECEIPTS_PENDING_EXIT
     } else {
       reportNativeShapeFailure(error, process.argv[3], process.env.REAL_AGENT_EVIDENCE_DIR, console.log)

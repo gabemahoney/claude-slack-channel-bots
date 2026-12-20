@@ -8,8 +8,8 @@
  *
  * Every case drives the runner in process through its injected dependencies
  * under its own `mkdtempSync` roots removed in `afterEach`,
- * with `createFakeClock` for every wait. No case starts a real child process,
- * reads `/proc` or a cgroup, runs docker or reaches the network. Status files,
+ * with `createFakeClock` for every wait. Shell controls use inert commands.
+ * No case reads `/proc` or a cgroup, runs docker or reaches the network. Status files,
  * runner logs and run directories come from the runner's own writers or the
  * run-directory builder in `tests/test-helpers/ci-run.ts`; expected texts and
  * values come from the runner's exports, never typed.
@@ -19,7 +19,10 @@
  * SPDX-License-Identifier: MIT
  */
 
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, spyOn, test } from 'bun:test'
+import { CODEX_LOGIN_RECOVERY, UNSAFE_ENTRY_REASON } from '../scripts/codex-login.ts'
+import { makeFifo, mkfifoAvailable } from './test-helpers/fifo.ts'
+import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
 import {
   chmodSync,
   existsSync,
@@ -29,6 +32,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -189,7 +193,7 @@ describe('shared runner helpers: ci-run lifecycle', () => {
 
   /** A new `mkdtempSync` root, removed in `afterEach`. */
   function newRoot(): string {
-    const root = mkdtempSync(join(tmpdir(), 'ci-run-lifecycle-'))
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'ci-run-lifecycle-')))
     roots.push(root)
     return root
   }
@@ -250,21 +254,38 @@ describe('shared runner helpers: ci-run lifecycle', () => {
   describe('the run-directory path', () => {
     const NAME = `${RUN_DIR_PREFIX}${RUN_ID}`
 
+    test.each(['', '/', '//'])('TMPDIR with suffix %p gives the run in its physical parent', suffix => {
+      const parent = newRoot()
+      expect(runDirPath({ TMPDIR: parent + suffix }, RUN_ID)).toBe(join(parent, NAME))
+    })
+
+    test.each(['missing', 'invalid UTF-8'] as const)('refuses the temp parent when %s', kind => {
+      const root = newRoot(), path = join(root, 'parent')
+      if (kind === 'invalid UTF-8') {
+        const raw = Buffer.concat([Buffer.from(root + '/p'), Buffer.of(0xff)])
+        mkdirSync(raw)
+        mkdirSync(raw.toString())
+        symlinkSync(raw, path)
+        expect(lstatSync(raw).ino).not.toBe(lstatSync(raw.toString()).ino)
+      }
+      let error: unknown
+      try { runDirPath({ TMPDIR: path }, RUN_ID) } catch (cause) { error = cause }
+      assertNoLeak(error)
+      expect(error).toEqual(new Error(UNSAFE_ENTRY_REASON))
+    })
+
     test.each([
-      ['TMPDIR set', { TMPDIR: '/constructed/tmp' }, `/constructed/tmp/${NAME}`],
-      ['TMPDIR with a trailing slash', { TMPDIR: '/constructed/tmp/' }, `/constructed/tmp/${NAME}`],
-      ['TMPDIR with several trailing slashes', { TMPDIR: '/constructed/tmp//' }, `/constructed/tmp/${NAME}`],
-      ['TMPDIR the root', { TMPDIR: '/' }, `/${NAME}`],
-      ['TMPDIR holding a .. it keeps', { TMPDIR: '/constructed/../tmp' }, `/constructed/../tmp/${NAME}`],
-      ['TMPDIR empty', { TMPDIR: '' }, `${DEFAULT_TEMP_DIR}/${NAME}`],
-      ['TMPDIR unset', {}, `${DEFAULT_TEMP_DIR}/${NAME}`],
-      ['TMP and TEMP set but TMPDIR not', { TMP: '/constructed/a', TEMP: '/constructed/b' }, `${DEFAULT_TEMP_DIR}/${NAME}`],
-    ])('%s gives the cscb-ci-<RUN_ID> directory there', (_what, env, expected) => {
-      expect(runDirPath(env, RUN_ID)).toBe(expected)
+      ['TMPDIR the root', { TMPDIR: '/' }, '/'],
+      ['TMPDIR empty', { TMPDIR: '' }, DEFAULT_TEMP_DIR],
+      ['TMPDIR unset', {}, DEFAULT_TEMP_DIR],
+      ['TMP and TEMP set but TMPDIR not', { TMP: '/constructed/a', TEMP: '/constructed/b' }, DEFAULT_TEMP_DIR],
+    ])('%s gives the cscb-ci-<RUN_ID> directory there', (_what, env, parent) => {
+      expect(runDirPath(env, RUN_ID)).toBe(join(realpathSync(parent), NAME))
     })
 
     test('a value that is no RUN_ID never reaches a path', () => {
-      expect(() => runDirPath({ TMPDIR: '/constructed/tmp' }, `../${RUN_ID}`)).toThrow()
+      const TMPDIR = newRoot()
+      expect(() => runDirPath({ TMPDIR }, `../${RUN_ID}`)).toThrow()
     })
   })
 
@@ -360,6 +381,7 @@ describe('shared runner helpers: ci-run lifecycle', () => {
       ['no deadline', () => statusOf('build'), { kind: 'drop-key', key: 'deadline' }],
       ['no startedAt', () => statusOf('build'), { kind: 'drop-key', key: 'startedAt' }],
       ['an extra key', () => statusOf('build'), { kind: 'set-key', key: 'extra', value: 1 }],
+      ['an incomplete directory identity', () => statusOf('build'), { kind: 'set-key', key: 'directoryId', value: '1:2:3:4' }],
       ['an unknown phase', () => statusOf('build'), { kind: 'set-key', key: 'phase', value: 'done' }],
       ['a refusal outside phase refused', () => statusOf('build'), { kind: 'set-key', key: 'refusal', value: buildRefusal(null, 'the refusal summary') }],
       ['phase refused with no refusal', () => statusOf('refused'), { kind: 'drop-key', key: 'refusal' }],
@@ -530,21 +552,34 @@ describe('shared runner helpers: ci-run lifecycle', () => {
       assertNoLeak({ stderr: rig.stderr })
     })
 
-    test('--shards 7: step 1 runs before validation, then the refusal is recorded as the run\'s last act', async () => {
+    test.each(['direct', 'link/..'])('--shards 7 via %s: step 1 runs before validation and records the refusal in the physical directory', async path => {
       const rig = makeMainRig()
       const args = ['--shards', '7']
-      const runDir = runDirPath(rig.deps.env, RUN_ID)
+      const runDir = join(rig.tempDir, RUN_DIR_PREFIX + RUN_ID)
+      let TMPDIR = rig.tempDir
+      if (path === 'link/..') {
+        const sub = join(rig.tempDir, 'sub'), link = join(rig.root, 'link')
+        mkdirSync(sub)
+        symlinkSync(sub, link)
+        TMPDIR = link + '/..'
+      }
+      const deps = { ...rig.deps, env: { ...rig.deps.env, TMPDIR } }
+      expect(runDirPath(deps.env, RUN_ID)).toBe(runDir)
       const seen: { atStepOneEnd?: { status: RunStatus | null; log: string[] } } = {}
-      const status = await main([RUN_ID, ...args], rig.deps, {
+      const status = await main([RUN_ID, ...args], deps, {
         onRunLog: () => {
           seen.atStepOneEnd = { status: readStatusFile(runDir), log: logLines(runDir) }
         },
       })
       expect(status).toBe(REFUSAL_EXIT_STATUS)
+      expect(existsSync(join(rig.root, RUN_DIR_PREFIX + RUN_ID))).toBe(false)
 
       // Step 1, before any validation: the run directory, the status file in phase build, the log's first line.
-      const basis = { runId: RUN_ID, pid: RUNNER_PID, startMs: START_MS, deadline: statusDeadline(START_MS, BUILD_ALLOWANCE_MINUTES) }
+      const parent = lstatSync(rig.tempDir, { bigint: true }), dir = lstatSync(runDir, { bigint: true })
+      const directoryId = [parent.dev, parent.ino, dir.dev, dir.ino, dir.birthtimeNs].join(':')
+      const basis = { runId: RUN_ID, pid: RUNNER_PID, directoryId, startMs: START_MS, deadline: statusDeadline(START_MS, BUILD_ALLOWANCE_MINUTES) }
       const firstLine = formatRunnerLogFirstLine(RUN_ID, RUNNER_PID, args)
+      expect(seen.atStepOneEnd?.status?.directoryId).toBe(directoryId)
       expect(seen.atStepOneEnd).toEqual({ status: buildStatus(basis, 'build'), log: [firstLine] })
 
       // The directory: in the constructed temp directory, mode 0700, holding only the status file and the log.
@@ -657,7 +692,7 @@ describe('shared runner helpers: ci-run lifecycle', () => {
       rig.docker.fail('version', { stderr: DOCKER_DOWN_ERROR })
       expect(await main([RUN_ID, ...args], rig.deps)).toBe(REFUSAL_EXIT_STATUS)
       const runDir = runDirPath(rig.deps.env, RUN_ID)
-      const basis = { runId: RUN_ID, pid: RUNNER_PID, startMs: START_MS, deadline: statusDeadline(START_MS, BUILD_ALLOWANCE_MINUTES + CODEX_LOGIN_LOCK_WAIT_MS / MS_PER_MINUTE) }
+      const basis = { runId: RUN_ID, pid: RUNNER_PID, directoryId: e13.runDirectoryId(runDir), startMs: START_MS, deadline: statusDeadline(START_MS, BUILD_ALLOWANCE_MINUTES + CODEX_LOGIN_LOCK_WAIT_MS / MS_PER_MINUTE) }
       const refusal = dockerDownRefusal(DOCKER_DOWN_ERROR)
       expect(logLines(runDir)).toEqual([formatRunnerLogFirstLine(RUN_ID, RUNNER_PID, args), refusalLine(refusal)])
       expect(readdirSync(runDir).sort()).toEqual([RUNNER_LOG_FILE_NAME, STATUS_FILE_NAME].sort())
@@ -1430,6 +1465,7 @@ describe('shared runner helpers: ci-run lifecycle', () => {
 // --- shared setup (.S1) ---
 
 import { createHash as imageCreateHash, createHash as lifecycleCreateHash } from 'node:crypto'
+import * as imageCrypto from 'node:crypto'
 import * as imageFs from 'node:fs'
 import * as imagePath from 'node:path'
 import * as imageRunner from '../scripts/ci-run.ts'
@@ -1508,6 +1544,7 @@ describe('image preparation: the run\'s images and tags', () => {
 
   /** How the scripted `npm pack` behaves (`rig.answerNpmPack`). Default: exit 0, writes `IMAGE_TARBALL_BYTES` as `IMAGE_TARBALL_NAME` into the destination its call names, and prints that name. */
   interface NpmPackScript {
+    readonly afterWrite?: (path: string) => void
     /** The tarball's bytes. */
     readonly bytes?: string | Uint8Array
     /** The file name it prints by default and writes at by default. */
@@ -1517,7 +1554,7 @@ describe('image preparation: the run\'s images and tags', () => {
     /** Where it writes, relative to the destination its call names; default `fileName`. */
     readonly at?: string
     /** Its standard output; default `<fileName>\n`. */
-    readonly stdout?: string
+    readonly stdout?: string | Uint8Array
     readonly stderr?: string
     /** Default 0. */
     readonly exitCode?: number
@@ -1624,7 +1661,7 @@ describe('image preparation: the run\'s images and tags', () => {
 
   /** A new image preparation rig under a new `mkdtempSync` root (see `ImageRig`). */
   function makeE8Rig(options: ImageRigOptions = {}): ImageRig {
-    const root = imageFs.mkdtempSync(imagePath.join(imageTmpdir(), 'ci-run-lifecycle-e8-'))
+    const root = imageFs.realpathSync(imageFs.mkdtempSync(imagePath.join(imageTmpdir(), 'ci-run-lifecycle-e8-')))
     imageRoots.push(root)
     const tempDir = imagePath.join(root, 'tmp')
     const home = imagePath.join(root, 'home')
@@ -1757,6 +1794,7 @@ describe('image preparation: the run\'s images and tags', () => {
                     files.makeDirectory(imagePath.dirname(path))
                     imageFs.symlinkSync(target, path)
                   }
+                  script.afterWrite?.(path)
                 },
               }
         recorder.answer(npmPackArgs(packageDir), answer, { times: 1 })
@@ -1796,6 +1834,60 @@ describe('image preparation: the run\'s images and tags', () => {
       expect(PACKAGE_TARBALL_MODE).toBe(0o444)
     })
 
+    test.each(['tree', 'destination', 'candidate', 'ad-source', 'kit equal', 'kit inside', 'kit parent', 'kit alias', 'kit link/..'] as const)(
+      'pre-admission %s overlap prevents pack, digest and build side effects', async source => {
+        const rig = makeE8Rig()
+        const candidate = imagePath.join(rig.env.HOME!, 'candidate')
+        imageFs.mkdirSync(candidate)
+        const ordinary = {
+          tree: imagePath.join(rig.worktreeRoot, 'docs', 'login'), destination: imagePath.join(rig.runDir, PACKAGE_DIR_NAME),
+          candidate, 'ad-source': rig.env.CSCB_AD_SRC_DIR!,
+        }
+        const env = { ...rig.env }
+        if (source === 'tree' || source === 'destination' || source === 'candidate' || source === 'ad-source') {
+          env.CODEX_HOME = ordinary[source]
+        } else {
+          const login = imageHelper.makeFakeCodexHome(rig.env.HOME!)
+          const inside = join(login.home, 'kit'), alias = join(rig.tempDir, 'alias')
+          imageFs.mkdirSync(inside)
+          imageFs.symlinkSync(inside, alias)
+          env.CODEX_HOME = login.home
+          env.CSCB_AD_KIT_DIR = {
+            'kit equal': login.home, 'kit inside': inside, 'kit parent': rig.env.HOME!,
+            'kit alias': alias, 'kit link/..': alias + '/..',
+          }[source]
+        }
+        if (source !== 'candidate') {
+          const hash = spyOn(imageCrypto, 'createHash')
+          let packed: imageRunner.PackageStage
+          try {
+            packed = await packPackage({ ...rig.deps, env }, rig.runDir, rig.state)
+            expect(hash).not.toHaveBeenCalled()
+          } finally { hash.mockRestore() }
+          imageAssertNoLeak(packed)
+          expect(packed.ok).toBe(false)
+          if (!packed.ok) expect(packed.refusal.summary).toContain('separate from all build inputs')
+          expect([rig.state.packingStartedAtMs, rig.state.tarballPath, rig.state.packageSha256]).toEqual([null, null, null])
+          expect(imageFs.existsSync(imagePath.join(rig.runDir, PACKAGE_DIR_NAME))).toBe(false)
+        }
+        if (source !== 'candidate' && source !== 'destination') {
+          const base = imageRunner.startBaseBuildStep({ ...rig.deps, env }, rig.log)
+          expect(base.pid).toBeNull()
+          expect((await base.result).exitCode).toBe(imageRunner.SPAWN_FAILED_EXIT_STATUS)
+          expect(rig.logLines.join('\n')).toContain('separate from all build inputs')
+        }
+        if (source !== 'destination') {
+          const result = await imageRunner.buildTestImage({ ...rig.imagesContext,
+            ...(source === 'candidate' ? { adCandidateDist: candidate } : {}),
+            docker: { ...rig.imagesContext.docker, env } }, rig.state)
+          imageAssertNoLeak(result)
+          expect(result.failure?.line).toContain('separate from all build inputs')
+          expect(result.outcome.kind).not.toBe('built')
+        }
+        expect(rig.recorder.spawns()).toEqual([])
+        imageAssertNoLeak({ state: rig.state, log: rig.logLines, files: imageWrittenFile(rig.runDir) })
+      })
+
     test('npm pack is spawned once, in the worktree, with the runner\'s environment unchanged and the run\'s package/ (0700) as destination', async () => {
       const rig = makeE8Rig()
       rig.answerNpmPack()
@@ -1819,10 +1911,17 @@ describe('image preparation: the run\'s images and tags', () => {
       imageAssertNoLeak(packageOutputs(rig, stage))
     })
 
-    test('the tarball npm names is left under package/, mode 0444, its bytes unchanged and its recorded SHA-256 the digest of those bytes', async () => {
+    test.each(['', '\n', '\r\n'])('the single npm basename ending in %j is chmod-ed and hashed through its descriptor', async ending => {
       const rig = makeE8Rig()
-      const plan = rig.answerNpmPack()
-      const stage = await packPackage(rig.deps, rig.runDir, rig.state)
+      const plan = rig.answerNpmPack({ stdout: IMAGE_TARBALL_NAME + ending })
+      const chmod = spyOn(imageFs, 'fchmodSync'), read = spyOn(imageFs, 'readFileSync')
+      let stage: imageRunner.PackageStage
+      try {
+        stage = await packPackage(rig.deps, rig.runDir, rig.state)
+        imageAssertNoLeak(stage)
+        expect(chmod.mock.calls).toEqual([[expect.any(Number), PACKAGE_TARBALL_MODE]])
+        expect(read.mock.calls.map(call => call[0])).toEqual([chmod.mock.calls[0]![0]])
+      } finally { read.mockRestore(); chmod.mockRestore() }
 
       const digest = imageCreateHash('sha256').update(plan.bytes).digest('hex')
       expect(digest).toHaveLength(SHA256_HEX_LENGTH)
@@ -1834,6 +1933,66 @@ describe('image preparation: the run\'s images and tags', () => {
       expect(imageFs.lstatSync(plan.tarballPath).mode & 0o7777).toBe(PACKAGE_TARBALL_MODE)
       expect([...imageFs.readFileSync(plan.tarballPath)]).toEqual([...plan.bytes])
       imageAssertNoLeak(packageOutputs(rig, stage))
+    })
+
+    test.each(['hard-linked login', 'extra entry', 'replaced parent', 'foreign owner', 'replaced during hash'] as const)(
+      'npm refuses unsafe package output (%s) without publishing a tarball', async kind => {
+        const rig = makeE8Rig()
+        const login = imageHelper.makeFakeCodexHome(rig.root)
+        const saved = join(rig.root, 'original')
+        const plan = rig.answerNpmPack({ afterWrite(path) {
+          if (kind === 'hard-linked login') { unlinkSync(path); linkSync(login.auth, path) }
+          if (kind === 'extra entry') writeFileSync(join(rig.packageDir, 'unexpected'), '')
+          if (kind === 'replaced parent') {
+            imageFs.renameSync(rig.packageDir, saved)
+            mkdirSync(rig.packageDir, { mode: 0o700 })
+            imageFs.renameSync(join(saved, IMAGE_TARBALL_NAME), path)
+          }
+        } })
+        const stat = imageFs.lstatSync, chmod = imageFs.fchmodSync
+        const owner = spyOn(imageFs, 'lstatSync').mockImplementation(((...args: Parameters<typeof stat>) => {
+          const st = stat(...args)
+          if (kind === 'foreign owner' && args[0] === plan.tarballPath && st) st.uid++
+          return st
+        }) as typeof stat)
+        const change = spyOn(imageFs, 'fchmodSync').mockImplementation((fd, mode) => {
+          chmod(fd, mode)
+          if (kind === 'replaced during hash') {
+            imageFs.renameSync(plan.tarballPath, saved)
+            writeFileSync(plan.tarballPath, plan.bytes, { mode: PACKAGE_TARBALL_MODE })
+          }
+        })
+        try {
+          const stage = await packPackage(rig.deps, rig.runDir, rig.state)
+          imageAssertNoLeak({ stage, state: rig.state, lines: rig.logLines })
+          expect(stage).toEqual({ ok: false, refusal: buildRefusal(null, npmPackNoTarballReason(rig.packageDir)) })
+          expect(change).toHaveBeenCalledTimes(kind === 'replaced during hash' ? 1 : 0)
+          expect([rig.state.tarballPath, rig.state.packageSha256]).toEqual([null, null])
+        } finally { change.mockRestore(); owner.mockRestore() }
+        expect(statSync(login.auth).mode & 0o777).toBe(0o600)
+        expect(readFileSync(login.auth).equals(fakeCodexGrant().bytes)).toBe(true)
+        if (kind === 'hard-linked login') unlinkSync(plan.tarballPath)
+        imageAssertNoLeak(imageWrittenFile(rig.runDir))
+      })
+
+    test.skipIf(!mkfifoAvailable())('npm refuses a FIFO before reading it (requires mkfifo)', () => {
+      const rig = makeE8Rig(), home = rig.env.HOME!, fifo = join(rig.root, 'fifo')
+      makeFifo(fifo)
+      const child = runInFakeHome({ home, tools: [], timeoutMs: 2000, modulePath: join(import.meta.dir, '../scripts/ci-run.ts'),
+        input: { fifo, home, run: rig.runDir, repo: rig.worktreeRoot, name: IMAGE_TARBALL_NAME }, call: `
+          const { renameSync } = await import('node:fs')
+          const stage = await mod.packPackage({ worktreeRoot: input.repo, env: { HOME: input.home }, clock: { now: () => 0 },
+            spawn({ argv }) {
+              renameSync(input.fifo, argv.at(-1) + '/' + input.name)
+              return { result: Promise.resolve({ exitCode: 0, stdout: Buffer.from(input.name), stderr: '' }) }
+            },
+          }, input.run, {})
+          console.log(JSON.stringify(stage))` })
+      expect(child.observedHomedir).toBe(home)
+      imageAssertNoLeak(child)
+      expect(child.status).toBe(0)
+      expect(child.stderr).toBe('')
+      expect(JSON.parse(child.payloadStdout)).toEqual({ ok: false, refusal: buildRefusal(null, npmPackNoTarballReason(rig.packageDir)) })
     })
 
     test('packing writes nothing into the worktree: its snapshot, with the option, is the same before and after', async () => {
@@ -1865,6 +2024,9 @@ describe('image preparation: the run\'s images and tags', () => {
       ['exit 0 with no output and no tarball', { stdout: '', writes: 'nothing' }, (rig) => ({ reason: npmPackNoTarballReason(rig.packageDir), names: [rig.packageDir] })],
       ['exit 0 naming a tarball it did not write', { writes: 'nothing' }, (rig) => ({ reason: npmPackNoTarballReason(rig.packageDir), names: [rig.packageDir] })],
       ['exit 0 naming a written file that is not a .tgz', { fileName: 'e8-test-package-1.2.3.tar' }, (rig) => ({ reason: npmPackNoTarballReason(rig.packageDir), names: [rig.packageDir] })],
+      ['multiple output lines', { stdout: `other.tgz\n${IMAGE_TARBALL_NAME}\n` }, rig => ({ reason: npmPackNoTarballReason(rig.packageDir), names: [rig.packageDir] })],
+      ['an option-like basename', { fileName: '-option.tgz' }, rig => ({ reason: npmPackNoTarballReason(rig.packageDir), names: [rig.packageDir] })],
+      ['an invalid UTF-8 basename', { fileName: 'bad\uFFFD.tgz', stdout: Buffer.from([98, 97, 100, 255, 46, 116, 103, 122]) }, rig => ({ reason: npmPackNoTarballReason(rig.packageDir), names: [rig.packageDir] })],
       [
         'exit 0 naming a tarball outside package/ by a path',
         { at: `../${IMAGE_TARBALL_NAME}`, stdout: `../${IMAGE_TARBALL_NAME}\n` },
@@ -1878,6 +2040,7 @@ describe('image preparation: the run\'s images and tags', () => {
       const rig = makeE8Rig()
       rig.answerNpmPack(script)
       const stage = await packPackage(rig.deps, rig.runDir, rig.state)
+      imageAssertNoLeak(packageOutputs(rig, stage))
       const { reason, names } = expected(rig)
       expect(stage).toEqual({ ok: false, refusal: buildRefusal(null, reason) })
       if (!stage.ok) {
@@ -1887,7 +2050,6 @@ describe('image preparation: the run\'s images and tags', () => {
       expect([rig.state.tarballPath, rig.state.packageSha256]).toEqual([null, null])
       expect(rig.state.packingStartedAtMs).toBe(IMAGE_START_MS)
       expect(rig.recorder.argvs()).toEqual([npmPackArgs(rig.packageDir)])
-      imageAssertNoLeak(packageOutputs(rig, stage))
     })
 
     test('a package/ already in the run directory is a refusal naming it, and npm pack is never spawned', async () => {
@@ -2108,6 +2270,20 @@ describe('image preparation: the run\'s images and tags', () => {
         readonly spawned: (rig: ImageRig) => readonly (readonly string[])[]
       }
 
+      test('a missing base with a selected kit still refuses an overlapping release checkout before Git', async () => {
+        const rig = makeE8Rig()
+        const login = imageHelper.makeFakeCodexHome(rig.adSourceDir)
+        const kit = join(rig.root, 'kit')
+        imageFs.mkdirSync(kit)
+        const env = { ...rig.env, ...login.env, CSCB_AD_KIT_DIR: kit }
+        const stage = await checkBaseImage({ ...rig.deps, env }, rig.state)
+        imageAssertNoLeak({ stage, log: rig.logLines, state: rig.state })
+        expect(stage).toEqual({ ok: false, refusal: buildRefusal(null, 'Codex login home must be separate from all build inputs.') })
+        const image = rig.baseImageName()
+        expect(rig.state.baseImage).toEqual({ kind: 'missing', image, missingAtMs: IMAGE_START_MS })
+        expect(rig.recorder.argvs()).toEqual([imageRunner.imageInspectArgs([image])])
+      })
+
       const FAILING_PREREQUISITES: readonly (readonly [string, FailingPrerequisite])[] = [
         [
           'CSCB_AD_SRC_DIR unset',
@@ -2327,7 +2503,7 @@ describe('image preparation: the run\'s images and tags', () => {
         expect(baseBuildStepProblems(text)).toEqual([...problems])
       })
 
-      test('non-AD build lines retain the original CI skill commands and current base tag; AD source selection is covered by runtime and layout checks', () => {
+      test('the base step keeps the historical commands outside AD selection and checks inputs before staging and building', () => {
         const commit = /commands at ([0-9a-f]{7,40})\b/.exec(STEP_TEXT)?.[1]
         // Test data: fixes the commit the step's lines were moved from.
         expect(commit).toBe('946be79')
@@ -2368,25 +2544,66 @@ describe('image preparation: the run\'s images and tags', () => {
         // The historical tag stays in history; only its value follows a base-image version bump.
         expect(moved.filter((line) => /^BASE_TAG=/.test(line))).toHaveLength(1)
         expect(STEP_TEXT.match(/^BASE_TAG=(\S+)/m)?.[1]).toBe(BASE_IMAGE)
-        const current = moved.map((line) => line.replace(/^BASE_TAG=\S+/, `BASE_TAG=${BASE_IMAGE}`))
+        const historicalPin = `  AD_VERSION="$(sed -n 's/^ARG AD_VERSION=//p' docker/Dockerfile.test.base)"`
+        expect(moved.filter(line => line === historicalPin)).toHaveLength(1)
+        const checkedPin = String.raw`  AD_VERSION="$(bun --no-env-file -e '
+    import { realpathSync } from "node:fs"
+    import { resolve } from "node:path"
+    import { readCodexConfig as readCheckedText } from "./ci-live/lib/codex-auth.ts"
+    const recipe = "docker/Dockerfile.test.base"
+    if (realpathSync.native(recipe) !== resolve(recipe)) process.exit(1)
+    const pins = readCheckedText(recipe, 1024 * 1024).split("\n").filter(line => /^\s*ARG\s+AD_VERSION(?:=|\s|$)/i.test(line))
+    if (pins.length !== 1 || !/^ARG AD_VERSION=\d+\.\d+\.\d+$/.test(pins[0])) process.exit(1)
+    process.stdout.write(pins[0].split("=")[1])
+  ' 2>/dev/null)" || AD_VERSION=""`
+        const current = moved.flatMap(line => line === historicalPin ? checkedPin.split('\n')
+          : line.replace(/^BASE_TAG=\S+/, `BASE_TAG=${BASE_IMAGE}`))
 
-        // The step's own lines: the shebang, its header and its note, every one a comment at column 0.
-        const stepLines = STEP_TEXT.replace(/\n$/, '').split('\n')
+        // Both AD sources share one guarded allocation, checked before either stages files.
+        const allocation = moved.find(line => line.startsWith('  AD_INSTALL_CTX='))
+        expect(allocation).toBeDefined()
+        expect(STEP_TEXT.match(/^  AD_INSTALL_CTX="\$\(mktemp .*$/gm)).toEqual([allocation + ' || exit 1'])
+        expect(STEP_TEXT).toContain([
+          allocation + ' || exit 1',
+          '  trap \'rm -rf "${AD_INSTALL_CTX}"\' EXIT',
+          '  check_base_inputs "$AD_INSTALL_CTX" || exit 1',
+          '  if [ -n "${CSCB_AD_KIT_DIR:-}" ]; then',
+        ].join('\n'))
+        expect(STEP_TEXT.match(/^check_base_inputs \|\| exit 1$/gm)).toHaveLength(1)
+        expect(STEP_TEXT.match(/^  check_base_inputs "\$AD_INSTALL_CTX" \|\| exit 1$/gm)).toHaveLength(1)
+        expect(STEP_TEXT.match(/^  if ! check_base_inputs "\$AD_INSTALL_CTX"; then$/gm)).toHaveLength(1)
+        // Only this exact prologue may precede the historical build commands.
+        const sourcedRefusal = [
+          'if (return 0 2>/dev/null); then',
+          "  builtin printf '%s\\n' 'non-runnable: sourcing is unsupported. Run bash scripts/ci-base-build.sh.' >&2",
+          '  return 1',
+          'fi',
+          '',
+        ].join('\n')
+        expect(STEP_TEXT.split(sourcedRefusal)).toHaveLength(2)
+        expect(STEP_TEXT.replace(/^(?:#.*\n)+/, '').startsWith(`${sourcedRefusal}BASE_TAG=`)).toBe(true)
+        const original = STEP_TEXT.replace(sourcedRefusal, '')
+          .replace(/^check_base_inputs\(\) \{[\s\S]*?^check_base_inputs \|\| exit 1\n/m, '')
+          .replace(/^  if ! check_base_inputs "\$AD_INSTALL_CTX"; then\n    rm -rf "\$\{AD_INSTALL_CTX\}"\n    exit 1\n  fi\n/m, '')
         const outsideAdSelection = (lines: string[]): string[] => {
-          const start = lines.findIndex(line => line.includes('# The agent-director release'))
+          const start = lines.findIndex(line => line === '  AD_SOURCE=release' || line.startsWith('  # The install script:'))
           const end = lines.findIndex(line => line.includes('# The base layer fetches'))
           expect(start).toBeGreaterThan(0)
           expect(end).toBeGreaterThan(start)
           return [...lines.slice(0, start), ...lines.slice(end)]
             .filter(line => !line.startsWith('#') && !line.includes('--build-arg AD_SOURCE='))
         }
-        expect(outsideAdSelection(stepLines)).toEqual(outsideAdSelection(current))
+        expect(outsideAdSelection(original.trimEnd().split('\n'))).toEqual(outsideAdSelection(current))
       })
+
+      const unsafePins = ['symlink', 'hard link', 'malformed', 'duplicate', 'indented', 'lowercase', 'mixed case', 'tabs'] as const
 
       /** How the stubs behave in one run of the step. */
       interface StepStubs {
         /** The rig's options (the worktree's base Dockerfile, `CSCB_AD_SRC_DIR`). */
         readonly options?: ImageRigOptions
+        readonly recipe?: typeof unsafePins[number]
+        readonly unsafe?: 'nested' | 'linked' | 'hardlink' | 'normalized' | 'ad-source' | 'inventory' | 'linked-inventory'
         /** Leave `CSCB_AD_SRC_DIR` out of the step's environment. */
         readonly noSourceDir?: boolean
         /** The stub git's tag-check exit (default 0). */
@@ -2434,6 +2651,13 @@ describe('image preparation: the run\'s images and tags', () => {
         const stubDir = imagePath.join(rig.root, 'e8b-stub-bin')
         imageFs.mkdirSync(stubDir)
         for (const tool of STEP_PLAIN_TOOLS) imageFs.symlinkSync(toolPath(tool), imagePath.join(stubDir, tool))
+        imageFs.symlinkSync(process.execPath, imagePath.join(stubDir, 'bun'))
+        for (const name of ['scripts/codex-login.ts', 'ci-live/lib/codex-auth.ts', 'ci-live/lib/codex-login-bridge.ts',
+          'ci-live/lib/redact.ts', 'ci-live/lib/strict-names.ts', 'src/codex-config-keys.ts', 'docker/Dockerfile.test.base.dockerignore']) {
+          const target = imagePath.join(rig.worktreeRoot, name)
+          imageFs.mkdirSync(imagePath.dirname(target), { recursive: true })
+          imageFs.copyFileSync(imagePath.join(BASE_BUILD_REPO_ROOT, name), target)
+        }
         const callLog = imagePath.join(rig.root, 'e8b-stub-calls.log')
         imageFs.writeFileSync(callLog, '')
         const token = imageFakeToken('', 'e8b-gh-stub')
@@ -2471,6 +2695,48 @@ describe('image preparation: the run\'s images and tags', () => {
           BASE_BUILD_GH_TOKEN: token,
         }
         if (stubs.noSourceDir !== true) extras[AD_SOURCE_DIR_VARIABLE] = rig.adSourceDir
+        if (stubs.recipe) {
+          const recipe = rig.worktree.baseDockerfilePath
+          const pin = imageFs.readFileSync(recipe, 'utf8').split('\n').find(line => line.startsWith(AD_VERSION_ARG_PREFIX))!
+          expect(pin).toBeDefined()
+          if (stubs.recipe === 'malformed') imageFs.writeFileSync(recipe, pin + '-invalid\n')
+          else if (stubs.recipe === 'symlink' || stubs.recipe === 'hard link') {
+            const target = imagePath.join(rig.root, 'outside-recipe')
+            imageFs.renameSync(recipe, target)
+            imageFs.utimesSync(target, 1, 1)
+            if (stubs.recipe === 'symlink') imageFs.symlinkSync(target, recipe)
+            else imageFs.linkSync(target, recipe)
+          } else {
+            const duplicate = {
+              duplicate: pin, indented: '  ' + pin, lowercase: pin.toLowerCase(),
+              'mixed case': pin.replace('ARG AD_VERSION', 'ArG Ad_VeRsIoN'), tabs: pin.replace(' ', '\t'),
+            }[stubs.recipe]
+            imageFs.writeFileSync(recipe, pin + '\n' + duplicate + '\n')
+          }
+        }
+        if (stubs.unsafe) {
+          const inventory = imagePath.join(rig.worktreeRoot, 'docker/Dockerfile.test.base.dockerignore')
+          if (stubs.unsafe.endsWith('inventory')) {
+            imageFs.unlinkSync(inventory)
+            if (stubs.unsafe === 'linked-inventory') imageFs.symlinkSync(STEP_PATH, inventory)
+          } else {
+            const login = lifecycleHelper.makeFakeCodexHome(rig.root)
+            extras.CODEX_HOME = login.home
+            if (stubs.unsafe === 'nested') extras.CODEX_HOME = imagePath.join(rig.worktreeRoot, 'tests/private')
+            if (stubs.unsafe === 'ad-source') extras.CODEX_HOME = imagePath.join(rig.adSourceDir, 'private')
+            if (stubs.unsafe === 'hardlink') imageFs.linkSync(login.auth, imagePath.join(rig.worktreeRoot, 'docker/other'))
+            if (stubs.unsafe === 'linked') {
+              const target = imagePath.join(rig.worktreeRoot, 'docker/other')
+              imageFs.renameSync(login.auth, target)
+              imageFs.symlinkSync(target, login.auth)
+            }
+            if (stubs.unsafe === 'normalized') {
+              imageFs.symlinkSync(rig.worktreeRoot, imagePath.join(rig.root, 'input'))
+              imageFs.symlinkSync(imagePath.join(rig.worktreeRoot, 'docker'), imagePath.join(rig.root, 'jump'))
+              extras.CODEX_HOME = rig.root + '/jump/../input'
+            }
+          }
+        }
 
         const child = Bun.spawnSync({
           cmd: [toolPath('bash'), STEP_PATH],
@@ -2507,6 +2773,52 @@ describe('image preparation: the run\'s images and tags', () => {
       /** Default release-path refusals; isolated kit refusal cases live in ci-ad-runtime.test.ts. */
       const NON_RUNNABLE_LINES = [...STEP_TEXT.matchAll(/^\s*echo "(non-runnable: [^"]*)" >&2$/gm)].map((m) => m[1]!)
         .filter(line => /docker\/Dockerfile|CSCB_AD_SRC_DIR|could not extract/.test(line))
+
+      test.each(['nested', 'linked', 'hardlink', 'normalized', 'ad-source', 'inventory', 'linked-inventory'] as const)(
+        'base inventory rejects %s before git, credentials and build', unsafe => {
+          const result = runStep({ unsafe })
+          expect(result.exitCode).toBe(1)
+          expect(result.calls).toEqual([])
+          expect(result.stderr).toContain(unsafe.endsWith('inventory') ? 'base build input inventory unavailable' : 'separate from all build inputs')
+          expectNoBuildNoContextNoLeak(result)
+        }, BASE_BUILD_CASE_TIMEOUT_MS)
+
+      test.each([...unsafePins])(
+        'base pin refuses %s before git, credentials or build', recipe => {
+          const run = runStep({ recipe })
+          imageAssertNoLeak({ stdout: run.stdout, stderr: run.stderr, calls: run.calls })
+          expect(run.exitCode).toBe(1)
+          expect(run.stdout).toBe('')
+          expect(run.stderr).toBe('non-runnable: docker/Dockerfile.test.base sets no ARG AD_VERSION: run /ci from the repo root\n')
+          expect(run.calls).toEqual([])
+          expect(contextsLeft(run)).toEqual([])
+          if (recipe === 'symlink' || recipe === 'hard link') {
+            expect(statSync(join(run.rig.root, 'outside-recipe')).atimeMs).toBe(1000)
+          }
+        }, BASE_BUILD_CASE_TIMEOUT_MS)
+
+      test('base ignore admits exactly the four checkout COPY sources', () => {
+        const read = (name: string) => imageFs.readFileSync(imagePath.join(BASE_BUILD_REPO_ROOT, name), 'utf8')
+        const allowed = read(BASE_DOCKERFILE_PATH + '.dockerignore').split('\n').filter(line => line && !line.startsWith('#'))
+        expect(allowed).toEqual(['**', '!docker/ubuntu-apt-install.sh', '!docker/ad-client-check.sh', '!docker/install-real-agents.sh', '!docker/install-real-codex.sh'])
+        const copies = read(BASE_DOCKERFILE_PATH).split('\n').filter(line => line.startsWith('COPY '))
+        expect(copies.flatMap(line => line.split(/\s+/).slice(1, -1).filter(word => word.startsWith('docker/'))).map(path => '!' + path).sort()).toEqual(allowed.slice(1).sort())
+      })
+
+      test.each(['test', 'test.candidate', 'real-agent'])('the %s build context copies only the shared login helpers and the credential detector and excludes runtime data', recipe => {
+        const path = imagePath.join(BASE_BUILD_REPO_ROOT, 'docker', 'Dockerfile.' + recipe)
+        const rules = imageFs.readFileSync(path + '.dockerignore', 'utf8').split('\n').filter(line => line && !line.startsWith('#'))
+        const helpers = ['ci-live/lib/codex-auth.ts', 'ci-live/lib/codex-login-bridge.ts', 'ci-live/lib/credential-text.ts']
+        expect(rules[0]).toBe('**')
+        expect(rules.filter(line => line.startsWith('!ci-live'))).toEqual(helpers.map(name => '!' + name))
+        expect(rules.slice(-5)).toEqual(['**/.codex', '**/auth.json', '**/.cscb-login', '**/codex-login.lock', '**/.cscb-consumer'])
+        const copies = imageFs.readFileSync(path, 'utf8').split('\n').filter(line => line.startsWith('COPY '))
+        expect(copies.filter(line => line.includes('ci-live'))).toEqual([`COPY ${helpers.join(' ')} /ci-live/lib/`])
+        if (recipe === 'real-agent') {
+          expect(rules).toContain('!scripts/codex-auth-evidence.ts')
+          expect(copies).toContain('COPY scripts/codex-auth-evidence.ts /opt/cscb-ci/')
+        }
+      })
 
       /** A `non-runnable:` line with its `${NAME}` references expanded from `values`. */
       function expanded(line: string, values: Readonly<Record<string, string>>): string {
@@ -5577,7 +5889,15 @@ describe('shard management: the final reading and shard retirement ()', () => {
 import * as lifecycleFs from 'node:fs'
 import * as lifecyclePath from 'node:path'
 import * as e13 from '../scripts/ci-run.ts'
+import * as verdictReader from '../scripts/ci-verdict.ts'
+import { scanCopiedFiles } from '../scripts/sched-lanes/collab1.ts'
+import { assertExportableEvidence } from '../scripts/sched-lanes/collab1-remote.ts'
+import { copyCheckedTree } from '../scripts/sched-lanes/context.ts'
+import { CODEX_CI_ARGS } from '../scripts/sched-lanes/settings.ts'
+import { scrubDiagnosticText } from './real-agent/ai-failure-diagnostics.ts'
 import * as lifecycleHelper from './test-helpers/ci-run.ts'
+import { fakeCodexGrant, replacePrivateLogin } from './test-helpers/ci-run.ts'
+import { codexConsumers } from '../scripts/codex-auth-evidence.ts'
 import * as lifecycleCredentials from './test-helpers/credentials.ts'
 import * as lifecycleClock from './test-helpers/fake-clock.ts'
 import * as latestAd from '../scripts/lib/ad-latest.ts'
@@ -5595,7 +5915,7 @@ describe('the run lifecycle: the composed run (to)', () => {
   /** Test data: the fake clock's start, the runner's start. */
   const START_MS = Date.UTC(2026, 9, 8, 14, 0, 0)
   /** Test data: the runner's user ID. */
-  const UID = 1000
+  const UID = process.getuid!()
   const MS_PER_MINUTE = 60_000
   /** The run's secret values, each a `fakeToken` with its own suffix. */
   const SECRETS = {
@@ -5673,6 +5993,10 @@ describe('the run lifecycle: the composed run (to)', () => {
     readonly scriptLog?: (fileName: string) => string
     /** Its `docker run` fails, leaving its container created, as Docker does. */
     readonly failsToStart?: boolean
+    readonly storage?: Partial<lifecycleHelper.FakeInspection>
+    readonly writer?: 'missing' | 'unstopped' | 'invalid' | 'cleanup' | 'exited' | 'unsealed'
+    readonly refresh?: string
+    readonly observe?: (step: string, auth: string) => void
   }
 
   interface LifecycleRunOptions {
@@ -5700,7 +6024,7 @@ describe('the run lifecycle: the composed run (to)', () => {
     /** How long a shard's `docker run` takes to answer, by its assigned scripts; default 0. */
     readonly dockerRunDelayMs?: (assigned: readonly string[]) => number
     /** Dependencies over the defaults. */
-    readonly deps?: Partial<Pick<e13.RunnerDeps, 'readVolume' | 'readPasswordFile' | 'codexLogin' | 'fetchAd' | 'readAdBaseRecord'>>
+    readonly deps?: Partial<Pick<e13.RunnerDeps, 'readVolume' | 'readPasswordFile' | 'codexLogin' | 'fetchAd' | 'readAdBaseRecord' | 'onCodexTestFailure'>>
     /** Called after each event of this run is recorded. */
     readonly onEvent?: (event: LifecycleEvent, run: LifecycleRun) => void
   }
@@ -5831,13 +6155,14 @@ describe('the run lifecycle: the composed run (to)', () => {
   const install = JSON.stringify(e13.CODEX_RELEASE)
 
   function gateLog(file: string) {
-    if (file === codexScript) return `recorded: codex-native ${install}\nrecorded: codex-model test/model:1\n`
-    if (file === 'test-78-fmk-real-codex-bot.sh') return `recorded: codex-bot native=${install} model=test/model:1\n`
+    const proof = () => lifecycleHelper.fakeAuthLines(file).join('\n') + '\n'
+    if (file === codexScript) return `recorded: codex-native ${install}\nrecorded: codex-model test/model:1\n` + proof()
+    if (file === 'test-78-fmk-real-codex-bot.sh') return `recorded: codex-bot native=${install} model=test/model:1\n` + proof()
     return ''
   }
 
   function codexFixtures(host: LifecycleHost) {
-    const login = lifecycleHelper.makeFakeCodexLogin(host.clock, UID)
+    const login = lifecycleHelper.makeFakeCodexLogin(host.clock, UID, lifecyclePath.join(host.home, '.codex/auth.json'))
     for (const token of Object.values(login.tokens)) host.codexLoginValues.add(token)
     const probe = { uid: UID, output: install + '\n', exitCode: 0 }
     host.recorder.answerWhen(request => request.argv.includes('codex-probe') && request.argv.includes('testuser'), request => ({
@@ -5849,7 +6174,7 @@ describe('the run lifecycle: the composed run (to)', () => {
 
   /** Builds a host (see `LifecycleHost`). */
   function lifecycleHost(options: LifecycleHostOptions = {}): LifecycleHost {
-    const root = lifecycleFs.mkdtempSync(lifecyclePath.join(lifecycleTmpdir(), 'ci-run-lifecycle-e13-'))
+    const root = lifecycleFs.realpathSync(lifecycleFs.mkdtempSync(lifecyclePath.join(lifecycleTmpdir(), 'ci-run-lifecycle-e13-')))
     lifecycleRoots.push(root)
     const tempDir = lifecyclePath.join(root, 'tmp')
     const adSourceDir = lifecyclePath.join(root, 'agent-director-src')
@@ -6002,6 +6327,20 @@ describe('the run lifecycle: the composed run (to)', () => {
       const rest = runnerArguments.slice(2)
       return rest.filter((arg, i) => arg !== '--keep-going' && arg !== e13.RUNNER_FAIL_OPTION && rest[i - 1] !== e13.RUNNER_FAIL_OPTION)
     }
+    let protectedRun: { script: string; id: string; plan: LifecycleShardPlan } | undefined
+    let driver: ReturnType<typeof lifecycleHelper.fakeLoginDriver> | undefined
+    let sealed = false
+    host.recorder.answerWhen(request => request.argv[0] === 'docker' && request.argv[1] === 'exec' &&
+      request.argv[4] === protectedRun?.id, request => {
+      if (!driver || !protectedRun || protectedRun.plan.writer === 'unsealed' ||
+          request.argv.join(' ') !== `docker exec --user testuser ${protectedRun.id} bun /ci-live/lib/codex-login-bridge.ts seal /tmp`) return { exitCode: 1 }
+      try {
+        driver.session.seal()
+        sealed = true
+        protectedRun.plan.observe?.('seal', driver.auth)
+        return { exitCode: 0 }
+      } catch { return { exitCode: 1 } }
+    })
     registerShards(runId, (runnerArguments) => {
       const k = Number(runnerArguments[0])
       const canary = runnerArguments[1]!
@@ -6012,6 +6351,8 @@ describe('the run lifecycle: the composed run (to)', () => {
       const shardDir = e13.shardSubdirectoryPath(runDir, k)
       const cgroupPath = `/docker/e13-${e13.formatOwner(owner)}-s${k}`
       host.readings.cgroups.writeContainer(cgroupPath, { currentBytes: 300_000_000 + k, anonBytes: 200_000_000 + k, fileBytes: 50_000_000, inactiveFileBytes: 10_000_000, pidCount: 20 + k, oomKillCount: 0 })
+      const script = assigned.find(file => file.includes('-fmk-real-codex'))
+      if (script) protectedRun = { script, plan, id: lifecycleHelper.hexValue(name, e13.SHA256_HEX_LENGTH) }
       shardStarts.set(k, host.clock.now())
       assignedOf.set(k, assigned)
       const write = (fileName: string, text: string): void => lifecycleFs.writeFileSync(lifecyclePath.join(shardDir, fileName), text)
@@ -6026,7 +6367,8 @@ describe('the run lifecycle: the composed run (to)', () => {
           write(e13.DEPENDENCY_FINGERPRINT_FILE_NAME, lifecycleHelper.hexRecordText(FINGERPRINT, e13.SHA256_HEX_LENGTH))
           for (const fileName of assigned) write(`${fileName}${e13.SCRIPT_LOG_SUFFIX}`, plan.scriptLog?.(fileName) ?? gateLog(fileName) + `${fileName}: the script's output\n`)
           write(e13.RESULT_FILE_NAME, lifecycleHelper.resultFileText({ events: plan.finished?.(assigned) ?? lifecyclePassEvents(assigned) }))
-          host.docker.exitContainer(name, { exitCode: 0 })
+          // The protected entrypoint waits for an explicit seal and host retirement.
+          if (!script || plan.writer === 'exited') host.docker.exitContainer(name, { exitCode: 0 })
         }, endsAfterMs)
       }
       const mounts = e13.shardMounts(runFaults, runDir, k, tarballPath).map((mount) => ({ source: mount.source, target: mount.target, rw: !mount.readOnly }))
@@ -6038,7 +6380,8 @@ describe('the run lifecycle: the composed run (to)', () => {
           id: lifecycleHelper.hexValue(name, e13.SHA256_HEX_LENGTH),
           process: { cgroup: lifecycleHelper.cgroupMembershipLine(cgroupPath) },
           logs: { stdout: `${e13.SHARD_DIR_PREFIX}${k}: the container's output\n` },
-          inspection: { mounts, pidsLimit: e13.SHARD_PIDS_LIMIT, nanoCpus: e13.CPUS_PER_SHARD * 1e9 },
+          inspection: { mounts, pidsLimit: e13.SHARD_PIDS_LIMIT, nanoCpus: e13.CPUS_PER_SHARD * 1e9,
+            ...(script ? { tmpfs: { '/tmp': e13.CODEX_TMPFS_OPTIONS }, ulimits: [{ Name: 'core', Soft: 0, Hard: 0 }], ...plan.storage } : {}) },
         },
       }
     })
@@ -6100,6 +6443,33 @@ describe('the run lifecycle: the composed run (to)', () => {
       readAdBaseRecord: options.deps?.readAdBaseRecord ?? (async (imageId: string) => { adRecordReads.push(imageId); return { ok: true, bytes: ad.recordBytes } }),
       spawn,
       codexLogin,
+      onCodexTestFailure: options.deps?.onCodexTestFailure,
+      retainCodexSecrets: values => { for (const value of values) host.codexLoginValues.add(value) },
+      async serveCodexLogin(control) {
+        if (!protectedRun) return control.fail()
+        const { script, plan } = protectedRun
+        const mount = lifecyclePath.join(host.home, '.codex/auth.json')
+        const active = lifecycleHelper.fakeLoginDriver(control, mount, host.root,
+          plan.writer === 'cleanup' ? { unlink() {} } : undefined)
+        driver = active
+        sealed = false
+        const note = (step: string) => plan.observe?.(step, active.auth)
+        note('prepare')
+        if (plan.writer !== 'missing') {
+          for (const instance of codexConsumers(script, 0)) {
+            active.activate(script, 0, instance)
+            note('activate')
+            if (plan.refresh) replacePrivateLogin(active.auth, plan.refresh)
+            if (plan.writer === 'invalid') lifecycleFs.writeFileSync(active.auth, lifecycleCredentials.fakeToken('', 'invalid'))
+            if (plan.writer === 'unstopped' || plan.endsAfterMs === null) break
+            active.session.observe(active.home)
+            note('stopped')
+            active.finish(true)
+            note('persisted')
+          }
+        }
+        return { async close() { note('close'); if (!sealed) control.fail() } }
+      },
       env,
       pid,
       uid: UID,
@@ -6362,7 +6732,7 @@ describe('the run lifecycle: the composed run (to)', () => {
       lifecycleCredentials.assertNoLeak(lifecycleOutputs(host, run))
     })
 
-    test('ordinary refusal scans existing artifacts and masks the appended path without rewriting the evidence', async () => {
+    test('ordinary refusal scans existing artifacts and withholds a sensitive path without rewriting the evidence', async () => {
       const host = lifecycleHost(), token = lifecycleCredentials.fakeToken('', 'refusal-artifact')
       const failure = 'synthetic npm pack failure'
       const run = fallbackRun(host, token, { env: { GH_TOKEN: undefined }, npmPack: { exitCode: 1, stderr: failure } })
@@ -6377,7 +6747,7 @@ describe('the run lifecycle: the composed run (to)', () => {
       expectCredentialSpawns(host, token)
       // The deliberate input artifact is the only excluded leak sink; public records must all be safe.
       await expectOrdinaryRefusal(host, run, e13.buildRefusal(null, e13.npmPackFailedReason(1, failure), [
-        e13.integrityFailure('secret-scan', `refusal-input-${e13.REDACTION_PLACEHOLDER}.log`, null).line,
+        e13.integrityFailure('secret-scan', 'credential in evidence name', null).line,
       ]))
     })
 
@@ -6743,7 +7113,7 @@ describe('the run lifecycle: the composed run (to)', () => {
 
   /** The status the runner writes for this run in `phase` with the deadline `minutes` from the start. */
   function lifecycleStatus(run: LifecycleRun, phase: 'build' | 'shards' | 'merge', minutes: number): RunStatus {
-    return e13.buildStatus({ runId: run.runId, pid: run.pid, startMs: START_MS, deadline: e13.statusDeadline(START_MS, minutes) }, phase)
+    return e13.buildStatus({ runId: run.runId, pid: run.pid, directoryId: e13.runDirectoryId(run.runDir), startMs: START_MS, deadline: e13.statusDeadline(START_MS, minutes) }, phase)
   }
 
   /** T, the run's largest shard limit in whole milliseconds, from its results' assignment. */
@@ -6789,6 +7159,180 @@ describe('the run lifecycle: the composed run (to)', () => {
       })
       return { run, login, probe }
     }
+    const bothGates = [codexScript, lifecycleHelper.realScriptFileName(78)]
+    // Run only the guard and result loop through the final cleanup retry.
+    // On the last script no skipped row can warn the host about lost evidence.
+    function unsafeLastScriptLog(root: string, retry: 'recorded' | 'verified' | 'uncertain' = 'recorded') {
+      const source = readFileSync(join(import.meta.dir, 'runner.sh'), 'utf8')
+      const guard = source.match(/^PERFORMANCE_EXCLUSIVE_PATTERN=[\s\S]+?^flock -s 9 .*$/m)![0]
+      const loop = source.match(/^failed=0\nunsafe_cleanup=0\n[\s\S]+?(?=^# --- Idle until)/m)![0]
+      const words = source.match(/^SCRIPT_LOG_SUFFIX=[\s\S]+?^FAIL_PREFIX=.*$/m)![0]
+      const log = e13.shardScriptLogPath(root, codexScript)
+      const trace = join(root, 'trace')
+      // Redirect only the safety append. Keep the original log readable for the leak scan.
+      if (retry !== 'recorded') symlinkSync('/dev/full', log + '.full')
+      const child = Bun.spawnSync(['/bin/bash', '-uc', `
+        umask 077
+        ${words}
+        INTEGRITY_RESULTS_MOUNT_TARGET=$HOME
+        tests_dir=$HOME
+        assigned=("$1")
+        declare -A outcomes dependencies=(["$1"]='')
+        fail_names=()
+        keep_going=1
+        retry=$2
+        PERFORMANCE_LOCK_TARGET=$HOME/guard
+        : > "$PERFORMANCE_LOCK_TARGET"
+        exec 8>"$HOME/trace"
+        flock() { echo "flock $*" >&8; command flock "$@"; }
+        ${guard}
+        # A separate open must still be blocked by the runner's lock on fd 9.
+        exec 7< "$PERFORMANCE_LOCK_TARGET"
+        require_guard() { command flock -xn 7; [[ $? == 1 ]] || exit 2; }
+        cleanups=0
+        is_in() { return 1; }
+        now_us() { echo 0; }
+        script_seconds() { echo 0.000; }
+        bash() { [[ $retry != recorded ]] && return 0; printf 'FAIL: ordinary failure'; return 1; }
+        verified_cleanup() {
+          require_guard
+          echo "cleanup $(( ++cleanups ))" >&8
+          if (( cleanups == 1 )); then
+            if [[ $retry != recorded ]]; then SCRIPT_LOG_SUFFIX+=.full; fi
+            return 1
+          fi
+          [[ $retry != uncertain ]]
+        }
+        write_result_line() { echo "$1"; }
+        ${loop}
+        if [[ $retry == uncertain ]]; then require_guard; fi
+        echo idle >&8
+        [[ $cleanups == 2 && $unsafe_cleanup == 1 ]]
+      `, 'runner-control', codexScript, retry], {
+        cwd: root, env: baseBuildHostSafeChildEnv(root, { tools: ['flock'] }), timeout: 2000, stdout: 'pipe', stderr: 'pipe',
+      })
+      lifecycleCredentials.assertNoLeak({
+        stdout: child.stdout, stderr: child.stderr,
+        log: lifecycleCredentials.writtenFile(log), trace: lifecycleCredentials.writtenFile(trace),
+      })
+      const afterRetry = { recorded: ['flock -u 9', 'idle'], verified: ['flock -u 9'], uncertain: ['idle'] }
+      expect(readFileSync(trace, 'utf8').trimEnd().split('\n')).toEqual([
+        'flock -s 9', 'cleanup 1', 'cleanup 2', ...afterRetry[retry],
+      ])
+      expect(child.exitCode).toBe(retry === 'verified' ? 1 : 0)
+      const stderr = child.stderr.toString()
+      if (retry === 'recorded') expect(stderr).toBe('')
+      else {
+        expect(stderr).toContain('No space left on device')
+        expect(stderr.endsWith(`${e13.FAIL_PREFIX}runner.sh: unsafe-cleanup\n`)).toBe(retry === 'uncertain')
+      }
+      const events: ResultEvent[] = [
+        { kind: 'start', fileName: codexScript },
+        { kind: 'end', fileName: codexScript, result: 'fail', seconds: 0 },
+      ]
+      if (retry === 'recorded') events.push({ kind: 'done' })
+      expect(child.stdout.toString()).toBe(e13.formatResultFile(events))
+      return readFileSync(log, 'utf8')
+    }
+
+    test.each(['verified', 'uncertain'] as const)(
+      'a failed safety append with %s cleanup retry withholds done and unlocks only after verification', retry => {
+        unsafeLastScriptLog(lifecycleHost().root, retry)
+      })
+
+    function pair(host: LifecycleHost, plan: LifecycleShardPlan, other: LifecycleShardPlan = {}) {
+      return codexRun(host, {
+        worktree: { scripts: [lifecycleHelper.realScriptFileName(1), ...bothGates] },
+        args: ['--shards', '2', '--keep-going', ...bothGates],
+        env: { ANTHROPIC_API_KEY: undefined, GH_TOKEN: undefined },
+        shard: k => k === 1 ? plan : other,
+      })
+    }
+
+    test('Codex keep-going persists a failed gate refresh before retirement and the next shard', async () => {
+      const host = lifecycleHost(), steps: string[] = []
+      const next = fakeCodexGrant('failed-gate')
+      const seen: boolean[] = []
+      const { run, login } = pair(host, {
+        refresh: 'failed-gate',
+        finished: assigned => lifecyclePassEvents(assigned).map(event => event.kind === 'end' && event.fileName === codexScript
+          ? { ...event, result: 'fail' } : event),
+        observe(step, auth) {
+          steps.push(step)
+          if (step === 'persisted') seen.push(!lifecycleFs.existsSync(auth) &&
+            lifecycleFs.readFileSync(lifecyclePath.join(host.home, '.codex/auth.json')).equals(next.bytes))
+        },
+      }, { observe(step, auth) {
+        if (step === 'activate') {
+          steps.push('next')
+          seen.push(!host.docker.container(e13.shardContainerName(run.owner, 1)) && lifecycleFs.readFileSync(auth).equals(next.bytes))
+        }
+      } })
+      await lifecycleRunToEnd(host, run)
+      expect(run.verdict()).toMatch(/^SELECTIVE \(test-1 test-41 test-78\): FAIL:/)
+      expect(steps).toEqual(['prepare', 'activate', 'stopped', 'persisted', 'activate', 'stopped', 'persisted', 'seal', 'close', 'next'])
+      expect(seen).toEqual([true, true, true])
+      expect(login.releases()).toBe(1)
+      expect(run.results()?.scripts.find(s => s.script === bothGates[1])?.result).toBe('pass')
+      lifecycleCredentials.assertNoLeak({ calls: host.recorder.spawns(), output: lifecycleOutputs(host, run) })
+    })
+
+    test.each(['missing', 'unstopped', 'invalid', 'cleanup', 'exited', 'unsealed', 'startup', 'timeout', 'unsafe-script', 'unsafe-runner',
+      'no-tmpfs', 'extra-tmpfs', 'readonly', 'core', 'secret-name', 'secret-directory'] as const)(
+      'Codex %s is terminal despite keep-going and a later cleanup', async fault => {
+        const host = lifecycleHost(), observed: string[] = []
+        const privateValue = fakeCodexGrant('during').json.tokens.refresh_token
+        const unsafe = fault === 'unsafe-script' || fault === 'unsafe-runner'
+        const scriptFailure = fault === 'unsafe-script' ? unsafeLastScriptLog(host.root) : undefined
+        const plan: LifecycleShardPlan = {
+          writer: fault === 'missing' || fault === 'unstopped' || fault === 'invalid' || fault === 'cleanup' || fault === 'exited' || fault === 'unsealed' ? fault : undefined,
+          failsToStart: fault === 'startup', endsAfterMs: fault === 'timeout' ? null : SHARD_RUN_MS,
+          refresh: 'during',
+          storage: fault === 'no-tmpfs' ? { tmpfs: null } : fault === 'readonly' ? { tmpfs: { '/tmp': 'ro' } }
+            : fault === 'extra-tmpfs' ? { tmpfs: { '/tmp': e13.CODEX_TMPFS_OPTIONS, '/other': 'rw' } } : fault === 'core' ? { ulimits: [] } : {},
+          observe(step) { observed.push(step) },
+          finished: assigned => lifecyclePassEvents(assigned).map(event => unsafe && event.kind === 'end' && event.fileName === codexScript
+            ? { ...event, result: 'fail' } : event),
+          scriptLog(file) {
+            if (file !== codexScript) return 'safe\n'
+            if (fault === 'secret-name' || fault === 'secret-directory') {
+              const path = lifecyclePath.join(e13.shardSubdirectoryPath(run.runDir, 1), privateValue)
+              if (fault === 'secret-name') lifecycleFs.writeFileSync(path, 'innocent')
+              else lifecycleFs.mkdirSync(path)
+            }
+            return scriptFailure ?? (fault === 'unsafe-runner' ? 'FAIL: ordinary failure\nFAIL: runner.sh: unsafe-cleanup\n' : 'safe\n')
+          },
+        }
+        const { run, login } = pair(host, plan)
+        await lifecycleRunToEnd(host, run)
+        expect(run.verdict()).toMatch(/^SELECTIVE \(test-1 test-41 test-78\): FAIL:/)
+        expect(run.assigned.has(2)).toBe(false)
+        expect(host.recorder.spawns().some(call => call.argv.includes('--detach') && call.argv.includes(bothGates[1]!))).toBe(false)
+        expect(login.held()).toBe(true)
+        expect(login.releases()).toBe(0)
+        if (plan.storage && Object.keys(plan.storage).length) expect(observed).toEqual([])
+        if (unsafe) expect(run.results()?.scripts.find(row => row.script === codexScript)?.failLine).toBe(`FAIL: ${codexScript}: unsafe-cleanup`)
+        expect(lifecycleLeftovers(host, run)).toEqual({ containers: [], images: [], reservations: [] })
+        lifecycleCredentials.assertNoLeak({ output: lifecycleOutputs(host, run), calls: host.recorder.spawns() })
+      })
+
+    test.each(['linked', 'hardlink', 'context', 'candidate'] as const)('Codex pre-admission %s refuses before build, config and lock', async kind => {
+      const host = lifecycleHost()
+      const home = lifecyclePath.join(host.home, '.codex')
+      const { run, login } = codexRun(host, kind === 'candidate' ? { args: ['--ad-candidate-dist', home] } : {})
+      const auth = lifecyclePath.join(home, 'auth.json')
+      if (kind === 'candidate') for (const input of ['agent-director', 'client.tgz']) lifecycleFs.writeFileSync(lifecyclePath.join(home, input), '')
+      const alias = lifecyclePath.join(run.worktree.root, 'tests/ordinary')
+      if (kind === 'linked') { lifecycleFs.renameSync(auth, alias); lifecycleFs.symlinkSync(alias, auth) }
+      if (kind === 'hardlink') lifecycleFs.linkSync(auth, alias)
+      if (kind === 'context') lifecycleFs.symlinkSync(home, lifecyclePath.join(run.worktree.root, 'skills'))
+      expect(await lifecycleRunToEnd(host, run)).toBe(e13.REFUSAL_EXIT_STATUS)
+      expect(run.status()?.refusal?.summary).toContain('separate from all build inputs')
+      expect(host.recorder.spawns()).toEqual([])
+      expect(login.events).toEqual([])
+      lifecycleCredentials.assertNoLeak(lifecycleOutputs(host, run))
+    })
+
 
     test('a full inventory missing Test 41 stops before Docker, builds and login', async () => {
       const host = lifecycleHost()
@@ -6920,7 +7464,10 @@ describe('the run lifecycle: the composed run (to)', () => {
         expect(results.shards[0]!.end).toBe(stoppedScript)
         expect(results.failures.map(failure => failure.line)).toContain(stoppedScript)
         expect(lifecycleShardEvents(host, run, 1).find(event => event.what === 'container-kill')?.atMs).toBe(START_MS + adjustedMinutes * MS_PER_MINUTE)
-        expect(lifecycleShardEvents(host, run, 2).filter(event => event.what === 'container-kill')).toEqual([])
+        const retired = lifecycleShardEvents(host, run, 2).filter(event => event.what === 'container-kill')
+        expect(retired).toHaveLength(1)
+        expect(retired[0]!.atMs).toBeLessThan(START_MS + adjustedMinutes * MS_PER_MINUTE)
+        expect(results.shards[1]!.endedNormally).toBe(true)
         expect(run.status()).toEqual(lifecycleStatus(run, 'merge', adjustedMinutes))
         expect(login.releases()).toBe(1)
         expect(login.held()).toBe(false)
@@ -6947,8 +7494,9 @@ describe('the run lifecycle: the composed run (to)', () => {
         await lifecycleRunToEnd(host, run)
         expect(run.assigned.size).toBe(2)
         expect(run.verdict()).toMatch(/^FAIL:/)
-        expect(login.releases()).toBe(1)
-        expect(login.held()).toBe(false)
+        const withheld = badShard === 2 && omit
+        expect(login.releases()).toBe(withheld ? 0 : 1)
+        expect(login.held()).toBe(withheld)
         expect(lifecycleLeftovers(host, run)).toEqual({ containers: [], images: [], reservations: [] })
         lifecycleCredentials.assertNoLeak(lifecycleOutputs(host, run))
       })
@@ -7031,23 +7579,51 @@ describe('the run lifecycle: the composed run (to)', () => {
         lifecycleCredentials.assertNoLeak(lifecycleOutputs(host, run))
       })
 
-      test.each(['original', 'rotated'] as const)('a late ordinary artifact is scanned for %s login secrets after early lease release', async kind => {
+      test('a retired ordinary shard with a leaked login loses its normal result at Codex handoff', async () => {
         const host = lifecycleHost()
-        const token = lifecycleCredentials.fakeToken('', kind === 'original' ? 'codex-access' : 'pb8-rotated')
-        let login: ReturnType<typeof lifecycleHelper.makeFakeCodexLogin>
-        const built = codexRun(host, {
-          shard: k => ({ endsAfterMs: k === 1 ? 3 * MS_PER_MINUTE : 1_000,
+        const token = fakeCodexGrant().json.tokens.access_token
+        const { run, login } = codexRun(host, {
+          shard: k => ({ endsAfterMs: k === 1 ? 1_000 : 3 * MS_PER_MINUTE,
             scriptLog: () => k === 1 ? token : 'safe output' }),
-          onEvent: event => {
-            if (kind === 'rotated' && event.what === 'container-run' && event.argv?.includes(codexScript)) {
-              host.codexLoginValues.add(token)
-              login.setLogin({ ...login.login(), json: { access_token: token } })
-            }
-          },
         })
-        login = built.login
-        const { run } = built
-        const pending = run.main()
+        await lifecycleRunToEnd(host, run)
+        const results = run.results()!
+        assertNoLeak({ output: lifecycleOutputs(host, run), results })
+        expect(run.verdict()).toMatch(/^FAIL:/)
+        expect(login.held()).toBe(true)
+        expect(login.releases()).toBe(0)
+        expect(results.shards.find(shard => shard.shard === 1)?.endedNormally).toBe(false)
+        expect(lifecycleLeftovers(host, run)).toEqual({ containers: [], images: [], reservations: [] })
+      })
+
+      test.each([
+        ['original', 'script'], ['rotated', 'script'],
+        ['hard link', 'integrity'], ['invalid name', 'integrity'],
+        ['hard link', 'verdict'], ['invalid name', 'verdict'],
+      ] as const)('a late ordinary artifact after early lease release: %s at %s', async (kind, stage) => {
+        const host = lifecycleHost()
+        const token = fakeCodexGrant(kind === 'original' ? 'initial' : 'rotated').json.tokens.access_token
+        const { run, login } = codexRun(host, {
+          shard: k => ({ endsAfterMs: k === 1 ? 3 * MS_PER_MINUTE : 1_000,
+            refresh: k === 2 && kind !== 'original' ? 'rotated' : undefined,
+            scriptLog: () => k === 1 && stage === 'script' ? token : 'safe output' }),
+        })
+        let injected = false
+        const pending = stage === 'script' ? run.main() : run.sequence({ onEndOfRunStep(_seq, step) {
+          if (step !== stage) return
+          const dir = e13.shardSubdirectoryPath(run.runDir, 1)
+          const raw = join(dir, 'raw')
+          writeFileSync(raw, token)
+          if (kind === 'hard link') linkSync(raw, join(dir, 'alias'))
+          else {
+            const bad = Buffer.concat([Buffer.from(dir + '/p'), Buffer.of(0xff)])
+            const twin = join(dir, 'p\uFFFD')
+            writeFileSync(bad, token)
+            writeFileSync(twin, 'safe')
+            expect(statSync(bad).ino).not.toBe(statSync(twin).ino)
+          }
+          injected = true
+        } })
         await lifecycleAdvanceTo(host, [run], START_MS + 2 * MS_PER_MINUTE)
         expect(login.held()).toBe(false)
         expect(login.releases()).toBe(1)
@@ -7057,10 +7633,61 @@ describe('the run lifecycle: the composed run (to)', () => {
         const readsAtRelease = login.reads()
         await lifecycleSettle(host, [run], [pending])
         expect(login.reads()).toBe(readsAtRelease)
-        expect(run.verdict()).toMatch(/^FAIL:.*secret/)
+        assertNoLeak({ results: run.results(), verdict: run.verdict(), log: run.logLines(), stderr: run.stderr, files: writtenFile(run.runDir) })
+        if (stage === 'script') {
+          expect(run.verdict()).toMatch(/^FAIL:.*Codex login verification failed/)
+          expect(run.results()!.failures.some(failure => failure.line.includes(CODEX_LOGIN_RECOVERY))).toBe(true)
+          expect(existsSync(e13.shardScriptLogPath(e13.shardSubdirectoryPath(run.runDir, 1), lifecycleHelper.realScriptFileName(2)))).toBe(false)
+        } else {
+          expect(injected).toBe(true)
+          expect(readdirSync(run.runDir)).toEqual([e13.VERDICT_FILE_NAME])
+          expect(statSync(run.runDir).mode & 0o777).toBe(0o700)
+          expect(run.verdict()).toBe(e13.internalErrorFailureLine(CODEX_LOGIN_RECOVERY))
+          expect(run.results()).toBeNull()
+        }
         expect(lifecycleLeftovers(host, run)).toEqual({ containers: [], images: [], reservations: [] })
-        lifecycleCredentials.assertNoLeak({ results: run.results(), verdict: run.verdict(), log: run.logLines(), stderr: run.stderr })
       })
+
+      test.each(['unchanged', 'replaced', 'hard-linked', 'missing', 'symlinked'] as const)(
+        'the %s performance lock is checked before shard dispatch', async kind => {
+          const host = lifecycleHost()
+          const path = join(host.lockDir, e13.PERFORMANCE_LOCK_FILE), saved = path + '.saved'
+          const grant = fakeCodexGrant('performance').bytes
+          let checked = false, freeAtDispatch = false
+          const run = host.run({
+            args: ['--shards', '1', e13.numberFormOf(2)],
+            onEvent(event) {
+              if (event.what === 'container-run' && kind === 'unchanged') freeAtDispatch = lifecycleHelper.probeFlock(path) === 'free'
+            },
+          })
+          await lifecycleSettle(host, [run], [run.sequence({ onStep(_seq, step) {
+            if (step !== 'shard-starts') return
+            if (kind === 'hard-linked') linkSync(path, saved)
+            if (kind === 'replaced' || kind === 'missing' || kind === 'symlinked') {
+              lifecycleFs.renameSync(path, saved)
+              if (kind === 'replaced') writeFileSync(path, grant, { mode: e13.WRITTEN_FILE_MODE })
+              if (kind === 'symlinked') symlinkSync(saved, path)
+            }
+            checked = true
+          } })])
+          const dispatches = host.recorder.argvs().filter(argv => argv.includes('--detach'))
+          assertNoLeak({ output: lifecycleOutputs(host, run), dispatches })
+          expect(checked).toBe(true)
+          const count = kind === 'unchanged' ? 1 : 0
+          expect(dispatches).toHaveLength(count)
+          expect(run.shardStarts.size).toBe(count)
+          if (kind === 'unchanged') {
+            expect(freeAtDispatch).toBe(true)
+            expect(dispatches[0]!.some(arg => arg.includes(path) && arg.includes(e13.PERFORMANCE_LOCK_TARGET))).toBe(true)
+            expect(run.verdict()).toMatch(/^SELECTIVE .+: PASS$/)
+          } else {
+            expect(run.verdict()).toContain(e13.containerFailedToStartCauseText(UNSAFE_ENTRY_REASON))
+            expect(readFileSync(saved).length).toBe(0)
+            if (kind === 'replaced') expect(readFileSync(path).equals(grant)).toBe(true)
+          }
+          expect(lifecycleLeftovers(host, run)).toEqual({ containers: [], images: [], reservations: [] })
+        },
+      )
 
       test.each(['missing', 'writable', 'foreign'] as const)('a %s performance mount prevents a full keep-going gate', async performanceMount => {
         const host = lifecycleHost(), { run, login } = codexRun(host, {
@@ -7182,12 +7809,44 @@ describe('the run lifecycle: the composed run (to)', () => {
       lifecycleCredentials.assertNoLeak(lifecycleOutputs(host, run))
     })
 
+    // Scan the actual serialized inspections, both Docker calls and the native
+    // report together. The field detector alone flags both structural records.
+    function checkKeylessCopy(host: LifecycleHost, run: LifecycleRun, failed: boolean) {
+      const evidence = join(host.root, 'evidence'), lane = join(evidence, 'lane')
+      mkdirSync(evidence)
+      copyCheckedTree(run.runDir, lane)
+      const files = verdictReader.readReportFiles(verdictReader.createRealRunFileDeps(), run.runDir, CODEX_CI_ARGS)
+      const report = verdictReader.decideReport({
+        files, judgement: verdictReader.judgeVerdict(CODEX_CI_ARGS, files.verdict),
+        grace: { kind: 'none' }, runnerPid: run.pid, pidArgument: '-',
+      }, verdictReader.secretMask(host.codexLoginValues))
+      mkdirSync(join(evidence, 'logs'))
+      writeFileSync(join(evidence, 'logs/lane-report.log'), report.lines.join('\n') + '\n')
+      const calls = host.recorder.spawns().filter(call => call.argv.includes('--detach'))
+      assertNoLeak({ report, calls, files: writtenFile(evidence) })
+      assertExportableEvidence(evidence, host.codexLoginValues)
+      expect(e13.secretScan(evidence, host.codexLoginValues, null, null)).toEqual([])
+      expect(report.exitCode).toBe(failed ? 1 : 3)
+      expect(report.outcome).toBe(failed ? 'selective-fail' : 'selective-pass')
+      expect(calls).toHaveLength(2)
+      for (const call of calls) expect(run.logLines()).toContain(e13.dockerRunLogLine(call.argv))
+      expect(run.results()!.shards.map(shard => shard.inspection!.mounts.some(mount =>
+        mount.target === '/run/codex-login/auth.json' && !mount.readOnly))).toEqual([true, true])
+      for (const file of [e13.RESULTS_FILE_NAME, e13.RUNNER_LOG_FILE_NAME]) {
+        const raw = readFileSync(join(lane, file), 'utf8')
+        expect(scrubDiagnosticText(raw, {}) === raw).toBe(false)
+      }
+      expect(scanCopiedFiles(evidence, scrubDiagnosticText)).toBe(false)
+    }
+
     test('keyless test-41 and test-78 share one guarded lease across two dedicated capped shards', async () => {
       const scripts = ['test-41-fmk-real-codex.sh', 'test-78-fmk-real-codex-bot.sh']
+      let signals = 0
       const host = lifecycleHost(), { run, login } = codexRun(host, {
         worktree: { scripts: [lifecycleHelper.realScriptFileName(1), ...scripts] },
         args: ['--shards', '2', ...scripts],
         env: { ANTHROPIC_API_KEY: undefined, GH_TOKEN: undefined },
+        deps: { onCodexTestFailure() { signals++ } },
       })
       await lifecycleRunToEnd(host, run)
       expect(run.verdict()).toBe('SELECTIVE (test-1 test-41 test-78): PASS')
@@ -7209,7 +7868,105 @@ describe('the run lifecycle: the composed run (to)', () => {
       expect(login.releases()).toBe(1); expect(login.held()).toBe(false)
       expect(lifecycleLeftovers(host, run)).toEqual({ containers: [], images: [], reservations: [] })
       lifecycleCredentials.assertNoLeak(lifecycleOutputs(host, run))
+      expect(signals).toBe(0)
+      checkKeylessCopy(host, run, false)
     })
+
+    test.each(['certified', 'failed close', 'skipped check', 'bad package', 'late scan hit',
+      'split path', 'encoded split path', 'encoded filename'] as const)(
+      'keyless failed final gate persists the refresh before certification: %s', async fault => {
+        const host = lifecycleHost(), signals: unknown[] = [], persistedAtClose: boolean[] = []
+        const refreshed = fakeCodexGrant('final-gate'), auth = join(host.home, '.codex/auth.json')
+        // Include the shard prefix so scanning just the batch subtree misses the grant.
+        const pathFault = fault === 'split path' || fault === 'encoded split path' || fault === 'encoded filename'
+        const value = 'shard-2/records/' + refreshed.json.tokens.refresh_token
+        const planted = fault === 'encoded filename' ? 'shard-2/' + encodeURIComponent(value)
+          : fault === 'encoded split path' ? value.replace('records/', '%72ecords/').replace('-refresh-', '%2Drefresh-') : value
+        if (pathFault) {
+          refreshed.json.tokens.refresh_token = value
+          refreshed.bytes = Buffer.from(JSON.stringify(refreshed.json))
+        }
+        const failLine = 'FAIL: codex-bot switch-queued-input-lost'
+        const { run, login } = codexRun(host, {
+          worktree: { scripts: [lifecycleHelper.realScriptFileName(1), ...bothGates] },
+          args: CODEX_CI_ARGS, env: { ANTHROPIC_API_KEY: undefined, GH_TOKEN: undefined },
+          deps: { onCodexTestFailure(...args) {
+            signals.push({ args, releases: login.releases(), verdict: run.verdict() })
+          } },
+          shard: k => k !== 2 ? {} : {
+            refresh: pathFault ? undefined : 'final-gate',
+            observe(step, path) {
+              if (pathFault && step === 'activate') writeFileSync(path, refreshed.bytes)
+            },
+            finished: assigned => lifecyclePassEvents(assigned).map(event => event.kind === 'end' && event.fileName === bothGates[1]
+              ? { ...event, result: 'fail' } : event),
+            scriptLog(file) {
+              if (file !== bothGates[1]) return ''
+              if (pathFault) {
+                const dest = join(run.runDir, planted)
+                mkdirSync(dirname(dest), { recursive: true })
+                writeFileSync(dest, 'ordinary')
+              }
+              return failLine + '\n'
+            },
+          },
+        })
+        const open = login.deps.openLock
+        login.deps.openLock = path => {
+          const lock = open(path)
+          return { ...lock, release() {
+            persistedAtClose.push(readFileSync(auth).equals(refreshed.bytes))
+            if (fault === 'failed close') throw new Error('unlock failed')
+            lock.release()
+          } }
+        }
+        const late = join(run.runDir, 'late.log')
+        const pending = pathFault || fault === 'certified' || fault === 'failed close' ? run.main() : run.sequence({
+          onEndOfRunStep(seq, step) {
+            // Supply only the skip input. A real interrupt would add a second
+            // failure class and hide a missing skipped-check guard.
+            if (step === 'integrity' && fault === 'skipped check') seq.firstStopTiming = 'after-scheduling'
+            if (step === 'integrity' && fault === 'bad package') {
+              writeFileSync(join(run.runDir, 'shard-2', e13.PACKAGE_SHA256_FILE_NAME), 'c'.repeat(64) + '\n')
+            }
+            if (step === 'verdict' && fault === 'late scan hit') writeFileSync(late, refreshed.json.tokens.refresh_token)
+          },
+        })
+        const exit = await lifecycleSettle(host, [run], [pending])
+        const results = run.results()!
+        assertNoLeak({ results, signals, calls: host.recorder.spawns(), output: lifecycleOutputs(host, run) })
+        expect(exit).toEqual([e13.VERDICT_WRITTEN_EXIT_STATUS])
+        if (pathFault) {
+          expect(signals).toEqual([])
+          expect(login.held()).toBe(true)
+          expect(login.releases()).toBe(0)
+          expect(readFileSync(auth).equals(refreshed.bytes)).toBe(true)
+          expect(existsSync(join(run.runDir, planted))).toBe(false)
+          expect(run.verdict()).toContain(CODEX_LOGIN_RECOVERY)
+          expect(JSON.stringify({ results, log: run.logLines(), stderr: run.stderr }).includes(planted)).toBe(false)
+          return
+        }
+        expect(persistedAtClose).toEqual([true])
+        expect(login.held()).toBe(fault === 'failed close')
+        expect(login.releases()).toBe(fault === 'failed close' ? 0 : 1)
+        expect(results.shards.map(s => s.endedNormally)).toEqual([true, true])
+        expect(results.scripts.filter(s => s.result === 'fail')).toMatchObject([{ script: bothGates[1], shard: 2, failLine }])
+        expect(results.skippedChecks).toEqual(fault === 'skipped check' ? ['fault-fired'] : [])
+        expect(run.verdict()).toMatch(/^SELECTIVE \(test-1 test-41 test-78\): FAIL:/)
+        if (fault === 'failed close') {
+          expect(run.verdict()).toContain(CODEX_LOGIN_RECOVERY)
+        } else if (fault === 'bad package') {
+          expect(results.failures.some(f => f.line.includes('package-hash'))).toBe(true)
+        } else if (fault === 'late scan hit') {
+          expect(results.failures.some(f => f.line.includes('secret-scan') && f.line.includes('late.log'))).toBe(true)
+          expect(existsSync(late)).toBe(false)
+        } else {
+          expect(results.failures).toEqual([{ line: failLine, shard: 2 }])
+          expect(results.cleanupFailures).toEqual([])
+        }
+        expect(signals).toEqual(fault === 'certified' ? [{ args: [], releases: 1, verdict: run.verdict() }] : [])
+        if (fault === 'certified') checkKeylessCopy(host, run, true)
+      })
 
     test.each(['missing-config', 'wrong-owner', 'uid-mismatch'] as const)('Codex %s refuses before any login-mounted shard starts', async kind => {
       const host = lifecycleHost(), { run, login, probe } = codexRun(host)
@@ -7251,8 +8008,10 @@ describe('the run lifecycle: the composed run (to)', () => {
       const host = lifecycleHost(), { run, login } = codexRun(host, {}, file => file === codexScript ? text : gateLog(file))
       await lifecycleRunToEnd(host, run)
       expect(run.results()?.scripts.find(row => row.script === codexScript)?.result).toBe('pass')
-      expect(run.verdict()).toContain('lacks matching Codex install and model evidence')
-      expect(login.releases()).toBe(1)
+      expect(run.verdict()).toMatch(/^FAIL:.*Codex login verification failed/)
+      expect(lifecycleFs.existsSync(e13.shardScriptLogPath(e13.shardSubdirectoryPath(run.runDir, 2), codexScript))).toBe(false)
+      expect(login.held()).toBe(true)
+      expect(login.releases()).toBe(0)
       expect(lifecycleLeftovers(host, run)).toEqual({ containers: [], images: [], reservations: [] })
       lifecycleCredentials.assertNoLeak(lifecycleOutputs(host, run))
     })
@@ -7298,7 +8057,8 @@ describe('the run lifecycle: the composed run (to)', () => {
       expect(run.assigned.has(1)).toBe(true)
       expect(run.assigned.has(2)).toBe(false)
       expect(host.recorder.spawns().some(spawn => spawn.argv.includes('--entrypoint'))).toBe(false)
-      expect(login.releases()).toBe(1)
+      expect(login.held()).toBe(true)
+      expect(login.releases()).toBe(0)
       if (kind === 'survivor') expect(host.docker.container('earlier-codex-login')?.running).toBe(true)
       lifecycleCredentials.assertNoLeak(lifecycleOutputs(host, run))
     })
@@ -7327,13 +8087,13 @@ describe('the run lifecycle: the composed run (to)', () => {
       lifecycleCredentials.assertNoLeak(lifecycleOutputs(host, run))
     })
 
-    test.each(['container-remove', 'container-logs'] as const)('Codex retirement %s failure prevents PASS and releases the login lock', async operation => {
+    test.each(['container-remove', 'container-logs'] as const)('Codex retirement %s failure prevents PASS and retains the login lock', async operation => {
       const host = lifecycleHost(), { run, login } = codexRun(host)
       host.docker.fail(operation, { when: argv => argv.some(arg => host.docker.container(arg)?.name === e13.shardContainerName(run.owner, 2)) })
       await lifecycleRunToEnd(host, run)
       expect(run.verdict()).not.toBe(e13.PASS_VERDICT)
-      expect(login.releases()).toBe(1)
-      expect(login.held()).toBe(false)
+      expect(login.releases()).toBe(0)
+      expect(login.held()).toBe(true)
       lifecycleCredentials.assertNoLeak(lifecycleOutputs(host, run))
     })
 
@@ -7343,17 +8103,14 @@ describe('the run lifecycle: the composed run (to)', () => {
       const built = codexRun(host, {
         shard: k => k === 2 ? {
           ...(kind === 'script-failure' ? { finished: assigned => lifecyclePassEvents(assigned).map(event => event.kind === 'end' && event.fileName === codexScript ? { ...event, result: 'fail' as const } : event) } : {}),
-          scriptLog: () => kind === 'original-secret' ? lifecycleCredentials.fakeToken('', 'codex-access') : kind === 'rotated-secret' ? lifecycleCredentials.fakeToken('', 'rotated-login') : 'safe script output',
+          refresh: kind === 'rotated-secret' ? 'rotated' : undefined,
+          scriptLog: () => kind === 'original-secret' ? fakeCodexGrant().json.tokens.access_token
+            : kind === 'rotated-secret' ? fakeCodexGrant('rotated').json.tokens.access_token : 'safe script output',
         } : {},
         onEvent: event => {
           if (event.what === 'container-run' && event.argv?.includes(codexScript)) {
             if (kind === 'interrupt') host.clock.setTimeout(() => built.run.source.deliver('SIGTERM'), 1)
             if (kind === 'login-postcheck') login.setLogin({ ...login.login(), identity: { ...login.login().identity, ino: 11 } })
-            if (kind === 'rotated-secret') {
-              const token = lifecycleCredentials.fakeToken('', 'rotated-login')
-              host.codexLoginValues.add(token)
-              login.setLogin({ ...login.login(), json: { access_token: token } })
-            }
           }
         },
       })
@@ -7367,14 +8124,16 @@ describe('the run lifecycle: the composed run (to)', () => {
       }
       await lifecycleRunToEnd(host, run)
       expect(run.verdict()).not.toBe(e13.PASS_VERDICT)
-      expect(retiredBeforeFinalRead).toBe(true)
-      expect(login.releases()).toBe(1)
-      expect(login.held()).toBe(false)
+      expect(retiredBeforeFinalRead).toBe(!['interrupt', 'login-postcheck'].includes(kind))
+      expect(login.releases()).toBe(kind === 'script-failure' ? 1 : 0)
+      expect(login.held()).toBe(kind !== 'script-failure')
       expect(lifecycleLeftovers(host, run)).toEqual({ containers: [], images: [], reservations: [] })
-      // Secret-scan tests intentionally plant fake secrets in per-script output;
-      // assert diagnostics/results are safe, excluding the deliberately rejected artifact.
-      if (kind.endsWith('secret')) lifecycleCredentials.assertNoLeak({ stderr: run.stderr, results: run.results(), verdict: run.verdict(), log: run.logLines() })
-      else lifecycleCredentials.assertNoLeak(lifecycleOutputs(host, run))
+      lifecycleCredentials.assertNoLeak({ output: lifecycleOutputs(host, run), results: run.results() })
+      if (kind.endsWith('secret')) {
+        const dir = e13.shardSubdirectoryPath(run.runDir, 2)
+        expect(lstatSync(dir).mode & 0o7777).toBe(e13.RUN_DIR_MODE)
+        expect(readdirSync(dir)).toEqual([])
+      }
     })
   })
 
@@ -7444,7 +8203,8 @@ describe('the run lifecycle: the composed run (to)', () => {
       expect(lifecycleSampleTimes(host, run)[0]).toBe(events[readings]!.atMs + e13.SAMPLE_INTERVAL_MS)
       // The follow loop, then the end of run: every shard retired, the read container removed, the reservation gone by the image cleanup.
       const lastRetirement = lifecycleLastIndexOf(events, 'container-logs')
-      expect(events.slice(lastRetirement + 1).map((event) => event.what)).toEqual([...Array<string>(e13.MAX_SHARDS).fill('container-remove'), ...LOGIN_RETIREMENT_CHECKS, 'container-remove', 'image-remove', 'image-list'])
+      expect(events.slice(0, lastRetirement).filter(event => event.what === 'container-remove')).toHaveLength(e13.MAX_SHARDS + 2)
+      expect(events.slice(lastRetirement + 1).map((event) => event.what)).toEqual(['container-remove', ...LOGIN_RETIREMENT_CHECKS, 'container-remove', 'image-remove', 'image-list'])
       expect(at('image-remove').reservations).toEqual([])
       expect(run.verdict()).toBe(e13.PASS_VERDICT)
       lifecycleCredentials.assertNoLeak(lifecycleOutputs(host, run))
@@ -7495,7 +8255,7 @@ describe('the run lifecycle: the composed run (to)', () => {
       expect(lifecycleCollapsed(events.map((event) => event.phase))).toEqual(['build', 'shards', 'merge'])
       // The first event in phase shards is the first shard start; merge begins after the follow loop's last retirement.
       expect(events.find((event) => event.phase === 'shards')?.what).toBe('container-run')
-      expect(events.findIndex((event) => event.phase === 'merge')).toBe(lifecycleLastIndexOf(events, 'container-logs') + e13.MAX_SHARDS + LOGIN_RETIREMENT_CHECKS.length + 1)
+      expect(events.findIndex((event) => event.phase === 'merge')).toBe(lifecycleLastIndexOf(events, 'container-logs') + 1 + LOGIN_RETIREMENT_CHECKS.length + 1)
       lifecycleCredentials.assertNoLeak(lifecycleOutputs(host, run))
     })
 
@@ -7893,7 +8653,12 @@ describe('the run lifecycle: the composed run (to)', () => {
       /** Text with its run's `mkdtemp` directories (the worktree, then the host's root) made placeholders, so the two hosts' paths compare equal. */
       const placeheld = (of: LifecycleHost, ran: LifecycleRun, text: string): string => text.replaceAll(ran.worktree.root, '<worktree>').replaceAll(of.root, '<host root>')
       expect(lifecycleFs.readdirSync(run.runDir).sort()).toEqual(lifecycleFs.readdirSync(twin.runDir).sort())
-      expect(read(run, e13.STATUS_FILE_NAME)).toBe(read(twin, e13.STATUS_FILE_NAME))
+      function comparableStatus(of: LifecycleRun): string {
+        const id = e13.runDirectoryId(of.runDir)
+        expect(of.status()?.directoryId).toBe(id)
+        return read(of, e13.STATUS_FILE_NAME).replace(`"directoryId": "${id}"`, '"directoryId": "<directory>"')
+      }
+      expect(comparableStatus(run)).toBe(comparableStatus(twin))
       expect(placeheld(host, run, read(run, e13.RUNNER_LOG_FILE_NAME))).toBe(placeheld(twinHost, twin, read(twin, e13.RUNNER_LOG_FILE_NAME)))
       expect(placeheld(host, run, JSON.stringify(lifecycleEventsOf(host, run)))).toBe(placeheld(twinHost, twin, JSON.stringify(lifecycleEventsOf(twinHost, twin))))
       const refusal = run.status()?.refusal
@@ -8478,6 +9243,52 @@ describe('the run lifecycle: the composed run (to)', () => {
         (host) => host.clock.setTimeout(() => host.readings.cgroups.writePod('/', lifecycleHelper.podBytes({ limitGib: 64, workingSetGib: 60, anonGib: 60, activeFileGib: 0 })), 50_000),
       ],
     ]
+
+    test.each(['parent', 'leaf', 'size', 'ctime'] as const)('a changed package %s at shard start prevents every bind', async kind => {
+      const host = lifecycleHost(), run = host.run()
+      let changed = false
+      let restoreStat: (() => void) | undefined
+      function changePackage(file: string) {
+        const parent = dirname(file), saved = parent + '.saved'
+        if (kind === 'parent') {
+          lifecycleFs.renameSync(parent, saved)
+          mkdirSync(parent, { mode: 0o700 })
+          lifecycleFs.renameSync(join(saved, lifecyclePath.basename(file)), file)
+        } else if (kind === 'leaf') {
+          lifecycleFs.renameSync(file, saved)
+          lifecycleFs.copyFileSync(saved, file)
+        } else {
+          // Isolate size from ctime even if both operations land in one filesystem tick.
+          const packed = statSync(file), stat = lifecycleFs.fstatSync
+          if (kind === 'size') {
+            chmodSync(file, 0o600)
+            lifecycleFs.appendFileSync(file, 'more')
+            chmodSync(file, e13.PACKAGE_TARBALL_MODE)
+          }
+          const spy = spyOn(lifecycleFs, 'fstatSync').mockImplementation(((...args: Parameters<typeof stat>) => {
+            const st = stat(...args)
+            if (st.dev === packed.dev && st.ino === packed.ino) {
+              st.ctimeMs = packed.ctimeMs + (kind === 'size' ? 0 : 1)
+              changed = true
+            }
+            return st
+          }) as typeof stat)
+          restoreStat = () => spy.mockRestore()
+          return
+        }
+        changed = true
+      }
+      try {
+        await lifecycleSettle(host, [run], [run.sequence({ onStep(seq, step) {
+          if (step === 'shard-starts') changePackage(seq.state.tarballPath!)
+        } })])
+      } finally { restoreStat?.() }
+      lifecycleCredentials.assertNoLeak(lifecycleOutputs(host, run))
+      expect(changed).toBe(true)
+      expect(run.shardStarts.size).toBe(0)
+      expect(run.verdict()).toBe(e13.internalErrorFailureLine('Unsafe or unreadable output entry'))
+      expect(lifecycleLeftovers(host, run)).toEqual(NO_LEFTOVERS)
+    })
 
     test.each(OUTCOMES)('%s releases the reservation and leaves no container, run-private tag or owner-labelled image', async (_what, options, arrange) => {
       const host = lifecycleHost()

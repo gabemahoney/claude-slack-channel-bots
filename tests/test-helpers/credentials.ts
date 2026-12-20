@@ -87,6 +87,12 @@ export function fakeToken(prefix: string, suffix = ''): string {
   return `${prefix}1${LEAK_SENTINEL}${suffix === '' ? '' : `-${suffix}`}`
 }
 
+/** Form decoding restores the space and literal plus. JSON unescaping must preserve that plus. */
+export function formEncodedJsonToken() {
+  const known = fakeToken('', 'known-g1z+first"second third')
+  return { known, form: new URLSearchParams({ note: JSON.stringify(known) }).toString() }
+}
+
 /** The Socket Mode WebSocket origin `sentinelTicketUrl` uses by default (the Slack stub's). */
 export const STUB_WSS_ORIGIN = 'wss://wss-stub.invalid'
 

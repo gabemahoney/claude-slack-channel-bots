@@ -2257,15 +2257,19 @@ interface FakeScenario {
   readonly statusNetwork?: { readonly role: 'cand' | 'ref'; readonly value?: unknown }
 }
 
-// Complete reviewed implementation, shipped by v0.19.2 through v0.19.5. Pin
-// its identity independently of the production allowlist, so source and fixture
-// cannot drift together unnoticed; no release tags are needed at test time.
-const REVIEWED_RUNNER_HASH = '1632fab888035df0375b3752ee0abbb3a4af5ada73198735f4d049a6d738a5c1'
+// Pin both complete implementations independently of the production allowlist.
+const SHIPPED_RUNNER_HASH = '1632fab888035df0375b3752ee0abbb3a4af5ada73198735f4d049a6d738a5c1'
+const REVIEWED_RUNNER_HASH = 'cee6ffc0c6d73fd2a8e6765e4ad443f73046487391d3051c6013358b462c09a7'
 const LEGACY_RUNNER_HASH = '04f2c1dbb2597aa508b9b6a93466a3806f09ae35953a9c8c50e6d7ff77af7942'
 const ACK_CAPABLE_RUNNER = readFileSync(join(REPO_ROOT, 'tests/runner.sh'), 'utf8')
 // Frozen v0.19.0 runner bytes, also shipped by v0.18.2 and v0.19.1.
 // LEGACY_RUNNER_HASH pins their complete SHA-256 (04f2c1db...).
 const LEGACY_RUNNER = readFileSync(join(REPO_ROOT, 'tests/fixtures/ad-gate/runner-v0.19.0.sh'), 'utf8')
+// v0.19.2 through v0.19.5 extended the frozen runner's exclusive guard to
+// Test 31. Recreate those bytes without reading tags or copying a second file.
+const SHIPPED_RUNNER = LEGACY_RUNNER
+  .replace('exec 9<', "PERFORMANCE_EXCLUSIVE_PATTERN='^test-(31|32)-'\nexec 9<")
+  .replaceAll('== test-32-*', '=~ ${PERFORMANCE_EXCLUSIVE_PATTERN}')
 const runnerHash = (text: string): string => createHash('sha256').update(text).digest('hex')
 
 /** A fixture mutation must change exactly the reviewed boundary it names. */
@@ -2290,6 +2294,8 @@ test('a changed repository runner must be reviewed and its hash added to REVIEWE
   const message = 'A changed runner must be reviewed and its hash added to REVIEWED_TIMING_RUNNER_SHA256'
   expect(REVIEWED_TIMING_RUNNER_SHA256, message).toContain(runnerHash(ACK_CAPABLE_RUNNER))
   expect(runnerHash(ACK_CAPABLE_RUNNER), message).toBe(REVIEWED_RUNNER_HASH)
+  expect(REVIEWED_TIMING_RUNNER_SHA256).toContain(SHIPPED_RUNNER_HASH)
+  expect(REVIEWED_TIMING_RUNNER_SHA256).toHaveLength(2)
   expect(Object.isFrozen(REVIEWED_TIMING_RUNNER_SHA256)).toBe(true)
 })
 
@@ -2401,7 +2407,11 @@ const HELPER_RESUME_CASES = (['candidate', 'reference'] as const).flatMap(role =
   (['missing', 'changed'] as const).flatMap(kind =>
     ([false, true] as const).map(submitted => ({ role, kind, submitted, name: `resume-apt-${role}-${kind}-${submitted ? 'submitted' : 'unsubmitted'}` }))))
 
-const KIT_COPY = [APT_HELPER, 'scripts/ad-gate/ad-gate.ts', 'scripts/ad-gate/template', 'scripts/ci-run.ts', 'scripts/lib/ad-latest.ts', 'scripts/codex-login.ts', 'scripts/non-reclaimable-memory.ts', 'scripts/safe-docker-inspect.ts', 'src/codex-config-keys.ts']
+const KIT_COPY = [
+  APT_HELPER, 'scripts/ad-gate/ad-gate.ts', 'scripts/ad-gate/template', 'scripts/ci-run.ts', 'scripts/lib/ad-latest.ts',
+  'scripts/codex-login.ts', 'scripts/codex-auth-evidence.ts', 'scripts/non-reclaimable-memory.ts', 'scripts/safe-docker-inspect.ts',
+  'src/codex-config-keys.ts', 'ci-live/lib/codex-auth.ts', 'ci-live/lib/codex-login-bridge.ts', 'ci-live/lib/redact.ts', 'ci-live/lib/strict-names.ts',
+]
 
 /**
  * One command-line run's limit. A run with a reference launches about 25
@@ -2722,6 +2732,7 @@ describe('the command line over a fake scheduler', () => {
 
   beforeAll(async () => {
     expect(runnerHash(ACK_CAPABLE_RUNNER)).toBe(REVIEWED_RUNNER_HASH)
+    expect(runnerHash(SHIPPED_RUNNER)).toBe(SHIPPED_RUNNER_HASH)
     expect(runnerHash(LEGACY_RUNNER)).toBe(LEGACY_RUNNER_HASH)
     runnerFixtures.set('legacy', { runnerSource: LEGACY_RUNNER })
     runnerFixtures.set('cleanup-after-measurement', { runnerSource: cleanupAfterMeasurement(ACK_CAPABLE_RUNNER) })
@@ -2914,7 +2925,7 @@ describe('the command line over a fake scheduler', () => {
       once('timing-exclusive-absent', { ...isolationScenario, statusExclusive: 'absent' }),
       ...RUNNER_REFUSAL_CASES.map(name => once(`timing-runner-${name}`, { ...isolationScenario, ...runnerFixtures.get(name) })),
       ...(isRoot ? [] : [once('timing-runner-unreadable', { ...isolationScenario, ...runnerFixtures.get('unreadable') })]),
-      once('timing-supported-archive', { ...isolationScenario, runnerSource: ACK_CAPABLE_RUNNER }),
+      once('timing-supported-archive', { ...isolationScenario, runnerSource: SHIPPED_RUNNER }),
       once('timing-default-latest', { ...isolationScenario, runnerSource: ACK_CAPABLE_RUNNER }, [], { latest: true }),
       once('timing-selected-burst-only', isolationScenario, ['--only', 'test-44']),
       ...[4, 6].map(statusCpus => once(`timing-cpus-${statusCpus}`, { ...isolationScenario, statusCpus })),
@@ -3495,7 +3506,8 @@ ${run.slice(4)}
     expect(batches[0]).toContain('--exclusive')
     expect(optionsOf([jobsched, ...batches[0]!]).get('--cpus')).toEqual(['5'])
     expect(batches[0]!.slice(batches[0]!.indexOf('--') + 1)).toEqual([f(1), THREAD_BURST, MEMBERSHIP_LOAD, ACK])
-    expect(createHash('sha256').update(readFileSync(join(run.out, `cscb-${CSCB_VERSION}`, 'candidate/context/inputs/cscb-src/tests/runner.sh'))).digest('hex')).toBe(REVIEWED_RUNNER_HASH)
+    const expectedHash = name === 'timing-supported-archive' ? SHIPPED_RUNNER_HASH : REVIEWED_RUNNER_HASH
+    expect(createHash('sha256').update(readFileSync(join(run.out, `cscb-${CSCB_VERSION}`, 'candidate/context/inputs/cscb-src/tests/runner.sh'))).digest('hex')).toBe(expectedHash)
     expect(run.npmCalls).toEqual(name === 'timing-default-latest' ? [['view', 'claude-slack-channel-bots@latest', 'version']] : [])
   })
 

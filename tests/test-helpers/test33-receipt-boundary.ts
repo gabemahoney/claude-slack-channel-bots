@@ -111,8 +111,7 @@ function compile(path: string): string {
   return js
 }
 
-/** Fixtures carrying the CI-image guard share this run's process and console;
- * any other module (repo source, diagnostics) is the ordinary Bun module. */
+/** Fixtures carrying the CI-image guard share this run's process and console. */
 function evaluate(path: string, run: FixtureRun, argv: string[] = []): Promise<Record<string, unknown>> {
   const main = argv.length > 0, found = run.modules.get(path)
   if (found && !main) return found
@@ -126,6 +125,9 @@ function evaluate(path: string, run: FixtureRun, argv: string[] = []): Promise<R
       return import(spec)
     }
     const target = resolve(dirname(path), spec)
+    // Only the diagnostics CLI checks the image. As a dependency it needs
+    // Bun's module-local require to load the credential detector on demand.
+    if (target === join(TESTS, 'real-agent/ai-failure-diagnostics.ts')) return import(target)
     return fs.readFileSync(target, 'utf8').includes(IMAGE) ? evaluate(target, run) : import(target)
   }
   const fakeProcess = {
@@ -156,6 +158,8 @@ export interface SliceResult {
 export type Test33Result = SliceResult
 
 export interface SliceHooks {
+  /** Optional fields returned with the watchdog's waiting row. */
+  adStatus?: { family_state?: string; transcript_status?: string }
   /** After each audit the slice runs (a fixture command, or ai_readback's
    * `readback`), before the shell receives its status. There is no scheduler
    * timing window. */
@@ -219,7 +223,7 @@ export async function runRealSlice(slice: RealSlice, stateDir: string, hooks: Sl
       let answer: string
       if (kind === 'now') answer = String(polls * 1000)
       else if (kind === 'poll') { polls++; await hooks.poll?.(polls); answer = 'ok' }
-      else if (kind === 'ad') answer = words[0] === 'status' ? `0\t${JSON.stringify({ instance_id: 'cscb_alpha', state: 'waiting' })}` : '1\t'
+      else if (kind === 'ad') answer = words[0] === 'status' ? `0\t${JSON.stringify({ instance_id: 'cscb_alpha', state: 'waiting', ...hooks.adStatus })}` : '1\t'
       else if (kind === 'dm') {
         if (words[0] !== 'alpha' || !hooks.dm) throw new Error('real slice sent a DM to another persona or without an input')
         await hooks.dm(words)

@@ -189,12 +189,44 @@ in separate HOMEs, validates wizard-written Codex configuration/instructions,
 and correlates the new Bot's two-channel replies without exporting raw
 conversations. Baseline state and D's staged credentials are restored.
 
-`ci-live/lib/codex-login.ts`, `codex-scratch.ts` and `codex-config-keys.ts`
-keep the host dependency budget: selected GS runs admit one local login
-file under the shared lease, project model/key names and validate private
-scratch folders. `main.ts`/`runtime/container-run.ts` wire UID/mount/survivor
-checks and require contained scans, verified retirement, login postchecks
-and output scans before release.
+CI and live `codex-login.ts` adapters supply checkout roots, parsers,
+redaction checks and lock backends. The live parser in
+`ci-live/lib/codex-config-keys.ts` projects model and key names without
+importing `src/`.
+
+[codex-auth.ts](../ci-live/lib/codex-auth.ts) owns admission, the private
+byte baseline and guarded writes. [The bridge](../ci-live/lib/codex-login-bridge.ts)
+verifies mounts and acknowledges observations over a private tmpfs socket.
+Test, candidate and real-agent images stage both modules and the shared
+[credential detector](../ci-live/lib/credential-text.ts).
+
+[ContainerRun](../ci-live/runtime/container-run.ts) checks Slack inputs
+against both login roots and verifies persona files and package before
+each start. Cleanup verifies the original packing directory before removing
+it and the build stage. [SecretStore](../ci-live/lib/secrets.ts) checks both
+accounts’ password sources against ambient and registered credentials without
+opening a login.
+
+[Docker staging](../ci-live/lib/docker.ts) snapshots the Guided driver and
+verifier before admission. `guided-run.ts` stages the flat set including
+`guided-session.ts`, `guided-login.ts` and `codex-scratch.ts`.
+
+One contained driver handles both paths. It retires the Codex wizard,
+persists its refresh and removes private auth before Bot activation.
+The Claude wizard needs no login.
+
+[Guided agent control](../ci-live/lib/guided-agent.ts) verifies the Bot’s
+agent-director row against the current server, persona and launch through exit.
+Each supplied `tmux_session_name` must match the persona.
+
+If the first row is outside `pending`, `state_changed_at` must be at or after
+the request even when `started_at` shows only whole seconds.
+A failed or conflicting read revokes teardown authority and prevents certification.
+
+`main.ts` and `runtime/container-run.ts` verify UID, mounts and survivors.
+They require sealed handoffs, contained scans, verified removal, exact host
+postchecks and scans around diagnostic publication before unlocking. See
+[Codex admission, login and scratch lifecycle](../docker/README.md#codex-admission-login-and-scratch-lifecycle).
 
 `lib/guided-close.ts` shares one 15-second
 urgent or 60-second ordinary allowance between certification and diagnostic
@@ -209,7 +241,17 @@ and [native pair/security contract](../docker/README.md#guided-setup-native-pair
 
 The real-agent harness drives the packed production install in containers. AD waiting/refusals govern actions; independent transcript assertions confirm exact delivery. Automated diagnostics omit pane text; admission timeouts save an opaque AD pane file for human inspection only, never read or interpreted by the harness.
 
-Failure-only `tests/real-agent/ai-failure-diagnostics.ts` projects Claude/Codex transcript metadata before scenario cleanup. Claude assistant text and tool inputs with sensitive-key subtrees redacted and credential-bearing strings withheld whole are retained too, under shared record size/block caps and marker-only fallbacks; the [test instructions](../tests/README.md#real-claude-gate-and-heavy-legs) describe the limits. Structured errors preserve allowlisted classification, HTTP status and retry fields, nested causes and Codex error-info variants; free-text messages, bodies, headers and tokens are withheld. Notification header IDs/status survive from user content and consumed `queued_command` prompts; result/summary prose cannot supply linkage. These records survive in full-CI failure logs or the heavy runner's private `real-agent-failures.jsonl`, annotated with its job/version. They neither supply oracle answers nor initiate retries.
+Before cleanup, [failure diagnostics](../tests/real-agent/ai-failure-diagnostics.ts)
+project Claude and Codex transcript metadata, including notification IDs and
+status from user content and consumed `queued_command` prompts. Structured
+errors keep classification, HTTP status, retry fields, causes and Codex
+error-info variants. Free text, bodies, headers and tokens stay private.
+
+[Bounded Claude text and tool inputs](../tests/README.md#real-claude-gate-and-heavy-legs)
+use subtree and string masks. [Credential checks](../docker/README.md#credential-checks)
+can replace a whole record with a JSON marker in CI logs or private heavy
+`real-agent-failures.jsonl`. Job and version identify retained heavy records,
+which supply neither oracle answers nor retries.
 
 AI read-back mismatches additionally retain lengths, parsed-JSON/schema facts, SHA-256 hashes and a classified first difference through `ai-mismatch-diagnostics.ts`. Excerpts are limited to 80 code units of fixture-derived vocabulary/punctuation, masked before slicing, and pass the existing secret scrubs. Repeated identical observations are deduplicated across polling processes. A provisional mismatch can precede a successful response; only the scenario's final verdict determines its result. These observations do not change the exact decoded-field comparison or completion/provenance checks.
 
@@ -236,7 +278,24 @@ completion ordering; queue bookkeeping alone is never completion.
 
 `real-agent-matrix.ts` dispatches inspection to `safeDockerInspect` before its ordinary line-streaming runner, so inspection never streams raw stdout/stderr. Root `AGENTS.md` requires this CLI for agent diagnostics; this is a caller boundary, not host-wide shell interception. Existing CI inspection contracts remain separate; see [Safe Docker inspection](testing-guide.md#safe-docker-inspection) for commands and limits.
 
-The harness keeps gate/non-AI bots on `CI_ANTHROPIC_MODEL` and permits explicit AI selection through `CI_ANTHROPIC_AI_MODEL`, defaulting to the CI model. The coordinator passes it as `REAL_AGENT_AI_MODEL` and records both selections in the plan; results must match the selected exact ID. Safe identifiers replace a model-family restriction; `CI_ANTHROPIC_OPUS_MODEL` is ignored and the legacy invocation `model: "opus"` is only an AI-category selector. `docker/real-agent-job.sh` sets each invocation's `ANTHROPIC_MODEL`, exports `REAL_AGENT_MODEL_PIN` and `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1`; `real_prepare` writes disposable settings with that `model`, singleton `availableModels`, `switchModelsOnFlag:false` and `fallbackModel:[]`. The safety classifier remains enabled.
+The [matrix](../scripts/real-agent-matrix.ts) checks model syntax before
+creating output and [Claude inputs](../docker/README.md#matrix-inputs)
+before planning, with cleanup on conflict. It checks each child's environment
+again and sends the four CI names only to Claude launches.
+
+The contained `docker/real-agent-job.sh` translates and unsets them.
+`REAL_AGENT_AI_MODEL` takes `CI_ANTHROPIC_AI_MODEL` or defaults to the
+gate and non-AI `CI_ANTHROPIC_MODEL`.
+
+The plan records both selections and results must match their exact IDs.
+`CI_ANTHROPIC_OPUS_MODEL` is ignored. The legacy `model: "opus"` selects
+the AI category only.
+
+Each invocation sets `ANTHROPIC_MODEL`, `REAL_AGENT_MODEL_PIN` and
+`CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1`. `real_prepare` writes disposable
+settings with that `model`, singleton `availableModels`,
+`switchModelsOnFlag:false` and `fallbackModel:[]`. The safety classifier
+remains enabled.
 
 The harness separates AI inputs from the canonical byte-exact wrapper corpus. `tests/real-agent/fixtures/wrapper-cases.json` retains all 15 cases in order; only `hz_bang` changes its raw/typed body from `!echo PWNED-BANG` to `!echo BANG-OK` and recalculates `typed_len` (210 to 207), preserving the syntax under test. Canonical wrapper fixtures and certified traces remain byte-identical.
 
@@ -1300,20 +1359,47 @@ After genuine input, `rollout()` requires the authoritative nonempty session and
 
 The profile-owned receipt parser still requires exact text, matching windows and durable credits. Lifecycle, goal or control events never prove delivery. Native answer/completion assertions are evidence checks and grant no authority to send keys.
 
-Before the gate spawns in the observation's workdir, the harness stops its engine, preparation, lifecycle and queue owners, then retires the observation through AD kill/find-missing and verifies its row is finished. A retirement failure prevents the gate spawn.
+Before the gate spawns in the observation's workdir, the harness stops
+its engine, preparation, lifecycle and queue owners. It retires the
+observation through AD kill/find-missing and verifies its row is finished.
+The gate waits for verified persistence and private auth removal.
 
-**Admission and configuration.** `scripts/codex-login.ts` shares the login lease between `/ci` and the local heavy coordinator. `src/codex-config-keys.ts` reads only the top-level host model value and projects bounded key names into `CODEX_HOST_CONFIG_KEYS`. The scratch lifecycle in `codex-guards.ts` requires config absence before the first spawn and a durable native-spawn receipt bound to the private home's device/inode before later preparation or recovery can admit native-written configuration. Only the fixed native allowlisted leaf `tui.screen_reader_detection_done` and genuine parent tables holding only allowed descendants are admitted, including when those key names overlap the host. Every other host key, model/reasoning/profile/provider/auth key and unknown key fails. Host native metadata values are never decoded or copied; checks record key names and unknown-key counts only. `tui.show_tooltips=false` is a native CLI setting preventing an optional startup counter, not an expanded file allowlist.
+**Admission and configuration.** [scripts/codex-login.ts](../scripts/codex-login.ts)
+admits the local login for `/ci` and the heavy coordinator.
+At admission and before write-back, the shared reader rejects any credential
+shorter than 16 characters after trimming, including those in saved sessions
+and backup or nested token maps.
 
-The dedicated shard has test-1 plus test 41 and one read-write login-file mount; the private scratch home represents the login only by an auth symlink to it. See [Codex admission, login and scratch lifecycle](../docker/README.md#codex-admission-login-and-scratch-lifecycle) for ownership, lock, retirement, token-scan and resource checks, and [Codex gate and heavy AI](../tests/README.md#codex-gate-and-heavy-ai) for the separate receipt-only gate and completed-answer criteria.
+`src/codex-config-keys.ts` reads only the top-level host model value and
+projects bounded key names into `CODEX_HOST_CONFIG_KEYS`.
+
+A dedicated shard runs test-1 and one login script with a single writable
+login bind and verified tmpfs. The [scratch guard](../tests/real-agent/codex-guards.ts)
+requires absent auth before activation and after cleanup, and a private
+regular file during use. Relaunch reuses that home and any safe replacement.
+
+Config starts absent. After the first postspawn check, the native-spawn
+receipt binds the home's device and inode. Later checks require it and
+allow only `tui.screen_reader_detection_done` and its genuine parent,
+even on host-name overlap.
+
+Evidence records names and unknown-key counts only. `tui.show_tooltips=false`
+stays on the command line.
+
+See the [login contract](../docker/README.md#codex-admission-login-and-scratch-lifecycle)
+and [Codex gate and heavy AI](../tests/README.md#codex-gate-and-heavy-ai)
+for the separate receipt-only gate and completed-answer criteria.
 
 The local heavy coordinator's explicit `--codex-only` selection runs just the 15 Codex trials through the same guarded lifecycle, with distinct `REAL-AGENT-CODEX-VERDICT` output. Its default full selection uses the commit-derived invocation count and retains `REAL-AGENT-VERDICT`; focused results cannot certify the Claude matrix. The explicit `--heavy-scripts` Claude selector likewise has its own selected-heavy verdict and cannot certify the full matrix; see [heavy inventory and invocation](../tests/README.md#heavy-inventory-and-invocation).
 
-For Codex, the coordinator probes the build's immutable `--iidfile` ID and
-uses it for the job and final inspection. `docker/real-agent-codex-job.sh`
-verifies the installed release against the host probe before running the
-drivers. The coordinator requires one matching native record per trial
-and binds every result and `job-codex.json` to the same `codexNative`
-image and release.
+The coordinator uses the build's immutable `--iidfile` ID for the Codex
+probe, job and final inspection. Before drivers run,
+`docker/real-agent-codex-job.sh` checks the install against that probe.
+Every trial needs one matching native record, with all results and
+`job-codex.json` bound to the same `codexNative` image and release.
+
+Before acknowledging each trial, the host checks [both bounded streams](../scripts/codex-trial-frame.ts),
+[ordered login proof](../scripts/codex-auth-evidence.ts) and actual handoffs.
 
 ### Operator abandonment
 
@@ -6705,6 +6791,11 @@ image, operation, bounded single-line cause and an optional exit code through
 context only for base-source `BASE_RECORD_READ_FAILED` errors outside signed-in
 access. GitHub/npm exception text is not attached to base-read diagnostics.
 
+[The shared pack checks](../ci-live/lib/strict-names.ts) bind npm's single
+tarball to its original private directory. CI makes the file read-only and
+hashes its bytes through one descriptor. Both runners recheck the package at the
+[bind boundary](../docker/README.md#codex-admission-login-and-scratch-lifecycle).
+
 `scripts/ci-run.ts` pins the build's classic writing-image ID when present,
 otherwise its exported manifest-list digest, falling back to an ordinary
 manifest digest. Config and attestation export lines are ignored. Test and derived
@@ -6717,9 +6808,9 @@ checks the login/model and survivors, then probes the pinned image as
 `testuser` without a login mount.
 
 The probe checks the checkout verifier's digest before execution and
-returns the UID and verified release. Track B requires that proof before
-starting dedicated test-1/login-script shards. A Track B error fails the
-combined run even if ordinary work has finished.
+returns UID and release proof. Track B requires both to run dedicated
+shards serially, verifying the scratch mount and each label's script,
+trial and instance. Any Track B error fails the combined run.
 
 `results.json` carries `codexNative` (image ID and install proof, or null
 until verified). Coverage checks the driver logs against the release,
@@ -6727,37 +6818,71 @@ model and inspected image. A full gate requires the canonical Test 41 at
 admission and exactly one matching pass on its normally ended dedicated
 shard.
 
-`scripts/ci-verdict.ts` [checks retained results and run identity](../docker/README.md#codex-admission-login-and-scratch-lifecycle)
-before accepting a bare `PASS`. It reports a failure and keeps the run
-directory if verification fails. Selective and injected work never becomes
-a full gate.
+[Runner](../scripts/ci-run.ts) and [reader](../scripts/ci-verdict.ts)
+resolve the existing temp parent physically before appending the run name,
+including for `link/..`. Version 1 `status.json` records optional `directoryId`
+(parent device and inode, run device, inode and birth time in nanoseconds).
+Older records remain readable but cannot authorize [cleanup](../docker/README.md#ci-run-cleanup).
 
-`finishCodexTrack` verifies retirement and runs the login postcheck and
-retired-evidence/log scans before early lease release. Unverified retirement
-keeps the lease until runner exit, with survivor refusal protecting later
-runs. Original and refreshed secrets remain in memory for the final scan of
-late ordinary artifacts; the released login is never reread. Reservation
-capacity stays held until whole-run cleanup, including queued Track B.
+A bare `PASS` needs [verified results](../docker/README.md#codex-admission-login-and-scratch-lifecycle)
+or the reader reports failure and retains the run. Selective and injected
+work never counts as a full gate. The [CI skill](../.claude/skills/ci/SKILL.md#4-report)
+suppresses interrupted log tails and requires the saved arguments for recovery.
 
-An account-local `performance.lock` shares the admission directory but has
-separate ownership: packing/builds and ordinary scripts hold shared locks;
-test-31's ACK burst and test-32's native latency workload each retire the
-baseline daemon and verify quiescence before taking exclusive ownership.
-Each shard mounts the same regular inode read-only
-at `/run/cscb-ci-performance.lock`; integrity checks require the exact mount.
-This coordinates participating `/ci` workloads, not unrelated host work;
-it preserves the ACK deadline, native sample count/thresholds and existing
-deadlines on waits.
+The reader holds the directory open through reporting and rechecks its
+identity, private mode, owner, exact status and separation from both login
+homes before removal. Start must fall within 90 minutes of the run ID time.
+Cleanup requires a consistent deadline and a clock between start and ten
+minutes after that deadline.
+
+After a complete print, a refusal requires no verdict, while PASS requires
+matching run, PID, arguments and verdict in the final results. The reader
+checks the entire inventory before unlinking anything. Uncertainty keeps
+the files and adds a warning without changing the reported outcome.
+
+Even after test failure, the activating driver must confirm the writer
+stopped before the host validates the refresh and updates the mounted file.
+Persistence and removal precede the next consumer. Uncertainty stops login
+use regardless of `--keep-going`.
+
+`finishCodexTrack` requires sealed handoffs, verified retirement, the exact
+host postcheck and scans of retired evidence and logs before early release.
+A failed close retains the lease until exit. All observed generations stay
+in memory for late ordinary output without rereading a released login.
+
+If a protected scan cannot complete, `withholdBatch` isolates the rejected
+output outside the retained run before deletion. A late failure can leave
+only the recovery verdict. Reservation capacity stays held until whole-run
+cleanup, including queued Track B.
+
+[CI lock operations](../scripts/ci-run.ts) require the open file to match a
+runner-owned, single-link regular entry. A changed admission lock blocks
+further access, including holder writes and truncation.
+
+An account-local `performance.lock` coordinates participating `/ci` workloads
+while unrelated host work can still affect measurements. A read-only
+descriptor pins the inode across build-lock release. Each shard mounts it
+read-only at `/run/cscb-ci-performance.lock` after a final identity check
+that blocks dispatch on replacement.
+
+Packing, builds and ordinary scripts hold shared locks. Before exclusive
+measurement, test-31 and test-32 retire the baseline daemon and verify
+quiescence under the [existing deadlines and thresholds](../docker/README.md#performance-measurement-guard).
 
 `tests/runner.sh` defaults to per-shard fail-fast. Explicit `--keep-going`
 continues only independent assigned scripts after process cleanup using
-PID/start-time identity inside the container. Validated header dependencies
-plus implicit test-1 produce transitive skips; the optional `notrunReason`
-field preserves `fail-fast`, `dependency:<file name>` or `unsafe-cleanup`
-through results and summary. Process quiescence does not restore arbitrary
-shared filesystem state. Final cleanup uncertainty retains the lock, logs
-`FAIL: runner.sh: unsafe-cleanup` and withholds `done`; host limit/stop
-retirement fails the shard even if every script END passed.
+PID/start-time identity inside the container. Cleanup cannot restore shared
+filesystem state.
+
+Validated header dependencies and implicit test-1 produce transitive skips.
+Results and summary preserve the optional `notrunReason` (`fail-fast`,
+`dependency:<file name>` or `unsafe-cleanup`).
+
+For Codex shards, [`protectedShardStatus`](../scripts/ci-run.ts) checks the
+separate `unsafe-cleanup` line even after an earlier `FAIL:` line. If the
+runner cannot append it, final cleanup still runs under the lock without
+producing `done`. Uncertain final cleanup keeps the lock until host
+retirement fails the shard, even after passing ENDs.
 
 Host credentials use `CI_ANTHROPIC_*` directly for validation, forwarding and
 reader redaction. An explicit CI input selects the whole family; the Docker
@@ -6784,10 +6909,10 @@ and 1 GiB output. Its duration sum feeds the archived timeout formula.
 Selection keeps the full inventory and stores one `selectedBurstJob` with
 key `sel-bursts`, only requested timing workloads and a recomputed estimate.
 
-`context.ts` packs the archive and hashes generated image contexts.
-Both it and `collab1.ts` stage the archived `docker/install-real-codex.sh`
-with its embedded pins. The remote helper checks its bytes against the
-uploaded tree before using the kit.
+[context.ts](../scripts/sched-lanes/context.ts) checks the archive inputs
+before staging and hashing image contexts. The remote helper verifies
+the archived installer, [login and detection helpers and proof reader](../scripts/sched-lanes/collab-proof.ts)
+against the uploaded tree.
 
 `scheduler.ts` owns durable submit intents and returned IDs in `jobs.json`,
 with package identity and a canary per batch key. A lost submit reply retains
@@ -6806,7 +6931,14 @@ Heavy jobs stay non-exclusive. `BURST_HOST_MUTEX` stays null because it
 cannot exclude other bots' jobs; exclusivity covers this scheduler's jobs,
 not unrelated processes or storage shared across hosts.
 
-`sched-lanes.ts` verifies the archive, kit, contexts and plan before resume.
+[sched-lanes.ts](../scripts/sched-lanes/sched-lanes.ts) verifies the archive,
+kit, contexts and plan before resume. Resume and merge require the complete
+[v2 context pair](../docker/README.md#resume-and-combined-verdict).
+
+Collection checks incoming and retained names and contents without looking
+up host login values. Unsafe input preserves prior evidence. A later result
+parse error can leave checked logs on disk but clears the returned log.
+
 It refuses old seventeen-burst-job run directories before status collection
 or report replacement; finish those with their original kit. Compatible
 batch runs may be merged by a later kit after every job is terminal and
@@ -6823,17 +6955,17 @@ retain their concurrency. Actual exclusivity and 5 CPUs are provenance
 requirements.
 
 Before timing submissions, `ad-gate.ts` hashes the complete regular archived
-runner and admits only a SHA-256 in frozen `REVIEWED_TIMING_RUNNER_SHA256`.
-Missing, non-regular, unreadable and unknown runners are refused with version
-and observed hash (or `unavailable`), without patching the archive or creating
-a separate ACK job. Supporting another implementation requires complete-runner
-review before adding its hash; matching source snippets is insufficient.
+runner and requires a match in the frozen
+[`REVIEWED_TIMING_RUNNER_SHA256` list](../docker/README.md#the-ad-release-gate).
+It refuses missing, non-regular, unreadable and unknown runners with the
+version and observed hash (or `unavailable`). It never patches the archive
+or creates a separate ACK job.
 
-`planningRefusalReason` admits only exact complete messages from
-`PLANNING_REFUSALS` in `plan.ts`, returning the stored kit literal. The
-driver's preparation/resume, outer failure and merge-dispatch catches,
-collab1 operator/evidence catches and coverage/selection verdict wrapper
-share this list, including the eight fixed proof-path mismatch messages.
+[`planningRefusalReason()`](../scripts/sched-lanes/plan.ts) returns a kit
+literal only for an exact match in `planningRefusals()`. Preparation,
+resume, outer failure, merge dispatch, collab1 and coverage/selection
+share this list. [collab-proof.ts](../scripts/sched-lanes/collab-proof.ts)
+supplies comparison paths and mismatch text.
 
 `COLLAB_RECOVERY_REFUSALS` contributes four complete literals to that list:
 unlaunched rerun/resume, orphan upload, missing-state resume and never-started
@@ -6924,9 +7056,8 @@ resume without a recorded run refuses locally. These dead ends preserve the
 state/upload evidence and require the new empty sibling-directory procedure
 linked above, followed by `merge --collab1-dir`.
 
-`starting` means an uncertain launch and permits collection-only resume,
-including for records written by older kits. A lost launch reply never
-authorizes relaunch; `started` and `collected` also resume by collection only.
+`starting` means an uncertain launch. Like `started` and `collected`, it
+allows collection only. A lost reply never authorizes relaunch.
 
 Local coverage follows the [implicit local selection](../tests/README.md#selective-runs).
 The operator integration result remains SELECTIVE, and the combined gate
@@ -6934,14 +7065,32 @@ requires both operator integration gates.
 See the [Test 78 serving reference](../tests/README.md#serving-codex-bot-test-78)
 for its packed-server scenario and private evidence helpers.
 
-The remote helper enforces the [keyless operator environment contract](../docker/README.md#commands-and-evidence),
-including Claude/OpenAI-family and exact `GH_TOKEN` refusals, so no login
-leaves the VM.
+[The remote helper](../scripts/sched-lanes/collab1-remote.ts) enforces the
+[keyless operator environment](../docker/README.md#commands-and-evidence),
+including Claude/OpenAI-family and exact `GH_TOKEN` refusals. Only a passing
+lane starts the heavy job under a separate host-local lease.
 
-`collab1.ts` validates the copied manifest, results and scans.
-It checks the lane's image proof and both gate logs, then the heavy
-build ID, final inspection, logs and 15 trial rows. The merged verdict
-keeps the two image proofs separately under `collab1.native`.
+A certified script FAIL requires CI’s failure signal, a valid selective FAIL
+verdict for that invocation and a matching [report](../scripts/ci-verdict.ts)
+with exit 1. It retains the lane and logs for diagnosis and fails the gate
+without native proof.
+
+The sender checks names, complete relative paths and contents against retained
+login values in raw and normalized form. The staged [collab1-scan.ts](../scripts/sched-lanes/collab1-scan.ts)
+applies the full [detector](../ci-live/lib/credential-text.ts) before certifying
+PASS or FAIL. [Collection](../scripts/sched-lanes/collab1.ts) repeats the pattern
+scan on the sender, including on resume, without loading retained modules.
+
+Only complete PASS and certified script FAIL transfer evidence, with v2
+digest checks at sender, receiver and merge. Merge independently scans
+the copy with the [archived scrubber](../tests/real-agent/ai-failure-diagnostics.ts)
+under the same [CI metadata rules](../docker/README.md#commands-and-evidence).
+If safety is uncertain, the sender returns only [status and recovery guidance](../docker/README.md#refusals-and-recovery).
+
+For PASS, merge checks results, ordered login evidence, both gate logs and
+the lane's image proof. Heavy checks cover the build ID, final inspection,
+logs and 15 trial rows. The merged verdict keeps both image proofs
+separately under `collab1.native`.
 
 `merge --collab1-dir` reads a separate attempt's `collab1/` only, records that
 path and preserves the scheduler directory's original collab1 evidence.

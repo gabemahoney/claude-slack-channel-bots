@@ -14,8 +14,8 @@
  *       2  not runnable: the refusal's `NOT RUN:` line and its detail lines
  *       3  selective PASS (not a gate result)
  *       4  injected run (not a gate result)
- *     It removes the run directory only after printing a full or selective
- * PASS with its timing summary, or a refusal.
+ *     It removes a verified, disposable run directory only after printing
+ * a full or selective PASS with its timing summary, or a refusal.
  *
  *   bun scripts/ci-verdict.ts wait <RUN_ID> <PID>
  * Waits at most 90 s for the run to move on. It checks the run
@@ -81,13 +81,14 @@
  * SPDX-License-Identifier: MIT
  */
 
-import { lstatSync, rmSync, writeSync } from 'node:fs'
+import { lstatSync, closeSync, constants, fstatSync, openSync, rmdirSync, unlinkSync, writeSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 
 import {
   classifyScriptName,
   compareCanonical,
   createRealRunnerDeps,
+  disposableRunEntries,
   FAIL_PREFIX,
   FAILURE_EXIT_STATUS,
   formatUtcTime,
@@ -101,7 +102,9 @@ import {
   lookUpBaseBuildToken,
   numberFormOf,
   parseCiArguments,
+  parseResults,
   parseStatus,
+  parseUtcTimeMs,
   PASS_VERDICT,
   readFileText,
   REDACTION_PLACEHOLDER,
@@ -110,9 +113,11 @@ import {
   RESULTS_FORMAT_VERSION,
   RUN_DIR_PREFIX,
   RUNNER_LOG_FILE_NAME,
+  runDirectoryId,
   runDirPath,
   runIdTimeMs,
   secretCredentialSet,
+  serializeStatus,
   STATUS_FILE_NAME,
   USAGE_EXIT_STATUS,
   USAGE_PREFIX,
@@ -151,12 +156,14 @@ export interface ReaderDeps extends Pick<RunnerDeps, 'spawn' | 'env' | 'worktree
   readonly readRunFile: (path: string) => FileTextRead
   /** What lies at a path, never following a final symbolic link. */
   readonly runPathKind: (path: string) => RunPathKind
-  /** Removes a run directory and everything under it, never following a symbolic link. */
-  readonly removeRunDir: (path: string) => WriteResult
+  /** Keep the observed inode allocated while reporting, even if unlinked. */
+  readonly pinRunDir?: (path: string) => DirectoryPin | null
+  /** A bare path never authorizes removal. */
+  readonly removeRunDir: (path: string, proof?: RemovalProof) => WriteResult
 }
 
 /** The reader's run-directory members, which `createRealRunFileDeps` binds. */
-export type RunFileDeps = Pick<ReaderDeps, 'readRunFile' | 'runPathKind' | 'removeRunDir'>
+export type RunFileDeps = Pick<ReaderDeps, 'readRunFile' | 'runPathKind' | 'pinRunDir' | 'removeRunDir'>
 
 /** The members the run-file readers use. */
 export type RunFileReads = Pick<ReaderDeps, 'readRunFile' | 'runPathKind'>
@@ -183,15 +190,72 @@ function realRunPathKind(path: string): RunPathKind {
   }
 }
 
-/** Removes a directory tree: only a directory, judged on the path itself, and never through a link (Bun's `rmSync` unlinks a link, never its target). */
-function removeRealRunDir(path: string): WriteResult {
+interface DirectoryPin {
+  matches(): boolean
+  close(): void
+}
+
+function pinRealRunDir(path: string): DirectoryPin | null {
   try {
-    if (!lstatSync(path).isDirectory()) return { ok: false, error: 'not a directory' }
-    rmSync(path, { recursive: true })
+    const fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    return {
+      matches() {
+        const held = fstatSync(fd, { bigint: true })
+        const current = lstatSync(path, { bigint: true })
+        return held.dev === current.dev && held.ino === current.ino && held.nlink > 0n
+      },
+      close() { closeSync(fd) },
+    }
+  } catch { return null }
+}
+
+interface RemovalProof {
+  readonly pin: DirectoryPin
+  readonly env: ReaderDeps['env']
+  readonly clock: ReaderDeps['clock']
+  readonly invocation: ReportInvocation
+  readonly status: RunStatus
+  readonly verdict: VerdictFirstLine
+}
+
+/** A lost PID can come from a verified status, but a conflicting PID or
+ * a run outside its launch/deadline window forbids automatic removal. */
+function currentRun({ clock, invocation, status }: RemovalProof): boolean {
+  if (!status.directoryId || status.runId !== invocation.runId || !Number.isSafeInteger(status.pid) ||
+      (invocation.pid !== PID_ARGUMENT_NONE && Number(invocation.pid) !== status.pid)) return false
+  const start = parseUtcTimeMs(status.startedAt)
+  const now = clock.now()
+  const deadline = runDeadline(status, status.runId)
+  // Times are truncated to seconds and the displayed minutes are rounded.
+  return start !== null && start >= runIdTimeMs(status.runId)! && start <= runDeadline(null, status.runId).deadlineMs &&
+    Math.abs(deadline.deadlineMs - start - deadline.minutes * MS_PER_MINUTE) <= MS_PER_MINUTE / 2 + MS_PER_SECOND &&
+    now >= start && now <= deadline.graceEndsMs
+}
+
+/** Recheck the exact status and terminal evidence after lookup and printing.
+ * Remove only inventoried entries, never a recursive sweep of a pathname. */
+function removeRealRunDir(path: string, proof?: RemovalProof): WriteResult {
+  try {
+    if (!proof || !currentRun(proof) || !proof.pin.matches()) throw new Error()
+    const { env, invocation, status, verdict } = proof
+    if (path !== runDirPath(env, invocation.runId) || runDirectoryId(path) !== status.directoryId) throw new Error()
+    const current = readFileText(join(path, STATUS_FILE_NAME))
+    if (current.kind !== 'text' || current.text !== serializeStatus(status)) throw new Error()
+    let results = null
+    if (status.phase === 'merge' && verdict.kind === 'line') {
+      const line = readFileText(join(path, VERDICT_FILE_NAME))
+      const read = readFileText(join(path, RESULTS_FILE_NAME))
+      if (line.kind !== 'text' || line.text !== verdict.line + '\n' || read.kind !== 'text') throw new Error()
+      const parsed = parseResults(read.text)
+      if (!parsed.ok || parsed.value.runId !== status.runId || parsed.value.pid !== status.pid ||
+          parsed.value.verdict !== verdict.line || JSON.stringify(parsed.value.invocation.args) !== JSON.stringify(invocation.ciArgs)) throw new Error()
+      results = parsed.value
+    } else if (status.phase !== 'refused' || verdict.kind !== 'absent') throw new Error()
+    const entries = disposableRunEntries(env, path, status, results)
+    for (const file of entries.files) unlinkSync(file)
+    for (const dir of entries.directories) rmdirSync(dir)
     return { ok: true }
-  } catch (err) {
-    return { ok: false, error: oneLineError(err) }
-  }
+  } catch { return { ok: false, error: 'Run directory cleanup could not be verified' } }
 }
 
 /** Writes all of `text` to a file descriptor, synchronously, so nothing is lost when the process exits right after. */
@@ -217,6 +281,7 @@ export function createRealRunFileDeps(): RunFileDeps {
   return {
     readRunFile: readFileText,
     runPathKind: realRunPathKind,
+    pinRunDir: pinRealRunDir,
     removeRunDir: removeRealRunDir,
   }
 }
@@ -920,7 +985,7 @@ export function notRunLines(refusal: Refusal): string[] {
 
 /** The one standard-error line of a removal that failed, naming the run directory and holding no error text. */
 export function removalFailedLine(runDir: string): string {
-  return `ci-verdict: the run directory ${runDir} could not be removed; remove it by hand`
+  return `ci-verdict: automatic cleanup incomplete for ${runDir}. Verify ownership, physical path and contents before deleting anything.`
 }
 
 /** A PASS's lines: its line, then the timing summary, or the line saying it could not be read, which also keeps the directory. */
@@ -1046,6 +1111,12 @@ function stderrLine(deps: Pick<ReaderDeps, 'writeStderr'>, line: string): void {
  */
 export async function runReport(invocation: ReportInvocation, deps: ReaderDeps): Promise<number> {
   const runDir = runDirPath(deps.env, invocation.runId)
+  const pin = deps.pinRunDir?.(runDir)
+  try { return await reportFromDirectory(invocation, deps, runDir, pin) }
+  finally { pin?.close() }
+}
+
+async function reportFromDirectory(invocation: ReportInvocation, deps: ReaderDeps, runDir: string, pin?: DirectoryPin | null): Promise<number> {
   const files = readReportFiles(deps, runDir, invocation.ciArgs)
   const decision = decideReport(
     {
@@ -1058,7 +1129,12 @@ export async function runReport(invocation: ReportInvocation, deps: ReaderDeps):
     secretMask(await gatherSecretValues(deps)),
   )
   const printed = printLines(deps, decision.lines)
-  if (printed && decision.removeRunDir && !deps.removeRunDir(runDir).ok) stderrLine(deps, removalFailedLine(runDir))
+  if (printed && decision.removeRunDir) {
+    const { status, verdict } = files
+    if (!pin || !status?.directoryId || !deps.removeRunDir(runDir, { pin, env: deps.env, clock: deps.clock, invocation, status, verdict }).ok) {
+      stderrLine(deps, removalFailedLine(runDir))
+    }
+  }
   return decision.exitCode
 }
 

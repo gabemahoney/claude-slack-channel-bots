@@ -176,7 +176,7 @@ class PlaywrightDriver implements LiveBrowserDriver {
     try {
       if (await this.adoptSessionToken()) return 'signed-in'
       const { email, password } = this.o.identity()
-      this.o.redactor.addSecret(password)
+      this.o.redactor.addSecret(password, 'slack-password')
       this.o.log.info(`browser: signing the test human in (email + ${password === null ? 'emailed code' : 'password'})`)
       if (password === null) outcome = await signInWithEmailedCode(await this.usablePage(), this.o.urls, this.o.domain, email)
       else outcome = await signInWithPassword(await this.usablePage(), this.o.urls, this.o.domain, email, password)

@@ -1,0 +1,15 @@
+# Only the inputs copied by this recipe. Keep login exclusions last.
+**
+!tests/
+!docker/install-real-codex.sh
+!ci-live/lib/codex-auth.ts
+!ci-live/lib/codex-login-bridge.ts
+!ci-live/lib/credential-text.ts
+!testplans/
+!docker/ad-client-check.sh
+!docker/entrypoint.sh
+**/.codex
+**/auth.json
+**/.cscb-login
+**/codex-login.lock
+**/.cscb-consumer

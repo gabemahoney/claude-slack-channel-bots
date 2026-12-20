@@ -16,6 +16,13 @@ fi
 
 TESTUSER_HOME=/home/testuser
 
+# Only dedicated shards have the login bind. Wait for the local owner to
+# verify the running container before any scenario can activate a home.
+if [[ -n ${CODEX_TEST_MODEL:-} || -e /run/codex-login/auth.json ]]; then
+    [[ -n ${CODEX_TEST_MODEL:-} && -f /run/codex-login/auth.json ]] || exit 2
+    gosu testuser bun /ci-live/lib/codex-login-bridge.ts wait /tmp
+fi
+
 mkdir -p "${TESTUSER_HOME}/.claude"
 
 python3 -c "

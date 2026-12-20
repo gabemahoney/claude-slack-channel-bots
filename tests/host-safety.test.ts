@@ -1820,7 +1820,8 @@ const MAIN_ONLY_IMAGE_GUARDED_TS_PATHS = [join(TESTS_DIR, 'real-agent', 'pane-ev
 const CODEX_IMPORT_ONLY_PATHS = ['codex-guards.ts', 'codex-evidence.ts', 'codex-ai.ts', 'codex-gate.ts', 'codex-crash-barrier.ts', 'codex-failure.ts', 'codex-failure-snapshot.ts'].map(name => join(TESTS_DIR, 'real-agent', name))
 // Every non-node static edge is exact and its destination is audited too.
 const CODEX_IMPORT_GRAPH: Record<string, readonly string[]> = {
-  'tests/real-agent/codex-guards.ts': [],
+  'tests/real-agent/codex-guards.ts': ['../../ci-live/lib/codex-auth.ts'],
+  'ci-live/lib/codex-auth.ts': [],
   'tests/real-agent/codex-evidence.ts': ['./codex-failure.ts'],
   'tests/real-agent/codex-ai.ts': ['./ai-fixture-audit.ts', './codex-evidence.ts', './codex-failure.ts'],
   'tests/real-agent/codex-gate.ts': ['../integration/fixtures/transcript-receipts.ts', './codex-evidence.ts', './codex-failure.ts'],
@@ -3247,6 +3248,12 @@ function codexHelperFindings(file: string, source: string, expected = CODEX_IMPO
       continue
     }
     if (ts.isFunctionDeclaration(statement) || ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement)) continue
+    // Exact imported constants and inert IO references, never calls.
+    if (file === 'tests/real-agent/codex-guards.ts' && statement.getText(sf) === 'export const CODEX_AUTH_MOUNT = CODEX_LOGIN_TARGET') continue
+    if (file === 'ci-live/lib/codex-auth.ts' && [
+      'const PRIVATE_OPEN = constants.O_NOFOLLOW | constants.O_NONBLOCK | 0o2000000',
+      'const realIO: LoginIO = { write: writeSync, truncate: ftruncateSync, sync: fsyncSync, unlink: unlinkSync }',
+    ].includes(statement.getText(sf))) continue
     if (ts.isVariableStatement(statement) && (statement.declarationList.flags & ts.NodeFlags.Const)
       && statement.declarationList.declarations.every(declaration => {
         if (!ts.isIdentifier(declaration.name) || ['Object', 'RegExp'].includes(declaration.name.text) || !declaration.initializer || !codexPureValue(declaration.initializer, names)) return false
@@ -3260,6 +3267,26 @@ function codexHelperFindings(file: string, source: string, expected = CODEX_IMPO
   }
   if (JSON.stringify(actual) !== JSON.stringify(expected)) findings.push(`${file}:1: codex-helper-import: static dependency inventory differs`)
   return findings
+}
+
+function codexCloseCommands(driver: string) {
+  return [
+    "codex_absent() { [[ ! -e \"${HOME}/.codex/auth.json\" && ! -L \"${HOME}/.codex/auth.json\" ]]; }",
+    "on_exit codex_absent",
+    "codex_failure=()",
+    "_real_failure_evidence() { printf '%s\\n' \"${codex_failure[@]}\"; }",
+    "codex_lines=\"$(" + driver + ")\" || codex_rc=$?",
+    "while IFS= read -r line; do",
+    "case \"${line}\" in",
+    "'real-agent-failure-evidence: '*) codex_failure+=(\"${line}\") ;;",
+    "*) printf '%s\\n' \"${line}\" ;;",
+    "esac",
+    "done <<< \"${codex_lines}\"",
+    "(( codex_rc == 0 )) || exit \"${codex_rc}\"",
+    "codex_absent || fail 'scratch Codex login cleanup unverified'",
+    "assert_codex_d1_safety",
+    "echo \"PASS: ${TEST_NAME}\"",
+  ]
 }
 
 /** The heavy shell chain admits the shared scenario first, then image, home,
@@ -3276,10 +3303,7 @@ function codexAIShellFindings(source: string): string[] {
     '[[ "${CODEX_TEST_MODEL:-}" =~ ^[A-Za-z0-9._:/-]+$ ]] || fail \'Codex requires the runner-selected model\'',
     '[[ "${REAL_AGENT_TRIAL:-}" =~ ^[123]$ ]] || fail \'Codex requires an explicit independent trial 1, 2 or 3\'',
     '[[ -f /run/codex-login/auth.json ]] || fail \'Codex requires its dedicated single-file login mount\'',
-    'PATH="${SCENARIO_TMUX_SHIM_BIN}:${PATH}" bun "$(dirname "${BASH_SOURCE[0]}")/codex-delivery.ts" ai "${AI_CRITERION}"',
-    '[[ -L "${HOME}/.codex/auth.json" ]] || fail \'scratch Codex auth.json stopped being a symlink\'',
-    'assert_codex_d1_safety',
-    'echo "PASS: ${TEST_NAME}"',
+    ...codexCloseCommands('PATH="${SCENARIO_TMUX_SHIM_BIN}:${PATH}" bun "$(dirname "${BASH_SOURCE[0]}")/codex-delivery.ts" ai "${AI_CRITERION}"'),
   ]
   return JSON.stringify(commands) === JSON.stringify(expected) ? [] : ['codex-ai-scenario.sh: guarded command inventory/order differs']
 }
@@ -3294,10 +3318,7 @@ function codexGateShellFindings(source: string): string[] {
     '[[ -z "${TMUX+x}" && "${TMUX_TMPDIR:-}" == "${SCENARIO_ROOT}"/* ]] || fail \'Codex requires a private tmux server\'',
     '[[ "${CODEX_TEST_MODEL:-}" =~ ^[A-Za-z0-9._:/-]+$ ]] || fail \'Codex requires the runner-selected model\'',
     '[[ -f /run/codex-login/auth.json ]] || fail \'Codex requires its dedicated single-file login mount\'',
-    'PATH="${SCENARIO_TMUX_SHIM_BIN}:${PATH}" bun "$(dirname "$0")/../real-agent/codex-delivery.ts" gate',
-    '[[ -L "${HOME}/.codex/auth.json" ]] || fail \'scratch Codex auth.json stopped being a symlink\'',
-    'assert_codex_d1_safety',
-    'echo "PASS: ${TEST_NAME}"',
+    ...codexCloseCommands('PATH="${SCENARIO_TMUX_SHIM_BIN}:${PATH}" bun "$(dirname "$0")/../real-agent/codex-delivery.ts" gate'),
   ]
   return JSON.stringify(commands) === JSON.stringify(expected) ? [] : ['test-41-fmk-real-codex.sh: guarded command inventory/order differs']
 }
@@ -3373,18 +3394,21 @@ function codexProcessFindings(source: string): string[] {
     'const pkg = resolve(process.env.CSCB_PKG_DIR',
     "if (!under('/test-repo/node_modules', realpathSync(pkg)))", 'await prepare().catch(startupFailure)',
     "import(join(pkg, 'src/delivery-engine.ts'))", "await failureContext.adCall('client-create', () => transport.Client.create()).catch(startupFailure)"], 'guard order')
-  order(body('prepare'), ["!existsSync(CODEX_AUTH_MOUNT)", "authContract('prepare')",
+  order(body('prepare'), ["!existsSync(CODEX_AUTH_MOUNT)", "scan.collect(await observeCodexLogin('/tmp', CODEX_AUTH_MOUNT))", 'scan, request: requestCodexLogin',
+    "consumer: () => process.argv[2] === 'ai'",
+    '`real-agent/test-${100 + Number(process.argv[3])}-fmk-real-codex-ai-ac${Number(process.argv[3])}.sh:${Number(process.env.REAL_AGENT_TRIAL)}:${instance}`',
+    '`test-41-fmk-real-codex.sh:0:${instance}`', "await authContract('prepare')",
     `const install = verifyCodexInstall(argv => ${CODEX_VERIFIER_PROCESS})`,
     "if (!install) { throw failure.harnessError('native-codex-version-mismatch'", "authContract('prepare')",
     'configureScratchCodex(paths.root, paths.home, install.selected)', 'verifiedInstall = install',
-    'console.log(`recorded: codex-native ${JSON.stringify(install.release)}`)'], 'verified install before configuration')
-  order(body('start'), ["writeFileSync(join(work, 'AGENTS.md')", 'scratchLifecycle!.beforeSpawn()',
-    "client.spawn({ agent: 'codex'", 'agent_args: codexArguments(paths.model)', 'scratchLifecycle!.afterSpawn(instance)',
+    'pendingOutput.push(`recorded: codex-native ${JSON.stringify(install.release)}`)'], 'verified install before configuration')
+  order(body('start'), ["writeFileSync(join(work, 'AGENTS.md')", 'await scratchLifecycle!.activate()', 'await scratchLifecycle!.beforeSpawn()',
+    "client.spawn({ agent: 'codex'", 'agent_args: codexArguments(paths.model)', 'await scratchLifecycle!.afterSpawn(instance)',
     'const ready = await waiting()', "record('launch', { label, instance, agent: 'codex', version: verifiedInstall.release.version",
     'nativePath: verifiedInstall.selected, model: paths.model'], 'prompt-free startup')
   order(body('captureNativeRecords'), ['if (!queue) return', 'const r = await row()', "!['ended', 'missing'].includes(r.state)",
     'const fixed = journal()', 'receipts.shimSends(receipts.readShimLog(shimLog))',
-    'readCodexCapture(codexHome, r.jsonl_path)', 'evidence.projectCodexReceiptCapture(bytes, r.session_id, inputs, Date.now())',
+    'readCodexCapture(codexHome, r.jsonl_path)', 'await scratchLifecycle!.collect()', 'scan.check(bytes)', 'evidence.projectCodexReceiptCapture(bytes, r.session_id, inputs, Date.now())',
     'evidence.bindCodexConversation(nativeRollouts', 'native: verifiedInstall.selected, nativeVersion: verifiedInstall.release.version',
     'observation.redactRealObservation(text, process.env) !== text',
     "record('receipt-projection', value)"], 'native capture boundary')
@@ -3396,7 +3420,12 @@ function codexProcessFindings(source: string): string[] {
     "Bun.spawn([process.execPath, import.meta.path, 'crash-worker']", 'await crashProtocol.waitForCrashBoundary({ child, instance,',
     "r.kind === 'accepted' && r.seq === pair.firstSeq", "r.kind === 'accepted' && r.seq === pair.successorSeq",
     "c.parent === child.pid && c.instance === instance", "calls.some(c => c.key === 'Enter')",
-    "child.kill('SIGKILL')", 'await child.exited', "child.signalCode !== 'SIGKILL'", "record('harness-crash'", 'await buildEngine()'], 'actual crash boundary')
+    "child.kill('SIGKILL')", 'await child.exited', "child.signalCode !== 'SIGKILL'", "record('harness-crash'", "await authContract('recovery')", 'await buildEngine()'], 'actual crash boundary')
+  order(body('retire'), ['client.kill(', 'await retired(instance)', 'await capture?.()', 'await finishLogin(true)'], 'consumer transition')
+  order(body('finishLogin'), ['activeLogin = false', 'await scratchLifecycle!.finish(() => stopped && !stopUncertain)', 'certifyRecords()'], 'guarded finish')
+  order(body('publishOutput'), ['certifyRecords()', 'await captureFailureEvidence(', 'scan.check(report)', 'scan.check(output)',
+    'process.stdout.write(output + report)'], 'certified output')
+  order(top, ['await finishLogin(captureCleanup.nativeRetired)', 'await publishOutput()'], 'cleanup and release')
   order(body('buildEngine'), ["const result = await (multipartSend ? multipartSend(params) : failureContext.adCall('send-keys', () => client.sendKeys(params)))", "if (crashBarrier && params.no_enter && typeof params.text === 'string')",
     "crashCheckpoint('text-call-return', { textReturned: true })", "crashProtocol.publishCrashProgress(join(stateDir, 'crash-after-text.json'), crashProgress)",
     'await new Promise(() => {})', 'return result'], 'text barrier')
@@ -3495,8 +3524,70 @@ describe('Codex executable inventory and import safety', () => {
     const entry = readFileSync(join(INTEGRATION_DIR, 'test-78-fmk-real-codex-bot.sh'), 'utf8')
     expect(shellEntryFindings('test-78-fmk-real-codex-bot.sh', entry)).toEqual([])
     const steps = (text: string) => shellLogicalLines(text).filter(line => !isShellNonStep(line)).map(line => line.text.trim())
-    expect(steps(entry).slice(0, 3)).toEqual(['source "$(dirname "$0")/lib/scenario.sh"',
-      'source "$(dirname "$0")/lib/codex-bot-scenario.sh"', 'bot_prepare'])
+    const commands = (script: string) => script.split('\n').filter(line => line && !line.startsWith('#') && line !== 'set -euo pipefail' && line !== 'TEST_NAME="test-78-fmk-real-codex-bot"')
+    const expectedEntry = [
+      "source \"$(dirname \"$0\")/lib/scenario.sh\"",
+      "source \"$(dirname \"$0\")/lib/codex-bot-scenario.sh\"",
+      "SCENARIO_LOG_TAIL_LINES=0",
+      "unset bot_close_key",
+      "IFS= read -r bot_close_key < /proc/sys/kernel/random/uuid",
+      "bot_stop_attempted=0",
+      "bot_stop_login() {",
+      "    (( bot_stop_attempted == 0 )) || return 0",
+      "    bot_stop_attempted=1",
+      "    stop_server --stop-bots",
+      "    bot_assert server-stopped <<< \"${bot_close_key}\"",
+      "}",
+      "bot_close_login() {",
+      "    bot_assert \"$1\" <<< \"${bot_close_key}\" && [[ ! -e \"${HOME}/.codex/auth.json\" && ! -L \"${HOME}/.codex/auth.json\" ]]",
+      "}",
+      "bot_close_pass() { (( $1 != 0 )) || bot_close_login finish; }",
+      "bot_close_failure() { bot_close_login abort; }",
+      "bun \"${BOT_ASSERT}\" serve-login <<< \"${bot_close_key}\" 2>/dev/null &",
+      "wait_for_file \"${SCENARIO_ROOT}/login-ready\" 10 'login guard not armed'",
+      "exec > \"${SCENARIO_ROOT}/bot-output.log\" 2>&1",
+      "on_before_cleanup bot_stop_login",
+      "on_failure bot_close_failure",
+      "bot_prepare",
+      "on_exit bot_close_pass",
+      "bot_leg delivery-strict bot_delivery strict",
+      "bot_leg delivery-open bot_delivery open",
+      "bot_leg tools bot_tools",
+      "bot_leg files bot_files",
+      "bot_leg relay-allow bot_permission allow",
+      "bot_leg relay-deny bot_permission deny",
+      "bot_leg question bot_question",
+      "bot_leg schedule-interject bot_scheduled",
+      "bot_leg reminder bot_reminder",
+      "bot_leg reminder-opt-out bot_no_reminder",
+      "bot_leg instructions-shared bot_instruction shared",
+      "bot_leg instructions-own bot_instruction own",
+      "bot_leg instructions-agent bot_instruction agent",
+      "bot_leg restart-server bot_restart server",
+      "bot_leg mcp-recovery bot_mcp_recovery",
+      "bot_leg restart-clean bot_restart clean",
+      "bot_leg restart-stop-start bot_restart stop-start",
+      "bot_leg restart-death bot_restart death",
+      "bot_leg switch-claude bot_switch claude",
+      "bot_leg switch-codex bot_switch codex",
+      "bot_leg n3 bot_n3",
+      "bot_assert routing",
+      "bot_stop_login",
+      "bot_assert guard",
+      "assert_no_server_tmux",
+      "assert_no_cscb_include_finished",
+      "assert_no_cscb_delete",
+      "bot_assert final",
+    ]
+    expect(commands(entry)).toEqual(expectedEntry)
+    for (const step of ['serve-login', 'on_before_cleanup bot_stop_login', 'on_exit bot_close_pass', 'on_failure bot_close_failure',
+      'stop_server --stop-bots', 'bot_assert server-stopped', '! -e', '! -L', 'bot_assert final']) {
+      const lines = entry.split('\n'), index = lines.findIndex(line => line.includes(step))
+      expect(index).toBeGreaterThan(0)
+      const [moved] = lines.splice(index, 1)
+      expect(commands(lines.join('\n'))).not.toEqual(expectedEntry)
+      expect(commands([moved!, ...lines].join('\n'))).not.toEqual(expectedEntry)
+    }
     const source = readFileSync(join(INTEGRATION_DIR, 'lib/codex-bot-scenario.sh'), 'utf8')
     const expected = [
       '[[ -z "${TMUX+x}" && "${TMUX_TMPDIR:-}" == "${SCENARIO_ROOT}"/* ]] || fail \'private tmux required\'',
@@ -3599,10 +3690,51 @@ describe('Codex executable inventory and import safety', () => {
       expect(changed).not.toBe(source); expect(audit(changed)).toBe(false)
     }
   })
+  test('Codex consumer binding creates exclusively before activate and removes only after acknowledged finish', () => {
+    const source = readFileSync(join(TESTS_DIR, 'real-agent/codex-guards.ts'), 'utf8')
+    const required = [
+      "const label = join(home, '.cscb-consumer')",
+      'constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600',
+      "Buffer.from(text, 'ascii')", 'stat.nlink !== 1', '(stat.mode & 0o7777) !== 0o600',
+      'stat.dev !== consumer.dev || stat.ino !== consumer.ino', 'readPrivate(label, 1024) !== consumer.text',
+    ]
+    const ordered = (text: string, fragments: string[]) => {
+      let at = 0
+      return fragments.every(fragment => {
+        const next = text.indexOf(fragment, at)
+        at = next + fragment.length
+        return next >= 0
+      })
+    }
+    const activation = ["check('before-activation', 'absent')", "options.scan.check('')", 'createConsumerLabel()', "await options.request('/tmp', 'activate', home)", "return active('activation')"]
+    const finish = ["await active('before-removal')", "await options.request('/tmp', 'finish', home, () => confirmed)",
+      'if (!confirmed) throw scratchRefusal()', 'consumerLabel()', 'unlinkSync(label)', 'if (exists(label)) throw scratchRefusal()', "check('cleanup', 'cleaned')"]
+    const audit = (text: string) => required.every(fragment => text.includes(fragment))
+      && ordered(text.slice(text.indexOf('async activate()')), activation)
+      && ordered(text.slice(text.indexOf('async finish(')), finish)
+    expect(audit(source)).toBe(true)
+    for (const fragment of required) {
+      const changed = source.replaceAll(fragment, '')
+      expect(changed).not.toBe(source)
+      expect(audit(changed)).toBe(false)
+    }
+    for (const [anchor, fragments] of [['async activate()', activation], ['async finish(', finish]] as const) {
+      for (const fragment of fragments) {
+        const at = source.indexOf(anchor)
+        const changed = source.slice(0, at) + source.slice(at).replace(fragment, '')
+        expect(changed).not.toBe(source)
+        expect(audit(changed)).toBe(false)
+      }
+    }
+    expect(audit(source.replace("        createConsumerLabel()\n        await options.request('/tmp', 'activate', home)",
+      "        await options.request('/tmp', 'activate', home)\n        createConsumerLabel()"))).toBe(false)
+    expect(audit(source.replace('        unlinkSync(label)\n', '').replace("        await options.request('/tmp', 'finish', home, () => confirmed)",
+      "        unlinkSync(label)\n        await options.request('/tmp', 'finish', home, () => confirmed)"))).toBe(false)
+  })
   test('Codex driver dynamic import graphs are explicitly reviewed behind containment', () => {
     const expected: Record<string, string[]> = {
       '../../real-agent/codex-delivery.ts': ["'./codex-guards.ts'", "'./codex-crash-barrier.ts'", "'./ai-failure-diagnostics.ts'",
-        "'./codex-failure.ts'", "'./codex-failure-snapshot.ts'", "'node:fs'", "join(pkg, 'src/codex-config-keys.ts')",
+        "'../../ci-live/lib/codex-login-bridge.ts'", "'./codex-failure.ts'", "'./codex-failure-snapshot.ts'", "join(pkg, 'src/codex-config-keys.ts')",
         ...['delivery-engine', 'delivery-queue', 'delivery-intake', 'persona-diagnostics', 'persona-identity', 'delivery-notices',
           'tag-description'].map(name => `join(pkg, 'src/${name}.ts')`),
         "'./codex-evidence.ts'", "'../integration/fixtures/real-observations.ts'",
@@ -3610,7 +3742,8 @@ describe('Codex executable inventory and import safety', () => {
         "'../integration/fixtures/transcript-receipts.ts'", "join(pkg, 'src/ad-version-gate.ts')",
         "join(pkg, 'src/ad-error-class.ts')", "join(pkg, 'src/agent-director-errors.ts')",
         "'./codex-ai.ts'", "'./codex-gate.ts'", "'./codex-ai.ts'", "'./codex-gate.ts'"],
-      'codex-bot-assertions.ts': ["'../../real-agent/codex-guards.ts'", "join(pkg, 'src/codex-config-keys.ts')",
+      'codex-bot-assertions.ts': ["'../../real-agent/codex-guards.ts'", "'../../real-agent/bot-failure-evidence.ts'",
+        "join(pkg, 'src/codex-config-keys.ts')", "'../../../ci-live/lib/codex-login-bridge.ts'",
         "'./codex-bot-records.ts'", "'./transcript-receipts.ts'", "join(pkg, 'src/agent-profiles.ts')",
         "join(pkg, 'src/permission-action-id.ts')", "'./codex-bot-file-host.ts'",
         "'../../real-agent/bot-failure-evidence.ts'", "'./codex-bot-records.ts'"],
@@ -3649,7 +3782,13 @@ describe('Codex executable inventory and import safety', () => {
       ])) failures.push('observation CLI process inventory changed')
       const body = compact(main?.body?.getText(sf) ?? '')
       let offset = 0
-      for (const step of ["if (command !== 'watch-launch') lifecycle.check(command)", 'const verifyNative = () => {',
+      for (const step of ["if (command === 'serve-login') { privateDir(dir)", "const bot = await import('../../real-agent/bot-failure-evidence.ts')",
+        "if (command === 'server-stopped')", "lines.some(line => line.includes('Process outlived kill'))",
+        "scan.collect(await observeCodexLogin('/tmp', guard.CODEX_AUTH_MOUNT))", 'const lifecycle = guard.createScratchCodexLifecycle(',
+        'consumer: () => `test-78-fmk-real-codex-bot.sh:0:${instance}`',
+        'request: requestCodexLogin, receiptInstance: instance', 'scan.check(raw)', 'scan.check(output)',
+        'bot.exportBotEvidence(pending, scan.check)', 'process.stdout.write(output)', 'serveBotLogin(paths.root, owner, lifecycle.reject)',
+        'await check(command!)', 'const verifyNative = () => {',
         "read(selectorPath).equals(readFileSync('/tests/integration/fixtures/codex-bot-native.sh'))",
         "proof.verifyCodeModeHost(join(guard.CODEX_NATIVE, '..', 'bin', 'codex-code-mode-host'))",
         `const install = guard.verifyCodexInstall(argv => ${CODEX_VERIFIER_PROCESS})`,
@@ -3658,7 +3797,9 @@ describe('Codex executable inventory and import safety', () => {
         'console.log(`recorded: codex-bot native=${JSON.stringify(install.release)} model=${paths.model}`)',
         "else if (command === 'selector') {", 'const install = verifyNative()',
         "if (!(args.length === 1 && args[0] === '--version')) {", 'proof.verifyLaunchArguments(args, key)',
-        'appendFileSync(transitionFiles.selectors,', 'process.stdout.write(install.selected)']) {
+         'appendFileSync(transitionFiles.selectors,', 'process.stdout.write(install.selected)',
+        "else if (command === 'watch-launch')", "writeFileSync(join(dir, 'launch-armed')", "value.state === 'waiting'",
+        "await check('launched')", "else if (command === 'final')", "value.state === 'ended'", "await check('terminal')"]) {
         const at = body.indexOf(step, offset)
         if (at < 0) { failures.push(`observation CLI missing or delayed: ${step}`); break }
         offset = at + step.length
@@ -3673,7 +3814,8 @@ describe('Codex executable inventory and import safety', () => {
       source.replace("if (!existsSync('/etc/cscb-ci-image')) throw new Error('image-required')", ''),
       source.replace('const paths = guard.codexContainment(process.env, realpathSync)', 'const paths = {} as any'),
       source.replace('async function main() {', 'async function main() { const pkg = process.env.CSCB_PKG_DIR;'),
-      source.replace('lifecycle.check(command)', 'void 0'),
+      ...['await check(command!)', "scan.collect(await observeCodexLogin('/tmp', guard.CODEX_AUTH_MOUNT))", 'scan.check(raw)', 'scan.check(output)',
+        'bot.exportBotEvidence(pending, scan.check)', "await check('launched')", "await check('terminal')"].map(step => source.replace(step, 'void 0')),
       source.replace('guard.verifyCodexInstall(', 'other('),
       source.replace('proof.verifyCodeModeHost(', 'other('),
       source.replace('read(selectorPath).equals', 'other(selectorPath).equals'),
@@ -3715,7 +3857,7 @@ describe('Codex executable inventory and import safety', () => {
         "if (!under(paths.root, dir) || lstatSync(dir).isSymbolicLink() || realpathSync(dir) !== dir) throw new Error('scratch-required')",
       ]
       if (JSON.stringify(prefix) !== JSON.stringify(guarded)) failures.push('file host image/scratch checks must precede access')
-      expect(CODEX_IMPORT_GRAPH['tests/real-agent/codex-guards.ts']).toEqual([])
+      expect(CODEX_IMPORT_GRAPH['tests/real-agent/codex-guards.ts']).toEqual(['../../ci-live/lib/codex-auth.ts'])
       return failures
     }
     expect(audit(source)).toEqual([])
@@ -3811,6 +3953,11 @@ describe('Codex executable inventory and import safety', () => {
     for (const [file, inspect] of [['real-agent/codex-ai-scenario.sh', codexAIShellFindings],
       ['integration/test-41-fmk-real-codex.sh', codexGateShellFindings]] as const) {
       const source = readFileSync(join(TESTS_DIR, file), 'utf8')
+      for (const step of ['on_exit codex_absent', 'codex_absent || fail', '! -e', '! -L', 'codex_rc=$?', 'SCENARIO_LOG_TAIL_LINES=0']) {
+        const changed = source.replace(step, 'skipped')
+        expect(changed).not.toBe(source)
+        expect(inspect(changed).length).toBeGreaterThan(0)
+      }
       const changed = source.replace('PATH="${SCENARIO_TMUX_SHIM_BIN}:${PATH}" ', '')
       expect(changed).not.toBe(source)
       expect(inspect(changed).length).toBeGreaterThan(0)
@@ -3849,6 +3996,14 @@ describe('Codex executable inventory and import safety', () => {
     ['containment removed', 'paths = codexContainment(process.env, realpathSync)', 'paths = {} as any'],
     ['packed package guard removed', "if (!under('/test-repo/node_modules', realpathSync(pkg)))", 'if (false)'],
     ['prepare removed', 'await prepare().catch(startupFailure)', 'void 0'],
+    ['activation removed', 'await scratchLifecycle!.activate()', 'void 0'],
+    ['capture collection removed', 'await scratchLifecycle!.collect()', 'void 0'],
+    ['capture scan removed', 'scan.check(bytes)', 'void 0'],
+    ['recovery observation removed', "await authContract('recovery')", 'void 0'],
+    ['uncertain finish', 'stopped && !stopUncertain', 'true'],
+    ['early handoff', 'await finishLogin(true)', 'void 0'],
+    ['late release unchecked', 'scan.check(report)', 'void 0'],
+    ['skipped cleanup', 'await finishLogin(captureCleanup.nativeRetired)', 'void 0'],
     ['unverified install', 'verifyCodexInstall(argv =>', 'unchecked(argv =>'],
     ['ignored verifier refusal', 'if (!install) {', 'if (false) {'],
     ['inherited verifier environment', "env: { PATH: '/usr/bin:/bin' }", 'env: process.env'],

@@ -1,0 +1,154 @@
+/** Strict, import-safe proof reader shared by CI, collab1 and the contained
+ * heavy reporter. Nothing from an untrusted row enters a refusal. */
+const GATE = 'test-41-fmk-real-codex.sh'
+const BOT = 'test-78-fmk-real-codex-bot.sh'
+const DELIVERY = 'cscb_codex_delivery'
+const PREFIX = 'recorded: codex-auth-contract '
+const AI_CASES = [[11, 15], [12, 6], [15, 1], [20, 2], [106, 1]] as const
+
+/** Only the host walks protected evidence. The contained proof reader
+ * has no host detector at this relative location. */
+export function unsafeCodexEvidencePath(name: string, path: string, known: readonly string[]): boolean {
+  const detector: typeof import('../ci-live/lib/credential-text.ts') = require('../ci-live/lib/credential-text.ts')
+  const options = { known, mode: 'values' } as const
+  return detector.containsCredential(name, options) !== false ||
+    (path !== name && detector.containsCredential(path, options) !== false)
+}
+
+/** Counts come from the audited corpus in tests/real-agent/codex-ai.ts. */
+export function codexConsumers(script: string, trial: number): string[] {
+  if (trial === 0 && script === GATE) return [DELIVERY, 'cscb_codex_gate']
+  if (trial === 0 && script === BOT) return ['cscb_codex78']
+  if (![1, 2, 3].includes(trial)) return []
+  for (const [ac, count] of AI_CASES) {
+    if (script === `real-agent/test-${100 + ac}-fmk-real-codex-ai-ac${ac}.sh`) {
+      return Array.from({ length: count }, (_, i) => `cscb_codex_ai_${ac}${count === 1 ? '' : '_' + i}`)
+    }
+  }
+  return []
+}
+
+export function codexAuthRecords(script: string, trial: number): string[] {
+  return [`recorded: codex-auth-context ${script}:${trial}`, 'recorded: codex-auth-private true', 'recorded: codex-auth-cleaned true']
+}
+
+const FIELDS = ['checkpoint', 'instance', 'privateHome', 'privateRegular', 'authPhase',
+  'scratchConfigPresent', 'allowed', 'unknownKeyCount', 'keyNames', 'nativeSpawnRecorded']
+function contract(line: string) {
+  const text = line.slice(PREFIX.length)
+  const row = JSON.parse(text)
+  // Producers use compact JSON.stringify. Exact round-trip also rejects
+  // duplicate members (including escaped spellings) before trusting a field.
+  const cleaned = row?.authPhase === 'cleaned'
+  if (!row || JSON.stringify(row) !== text || Object.keys(row).length !== FIELDS.length + Number(cleaned) ||
+      !FIELDS.every(key => Object.hasOwn(row, key)) || (cleaned && row.persistenceVerified !== true) ||
+      row.privateHome !== true || row.privateRegular !== (row.authPhase === 'active') ||
+      row.allowed !== true || row.unknownKeyCount !== 0 || typeof row.nativeSpawnRecorded !== 'boolean' ||
+      typeof row.scratchConfigPresent !== 'boolean' || !Array.isArray(row.keyNames) ||
+      (!row.scratchConfigPresent && row.keyNames.length) || new Set(row.keyNames).size !== row.keyNames.length ||
+      (row.keyNames.length && !row.keyNames.includes('tui')) ||
+      row.keyNames.some((name: unknown) => name !== 'tui' && name !== 'tui.screen_reader_detection_done')) return
+  return row as { instance: string; checkpoint: string; authPhase: string; nativeSpawnRecorded: boolean; scratchConfigPresent: boolean }
+}
+
+// Test 78's persistent owner observes each guarded assertion, including
+// retries. Only the specified lifecycle checkpoints advance the proof.
+const BOT_OBSERVATIONS = [
+  'selector', 'ready', 'drain', 'row', 'expect-input', 'routing', 'peer', 'check', 'receipt', 'reply',
+  'instruction', 'reactions', 'delivery-mode', 'continuation', 'same-row', 'fresh-row', 'transition-mark',
+  'edit-instructions', 'instruction-session', 'adopt-instructions', 'transition', 'source-count', 'reminders',
+  'tools', 'tool-open', 'upload', 'files', 'download-unavailable', 'permission-open', 'permission-click',
+  'permission-done', 'no-permission', 'source-order', 'switch-pause-refused', 'switch-stopped', 'switch-queued',
+  'switch-checkpoint', 'switch', 'stopped', 'leg', 'retain', 'guard', 'usage',
+]
+
+function lifecycle(script: string, instance: string) {
+  const steps = ['before-activation', 'activation', 'prespawn']
+  if (script === BOT) steps.push('selector')
+  // The first postspawn checks the selection before creating a receipt.
+  // The second checks the durable receipt. Both checks are required.
+  steps.push('postspawn', 'postspawn')
+  if (script === BOT) steps.push('ready', 'recovery-mark', 'recovery-stopped', 'recovery-restarted',
+    'mcp-recovery', 'server-stopped', 'final', 'terminal')
+  else {
+    steps.push('postidle')
+    if (instance === 'cscb_codex_gate') steps.push('recovery', 'final')
+    if (instance === 'cscb_codex_ai_15' || instance === 'cscb_codex_ai_106') steps.push('final')
+  }
+  return [...steps, 'before-removal', 'cleanup']
+}
+
+function repeated(script: string, checkpoint: string, previous: string, launched: boolean) {
+  if (script !== BOT) return launched && previous !== 'final' &&
+    (checkpoint === 'postidle' || previous === checkpoint && checkpoint === 'recovery')
+  // The exit hooks still observe usage and verify the guard after terminal.
+  if (previous === 'terminal') return checkpoint === 'usage' || checkpoint === 'guard'
+  if (previous === 'final') return false
+  if (!launched) return previous === 'selector' && checkpoint === 'selector'
+  return BOT_OBSERVATIONS.includes(checkpoint)
+}
+
+/** Each consumer must independently check absence just before activation.
+ * The earlier preparation around install verification never satisfies it. */
+export function codexAuthEvidence(script: string, trial: number) {
+  const expected = codexConsumers(script, trial)
+  const summary = codexAuthRecords(script, trial)
+  let done = 0, step = 0, prepares = 0, receipt = false, failed = !expected.length
+  let steps = lifecycle(script, expected[0]!)
+  function advance(line: string) {
+    if (done === expected.length) return line === summary.shift()
+    if (!line.startsWith(PREFIX) || line.length >= 64 * 1024) return false
+    const row = contract(line)
+    if (!row) return false
+    const { checkpoint, authPhase, instance, nativeSpawnRecorded, scratchConfigPresent } = row
+    if (checkpoint === 'prepare') {
+      return !step && !done && ++prepares <= (script === BOT ? 1 : 2) && authPhase === 'absent' &&
+        instance === (trial ? DELIVERY : expected[0]) && !scratchConfigPresent && !nativeSpawnRecorded
+    }
+    // A repeated pre-install absence check is harmless. It never replaces
+    // any consumer's own before-activation checkpoint.
+    if (!prepares || instance !== expected[done] ||
+        authPhase !== (checkpoint === 'before-activation' ? 'absent' : checkpoint === 'cleanup' ? 'cleaned' : 'active')) return false
+    const previous = steps[step - 1]!
+    const required = checkpoint === steps[step]
+    // Only the first check inside afterSpawn can see a newly written config
+    // before its receipt. Retries must prove the same provenance as any row.
+    const successfulSpawn = required && checkpoint === 'postspawn' && previous !== 'postspawn'
+    if (required && checkpoint === 'postspawn' && previous === 'postspawn') receipt = true
+    if (nativeSpawnRecorded !== receipt || (!receipt && scratchConfigPresent && !successfulSpawn)) return false
+    if (!required) {
+      return authPhase === 'active' && previous !== 'before-removal' &&
+        repeated(script, checkpoint, previous, step > steps.lastIndexOf('postspawn'))
+    }
+    if (++step === steps.length) {
+      step = 0
+      if (++done < expected.length) steps = lifecycle(script, expected[done]!)
+    }
+    return true
+  }
+  return {
+    accept(line: string) {
+      try { failed ||= !advance(line) } catch { failed = true }
+      return !failed
+    },
+    complete: () => !failed && done === expected.length && !summary.length,
+    count: () => done,
+  }
+}
+
+export function verifyCodexAuth(script: string, trial: number, lines: readonly string[]) {
+  const proof = codexAuthEvidence(script, trial)
+  return lines.every(proof.accept) && proof.complete()
+    ? { ok: true as const, consumers: codexConsumers(script, trial) }
+    : { ok: false as const, reason: 'Codex login proof incomplete or invalid' }
+}
+
+// The Python reporter sends only the protected record stream via stdin.
+// Failure is an exit status, never an echo of malformed evidence.
+if (import.meta.main) {
+  try {
+    const [, , script, trial] = process.argv
+    const lines = (await Bun.stdin.text()).split('\n').filter(line => line.startsWith('recorded: codex-auth'))
+    if (!verifyCodexAuth(script!, Number(trial), lines).ok) process.exitCode = 1
+  } catch { process.exitCode = 1 }
+}

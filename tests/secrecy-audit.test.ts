@@ -572,6 +572,7 @@ const SOURCE_SURFACES: [RegExp, string][] = [
 const HELPER_SURFACES: Record<string, Record<string, string>> = {
   [CREDENTIALS_HELPER]: {
     fakeToken: 'builds fake tokens',
+    formEncodedJsonToken: 'builds a sentinel-bearing token and its form-encoded JSON string',
     makeCredentials: 'builds credentials objects',
     writeCredentialsFile: 'writes a credentials file',
     LEAK_SENTINEL: 'plants the leak sentinel',
@@ -617,7 +618,12 @@ const HELPER_SURFACES: Record<string, Record<string, string>> = {
     slackRateLimited: 'builds a Slack rate-limited rejection that, given a leak marker, plants it in a fake bot token in its message',
   },
   'tests/integration/fixtures/slack-stub-server.ts': { startSlackStub: "serves token-bearing Slack clients; records redeliveries, socket closes, lost answers and history pages without credential or connection-ticket values; only pre-existing synthetic connection markers remain" },
+  'tests/test-helpers/login-read-spies.ts': { withLoginReadSpies: 'observes credential reads through both filesystem bindings' },
+  'tests/test-helpers/ci-live-grant.ts': { liveCodexGrant: 'builds a live runner login with sentinel-bearing refresh and ID tokens' },
+  'tests/test-helpers/codex-driver-grants.ts': { syntheticGrants: 'builds distinct sentinel-bearing login generations for driver tests' },
   'tests/test-helpers/ci-run.ts': {
+    fakeCodexGrant: 'builds distinct sentinel-bearing login tokens and their serialized bytes',
+    replacePrivateLogin: 'writes and renames a refreshed fake login into its private home',
     makeFakeCodexHome: 'writes fake Codex login and config files under the fixture root',
     makeFakeCodexLogin: 'builds injected Codex login dependencies with sentinel-bearing tokens',
   },
@@ -1570,12 +1576,22 @@ describe('every suite that touches config, credentials or reload calls assertNoL
     expect(touchReasonsOf(suite, withoutCalls).some(reason => reason.includes(helper))).toBe(true)
   })
 
-  test.each(['makeFakeCodexHome', 'makeFakeCodexLogin'])('%s consumers must leak-check without an exemption', helper => {
-    const suite = 'tests/ci-run-admission.test.ts'
-    expect(touchReasonsOf(suite, `import { ${helper} as fixture } from './test-helpers/ci-run.ts'`)).toHaveLength(1)
-    expect(touchReasonsOf(suite, `import type { ${helper} } from './test-helpers/ci-run.ts'`)).toEqual([])
-    const importing = SUITES.filter(file => touchReasons(file).some(reason => reason.startsWith(`imports ${helper} from tests/test-helpers/ci-run.ts:`)))
-    expect(importing).toContain(suite)
+  test.each([
+    ['makeFakeCodexHome', 'ci-run', ['ci-run-admission']],
+    ['makeFakeCodexLogin', 'ci-run', ['ci-run-admission']],
+    ['fakeCodexGrant', 'ci-run', ['ci-run-admission', 'ci-run-lifecycle', 'real-agent-matrix', 'sched-lanes']],
+    ['replacePrivateLogin', 'ci-run', ['ci-run-admission', 'ci-run-lifecycle', 'real-agent-matrix']],
+    ['withLoginReadSpies', 'login-read-spies', ['ci-run-admission', 'ci-run-results']],
+    ['liveCodexGrant', 'ci-live-grant', ['ci-live-codex-login', 'ci-live-guided-setup']],
+    ['syntheticGrants', 'codex-driver-grants', ['codex-bot-evidence', 'codex-bot-failure-evidence', 'codex-delivery-controls']],
+  ] as const)('%s consumers must leak-check without an exemption', (helper, file, consumers) => {
+    const suites = consumers.map(name => `tests/${name}.test.ts`), suite = suites[0]!
+    const module = `./test-helpers/${file}.ts`
+    expect(touchReasonsOf(suite, `import { ${helper} } from '${module}'`)).toHaveLength(1)
+    expect(touchReasonsOf(suite, `import { ${helper} as fixture } from '${module}'`)).toHaveLength(1)
+    expect(touchReasonsOf(suite, `import type { ${helper} } from '${module}'`)).toEqual([])
+    const importing = SUITES.filter(path => touchReasons(path).some(reason => reason.startsWith(`imports ${helper} from tests/test-helpers/${file}.ts:`)))
+    expect(importing).toEqual(expect.arrayContaining(suites))
     expect(importing.map(file => [file, callsAssertNoLeak(file), file in EXEMPT])).toEqual(importing.map(file => [file, true, false]))
   })
 

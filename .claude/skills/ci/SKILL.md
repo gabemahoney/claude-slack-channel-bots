@@ -148,15 +148,22 @@ resolve transitive prerequisites before launching:
   ordinary work keeps moving. If the scheduler list is unavailable or invalid,
   continue with the same options and `--resume` once it recovers; already
   submitted jobs are preserved.
-- **Collab1** runs test-41 and test-78 in separate shards, then all 15 heavy
-  Codex trials, using gmahoney-test2's own login and configured `gpt-6.1-sol`
-  model. The main driver never uses SSH. It checks both gate logs against
-  the verified lane image and every trial against the verified heavy image.
+
+  On `Evidence collection failed`, keep the job's evidence private. If an
+  incoming or retained name or file is unsafe, collection stops before
+  replacing prior evidence. A later result parse failure can leave a checked
+  log on disk without returning it as evidence.
+- **Collab1** runs test-41 and test-78 in separate, successive shards on
+  gmahoney-test2, using its own login and configured `gpt-6.1-sol` model.
+  Only a verified lane PASS and clean scans allow the 15 heavy Codex trials
+  to start. The remote runner scans the export locally with all observed
+  token values. The main driver never uses SSH. It checks both gate logs
+  and every trial against their verified images and login proofs.
   Missing, failed or inconsistent evidence fails the combined verdict.
 
   Follow the [keyless operator environment contract](../../../docker/README.md#commands-and-evidence),
-  including Claude/OpenAI-family and exact `GH_TOKEN` refusals. No login
-  leaves its host, and the transport forwards no credentials.
+  including Claude/OpenAI-family and exact `GH_TOKEN` refusals. Never forward
+  credentials. Each host uses its own login, including for recovery.
 
 Every workload must appear in exactly one lane; test-1 is mandatory bootstrap
 repeated in every shard/invocation. If prerequisite closure crosses lanes,
@@ -190,7 +197,7 @@ order of precedence. The skill handles the last row if the reader itself fails.
 | Outcome | Exit | Report |
 |---|---|---|
 | Not runnable | 2 | `NOT RUN: <reason>`, then its detail lines. No verdict is written |
-| Runner died, or verdict missing or invalid | 1 | `test runner did not write a valid verdict.txt`; then `results: <run dir>` when the directory exists; then the last 40 lines of the runner log when it exists; then, when the skill signalled the runner at grace expiry, `runner <PID> still alive after the <m> min deadline plus grace: sent SIGTERM`, ending `, then SIGKILL after 30 s` for `kill:<m>` |
+| Runner died, or verdict missing or invalid | 1 | Report only `test runner did not write a valid verdict.txt` because an interrupted run's log may contain unverified credentials. |
 | Any run with `--inject` | 4 | `INJECTED (not a gate result): <verdict line>`, then `results: <run dir>` |
 | Selective PASS | 3 | `SELECTIVE (not a gate result): PASS: <scripts>`, then the timing summary |
 | Selective FAIL | 1 | `SELECTIVE (not a gate result): <FAIL line>`, then `results: <run dir>` |
@@ -229,9 +236,8 @@ integrity failures) and which one wins are in
 
 ## Procedure
 
-The procedure has exactly four kinds of Bash call: the launch, a wait, a stop
-and a report. Shell variables do not survive from one Bash call to the next,
-so carry the printed RUN_ID and PID into each later command as literal text.
+Keep the original argument list separately with the printed RUN_ID and PID
+for recovery. Carry them literally between Bash calls because variables expire.
 The runner and every reader call inherit the same `CI_ANTHROPIC_*`
 environment directly; see [Credentials](#credentials). No host remapping is needed.
 
@@ -241,9 +247,11 @@ Make the RUN_ID, then launch the runner detached, in one Bash call. Put each
 `/ci` argument in place of `<the /ci arguments>` as its own single-quoted
 word, unchanged and in the order given; with no arguments, put nothing there.
 
-```sh
+```bash
 RUN_ID="$(date -u +%Y%m%dt%H%M%Sz)-$(LC_ALL=C tr -dc 'a-z0-9' </dev/urandom | head -c 8)"
 TMP_ROOT="${TMPDIR:-/tmp}"
+IFS= read -r -d '' TMP_ROOT < <(realpath -ePz -- "$TMP_ROOT") || exit 1
+test -d "$TMP_ROOT" || exit 1
 RUN_DIR="${TMP_ROOT%/}/cscb-ci-${RUN_ID}"
 set +m
 setsid bun scripts/ci-run.ts "${RUN_ID}" <the /ci arguments> </dev/null >/dev/null 2>&1 &
@@ -255,9 +263,10 @@ echo "run directory: ${RUN_DIR}"
 
 - **The RUN_ID** is `<YYYYMMDD>t<HHMMSS>z-<suffix>`: the UTC date and time at
   launch, then 8 random lowercase letters or digits.
-- **The run directory** is `cscb-ci-<RUN_ID>` in `$TMPDIR` when it is set and
-  not empty, else `/tmp`, a trailing slash ignored. The runner and the reader
-  derive it the same way.
+- **The run directory** is `cscb-ci-<RUN_ID>` under the physical path of
+  `${TMPDIR:-/tmp}`. Keep that parent stable through reporting. The launch,
+  runner and reader resolve links before `..` because collapsing `link/..`
+  first can select a different directory.
 - **Detached.** `setsid` puts the runner in its own session, and its standard
   input, output and error are on none of the Bash call's streams, so the call
   returns at once. Ending the calling session sends the runner no signal.
@@ -269,9 +278,8 @@ echo "run directory: ${RUN_DIR}"
   no process-group leader and execs `bun` in place without forking. When the launch yields no PID, the launch prints `-`
   in its place; use `-` wherever `<PID>` appears below. The reader always
   prefers the PID the runner records in its status file.
-- The runner writes everything it reports to `runner.log` in the run
-  directory, starting with `ci-run: run <RUN_ID> pid <PID>: /ci <args>`. A
-  refused run prints nothing on the terminal; the reader reports it.
+- The reader reports refusals because the detached runner prints nothing
+  on the terminal.
 
 ### 2. Poll
 
@@ -310,16 +318,24 @@ removes its containers, reservation and tags.
 
 ### 4. Report
 
-Run the report once, with the grace from step 2 or 3 and the same `/ci`
-arguments as the launch, each its own single-quoted word:
+Run the report once with the grace from step 2 or 3 and the original
+arguments, each single-quoted. Filter the reader's output in Bash so an
+interrupted run's unverified log stays out of the conversation.
 
-```sh
-bun scripts/ci-verdict.ts report <RUN_ID> <PID> <grace> <the /ci arguments>; echo "report exit: $?"
+```bash
+{
+  bun scripts/ci-verdict.ts report <RUN_ID> <PID> <grace> <the /ci arguments>; echo "report exit: $?"
+} | awk '
+  NR == 1 { died = /^test runner did not write a valid / }
+  NR == 1 || !died { print }
+  died { last = $0 }
+  END { if (died && last ~ /^report exit: [0-9]+$/) print last }
+'
 ```
 
-Relay the report's output unchanged, every line before the `report exit:`
-line this call adds, and end `/ci` with the exit code that line shows. Add
-nothing, drop nothing and map nothing: the report is `/ci`'s result.
+Relay the filtered report unchanged up to the added `report exit:` line.
+Relay any [cleanup warning](#cleanup-and-retention) from standard error too.
+Return the reader's exit code shown there.
 
 ### Unknown exits
 
@@ -452,14 +468,10 @@ would. Run each step from the worktree:
    exit of 0 or an unknown exit.
 2. When it exited 13, run `bun scripts/ci-verdict.ts stop <RUN_ID> <PID>`.
    Run it again after an unknown exit.
-3. Run `bun scripts/ci-verdict.ts report <RUN_ID> <PID> <grace> <the /ci arguments>`,
-   with the grace the stop line names, or `none` when no stop ran. Take the
-   `/ci` arguments from the first line of `runner.log` in the run directory,
-   `ci-run: run <RUN_ID> pid <PID>: /ci <args>`. The arguments there are
-   already shell-quoted, so copy them as written.
-
-The report then prints the outcome and exits with its code. It removes a
-PASS's or a refusal's run directory as usual.
+3. If you lost the original arguments, stop because unverified logs cannot
+   supply safe arguments. Otherwise use [Report](#4-report) to filter
+   `bun scripts/ci-verdict.ts report <RUN_ID> <PID> <grace> <the /ci arguments>`
+   with the grace the stop line names or `none` when no stop ran.
 
 The RUN_ID is the run directory's name without `cscb-ci-`. When the PID was
 lost, use `-`: the reader takes the PID from the run's status file.
@@ -487,15 +499,14 @@ shard container.
   Codex login lease. Track B contains only login-bearing scripts (test-41,
   plus test-78 when explicitly selected), each with test-1 in its dedicated shard.
 
-  After shared packing,
-  admission and image preparation, A starts while B waits for login. B
-  releases the lease after its containers retire and its postchecks and
-  scans run, even while A continues. Neither track alone is a full gate.
-- **Shards.** Up to 6 shard containers run at once from the one test image
-  the run builds and pins by image ID. Every shard starts with test-1.
-  Each Codex login script gets its own shard containing exactly test-1
-  and that script. Other scripts run on the ordinary shards in canonical
-  order: test-2, test-3 and test-4, then ascending script number.
+  After shared packing, admission and image preparation, A starts while B
+  waits for login. B runs serially, checking retirement, the host login
+  and scans between shards. It can release the lease while A continues.
+  Neither track alone is a full gate.
+- **Shards.** Up to 6 containers run at once from one image pinned by ID.
+  Each starts with test-1. A dedicated shard adds only its Codex script.
+  Ordinary shards follow canonical order, test-2 through test-4 first,
+  then ascending script number.
 - **Scheduling units.** test-1 is in no unit. Other scripts form units
   joined by their `# ci-requires:` lines; an unlinked script is its own
   unit. A unit goes whole into one shard. A Codex login script must be
@@ -514,23 +525,22 @@ shard container.
   limit plus 15 min. Codex runs initially reserve the full 30-minute
   login-wait allowance; after login admission it becomes the actual
   elapsed wait. Use the deadline the reader reports.
-- **Failures.** By default each shard stops at its first failing script;
-  other shards run on. With `--keep-going`, independent scripts continue
-  only after verified process cleanup. Failed or skipped prerequisites
-  block dependents; test-1 is every script's prerequisite. Skips record
-  `fail-fast`, `dependency:<file name>` or `unsafe-cleanup`. No failure is
-  retried or waived. A permitted one-shard selection keeps serial order;
-  a mixed full run cannot use `--shards 1`.
-- **Measurement guard.** Packing/builds and shard work outside test-32 share an
-  account-local performance lock. Test-32 first clears its baseline daemon
-  and verifies cleanup, then takes the lock exclusively for its native
-  measurement script. This coordinates participating `/ci` runs;
-  resource admission, deadlines and the 20-sample 2 s/10 s p95 limits remain.
+- **Failures.** By default each shard stops at its first failing script.
+  Other shards continue unless a safety check blocks them. With
+  `--keep-going`, independent scripts continue only after verified process
+  cleanup. Failed or skipped prerequisites block dependents. Every script
+  depends on test-1. Skips record `fail-fast`, `dependency:<file name>` or
+  `unsafe-cleanup`. No failure is retried or waived. A permitted one-shard
+  selection keeps serial order. A mixed full run cannot use `--shards 1`.
+- **Measurement guard.** Packing, builds and ordinary scripts share the
+  account's `performance.lock`. Test-31 and test-32 each clear the baseline
+  daemon and verify cleanup before taking it exclusively. Participating
+  runs still enforce admission, deadlines and the 20-sample 2 s/10 s p95 limits.
 - **Final cleanup.** Uncertain final cleanup emits no `done`, even if all
   script END records passed. The container retains its performance lock
-  until the host retires it at the existing shard limit or run stop. The
-  retained Docker log says `FAIL: runner.sh: unsafe-cleanup`; the reader
-  reports the resulting shard/run failure through the normal procedure.
+  until the host retires it at the existing shard limit or run stop.
+  The reader reports failure even if the runner must withhold the Docker
+  log containing `FAIL: runner.sh: unsafe-cleanup`.
 
 Detail: [`tests/README.md`'s Script names, prerequisites and canonical order](../../../tests/README.md#script-names-prerequisites-and-canonical-order),
 [The duration table](../../../tests/README.md#the-duration-table) and
@@ -676,8 +686,10 @@ outcome, including any postcheck or cleanup failure.
 | A missing or bad credential | See [Credentials](#credentials) |
 | `NOT RUN: Codex login isolation requires at least <n> shards; requested --shards <r>` | Use at least the printed minimum, or choose a smaller script selection. A mixed ordinary/Codex run needs at least 2 shards on the current tree |
 | `Codex login scripts must have no prerequisites beyond test-1` | Correct the Codex script's prerequisite unit; do not combine another script with its login-bearing shard |
-| A missing or invalid Codex model, config-key projection or login | Relay the reason to the operator for host setup. Never print the login, edit the host config or change permissions yourself |
-| `Another run holds the Codex login; lock stayed busy for 30 minutes` | Wait for that run to retire its container and release the lease, then rerun; do not delete the lock |
+| `Codex login home must be separate from all build inputs.` | Keep checkout, contexts, staging and output separate from the login home. Even ordinary builds check metadata before packing and refuse overlap, aliases into inputs and linked or nonregular login files |
+| A missing or invalid Codex model or config-key projection | Relay the reason to the Operator for host setup. Never edit the host config |
+| Missing login, `Codex login verification failed` or uncertain refresh | Relay `codex login --device-auth` for the Operator alone to run on that host after cleanup. Never sign in, launch Codex on the host or ask for a token |
+| `Could not take the Codex login lock` or `Another run holds the Codex login; lock stayed busy for 30 minutes` | Check lock access and wait for the holder to retire its container and release the lease. Never delete the lock. |
 | `An earlier Codex login container remains; retire it before starting another run` or `Could not verify retirement of Codex login containers; admission refused` | Resolve the prior run's cleanup or the failed Docker check first. Inspect only through `bun scripts/safe-docker-inspect.ts docker container inspect NAME`; wrapper failure is final, with no raw inspection fallback |
 | `Codex image testuser UID or native install verification failed` | Have the operator correct the UID mismatch or rebuild the stale or incomplete image from the pinned sources before retrying. Never change login permissions or retag an old image to bypass verification |
 | `NOT RUN: docker does not answer: <error>` | Start Docker, check that `docker info` answers, then re-run |
@@ -691,13 +703,14 @@ outcome, including any postcheck or cleanup failure.
 | `NOT RUN: npm pack failed: its output named no tarball that it wrote into <path>` | Run `npm pack --dry-run` in the worktree and check that it ends with a `.tgz` file name; run `npm install`, then re-run |
 | `NOT RUN: packing failed: making <path> read-only and hashing it failed: <error>` | Fix what the error names (the run directory's volume, its free space or permissions), then re-run |
 | The admission lock busy: `NOT RUN: the admission lock stayed busy for 30 s: run <RUN_ID> (PID <PID>) holds it` | Another run is being admitted; re-run once its admission is done |
-| `NOT RUN: the admission lock <path> could not be taken: <error>` | Fix what the error names (the lock file's directory under the account's home, its permissions, the volume), then re-run |
+| `NOT RUN: the admission lock <path> could not be taken: <error>` | Check the account's lock directory, permissions and volume before retrying |
+| `Unsafe or unreadable output entry` for `admission.lock` or `performance.lock` | Stop and have the Operator verify a stable, runner-owned regular file with one link. Replacing or deleting a lock can let concurrent runs bypass it. |
 | A reading that fails: `NOT RUN: memory: could not read <what>: <error>` or `NOT RUN: disk: could not read <what>: <error>`, an unreadable reservation of a live run included | Fix what the line names (a cgroup file, the volume, docker, the reservation), then re-run |
 | The account's home not found in `/etc/passwd` | Fix the account's password-file entry; the lock lives under that home |
 | `NOT RUN: memory: <n> shard(s) need <x> GiB; <f> GiB fits under the <C> GiB ceiling` | Finish or kill idle agent-director workers and confirm their tmux sessions are gone; stop the other CI runs or builds listed; re-run once the printed non-reclaimable memory and commitments leave room for the shards and margin. Reclaimable page cache is excluded from the gate. A smaller `--shards` value, when the refusal names one, may fit now |
 | A blocking container: `blocking every run: container <name>, an uncapped cscb-ci* container; /ci never removes it` | An uncapped `cscb-ci…` container, such as a run of the old serial `/ci`, blocks every run. Wait for it to finish, or stop and remove it by hand once it is not needed, then re-run |
 | A labelled blocking container: `blocking every run: container <name>, an uncapped container labelled cscb-ci=1 with no live reservation (owner <RUN_ID>-<PID>); a later /ci run's sweep removes it once its owner is dead` | Wait for its owner to end; the next run's sweep removes it. If the owner stays alive, cancel it by signalling its runner PID, then re-run |
-| `NOT RUN: disk: <volume> is <p>% used; this run's 1 GiB would take it to <q>%, at or over /ci's 85% disk line` | Remove kept results directories (the refusal lists them, largest first) and other large files on that volume, then re-run |
+| `NOT RUN: disk: <volume> is <p>% used; this run's 1 GiB would take it to <q>%, at or over /ci's 85% disk line` | Verify ownership, physical path and disposable contents before deleting anything, because a listed name proves none of these. Free space and re-run. |
 | `NOT RUN: cpu: <n> shard(s) need <c> CPUs; active /ci runs hold <h> of the 12 CI CPUs` | Wait for or cancel a listed run (signal its runner PID), or re-run with a `--shards` value that fits |
 | `NOT RUN: the run's reservation could not be written: <error>` | Fix what the error names (the reservation directory under the account's home, the volume), then re-run |
 | An image that differs from the worktree (the script list or a prerequisite line), or `NOT RUN: test image read-back failed: <error>` | The tree changed during the build, or Docker failed: re-run once the tree is settled and Docker answers |
@@ -709,8 +722,7 @@ on the current tree is judged at 2 shards.
 
 ### Credentials
 
-The runner reads credentials from its own environment, which the launch
-passes on unchanged.
+The launch passes through the runner's environment. Codex uses file storage.
 
 - Every full `/ci` run and every release makes real model calls for both
   Claude Code and Codex. `CI_ANTHROPIC_API_KEY` must be set and not empty
@@ -723,87 +735,120 @@ passes on unchanged.
   Any supplied key is still checked (both families in keyless selections),
   and a supplied empty key or nonempty short `GH_TOKEN` still refuses.
   Without a selected key, no Claude variable is passed to shards.
-- A key that does not begin `sk-ant-` is a gateway credential, not a raw
-  Anthropic key, and needs `CI_ANTHROPIC_BASE_URL` set too; provide
-  `CI_ANTHROPIC_MODEL` to select the test model. An empty base URL counts as unset.
-- Every secret credential that is set and not empty must be at least 8
-  characters long. The secret credentials include `CI_ANTHROPIC_API_KEY`,
-  `GH_TOKEN` when set, and the base-build token (`gh auth token`) when the
-  base image must be built. `CI_ANTHROPIC_BASE_URL` and `CI_ANTHROPIC_MODEL` are not
-  secret.
-- No secret value is written to any file of the run; the reader prints
-  `<redacted>` in its place.
+- Keys without the `sk-ant-` prefix need a nonempty `CI_ANTHROPIC_BASE_URL`
+  for the gateway. Select the test model with `CI_ANTHROPIC_MODEL`.
+- Supplied secrets need at least 8 characters, including the API key,
+  nonempty `GH_TOKEN` and base-build token (`gh auth token`).
+  Keep secrets out of URLs, model names and artifacts. The reader masks
+  known secrets as `<redacted>`, but masking cannot certify a clean scan.
 
-When the selected scripts include a file matching
-`-fmk-real-codex.sh` or `-fmk-real-codex-<suffix>.sh`, the runner also
-requires the existing host Codex login and model. It uses non-empty
-`CODEX_HOME`, otherwise `$HOME/.codex`, and reads the top-level `model`
-from that directory's `config.toml`. The model must be a non-empty string
-matching `[A-Za-z0-9._:/-]+`; a missing, unreadable, malformed or invalid
-model fails Track B before a login-bearing shard starts. The runner sets
-the non-secret `CODEX_TEST_MODEL` from that file on each run. You cannot
-override it independently. `results.json` records `codexModel` (null without
-login admission). `summary.txt` records `recorded: codex-model <name>` on admission.
-The bounded scanner decodes only the top-level model value and lexically
-skips every other value. It also sends bounded key paths only as plain
-`CODEX_HOST_CONFIG_KEYS`, at most 128 KiB, by bare `--env` name alongside
-`CODEX_TEST_MODEL`. This projection is validated before launch and inside
-the container; missing, malformed or over-limit projection refuses the run.
-The TOML scan is bounded to 1 MiB, 2,048 paths, depth 32 and 256-byte key
-segments. Never print host config or environment values.
+The [credential detector](../../../docker/README.md#credential-checks)
+checks literal text and every decoded view for credential fields, known
+values and token shapes. Even `api_key=` can trigger refusal. An unknown
+opaque value without a field or token shape escapes detection.
 
-The host `auth.json` must be a regular, non-symlink JSON file owned by
-the runner with mode 0600. The image's `testuser` UID must match the
-runner UID. The runner reads the login privately for validation,
-redaction and secret scanning; never display, copy, hash, archive,
-chmod or chown it, copy its scratch home, put either in an image or
-repository, or use `docker cp` or `docker commit` on them. Never edit
-the host Codex config. Relay any `codex login` request to the operator
-because sign-in belongs in their terminal. Never launch Codex on the host.
+The detector handles mixed JSON string and Unicode escapes, percent encoding
+and form data. It refuses incomplete escapes, more than 16 decoding steps
+or more than 64 distinct views including the original. Scheduler collection
+also refuses a raw run of token or escape characters over 1 MiB and never
+opens a host login to learn values.
 
-Only the dedicated Codex shard gets one additional read-write bind
-mount: the validated host login file at `/run/codex-login/auth.json`.
-Its other mounts are the read-only package tarball and performance guard,
-and that shard's own results directory. Ordinary shards get no login mount. The scratch
-Codex home uses an `auth.json` symlink to that exact mounted path;
-replacing the symlink fails the scenario. Its home is private mode 0700.
-The harness creates no Codex `config.toml`, copies no host settings and
-requires the file absent before first spawn. Later preparation/recovery
-admits native-written config only with durable successful-spawn provenance
-bound to that private home's device/inode. Only the fixed native leaf
-`tui.screen_reader_detection_done` and genuine parent tables with only
-allowed descendants are permitted. The scratch-config policy permits those native
-key/parent names to overlap host keys, without decoding or copying their
-host values. Every other host key and all model, reasoning, profile/profiles,
-provider/auth and unknown keys fail. Checks record key names and unknown-key
-counts only. Native CLI `tui.show_tooltips=false` prevents the optional
-startup counter without broadening the file allowlist. Codex runs only
-in disposable local CI containers; never send the login or the Codex leg to a job scheduler.
+Keep withheld material private when an unsafe AI diagnostic is replaced
+with `{"redacted":"[REDACTED]"}`.
 
-The runner and local heavy coordinator share the exclusive
-`codex-login.lock` in the selected host Codex directory. They wait at
-most 30 minutes for it, separately from the ordinary admission lock's
-30-second wait. Track A takes no login lease and proceeds during that wait.
-A surviving container labelled `cscb.codex-login=true`,
-including a stopped container, refuses another login-bearing run;
-failure to verify retirement also refuses admission. If retirement
-cannot be confirmed, the runner holds the login lease until it exits,
-and subsequent runs still refuse the survivor. Do not bypass either
-check by deleting the lock or starting an unguarded container.
+Scripts matching `-fmk-real-codex.sh` or `-fmk-real-codex-<suffix>.sh`
+need the host login and model. The runner reads the top-level `model` in
+`config.toml` under nonempty `CODEX_HOME`, otherwise `$HOME/.codex`.
+It must match `[A-Za-z0-9._:/-]+` or Track B fails before launch.
+This sets `CODEX_TEST_MODEL` without an override. `results.json` records
+`codexModel` (null without admission) and `summary.txt` records
+`recorded: codex-model <name>` on admission.
 
-Codex containers disable core dumps with `--ulimit core=0`. Before
-starting the shard and after retirement, the runner revalidates that
-the host login still parses as JSON and has the same device, inode,
-owner and mode 0600. Token strings read before and after the run stay
-in memory for redaction and secret scanning, including refreshed
-tokens. Relay a postcheck or secret-scan failure as a failure; do not
-print credentials or environment values while diagnosing it.
+The scanner skips other values and projects only key paths as plain
+`CODEX_HOST_CONFIG_KEYS` (128 KiB maximum), passed like `CODEX_TEST_MODEL`
+by bare `--env` name. Both host and container require a valid projection.
+The TOML limits are 1 MiB, 2,048 paths, depth 32 and 256-byte key segments.
+Never print host config or environment values.
 
-Once all login containers are verified retired, Track B completes its login
-postcheck and scans its retired evidence and runner log before releasing
-the lease. Failures remain run failures. The runner keeps original and
-refreshed token values in memory to mask and scan late Track A output at
-the whole-run end; it never rereads a released login.
+The runner requires a singly linked regular `auth.json` it owns (0600,
+up to 1 MiB). It checks the JSON for a complete ChatGPT grant or single
+API key, typed claims, saved sessions and valid timestamps. Refresh must
+preserve login mode and established account and owner IDs. Reusing
+superseded tokens fails.
+
+Never read, copy, hash, move, relink or change a real Codex login yourself.
+Never mount or copy a host Codex home or config. Keep Codex login bytes,
+tokens, digests and scratch Agent Folder contents out of logs, images,
+build contexts, results, archives, arguments, environment variables,
+repositories, scheduler jobs and cross-host kits. Scratch paths such as
+`CODEX_HOME` are metadata. Never use `docker cp` or `docker commit` on credentials
+or homes. Run Codex only in disposable containers on its login host.
+Rely only on agent-director for agent state. Never interpret a TUI.
+The runner manages the login independently.
+
+**Admission.** The gate, heavy runner and Guided Setup share an exclusive
+`codex-login.lock` beside the login. Its 30-minute wait is separate from
+ordinary admission's 30 seconds. Use local Linux Docker with matching
+runner and image `testuser` UIDs. The host needs procfs access to the
+same-user bootstrap process's root and mount information to pin the mounts.
+
+**Activation and refresh.** Dedicated shards and the local Codex job bind
+only the host login file read-write at `/run/codex-login/auth.json` and
+disable core dumps with `--ulimit core=0`. Shards also mount their results
+directory, read-only package and performance guard. Ordinary shards get no login.
+
+Only the runner may copy the current verified login from the mount.
+Prepared homes have no login. One consumer at a time gets a singly linked,
+`testuser`-owned regular `$CODEX_HOME/auth.json` (0600) in its private 0700
+Agent Folder on container-only tmpfs. Codex may replace it. Relaunch in
+the same active home uses the current file. Guards reject symlinks and
+file mounts there at every check, including cleanup.
+
+Even on test failure, the runner confirms the writer stopped, validates
+the replacement and compares both mount and host path with the last
+admitted or verified bytes, device, inode, owner, mode and link count.
+It refuses conflicts without writing, skips identical bytes and writes
+changes in place through the mount, then syncs and verifies by read-back.
+Only after verification does it remove the private file and confirm
+absence before the next activation.
+
+**Config and proof.** The harness creates no Codex `config.toml`. It must
+be absent before first spawn. Only the first `postspawn` check may see
+native config before the successful-spawn receipt. The second and later
+checks require the durable receipt bound to that home's device and inode.
+Only `tui.screen_reader_detection_done` and its parent `tui` are allowed,
+even when those names occur on the host. Checks record names and unknown-key
+counts, never values. The CLI uses `tui.show_tooltips=false` to prevent
+the optional startup counter.
+
+For Tests 41 and 78 and each heavy trial, passing requires ordered
+`recorded: codex-auth-contract` rows matching instances and host-confirmed
+handoffs. `authPhase` is `absent` at `prepare` and `before-activation`,
+`active` from activation through launch, idle, any recovery and
+`before-removal`, then `cleaned`. Only active rows have `privateRegular: true`.
+Only cleanup has `persistenceVerified: true`. After all consumers, expect one
+`recorded: codex-auth-context <script>:<trial>` (0 for gates), then
+`recorded: codex-auth-private true` and `recorded: codex-auth-cleaned true`.
+Stale symlink proof fails.
+
+**Release.** Before releasing output, even on failure, the runner collects
+refreshed values. Lease release requires sealed handoffs, verified retirement,
+a post-retirement check of the host path, identity, permissions and bytes,
+and clean scans of retired evidence and the runner log. All observed
+tokens stay private in memory for masking and late scans, including
+Track A at run end. Never reread a released login.
+
+Timeout cannot prove shutdown. Failed login checks or uncertain persistence,
+cleanup or secrecy fail the run, stop further login use and withhold
+uncertified output. A failed close holds the lease until runner exit.
+Even stopped `cscb.codex-login=true` containers block reuse. Never bypass
+this check or the lock. Interrupted writes can damage the login.
+
+For direct `scripts/real-agent-matrix.ts` runs, any `--output` must name a
+new directory outside the checkout, `/test-results` and the login tree,
+even with `--plan`. The host scans both streams and checks proof before
+allowing another trial. A failed scan before publication withholds heavy
+Codex logs. A closing scan can still fail the run if verified files remain.
 
 Test 41 now implements native observations and the final receipt-only
 D1 gate, including fault/FIFO/fidelity and actual child SIGKILL/recovery
@@ -817,15 +862,26 @@ two actual identical DM take-ins before counting one.
 Report the actual verdicts because observations, dry runs and synthetic
 controls alone cannot establish gate, full CI or heavy acceptance.
 
-For Claude, heavy AI criteria use `CI_ANTHROPIC_AI_MODEL`, which defaults to
-`CI_ANTHROPIC_MODEL`. Release runs leave the override unset. Claude gates
-and other Claude scripts use `CI_ANTHROPIC_MODEL`.
+**[Claude matrix inputs](../../../docker/README.md#matrix-inputs).** Claude scripts use `CI_ANTHROPIC_MODEL`.
+`CI_ANTHROPIC_AI_MODEL` overrides it only for heavy AI criteria. Leave
+the override unset for releases.
 
-Provision `CI_ANTHROPIC_API_KEY`, optional `CI_ANTHROPIC_BASE_URL` and
-`CI_ANTHROPIC_MODEL` in the runner and reader environment through the existing
-credential provisioning route. Keep those names on the host, including when
-finishing a run by hand. Never extract a personal key, put credential values
-in command arguments, or assign/export host `ANTHROPIC_*` for CI.
+- On `preflight refused`, check both model names. The CLI hides
+  `Invalid matrix model identifier` behind this message. Use 1–128 ASCII
+  characters matching
+  `^[A-Za-z0-9]+(?:[./-][A-Za-z0-9]+)*(?::[A-Za-z0-9.-]+)?(?:@[A-Za-z0-9.-]+)?$`.
+- On `Conflicting matrix credentials`, have the Operator remove any Codex
+  values from the CI key, models and gateway URL. Check the URL before
+  retrying because an invalid gateway gives the same error.
+
+  Use HTTP(S), up to 4,096 characters, with a DNS name, IPv4 or bracketed
+  IPv6 host, optional port and optional path. Each path segment must match
+  `[A-Za-z0-9][A-Za-z0-9._-]*`. One trailing slash is allowed. Omit userinfo,
+  query, fragment, escapes, whitespace and backslashes.
+
+Use the existing provisioning route for `CI_ANTHROPIC_*`, even when
+finishing by hand. Never extract a personal key, pass credentials as
+arguments or set host `ANTHROPIC_*` for CI.
 
 The runner validates and forwards the CI family directly by bare environment
 name. Setting any CI-family input selects that whole family, even if empty;
@@ -834,11 +890,9 @@ Unused native credential variables are omitted from the Docker child's
 environment. Only `docker/entrypoint.sh` inside the disposable container
 translates the CI family to the native names its tools require.
 
-The reader also recognizes CI secrets directly. Give it the same environment
-as the runner so its report can redact them; wait and stop read no credential.
-The launch/wait/stop/report commands above need no credential prefix or
-remapping. Legacy native-family callers remain source-compatible when no CI
-input is set; this project's host invocation uses the CI family.
+Give the reader the runner's environment so it can redact secrets in reports.
+`wait` and `stop` read no credentials. Legacy native callers still work
+when no CI input is set.
 
 ### The base image
 
@@ -884,7 +938,8 @@ The base is built once per host. When
 it is missing, the runner checks its build prerequisites before the
 admission lock, without changing anything, and refuses when one fails:
 
-- `docker/Dockerfile.test.base` sets a non-empty `ARG AD_VERSION`;
+- `docker/Dockerfile.test.base` sets exactly one `ARG AD_VERSION=x.y.z`
+  with decimal components because ambiguous pins count as missing.
 - `CSCB_AD_SRC_DIR` is set to a checkout of agent-director's source tree that
   holds the release tag `v<AD_VERSION>`; nothing is fetched into it;
 - `skills/install-agent-director/install.sh` can be read at that tag;
@@ -892,10 +947,13 @@ admission lock, without changing anything, and refuses when one fails:
 
 To fix one, set `CSCB_AD_SRC_DIR` to such a checkout (or fix the base
 Dockerfile), then re-run. These prerequisites are read only when the base
-image is missing. The runner then builds the base through
-`scripts/ci-base-build.sh`. A failed base build gives
-`FAIL: image build: base image build failed (exit <code>)`; rerun it by hand
-with `--progress=plain` as
+image is missing. The runner builds the base through
+`scripts/ci-base-build.sh`. Even standalone it needs Bun for input checks
+and a regular, non-symlink `docker/Dockerfile.test.base.dockerignore` to
+restrict the context.
+Restore that inventory on `non-runnable: base build input inventory unavailable`.
+On `FAIL: image build: base image build failed (exit <code>)`, rerun
+the build by hand with `--progress=plain` as
 [`docker/README.md`](../../../docker/README.md#when-an-image-build-fails) says.
 A base tag bump follows `docker/README.md`'s bump procedure, which also
 updates this file.
@@ -976,17 +1034,27 @@ Detail: [`docker/README.md`'s The per-shard memory cap and out-of-memory kills](
 
 ## Cleanup and retention
 
-- **Every outcome**, a refusal included, releases the run's reservation and
-  removes its shard containers, its run-private image tags and its own
-  untagged images. No image is removed by its ID, and no removal is forced.
-- **The run directory** stays unless the reader prints a refusal or prints
-  the timing summary for a verified full PASS or a selective PASS.
-  The `results:` line or timing warning names the kept directory.
-- **Kept directories** are removed by the operator, by hand, once inspected.
-  The disk refusal lists them.
-- **A dead runner**, such as one killed at grace expiry or lost at a reboot,
-  needs no clean-up by hand: the next `/ci` run's sweep removes its
-  containers, reservation and tags, and its untagged images. The sweep keeps
-  its run directory.
+- **Every outcome**, a refusal included, triggers cleanup of reservations,
+  shard containers, run-private tags and the run's own untagged images.
+  The runner never forces image removal or removes an image by ID.
+- **The run directory** stays unless the reader finishes printing a refusal
+  or a verified full or selective PASS with its timing summary. Even then,
+  cleanup requires matching status, terminal evidence and directory identity,
+  a private runner-owned directory, separation from both login homes and
+  only expected files. Runs past the 10-minute grace or without `directoryId` stay.
+- **[Incomplete cleanup](../../../docker/README.md#ci-run-cleanup)** leaves the
+  verdict and exit code unchanged. If verification fails or removal stops
+  partway, the reader warns on standard error.
+
+  `ci-verdict: automatic cleanup incomplete for <path>. Verify ownership, physical path and contents before deleting anything.`
+
+  Leave the directory for the Operator to verify independently. A listing
+  or copied status cannot prove it belongs to the finished run. Keep it
+  unless its physical path is separate from both login homes and every
+  remaining file is known to be disposable.
+- **A dead runner** leaves its run directory. The next `/ci` sweep handles
+  stale containers, reservations, tags and untagged images. A sweep cannot
+  certify a pending refresh. Resolve any survivor refusal and uncertain
+  login before reuse.
 
 Detail: [`docker/README.md`'s The run's images and tags](../../../docker/README.md#the-runs-images-and-tags).

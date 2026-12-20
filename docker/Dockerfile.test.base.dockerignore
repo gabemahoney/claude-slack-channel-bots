@@ -1,0 +1,6 @@
+# This recipe reads only these checkout files. The AD installer is a separate context.
+**
+!docker/ubuntu-apt-install.sh
+!docker/ad-client-check.sh
+!docker/install-real-agents.sh
+!docker/install-real-codex.sh

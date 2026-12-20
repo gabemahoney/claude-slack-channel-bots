@@ -1,39 +1,105 @@
 /** Failure-only evidence. Never supplies an oracle answer or changes a wait. */
-import { closeSync, constants, existsSync, openSync, readFileSync, writeFileSync } from 'node:fs'
-import { basename, join, relative } from 'node:path'
+import { closeSync, constants, existsSync, fstatSync, ftruncateSync, lstatSync, openSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { basename, join, relative, resolve } from 'node:path'
+import type * as CredentialText from '../../ci-live/lib/credential-text.ts'
 import type { TranscriptEntry } from '../integration/fixtures/transcript-receipts.ts'
 import { claudeWakePrefix, claudeWakeSuffix, claudeWakeEvent, coveredBatchSlotCount } from '../integration/fixtures/transcript-receipts.ts'
 import { taskNotificationFields } from './native-task-notification.ts'
 import { CODEX_FAILURE_MODES, readCodexFailureSnapshot } from './codex-failure-snapshot.ts'
 
+class DetectorFault extends Error {}
+
+// The AD gate runs Test 0's busy-proof assertions with only tests/ staged.
+// Load on demand and keep detector failures distinct from missing evidence.
+function runDetector<T>(run: (detector: typeof CredentialText) => T, valid: (value: T) => boolean): T {
+  let result: T
+  try {
+    const detector: typeof CredentialText = require(join(import.meta.dir, '../../ci-live/lib/credential-text.ts'))
+    if (typeof detector.containsCredential !== 'function' || typeof detector.decodeDiagnosticEscapes !== 'function'
+      || !(detector.TOKEN_SHAPE instanceof RegExp) || !detector.TOKEN_SHAPE.global) throw new Error()
+    result = run(detector)
+  } catch { throw new DetectorFault('Credential detector failed (credential-text.ts)') }
+  if (!valid(result)) {
+    // A scan must finish synchronously. A rejection may quote the scan inputs.
+    try { void Promise.prototype.then.call(result, undefined, () => {}) } catch { /* Non-Promise results also fail below. */ }
+    throw new DetectorFault('Invalid credential detector result')
+  }
+  return result
+}
+
+export const decodeDiagnosticEscapes: typeof CredentialText.decodeDiagnosticEscapes =
+  (...args) => runDetector(d => d.decodeDiagnosticEscapes(...args), value => value === null || typeof value === 'string')
 export const AI_FAILURE_PREFIX = 'real-agent-failure-evidence: '
 const sensitiveCredentialKey = /key|token|secret|password|credential/i
+const WITHHELD = '{"redacted":"[REDACTED]"}'
+
+function diagnosticSecrets(env: NodeJS.ProcessEnv) {
+  return Object.entries(env).filter(([key, value]) => value && sensitiveCredentialKey.test(key)).map(([, value]) => value!)
+}
+const containsCredential: typeof CredentialText.containsCredential =
+  (...args) => runDetector(d => d.containsCredential(...args), value => typeof value === 'boolean')
+
+/** Refuse an unsafe finished line instead of editing JSON syntax or a protocol prefix. */
+export function checkedDiagnosticText(text: string): string {
+  if (containsCredential(text, { known: diagnosticSecrets(process.env) })) throw new Error('Unsafe diagnostic output')
+  return text
+}
+
 export function scrubDiagnosticText(text: string, env: NodeJS.ProcessEnv = process.env): string {
-  const secrets = Object.entries(env).filter(([key, value]) => value && sensitiveCredentialKey.test(key)).map(([, value]) => value!)
+  const original = text
+  const secrets = diagnosticSecrets(env)
+  // Keep inline redaction for literal values and token shapes. Withhold the
+  // complete diagnostic for credential fields or any remaining encoded value.
   for (const secret of secrets.sort((a, b) => b.length - a.length)) {
     for (const spelling of [secret, JSON.stringify(secret).slice(1, -1), encodeURIComponent(secret)]) text = text.split(spelling).join('[REDACTED]')
   }
-  return text.replace(/\b(?:sk-[A-Za-z0-9_-]+|(?:xox[baprs]|xapp)-[A-Za-z0-9-]+|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\b/g, '[REDACTED]')
-    .replace(/(\bBearer\s+)[A-Za-z0-9._~+/-]+=*/gi, '$1[REDACTED]')
-    .replace(/((?:access_token|refresh_token|id_token|api_key|password)["']?\s*[:=]\s*["']?)[^\s"',}]+/gi, '$1[REDACTED]')
+  text = runDetector(d => text.replace(d.TOKEN_SHAPE, '[REDACTED]'), value => typeof value === 'string')
+  // A mask can itself erase part of a credential name.
+  if (text !== original && containsCredential(original, { mode: 'fields' })) return WITHHELD
+  return containsCredential(text, { known: secrets }) ? WITHHELD : text
 }
 
+function diagnosticString(value: unknown): string {
+  if (typeof value === 'string') return /^[A-Za-z0-9_.:/<>-]{0,256}$/.test(value) ? scrubDiagnosticText(value) : '<string withheld>'
+  return value === null ? '<null>' : Array.isArray(value) ? '<array>' : `<${typeof value}>`
+}
 /** Metadata errors must never serialize arbitrary objects or message content. */
 export function diagnosticValue(value: unknown): unknown {
-  if (value === undefined) return '<undefined>'
-  if (value === null || typeof value === 'boolean' || typeof value === 'number') return value
-  if (typeof value === 'string') return /^[A-Za-z0-9_.:/<>-]{0,256}$/.test(value) ? scrubDiagnosticText(value) : '<string withheld>'
-  return Array.isArray(value) ? '<array>' : `<${typeof value}>`
+  return value === null || typeof value === 'boolean' || typeof value === 'number' ? value : diagnosticString(value)
+}
+
+function withDiagnosticFile<T>(path: string, flags: number, use: (fd: number) => T): T {
+  const fd = openSync(path, flags | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600)
+  try {
+    const file = fstatSync(fd)
+    if (!file.isFile() || file.nlink !== 1 || file.uid !== process.getuid!()) throw new Error('Unsafe or unreadable output entry')
+    return use(fd)
+  } finally { closeSync(fd) }
 }
 
 export function reportFailureOnce(path: string, message: string, emit: (message: string) => void): void {
-  const seen: string[] = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : []
-  if (seen.includes(message)) return
-  writeFileSync(path, JSON.stringify([...seen, message]), { mode: 0o600 })
+  try {
+    checkedDiagnosticText(message)
+    if (existsSync(path)) {
+      const added = withDiagnosticFile(path, constants.O_RDWR, fd => {
+        const seen: unknown = JSON.parse(readFileSync(fd, 'utf8'))
+        if (!Array.isArray(seen) || !seen.every(item => typeof item === 'string') || seen.includes(message)) return false
+        const serialized = checkedDiagnosticText(JSON.stringify([...seen, message]))
+        ftruncateSync(fd, 0)
+        writeFileSync(fd, serialized)
+        return true
+      })
+      if (!added) return
+    } else {
+      const serialized = checkedDiagnosticText(JSON.stringify([message]))
+      withDiagnosticFile(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, fd => writeFileSync(fd, serialized))
+    }
+  } catch { return } // Missing diagnostics must not replace the original rejection.
   emit(message)
 }
 
-const fields = (value: any, names: readonly string[]) => Object.fromEntries(names.filter(key => value?.[key] !== undefined).map(key => [key, diagnosticValue(value[key])]))
+const fields = (value: any, names: readonly string[], project = diagnosticValue) =>
+  Object.fromEntries(names.filter(key => value?.[key] !== undefined).map(key => [key, project(value[key])]))
 const errorScalarFields = ['type', 'name', 'code', 'error_type', 'errorType', 'status', 'status_code', 'statusCode',
   'http_status', 'httpStatus', 'http_status_code', 'httpStatusCode', 'retryable', 'is_retryable', 'isRetryable',
   'retry_after', 'retryAfter', 'retry_after_ms', 'retryAfterMs', 'attempt', 'retry_attempt', 'errno', 'turn_kind'] as const
@@ -79,10 +145,9 @@ function isSensitiveToolText(text: string): boolean {
   return sensitiveCredentialKey.test(text) || /authorization|cookie/i.test(text)
 }
 function retainedToolString(value: string): unknown {
-  const scrubbed = scrubDiagnosticText(value)
   // Do not interpret shell quoting or partial assignments. Withhold the entire
   // credential-bearing string/key before a cut could hide its context.
-  return isSensitiveToolText(scrubbed) ? '[REDACTED: credential-bearing string]' : retainedText(scrubbed)
+  return isSensitiveToolText(value) ? '[REDACTED: credential-bearing string]' : retainedText(value)
 }
 function retainedToolInput(input: unknown): unknown {
   let remaining = MAX_TOOL_INPUT_NODES
@@ -97,7 +162,7 @@ function retainedToolInput(input: unknown): unknown {
     const entries = Object.entries(value), kept: [string, unknown][] = []
     for (const [key, item] of entries.slice(0, MAX_TOOL_INPUT_ENTRIES)) {
       if (remaining <= 0) break
-      const scrubbedKey = scrubDiagnosticText(key)
+      const scrubbedKey = isSensitiveToolText(key) ? key : scrubDiagnosticText(key)
       kept.push([String(retainedToolString(scrubbedKey)), project(item, depth + 1, isSensitiveToolText(scrubbedKey))])
     }
     const limited = kept.length < entries.length
@@ -185,12 +250,17 @@ export function projectCodexFailure(entry: TranscriptEntry) {
     ...fields(v, identityFields), ...errorFields(v), payload: { ...fields(p, [...identityFields, 'id', 'role', 'model', 'turn_id', 'call_id', 'name',
       'status', 'decision', 'approval', 'request_id', 'thread_id', 'parent_thread_id']), ...errorFields(p), content: contentMetadata(p?.content) } }, p?.content)
 }
+const AD_STATES = ['pending', 'waiting', 'working', 'ask_user', 'check_permission', 'ended', 'missing', 'paused']
 /** Only AD contract fields leave the container. Native pane text is never read. */
-export function projectFailureState(row: unknown) {
-  if (!row || typeof row !== 'object' || Array.isArray(row)) return { unavailable: true }
-  const value = row as Record<string, unknown>
-  const state = ['pending', 'waiting', 'working', 'ask_user', 'check_permission', 'ended', 'missing', 'paused'].includes(String(value.state)) ? value.state : 'unreadable'
-  return { state, ...fields(value, ['family_state', 'transcript_status']) }
+export function projectFailureState(row: unknown, key?: string) {
+  const value = row && typeof row === 'object' && !Array.isArray(row) ? row as Record<string, unknown> : undefined
+  const state = typeof value?.state === 'string' && AD_STATES.includes(value.state) ? value.state : 'unreadable'
+  const projected = {
+    ...(key !== undefined && { key: diagnosticString(key) }),
+    ...(value ? { state, ...fields(value, ['family_state', 'transcript_status'], diagnosticString) } : { unavailable: true }),
+  }
+  checkedDiagnosticText(JSON.stringify(projected))
+  return projected
 }
 /** Reads only JSONL below the scenario's isolated transcript directory. No
  * auth/config path or symlink is read. Partial/malformed records stay visible. */
@@ -208,7 +278,10 @@ export async function scenarioFailureRecords(root: string, agent: 'claude' | 'co
           const value = JSON.parse(line), at = typeof value.timestamp === 'number' ? value.timestamp : Date.parse(value.timestamp ?? '')
           const entry = { path, offset, at, value, kind: 'other' }
           records.push(boundedRecord({ ...((agent === 'claude' ? projectClaudeFailure : projectCodexFailure)(entry)), stream: relative(root, path).split('/').map(part => diagnosticValue(part)).join('/') }))
-        } catch { records.push({ stream: diagnosticValue(basename(path)), offset, malformed: true }) }
+        } catch (error) {
+          if (error instanceof DetectorFault) throw error
+          records.push({ stream: diagnosticValue(basename(path)), offset, malformed: true })
+        }
       }
       offset += Buffer.byteLength(line) + 1
     }
@@ -225,9 +298,12 @@ export function claudeFailureRecords(journal: any[], entries: TranscriptEntry[],
   return entries.filter(e => windows.some(w => e.path === w.transcript_path && e.offset >= w.transcript_size)).map(projectClaudeFailure)
 }
 
+function emitRecord(record: object, emit: (line: string) => void) {
+  emit(checkedDiagnosticText(AI_FAILURE_PREFIX + scrubDiagnosticText(JSON.stringify(record))))
+}
 export function emitFailureEvidence(scope: Record<string, unknown>, records: unknown[], emit = console.log) {
-  emit(AI_FAILURE_PREFIX + scrubDiagnosticText(JSON.stringify({ ...scope, event: 'failure', records: records.length })))
-  for (const record of records) emit(AI_FAILURE_PREFIX + scrubDiagnosticText(JSON.stringify({ ...scope, event: 'transcript', record })))
+  emitRecord({ ...scope, event: 'failure', records: records.length }, emit)
+  for (const record of records) emitRecord({ ...scope, event: 'transcript', record }, emit)
 }
 
 export async function captureFailureEvidence(agent: 'claude' | 'codex', root: string, scope: Record<string, unknown>, states: string, emit = console.log, snapshotDirectory?: string) {
@@ -235,27 +311,34 @@ export async function captureFailureEvidence(agent: 'claude' | 'codex', root: st
   let snapshots: unknown[] = []
   try { snapshots = readFileSync(states, 'utf8').split('\n').filter(Boolean).map(line => {
     const value = JSON.parse(line)
-    return { ...projectFailureState(value), ...fields(value, ['key', 'instance']) }
+    return { ...projectFailureState(value), ...fields(value, ['key', 'instance'], diagnosticString) }
   }) }
-  catch { /* Missing AD state remains explicit even when transcript capture succeeds. */ }
-  for (const state of snapshots.length ? snapshots : [{ unavailable: true }]) emit(AI_FAILURE_PREFIX + scrubDiagnosticText(JSON.stringify({ ...scope, agent, event: 'ad-state', state })))
+  catch (error) {
+    if (error instanceof DetectorFault) throw error
+    // Missing AD state remains explicit even when transcript capture succeeds.
+  }
+  for (const state of snapshots.length ? snapshots : [{ unavailable: true }]) emitRecord({ ...scope, agent, event: 'ad-state', state }, emit)
   if (agent === 'codex' && snapshotDirectory !== undefined) {
     for (const mode of CODEX_FAILURE_MODES) {
       const result = readCodexFailureSnapshot(join(snapshotDirectory, `codex-failure-${mode}.json`))
-      emit(AI_FAILURE_PREFIX + scrubDiagnosticText(JSON.stringify({ ...scope, agent, event: 'codex-failure-snapshot',
-        ...(result.status === 'valid' ? { snapshot: result.value } : { status: result.status }) })))
+      emitRecord({ ...scope, agent, event: 'codex-failure-snapshot',
+        ...(result.status === 'valid' ? { snapshot: result.value } : { status: result.status }) }, emit)
     }
   }
 }
 
 /** Called by the coordinator before deleting a failed job's container. The
  * coordinator's mask also knows the Codex login's original/refreshed tokens. */
-export function retainFailureLine(output: string, line: string, redact: (value: string) => string, context: Record<string, unknown> = {}): boolean {
+export function retainFailureLine(output: string, line: string, redact: (value: string) => string, context: Record<string, unknown> = {}, known: readonly string[] = []): boolean {
   if (!line.startsWith(AI_FAILURE_PREFIX)) return false
   const value = { ...JSON.parse(line.slice(AI_FAILURE_PREFIX.length)), ...context }
-  const fd = openSync(join(output, 'real-agent-failures.jsonl'), constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, 0o600)
-  try { writeFileSync(fd, redact(scrubDiagnosticText(JSON.stringify(value))) + '\n') }
-  finally { closeSync(fd) }
+  const safe = redact(scrubDiagnosticText(JSON.stringify(value)))
+  const record = (containsCredential(safe, { known: [...diagnosticSecrets(process.env), ...known] }) ? WITHHELD : safe) + '\n'
+  try {
+    const parent = lstatSync(output)
+    if (!parent.isDirectory() || parent.uid !== process.getuid!() || realpathSync.native(output) !== resolve(output)) throw new Error()
+    withDiagnosticFile(join(output, 'real-agent-failures.jsonl'), constants.O_WRONLY | constants.O_CREAT, fd => writeFileSync(fd, record))
+  } catch { throw new Error('Unsafe or unreadable output entry') }
   return true
 }
 
@@ -265,12 +348,18 @@ if (import.meta.main) {
     const [command, agent, root, scenario, trial, states, snapshotDirectory] = process.argv.slice(2)
     if (command === 'state') {
       const value = JSON.parse(readFileSync(root!, 'utf8'))
-      console.log(JSON.stringify({ key: diagnosticValue(scenario), ...projectFailureState(value) }))
+      console.log(JSON.stringify(projectFailureState(value, scenario)))
     } else if (command === 'capture' && (agent === 'claude' || agent === 'codex')) {
       await captureFailureEvidence(agent, root!, { scenario, trial }, states!, console.log, snapshotDirectory)
     } else throw new Error('Unknown diagnostic command')
-  } catch {
-    if (process.argv[2] === 'state') console.log(JSON.stringify({ unavailable: true }))
-    else emitFailureEvidence({ agent: diagnosticValue(process.argv[3]), scenario: diagnosticValue(process.argv[5]), unavailable: true }, [])
+  } catch (error) {
+    if (error instanceof DetectorFault) process.exitCode = 1
+    if (process.argv[2] === 'state') {
+      console.log(JSON.stringify({ unavailable: true }))
+      process.exitCode = 1
+    } else {
+      try { emitFailureEvidence({ agent: diagnosticValue(process.argv[3]), scenario: diagnosticValue(process.argv[5]), unavailable: true }, []) }
+      catch { process.exitCode = 1 }
+    }
   }
 }

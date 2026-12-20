@@ -4,6 +4,7 @@ import { pathToFileURL } from 'node:url'
 import type * as Ci from '../ci-run.ts'
 import type * as Matrix from '../real-agent-matrix.ts'
 import type * as Codex from '../codex-login.ts'
+import { COLLAB_PROOF_PATHS } from './collab-proof.ts'
 import { CODEX_MODEL, CODEX_GATE_SCRIPTS, PARTS, type Part } from './settings.ts'
 
 export interface Modules { ci: typeof Ci; matrix: typeof Matrix; codex: typeof Codex }
@@ -118,7 +119,9 @@ const HEAVY_REFUSALS = {
   inventory: 'Heavy per-container invocation inventory drift',
   versions: 'Heavy native-version/container drift',
 } as const
-const PLANNING_REFUSALS = [
+// Keep the planner's diagnostic catalogue out of the bundled export verifier.
+const planningRefusals = () => [
+  'Codex login home must be separate from all build inputs.',
   ...Object.values(HEAVY_REFUSALS),
   ...Object.values(AI_SELECTION_REFUSALS),
   HEAVY_KEEP_GOING_REFUSAL,
@@ -168,16 +171,12 @@ const PLANNING_REFUSALS = [
   'collab1 requires verified Codex 0.179.0', 'collab1 gate native identity differs', 'collab1 heavy native identity differs',
   'Invalid Codex installer', 'Codex installer differs from archive',
   'collab1 lane verdict failed', 'collab1 heavy metadata differs', 'collab1 heavy log/results differ', 'collab1 heavy verdict missing or failed',
-  // The complete finite COLLAB_PROOF_PATHS inventory, not an arbitrary path suffix.
-  'collab1 proof tests differ: tests/integration', 'collab1 proof tests differ: tests/real-agent',
-  'collab1 proof tests differ: tests/fixtures', 'collab1 proof tests differ: tests/test-helpers',
-  'collab1 proof tests differ: tests/runner.sh', 'collab1 proof tests differ: tests/ci-durations.tsv',
-  'collab1 proof tests differ: docker/install-real-codex.sh', 'collab1 proof tests differ: docker/real-agent-codex-job.sh',
+  ...COLLAB_PROOF_PATHS.map(path => `collab1 proof tests differ: ${path}`),
 ]
 
 /** Return our literal, never a commit exception's message or a matching prefix. */
 export function planningRefusalReason(error: unknown): string | undefined {
-  return error instanceof Error ? PLANNING_REFUSALS.find(reason => reason === error.message) : undefined
+  return error instanceof Error ? planningRefusals().find(reason => reason === error.message) : undefined
 }
 function uniqueValues<T>(values: readonly T[], valid: (value: T) => boolean): boolean {
   return Array.isArray(values) && values.every(valid) && new Set(values).size === values.length

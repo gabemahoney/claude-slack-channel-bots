@@ -77,8 +77,8 @@
  * fakes (the shared fake clock drives a caller's bound).
  */
 
-import { mkdirSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { mkdirSync, realpathSync, writeFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 
 import type { ContainerExec } from './container.ts'
 import { CONTAINER_HOME } from './docker.ts'
@@ -514,6 +514,7 @@ export function containerLogsSink(resultsDir: string): ContainerLogsSink {
     write(name, content) {
       if (!COPY_NAME_RE.test(name)) throw new Error('a container log copy needs a plain file name')
       mkdirSync(dir, { recursive: true, mode: 0o700 })
+      if (realpathSync.native(dir) !== resolve(dir)) throw new Error('Unsafe container log directory')
       writeFileSync(join(dir, name), content, { mode: 0o600, flag: 'wx' })
     },
   }

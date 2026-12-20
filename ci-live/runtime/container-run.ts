@@ -25,7 +25,7 @@
  * `cscb-live-owner` label is this runner's PID, by the ID inspected.
  */
 
-import { chmodSync, copyFileSync, mkdtempSync, rmSync } from 'node:fs'
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -37,6 +37,8 @@ import { ContainerStart } from '../lib/container-start.ts'
 import {
   BASE_IMAGE,
   LIVE_IMAGE,
+  assertLiveBuildInputs,
+  stageLiveBuildContext,
   buildImageArgs,
   buildRunArgs,
   assertSafeRunArgs,
@@ -52,6 +54,8 @@ import {
   DockerCli,
   type ContainerEnd,
   INSPECT_OWNER_FORMAT,
+  assertGuidedContainer,
+  type Mount,
   isLiveContainerName,
   liveBuildErrorLines,
   liveBuildFailureMessage,
@@ -62,13 +66,16 @@ import {
 } from '../lib/docker.ts'
 import type { RunLog } from '../lib/log.ts'
 import { minimalChildEnv, type SpawnFn } from '../lib/proc.ts'
-import { NotRunnableError } from '../lib/secrets.ts'
+import { assertLiveCredentials, assertSeparateLiveInputs, NotRunnableError } from '../lib/secrets.ts'
+import { packDirectory, packedTarballName, withPackedTarball } from '../lib/strict-names.ts'
 import { waitFor, realClock } from '../lib/wait.ts'
-import { assertLiveCodexMounts, assertNoCodexLoginContainers, codexLoginContainerListArgs, CODEX_LOGIN_CONTAINER_LABEL, CODEX_LOGIN_TARGET, type CodexLoginLease } from '../lib/codex-login.ts'
+import { assertLiveCodexMounts, assertNoCodexLoginContainers, codexLoginContainerListArgs, CODEX_LOGIN_CONTAINER_LABEL, CODEX_LOGIN_TARGET,
+  CODEX_LOGIN_RECOVERY, codexLoginPids, serveCodexLogin, type CodexLoginLease } from '../lib/codex-login.ts'
+import { GUIDED_NATIVE_ROOT } from '../lib/guided-setup.ts'
 
 export interface Packed {
   tarball: string
-  dir: string
+  remove(): void
   version: string
   commit: string
 }
@@ -93,6 +100,9 @@ export class ContainerRun {
   readonly name: string
   container: TestContainer | null = null
   private readonly starting = new ContainerStart()
+  private checkTarball?: (path: string) => void
+  private checkRestart?: () => void
+  private guided?: { id: string; mounts: Mount[]; login: CodexLoginLease }
   /** The temp dir holding the staged agent-director binary while `buildImage` runs; null once removed. */
   private stageDir: string | null = null
 
@@ -103,6 +113,7 @@ export class ContainerRun {
     private readonly repoRoot: string,
     /** The path given with `--agent-director-binary`, if any: staged instead of searching the host. */
     private readonly givenAgentDirectorBinary?: string,
+    private readonly loginHome = process.env.CODEX_HOME || join(homedir(), '.codex'),
   ) {
     this.docker = new DockerCli(spawn, minimalChildEnv(process.env))
     this.name = containerName(runId, process.pid)
@@ -127,7 +138,10 @@ export class ContainerRun {
    */
   agentDirectorBinary(): StagedBinary {
     const selected = selectAgentDirectorBinary(this.givenAgentDirectorBinary, homedir(), minimalChildEnv(process.env).PATH)
-    if (selected.path !== null) return { path: selected.path, source: selected.source }
+    if (selected.path !== null) {
+      assertLiveBuildInputs(this.loginHome, [this.givenAgentDirectorBinary ?? selected.path, selected.path])
+      return { path: selected.path, source: selected.source }
+    }
     if (selected.source === 'given') {
       throw new NotRunnableError(`${selected.reason}: give ${AGENT_DIRECTOR_BINARY_OPTION} the path of an executable agent-director binary to stage in the live image, then rerun`)
     }
@@ -166,18 +180,34 @@ export class ContainerRun {
 
   /** `npm pack` the repo into a temporary dir (no lifecycle scripts). */
   async pack(): Promise<Packed> {
+    assertLiveBuildInputs(this.loginHome, [this.repoRoot])
     const dir = mkdtempSync(join(tmpdir(), `cscb-ci-live-pack-${this.runId}-`))
-    const r = await this.host(['npm', 'pack', '--ignore-scripts', '--pack-destination', dir], 180_000, this.repoRoot)
-    const file = r.stdout.trim().split('\n').pop()?.trim() ?? ''
-    if (r.code !== 0 || !file.endsWith('.tgz')) {
+    const parent = packDirectory(dir)
+    const remove = () => {
+      packDirectory(dir, parent)
       rmSync(dir, { recursive: true, force: true })
+    }
+    try {
+      assertSeparateLiveInputs(this.loginHome, [dir])
+      const r = await this.host(['npm', 'pack', '--ignore-scripts', '--pack-destination', dir], 180_000, this.repoRoot)
+      const file = packedTarballName(r.stdout)
+      if (r.code !== 0 || r.timedOut || !file) throw new Error()
+      const tarball = join(dir, file)
+      const original = withPackedTarball(dir, parent, file, (_, st) => st)
+      const version = /-(\d+\.\d+\.\d+[^/]*)\.tgz$/.exec(file)?.[1] ?? '?'
+      const head = await this.host(['git', 'rev-parse', '--short', 'HEAD'], 30_000, this.repoRoot)
+      const dirty = await this.host(['git', 'status', '--porcelain'], 30_000, this.repoRoot)
+      const commit = `${head.stdout.trim() || '?'}${dirty.stdout.trim() !== '' ? '+uncommitted' : ''}`
+      this.checkTarball = path => withPackedTarball(dir, parent, file, (_, st) => {
+        if (path !== tarball || st.dev !== original.dev || st.ino !== original.ino
+          || st.ctimeMs !== original.ctimeMs || st.size !== original.size) throw new Error()
+      })
+      return { tarball, remove, version, commit }
+    } catch (error) {
+      try { remove() } catch { /* Never delete a replacement directory. */ }
+      if (error instanceof NotRunnableError) throw error
       throw new NotRunnableError('npm pack failed: run npm install in the repo and rerun')
     }
-    const version = /-(\d+\.\d+\.\d+[^/]*)\.tgz$/.exec(file)?.[1] ?? '?'
-    const head = await this.host(['git', 'rev-parse', '--short', 'HEAD'], 30_000, this.repoRoot)
-    const dirty = await this.host(['git', 'status', '--porcelain'], 30_000, this.repoRoot)
-    const commit = `${head.stdout.trim() || '?'}${dirty.stdout.trim() !== '' ? '+uncommitted' : ''}`
-    return { tarball: join(dir, file), dir, version, commit }
   }
 
   /**
@@ -186,7 +216,7 @@ export class ContainerRun {
    * under the OS temp dir that the build sees as the named context
    * `agent-director-bin`, and that dir is removed after the build, on a
    * failure too, and by the run's cleanup (`removeStage`) when a stop ends
-   * the run mid-build; nothing else is copied on the host and the binary is
+   * the run mid-build. Only the live recipe and its explicit inputs are staged alongside it. The binary is
    * never run here. Dockerfile.live checks it against the agent-director
    * release's client in the base image and fails the build with one ERROR
    * line on a mismatch; the failure message is `liveBuildFailureMessage`'s.
@@ -198,11 +228,15 @@ export class ContainerRun {
     const staged = mkdtempSync(join(tmpdir(), `cscb-ci-live-ad-${this.runId}-`))
     this.stageDir = staged
     try {
-      copyFileSync(binary.path, join(staged, 'agent-director'))
-      chmodSync(join(staged, 'agent-director'), 0o755)
+      assertLiveBuildInputs(this.loginHome, [this.repoRoot, binary.path, staged])
+      const context = stageLiveBuildContext(this.repoRoot, staged, this.loginHome)
+      const agentDirectorDir = join(staged, 'agent-director-bin')
+      mkdirSync(agentDirectorDir, { mode: 0o700 })
+      copyFileSync(binary.path, join(agentDirectorDir, 'agent-director'))
+      chmodSync(join(agentDirectorDir, 'agent-director'), 0o755)
       const how = binary.source === 'given' ? `given with ${AGENT_DIRECTOR_BINARY_OPTION}` : `found on this host (none was given with ${AGENT_DIRECTOR_BINARY_OPTION})`
       this.log.info(`container: building the live image with the agent-director binary ${binary.path}, ${how}`)
-      const r = await this.docker.run(buildImageArgs({ repoRoot: this.repoRoot, uid, gid, agentDirectorDir: staged }), { timeoutMs: 600_000, cwd: this.repoRoot })
+      const r = await this.docker.run(buildImageArgs({ repoRoot: context, uid, gid, agentDirectorDir, loginHome: this.loginHome }), { timeoutMs: 600_000, cwd: this.repoRoot })
       if (r.code !== 0) {
         this.log.detail(`docker build stderr tail: ${r.stderr.split('\n').slice(-15).join(' | ')}`)
         const errors = liveBuildErrorLines(r.stderr)
@@ -228,17 +262,29 @@ export class ContainerRun {
   /** Start the container; the Claude credentials go by name only, their values in the child env. */
   async start(options: { tarball: string; credentialsDir: string; withClaude: boolean; codex?: CodexLoginLease }): Promise<TestContainer> {
     const claude = options.withClaude ? claudeChildEnv(process.env) : { childEnv: {}, names: [] }
+    const { tarball, credentialsDir } = options
     const mounts = [
         { source: options.tarball, target: CONTAINER_TARBALL, readOnly: true },
         { source: options.credentialsDir, target: CONTAINER_CREDENTIALS_DIR, readOnly: true },
         ...(options.codex ? [{ source: options.codex.source, target: CODEX_LOGIN_TARGET, readOnly: false }] : []),
       ]
+    assertSeparateLiveInputs(this.loginHome, mounts.filter(m => m.target !== CODEX_LOGIN_TARGET).map(m => m.source))
     if (options.codex) assertLiveCodexMounts(mounts, options.codex.source)
     const preflight = options.codex ? [() => this.assertCodexRetired(), async () => {
       const uid = await this.docker.run(['run', '--rm', '--memory', CONTAINER_MEMORY, '--memory-swap', CONTAINER_MEMORY,
         '--pids-limit', String(CONTAINER_PIDS_LIMIT), '--entrypoint', 'id', LIVE_IMAGE, '-u', 'testuser'], { timeoutMs: 30_000 })
       if (uid.code !== 0 || uid.stdout.trim() !== String(process.getuid?.())) throw new Error('Codex image testuser UID does not match the runner UID')
     }] : []
+    const checkBinds = (restart: boolean) => {
+      if (restart) assertSeparateLiveInputs(this.loginHome, [tarball, credentialsDir])
+      try {
+        if (!this.checkTarball) throw new Error()
+        this.checkTarball(tarball)
+      } catch { throw new NotRunnableError('The live package is missing, unsafe or changed since npm pack.') }
+      assertLiveCredentials(credentialsDir, restart)
+    }
+    preflight.push(async () => checkBinds(false))
+    this.checkRestart = () => checkBinds(true)
     const args = buildRunArgs({
       name: this.name,
       codex: options.codex !== undefined,
@@ -251,6 +297,12 @@ export class ContainerRun {
     this.log.info(`container: starting ${this.name} with --memory ${CONTAINER_MEMORY} (--memory-swap the same) and --pids-limit ${CONTAINER_PIDS_LIMIT}`)
     const r = await this.starting.start(preflight, () => this.docker.run(args, { timeoutMs: 120_000, extraEnv: claude.childEnv }))
     if (r.code !== 0) throw new Error(`docker run failed (exit ${r.code})`)
+    if (options.codex) {
+      const id = r.stdout.trim()
+      if (r.timedOut || !/^[0-9a-f]{64}$/.test(id)) options.codex.fail()
+      this.guided = { id, mounts, login: options.codex }
+      await this.verifyGuided()
+    }
     this.container = new TestContainer(this.docker, this.name)
     await this.waitBoot(1)
     this.log.info(`container: ${this.name} is up`)
@@ -259,7 +311,31 @@ export class ContainerRun {
 
   async assertCodexRetired(): Promise<void> {
     const r = await this.docker.run(codexLoginContainerListArgs().slice(1), { timeoutMs: 30_000 })
-    assertNoCodexLoginContainers(r.code, r.stdout)
+    assertNoCodexLoginContainers(r.timedOut ? 124 : r.code, r.stdout)
+  }
+
+  private async verifyGuided() {
+    const g = this.guided
+    if (!g) throw new Error(CODEX_LOGIN_RECOVERY)
+    try {
+      const r = await this.host(['bun', 'scripts/safe-docker-inspect.ts', 'docker', 'container', 'inspect', g.id], 30_000, this.repoRoot)
+      if (r.timedOut || r.code !== 0 || r.stderr) throw new Error()
+      assertGuidedContainer(r.stdout, g.id, g.mounts)
+      g.login.postcheck()
+      return g
+    } catch { return g.login.fail() }
+  }
+
+  async connectGuided(cancelled: () => boolean, allowActivation: (home: string) => boolean) {
+    const { login, id } = await this.verifyGuided()
+    return serveCodexLogin(login, GUIDED_NATIVE_ROOT, {
+      now: Date.now, sleep: ms => Bun.sleep(ms), cancelled, allowActivation,
+      pids: async () => {
+        const r = await this.docker.run(['top', id, '-eo', 'pid,uid,comm'], { timeoutMs: 5_000 })
+        if (r.timedOut || r.code !== 0) throw new Error(CODEX_LOGIN_RECOVERY)
+        return codexLoginPids(r.stdout)
+      },
+    })
   }
 
   /** The number of the last boot the entrypoint finished, or `null`. */
@@ -282,6 +358,8 @@ export class ContainerRun {
   async restart(): Promise<void> {
     const before = await this.lastBoot()
     if (!before) throw new Error('the container has no finished boot to restart from')
+    if (!this.checkRestart) throw new Error('the container has no verified mounts')
+    this.checkRestart()
     this.log.info(`container: restarting ${this.name} (the reboot)`)
     const r = await this.docker.run(['restart', '-t', '20', this.name], { timeoutMs: 180_000 })
     if (r.code !== 0) throw new Error(`docker restart failed (exit ${r.code})`)
@@ -306,13 +384,15 @@ export class ContainerRun {
   }
 
   async logs(): Promise<string> {
-    const r = await this.docker.run(['logs', this.name], { timeoutMs: 60_000 })
+    const r = await this.docker.run(['logs', this.guided?.id ?? this.name], { timeoutMs: 60_000 })
+    if (this.guided && (r.code !== 0 || r.timedOut)) throw new Error(CODEX_LOGIN_RECOVERY)
     return `${r.stdout}${r.stderr}`
   }
 
   /** Who owns the container of this run's name (its ID and labels only). */
   private async ownership(): Promise<ContainerOwnership> {
     const r = await this.docker.run(['inspect', '--type', 'container', '--format', INSPECT_OWNER_FORMAT, this.name], { timeoutMs: 30_000 })
+    if (r.timedOut) return { kind: 'unknown' }
     return parseContainerOwnership(r, process.pid)
   }
 
@@ -324,16 +404,22 @@ export class ContainerRun {
   private async removeOwn(): Promise<RemovalOutcome> {
     const owner = await this.ownership()
     if (owner.kind !== 'ours') return owner.kind
+    if (this.guided && owner.id !== this.guided.id) return 'foreign'
     const r = await this.docker.run(['rm', '-f', owner.id], { timeoutMs: 120_000 })
     const gone = await this.docker.run(['inspect', '--type', 'container', '--format', '{{.Id}}', owner.id], { timeoutMs: 30_000 })
+    if (this.guided && (r.timedOut || gone.timedOut || !/No such (container|object)/i.test(gone.stderr))) return 'failed'
     return r.code === 0 && gone.code !== 0 ? 'removed' : 'failed'
   }
 
   /** Remove this runner's container; true when none of its is left. */
   async remove(): Promise<boolean> {
-    const outcome = await this.removeOwn()
+    const outcome = await this.removeOwn().catch(() => 'unknown' as const)
     this.logRemoval(outcome)
-    return outcome === 'removed' || outcome === 'absent'
+    if (outcome === 'removed' || outcome === 'absent') return true
+    // Cleanup can still try containment removal again. It cannot undo
+    // this uncertainty and certify a later run with the same lease.
+    try { this.guided?.login.fail() } catch { /* finish observes the failure after cleanup */ }
+    return false
   }
 
   private logRemoval(outcome: RemovalOutcome): void {

@@ -29,6 +29,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import type { RecordedResult } from '../ci-live/checks/framework.ts'
+import { containsCredential } from '../ci-live/lib/credential-text.ts'
 import { describeError } from '../ci-live/lib/errors.ts'
 import { createRunLog } from '../ci-live/lib/log.ts'
 import {
@@ -43,7 +44,7 @@ import {
 } from '../ci-live/lib/redact.ts'
 import { redactDeep, renderPromptGuard, RESULTS_COLUMNS, renderResultsRow, writeResults, type RunSummary } from '../ci-live/lib/results.ts'
 import { describeScan, latin1Spellings, nodeScanFs, scanOutputs, type ScanFs } from '../ci-live/lib/secrecy-scan.ts'
-import { APP_TOKEN_PREFIX, assertNoLeak, BOT_TOKEN_PREFIX, fakeToken, LEAK_SENTINEL, writtenFile } from './test-helpers/credentials.ts'
+import { APP_TOKEN_PREFIX, assertNoLeak, BOT_TOKEN_PREFIX, fakeToken, formEncodedJsonToken, LEAK_SENTINEL, writtenFile } from './test-helpers/credentials.ts'
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -118,11 +119,52 @@ describe('Redactor', () => {
     expect(r.redact(`pw=${PASSWORD};`)).toBe(`pw=${REDACTED_SECRET};`)
   })
 
-  test.each([undefined, null, '', 'abc'])('ignores an absent or shorter-than-4 value (%p)', (value) => {
+  test('a Slack password stays masked when the same value later becomes a credential', () => {
+    const r = new Redactor()
+    r.addSecret(` ${PASSWORD}\n`, 'slack-password')
+    const text = `prefix-${PASSWORD}-suffix`
+    const before = r.redact(text)
+    assertNoLeak(before)
+    expect(before).toBe(`prefix-${REDACTED_SECRET}-suffix`)
+    expect(r.containsNonPasswordSecret(text)).toBe(false)
+    r.addSecret(` ${PASSWORD}\n`)
+    r.addSecret(PASSWORD, 'slack-password')
+    expect(r.containsNonPasswordSecret(text)).toBe(true)
+    const after = r.redact(text)
+    assertNoLeak(after)
+    expect(after).toBe(before)
+    expect(r.secretCount).toBe(2)
+  })
+
+  test('a form-encoded JSON password matches the registry only after non-password registration', () => {
+    const { known: value, form } = formEncodedJsonToken()
+    const r = new Redactor()
+    const matches = () => containsCredential(form, { mode: 'password', matchesSecret: text => r.containsNonPasswordSecret(text) })
+    r.addSecret(value, 'slack-password')
+    const masked = r.redact(JSON.stringify(value))
+    assertNoLeak(masked)
+    expect(masked).toBe(JSON.stringify(REDACTED_SECRET))
+    expect(matches()).toBe(false)
+    r.addSecret(value)
+    expect(matches()).toBe(true)
+  })
+
+  test('the password guard folds whitespace in both the registered secret and the candidate', () => {
+    const value = PASSWORD + '\t  tail'
+    const r = redactorWith('  ' + value + '\n')
+    expect(r.containsNonPasswordSecret('prefix ' + PASSWORD + '\n \ttail suffix')).toBe(true)
+    expect(r.containsNonPasswordSecret(PASSWORD + 'tail')).toBe(false)
+    const masked = r.redact(value)
+    assertNoLeak(masked)
+    expect(masked).toBe(REDACTED_SECRET)
+  })
+
+  test.each([undefined, null, '', 'abc'])('only the password guard recognizes a nonempty value below the masking threshold (%p)', (value) => {
     const r = new Redactor()
     r.addSecret(value)
     expect(r.secretCount).toBe(0)
     expect(r.redact('abc')).toBe('abc')
+    expect(r.containsNonPasswordSecret('prefix-abc-suffix')).toBe(value === 'abc')
   })
 
   test(`masks and counts a short secret of ${MIN_SECRET_LENGTH} characters or more, such as a 6-digit sign-in code`, () => {

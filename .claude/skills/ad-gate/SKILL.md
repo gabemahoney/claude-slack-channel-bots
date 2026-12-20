@@ -113,15 +113,16 @@ and a reference script failure cannot excuse it. These are scheduler reports,
 not independent observations of container networking.
 
 Timing qualification uses the frozen whole-file SHA-256 allowlist
-`REVIEWED_TIMING_RUNNER_SHA256` in `scripts/ad-gate/ad-gate.ts`. Its one entry,
-`1632fab888035df0375b3752ee0abbb3a4af5ada73198735f4d049a6d738a5c1`, covers
-v0.19.2–v0.19.5 and current main. Missing, non-regular, unreadable or unknown
+`REVIEWED_TIMING_RUNNER_SHA256` in `scripts/ad-gate/ad-gate.ts`. Its two digests
+cover the runner shipped in v0.19.2–v0.19.5 and the 0.20 runner.
+
+Missing, non-regular, unreadable or unknown
 archived runners are refused before submission with `unsupported test-31 ACK
 batch`, the version and observed hash (`unavailable` when no hash can be read).
 
 Review the complete runner implementation before adding its hash; matching
-snippets is insufficient. A maintained unit test pins the repo's runner hash
-to the allowlist, so every PR changing `tests/runner.sh` requires runner review
+snippets is insufficient. Unit tests pin both hashes independently of the
+allowlist, so every PR changing `tests/runner.sh` requires runner review
 and a hash update. Apart from the reviewed fixture diffs, never patch archived
 tests; never patch the timing runner or split ACK into another job.
 

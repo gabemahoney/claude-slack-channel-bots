@@ -52,7 +52,7 @@ async function driver(mode: string = 'ai', options: { bytes?: Buffer; row?: any;
   const statements = [...tree.statements]
   const dispatch = statements.find(s => ts.isTryStatement(s) && s.getText(tree).includes('process.argv.slice(2)'))
   if (!dispatch) throw new Error('real dispatcher/catch/finally not found')
-  const overrides = new Set(['prepare', 'startupFailure', 'buildEngine', 'observe', 'gate', 'crashWorker', 'ai', 'accept', 'delivered', 'retired'])
+  const overrides = new Set(['publishOutput', 'prepare', 'startupFailure', 'buildEngine', 'observe', 'gate', 'crashWorker', 'ai', 'accept', 'delivered', 'retired'])
   const functions = statements.filter(ts.isFunctionDeclaration).filter(s => !overrides.has(s.name?.text ?? ''))
     .map(s => s.getText(tree).replace(/^async function start\(/, 'async function realStart(')).join('\n')
   const globals = statements.filter(ts.isVariableStatement).filter(s => {
@@ -105,7 +105,10 @@ async function driver(mode: string = 'ai', options: { bytes?: Buffer; row?: any;
     let engines = { stop: async () => { deps.cleanup('stop'); deps.failCleanup('stop') } };
     let preparation, lifecycle, queue;
     const crashProtocol = { publishCrashProgress: () => {} };
-    const scratch = { beforeSpawn() {}, afterSpawn() {}, check: checkpoint => { if (checkpoint === 'final') deps.finalAuth() } };
+    const pendingOutput = { push: console.log, join: () => '' }, rawRecords = [], borrowed = false;
+    let activeLogin = true, stopUncertain = false, completedLogins = 0;
+    const publishOutput = async () => {}, scan = { check() {} }, receipts = { transcriptFiles: () => [] };
+    const scratch = { async activate() {}, beforeSpawn() {}, afterSpawn() {}, async finish() { deps.finalAuth() }, async reject() {} };
     scratchLifecycle = scratch;
     const tagDescription = 'synthetic instructions', codexArguments = () => [];
     for (const id of deps.liveIds ?? [instance]) liveInstances.add(id);

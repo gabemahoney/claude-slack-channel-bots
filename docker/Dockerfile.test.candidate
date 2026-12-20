@@ -9,9 +9,11 @@ COPY --chmod=0755 docker/ad-candidate-overlay.sh /opt/agent-director/check/ad-ca
 RUN --mount=type=bind,from=ad-candidate,target=/candidate \
     /opt/agent-director/check/ad-candidate-overlay.sh /candidate
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+COPY ci-live/lib/codex-auth.ts ci-live/lib/codex-login-bridge.ts ci-live/lib/credential-text.ts /ci-live/lib/
 COPY tests /tests
 COPY testplans /test-repo/testplans
 RUN chmod +x /usr/local/bin/entrypoint.sh /tests/runner.sh /tests/integration/*.sh && \
+    chmod 0644 /ci-live/lib/*.ts && \
     touch /run/cscb-ci-performance.lock && \
     useradd -m -s /bin/bash testuser && \
     chown -R testuser:testuser /test-repo

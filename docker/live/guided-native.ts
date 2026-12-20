@@ -1,30 +1,28 @@
 /** Contained /ci-live driver. Importing performs no I/O. Its executable entry
  * refuses outside the marked live container. Only facts and bounded, scanned
  * instructions leave it; no native error, transcript or credential is printed. */
-import { existsSync, lstatSync, mkdirSync, readlinkSync, realpathSync, readFileSync, writeFileSync, symlinkSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readlinkSync, realpathSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { guidedSpec, guidedPrompt, guidedInputReceived, inspectGeneratedSetup, generatedSetupReady, safeInstructionsReview,
-  guidedCodexChecks, guidedCodexSelector, validGuidedCodex, type GuidedCodexLaunch,
+  guidedCodexChecks, guidedCodexSelector, validGuidedCodex, type GuidedCodexLaunch, validGuidedAuth, type GuidedAuthProof,
   GUIDED_INSTRUCTIONS_MAX_BYTES, inspectGuidedConversation, GUIDED_NATIVE_ROOT,
   GUIDED_TIMEOUT_MS, GUIDED_TURN_LIMIT, type GuidedSpec, type GuidedProjection, type GuidedReply } from '../../ci-live/lib/guided-setup.ts'
-import { createScratchCodexLifecycle, CODEX_AUTH_MOUNT, under } from '../../ci-live/lib/codex-scratch.ts'
+import { createScratchCodexLifecycle, under } from '../../ci-live/lib/codex-scratch.ts'
 import { checkCodexScratchConfigKeys } from '../../ci-live/lib/codex-config-keys.ts'
 
-import { guidedAgent, spawnGuidedWizard, GuidedWaitingDeadline, type GuidedRow as Row } from '../../ci-live/lib/guided-agent.ts'
+import { createGuidedLogin, retireGuidedWriter } from '../../ci-live/lib/guided-login.ts'
+import { callGuidedSession, serveGuidedSession } from '../../ci-live/lib/guided-session.ts'
+import { requestCodexLogin } from '../../ci-live/lib/codex-login-bridge.ts'
+import { guidedAgent, spawnGuidedWizard, GuidedWaitingDeadline, type GuidedRow as Row, type GuidedBotLaunch } from '../../ci-live/lib/guided-agent.ts'
 import { privateText, scanGuidedFiles, rawViolations } from '../../ci-live/lib/guided-files.ts'
-import { guidedDiagnosticExport, guidedFailureMetadata, GUIDED_PHASES, GUIDED_READINESS, type GuidedStep, type GuidedPhase } from '../../ci-live/lib/guided-diagnostics.ts'
+import { guidedDiagnosticExport, GUIDED_PHASES, GUIDED_READINESS, type GuidedStep, type GuidedPhase } from '../../ci-live/lib/guided-diagnostics.ts'
 type NativeState = { spec: GuidedSpec; baseline: string; wizard?: Row; bot?: Row; wizardReady?: boolean; skillTargetCorrect?: boolean;
-  codex?: GuidedCodexLaunch[];
+  codex?: GuidedCodexLaunch[]; auth: GuidedAuthProof[];
   phase: GuidedPhase; step: GuidedStep; turn: number; turnLimit: number;
   readiness: Record<typeof GUIDED_READINESS[number], boolean>; startedAt: string; updatedAt: string }
 const safeFailure = () => new Error('Guided Setup contained operation failed; no raw output exported')
 const SKILL_UNAVAILABLE = 'Installed user skill unavailable (Epic 5 design risk)'
-class NativeFailure extends Error {
-  constructor(readonly error_code: 'skill_unavailable' | 'operation_failed', readonly evidence: ReturnType<typeof guidedDiagnosticExport>) {
-    super('Guided Setup contained operation failed; no raw output exported')
-  }
-}
 
 function baseline(): string {
   const root = '/home/testuser/.config/claude-slack-channel-bots'
@@ -66,78 +64,15 @@ function nativeEnvironment(s: GuidedSpec): Record<string, string> {
   return out
 }
 
-async function command(s: GuidedSpec, argv: string[], input?: string, timeout = 120_000, allowedCodes = [0]) {
-  const child = Bun.spawn(argv, { env: nativeEnvironment(s), cwd: s.home,
-    stdin: input === undefined ? 'ignore' : new TextEncoder().encode(input), stdout: 'pipe', stderr: 'pipe' })
-  const timer = setTimeout(() => child.kill('SIGKILL'), timeout)
-  try {
-    const [code, out, err] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()])
-    // Remains private inside containment, for the final pre-redaction scan.
-    const log = join(dirname(s.home), `command-${Date.now()}-${crypto.randomUUID()}.log`)
-    writeFileSync(log, out + err, { mode: 0o600 })
-    if (!allowedCodes.includes(code)) throw safeFailure()
-    return out
-  } finally { clearTimeout(timer) }
-}
-
-async function ad(s: GuidedSpec, args: string[]): Promise<any> {
-  try { return JSON.parse(await command(s, ['agent-director', ...args])) } catch { throw safeFailure() }
-}
-function control(s: GuidedSpec, state?: NativeState) {
-  return guidedAgent({ ad: args => ad(s, args), now: Date.now, sleep: ms => Bun.sleep(ms), observe: row => {
-    if (!state) return
-    if (row.instance_id === `guided_${s.agent}_${s.nonce}`) state.wizard = row
-    else if (row.instance_id === `cscb_${s.name}`) state.bot = row
-    else return
-    save(state)
-  } })
-}
-async function waiting(s: GuidedSpec, id: string, deadline: number, state: NativeState): Promise<Row> {
-  return control(s, state).waiting(id, deadline)
-}
-
 function transcript(s: GuidedSpec, r: Row): string {
   if (!r.session_id || !r.jsonl_path) throw new Error('Guided Setup transcript identity unavailable')
   return privateText(dirname(s.home), r.jsonl_path)
-}
-
-async function retire(s: GuidedSpec, r: Row | undefined, state: NativeState): Promise<void> {
-  if (r) await control(s, state).retire(r.instance_id)
 }
 
 function lifecycle(s: GuidedSpec, home: string, tag: string) {
   return createScratchCodexLifecycle({ root: dirname(s.home), home, stateDir: join(dirname(s.home), `guard-${tag}`),
     hostProjection: process.env.CODEX_HOST_CONFIG_KEYS, checkConfigKeys: checkCodexScratchConfigKeys })
 }
-function prepareFolder(s: GuidedSpec, home: string, tag: string): void {
-  mkdirSync(home, { mode: 0o700 })
-  mkdirSync(join(dirname(s.home), `guard-${tag}`), { mode: 0o700 })
-  symlinkSync(CODEX_AUTH_MOUNT, join(home, 'auth.json'))
-  lifecycle(s, home, tag).check('prepare')
-}
-
-const { checkVerifier, checkSelector, verifyGuidedInstall, codexLaunches } = guidedCodexChecks({
-  readVerifier: path => readFileSync(path),
-  which: (s, name) => Bun.which(name, { PATH: nativeEnvironment(s).PATH, cwd: s.home }),
-  realpath: realpathSync,
-  privateText,
-  mode: path => lstatSync(path).mode,
-  command,
-})
-
-function collectSecrets(known: readonly string[]): string[] {
-  const values = new Set(known)
-  const visit = (v: unknown, secret = false) => {
-    if (typeof v === 'string') { if (secret && v) values.add(v); return }
-    if (v && typeof v === 'object') for (const [k, child] of Object.entries(v)) visit(child, secret || /token|api.?key|secret/i.test(k))
-  }
-  // Private harness reads only; these bytes never enter an Agent operation.
-  visit(JSON.parse(privateText('/run/codex-login', CODEX_AUTH_MOUNT, 1024 * 1024)))
-  // Slack values are already registered by provisioning and supplied through
-  // known. D's mount is restored between paths, including before this final scan.
-  return [...values]
-}
-
 function inspect(s: GuidedSpec, state: NativeState, secrets: readonly string[]) {
   const skill = installedSkill(s)
   return inspectGuidedConversation(transcript(s, state.wizard!), s, secrets, skill)
@@ -184,234 +119,393 @@ finally:
 sys.exit(1)
 `
 
-async function prepare(s: GuidedSpec, state: NativeState): Promise<NativeState> {
-  const root = dirname(s.home), originalBaseline = baseline()
-  if (existsSync(root)) throw new Error('Guided Setup scenario is not fresh')
-  mkdirSync(root, { recursive: true, mode: 0o700 })
-  state.baseline = originalBaseline
-  checkpoint(state, 'prepare')
-  for (const p of [s.home, s.directory, join(root, 'tmux')]) mkdirSync(p, { mode: 0o700 })
-  prepareFolder(s, s.folder, 'bot')
-  prepareFolder(s, join(root, 'wizard-home'), 'wizard')
-  checkpoint(state, 'prepare-install')
-  await command(s, ['bun', 'install', '-g', '--ignore-scripts', '/tmp/package.tgz'], undefined, 600_000)
-  // Bun may return 1 for an already-trusted package. The installed link and
-  // generated package files, rather than that exit alone, decide readiness.
-  checkpoint(state, 'prepare-trust')
-  await command(s, ['bun', 'pm', '-g', 'trust', 'claude-slack-channel-bots'], undefined, 120_000, [0, 1])
-  checkpoint(state, 'skill')
-  installedSkill(s)
-  state.skillTargetCorrect = true
-  checkpoint(state, 'prepare')
-  const config = join(s.home, '.config/agent-director')
-  mkdirSync(config, { recursive: true, mode: 0o700 })
-  // A test executable selector supplies documented native policy flags,
-  // keeping the Agent Folder free of harness-authored config.toml.
-  const selector = guidedCodexSelector(s)
-  writeFileSync(selector.path, selector.script, { mode: 0o700, flag: 'wx' })
-  writeFileSync(join(config, 'config.toml'), selector.config, { mode: 0o600, flag: 'wx' })
-  if (s.agent === 'claude') {
-    mkdirSync(join(s.home, '.claude'), { recursive: true, mode: 0o700 })
-    const key = process.env.ANTHROPIC_API_KEY
-    writeFileSync(join(s.home, '.claude.json'), JSON.stringify({ hasCompletedOnboarding: true, numStartups: 100,
-      projects: { [s.home]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true } },
-      customApiKeyResponses: { approved: key ? [key.slice(-20)] : [], rejected: [] } }), { mode: 0o600 })
-  }
-  return state
-}
-
-async function wizard(s: GuidedSpec, state: NativeState, secrets: readonly string[]): Promise<NativeState> {
-  const id = `guided_${s.agent}_${s.nonce}`, guard = lifecycle(s, join(dirname(s.home), 'wizard-home'), 'wizard')
-  checkpoint(state, 'wizard-spawn')
-  checkSelector(s)
-  if (s.agent === 'codex') guard.beforeSpawn()
-  // Never supply a first prompt in Codex argv. Inputs go through the
-  // structured waiting/send-keys contract, one attempt each.
-  state.wizard = await spawnGuidedWizard({ ad: args => ad(s, args) }, s)
-  save(state)
-  if (s.agent === 'codex') guard.afterSpawn(id)
-  const deadline = Date.now() + GUIDED_TIMEOUT_MS
-  let skillUsed = false
-  for (let turn = 0; turn < GUIDED_TURN_LIMIT; turn++) {
-    state.turn = turn + 1
-    checkpoint(state, 'wizard-turn')
-    const text = turn === 0 ? guidedPrompt(s, secrets) : 'The operator approves those choices. Continue the installed Guided Setup with the answers above. Write the configuration and instructions, then provide the terminal-only credentials and sign-in handoffs. Do not run them or start the server.'
-    const after = await submitWizard(s, state, id, text, deadline)
-    state.wizard = after
-    save(state)
-    const facts = inspect(s, state, secrets)
-    skillUsed ||= facts.skillUsed
-    for (const key of ['skillUsed', 'credentialHandoff', 'loginHandoff', 'recommendedPolicy'] as const) state.readiness[key] = facts[key]
-    if (facts.violations) { checkpoint(state, 'token-boundary'); throw safeFailure() }
-    let generated
-    try { generated = inspectGeneratedSetup(JSON.parse(privateText(dirname(s.home), join(s.state, 'config.json'))), privateText(dirname(s.home), s.instructions, GUIDED_INSTRUCTIONS_MAX_BYTES), s, installedTemplate(s)) } catch { /* another wizard turn may write them */ }
-    state.readiness.generatedSetupReady = !!generated && generatedSetupReady(generated)
-    save(state)
-    if (generated && generatedSetupReady(generated) && facts.skillUsed && facts.credentialHandoff && facts.loginHandoff && facts.recommendedPolicy) {
-      state.wizardReady = true
-      break
-    }
-    checkpoint(state, 'not-ready')
-  }
-  if (!skillUsed) { checkpoint(state, 'skill'); throw new Error(SKILL_UNAVAILABLE) }
-  if (!state.wizardReady) { checkpoint(state, 'turn-limit'); throw safeFailure() }
-  checkpoint(state, 'credentials-terminal')
-  await command(s, ['python3', '-c', CREDENTIAL_TERMINAL, s.name, s.credentials], undefined, 120_000)
-  checkpoint(state, 'credentials-file')
-  const st = lstatSync(s.credentials)
-  if (!st.isFile() || st.isSymbolicLink() || (st.mode & 0o777) !== 0o600) throw safeFailure()
-  checkpoint(state, 'wizard-summary')
-  state.wizard = await submitWizard(s, state, id, 'The operator completed the credentials terminal command and the selected Bot Agent Folder is signed in. No token was shared in this chat. Leave the server stopped. Finish with a concise setup summary.', deadline)
-  save(state)
-  if (s.agent === 'codex') guard.check('idle')
-  const botGuard = lifecycle(s, s.folder, 'bot')
-  checkpoint(state, 'server-start')
-  checkSelector(s)
-  botGuard.beforeSpawn()
-  await command(s, ['claude-slack-channel-bots', 'start'], undefined, 180_000)
-  checkpoint(state, 'bot-waiting')
-  const bot = await waiting(s, `cscb_${s.name}`, Date.now() + 180_000, state)
-  checkpoint(state, 'bot-agent')
-  if (bot.agent !== 'codex') throw safeFailure()
-  state.bot = bot
-  save(state)
-  botGuard.afterSpawn(bot.instance_id)
-  state.codex = codexLaunches(s, state, collectSecrets(secrets))
-  save(state)
-  return state
-}
-
-async function submitWizard(s: GuidedSpec, state: NativeState, id: string, text: string, deadline: number) {
-  try { return await control(s, state).submit(id, text, deadline) }
-  catch (error) {
-    if (error instanceof GuidedWaitingDeadline) checkpoint(state, 'wizard-deadline')
-    throw error
-  }
-}
 function checkpoint(state: NativeState, step: GuidedStep): void {
   state.step = step
   save(state)
 }
 function save(state: NativeState): void {
   state.updatedAt = new Date().toISOString()
-  writeFileSync(join(dirname(state.spec.home), 'state.json'), JSON.stringify(state), { mode: 0o600 })
 }
 
 function scan(s: GuidedSpec, secrets: readonly string[]) {
   const root = dirname(s.home)
   return scanGuidedFiles(root, new Set([
     join(s.home, '.bun'), join(s.home, '.agents/skills'), join(s.home, '.claude/skills'),
-    join(s.home, '.claude.json'), s.credentials, join(s.folder, 'auth.json'), join(root, 'wizard-home/auth.json'),
+    join(s.home, '.claude.json'), s.credentials,
     join(root, 'tmux'),
   ]), secrets)
 }
 
-async function finish(s: GuidedSpec, state: NativeState, known: readonly string[], replies: GuidedReply[]): Promise<GuidedProjection> {
-  // Terminate all Agents before final transcript reads; any failed retirement
-  // prevents a projection from claiming restored/complete.
-  state.bot = await control(s, state).get(state.bot!.instance_id)
-  save(state)
-  await command(s, ['claude-slack-channel-bots', 'stop', '--stop-bots'], undefined, 120_000)
-  await retire(s, state.bot, state)
-  await retire(s, state.wizard, state)
-  const secrets = collectSecrets(known)
-  if (!validGuidedCodex(s, state.codex)) throw safeFailure()
-  const codex = codexLaunches(s, state, secrets)
-  const facts = inspect(s, state, secrets)
-  const configText = privateText(dirname(s.home), join(s.state, 'config.json')), instructionText = privateText(dirname(s.home), s.instructions, GUIDED_INSTRUCTIONS_MAX_BYTES)
-  const generated = inspectGeneratedSetup(JSON.parse(configText), instructionText, s, installedTemplate(s))
-  const botText = transcript(s, state.bot!)
-  const botFacts = inspectGuidedConversation(botText, s, secrets, installedSkill(s))
-  for (const reply of replies) {
-    reply.instance = state.bot!.instance_id
-    reply.session = state.bot!.session_id ?? ''
-    reply.receivedInput = guidedInputReceived(botText, reply)
-  }
-  lifecycle(s, s.folder, 'bot').check('cleanup')
-  if (s.agent === 'codex') lifecycle(s, join(dirname(s.home), 'wizard-home'), 'wizard').check('cleanup')
-  const scans = scan(s, secrets)
-  scans.violations += facts.violations + botFacts.violations
-  for (const text of [configText, instructionText, JSON.stringify(replies)]) {
-    scans.sources++
-    scans.violations += rawViolations(text, secrets)
-  }
-  // Never export a contaminated reply, even on a failed row. The original
-  // bytes have already failed the raw scan above.
-  if (scans.violations) for (const reply of replies) reply.text = ''
-  const instructionsReview = safeInstructionsReview(instructionText, scans, secrets)
-  return { run: s.run, agent: s.agent, nonce: s.nonce, codex,
-    wizard: { instance: state.wizard!.instance_id, session: state.wizard!.session_id ?? '', skillTargetCorrect: state.skillTargetCorrect === true, facts },
-    bot: { instance: state.bot!.instance_id, session: state.bot!.session_id ?? '', agent: state.bot!.agent, fresh: true },
-    generated, instructionsReview, replies, scans, restored: baseline() === state.baseline }
-}
+type NativeInput = { spec: GuidedSpec; secrets: string[]; verifierSha256?: string; replies?: GuidedReply[] }
+type Login = ReturnType<typeof createGuidedLogin>
 
-export async function guidedNativeMain(commandName: string, input: { spec: GuidedSpec; secrets: string[]; verifierSha256?: string; replies?: GuidedReply[] }): Promise<unknown> {
-  let state: NativeState | undefined
-  let contained = false
-  // Failure details are fixed labels only. Identifiers leave only after the
-  // refreshed credential set can be read and the projection passes its scan.
-  const evidence = () => {
-    const diagnostics = guidedFailureMetadata({ ...state, wizardState: state?.wizard?.state }, input.secrets)
+function createScenario(spec: GuidedSpec, login: Login, checkOpen: () => void) {
+  const now = new Date().toISOString()
+  const state: NativeState = { spec, auth: [], baseline: '', phase: 'prepare', step: 'prepare', turn: 0, turnLimit: GUIDED_TURN_LIMIT,
+    readiness: Object.fromEntries(GUIDED_READINESS.map(key => [key, false])) as NativeState['readiness'], startedAt: now, updatedAt: now }
+  const wizardHome = join(dirname(spec.home), 'wizard-home')
+  const wizardLogin = { instance: spec.name, home: wizardHome, guard: lifecycle(spec, wizardHome, 'wizard'), proof: state.auth }
+  const botLogin = { instance: `cscb_${spec.name}`, home: spec.folder, guard: lifecycle(spec, spec.folder, 'bot'), proof: state.auth }
+  const commands: string[] = []
+  let attempted: 'wizard' | 'bot' | undefined
+  let botLaunch: GuidedBotLaunch | undefined
+  let prepared = false, ready = false, finished = false, unsafe = false
+
+  async function command(s: GuidedSpec, argv: string[], input?: string, timeout = 120_000, allowedCodes = [0]) {
+    const child = Bun.spawn(argv, { env: nativeEnvironment(s), cwd: s.home,
+      stdin: input === undefined ? 'ignore' : new TextEncoder().encode(input), stdout: 'pipe', stderr: 'pipe' })
+    const timer = setTimeout(() => child.kill('SIGKILL'), timeout)
     try {
-      if (contained && state) return guidedDiagnosticExport(state, collectSecrets(input.secrets))
-    } catch { /* no verified secret set: withhold the state projection */ }
-    return { diagnostics, stateProjection: undefined }
+      const [code, out, err] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()])
+      // No raw diagnostic is ever written to disk. Scan again at close with
+      // every generation seen since this command completed.
+      commands.push(out, err)
+      if (!allowedCodes.includes(code)) throw safeFailure()
+      return out
+    } finally { clearTimeout(timer) }
   }
-  try {
-    if (!existsSync('/etc/cscb-ci-image') || !process.env.CSCB_LIVE_TEST_HOST || process.getuid?.() === 0) throw safeFailure()
-    contained = true
-    const s = input.spec
-    const expected = guidedSpec(s.run, s.agent, s.nonce, s.model, s.channels, s.botUser, s.botId)
-    if (JSON.stringify(expected) !== JSON.stringify(s) || !under(GUIDED_NATIVE_ROOT, dirname(s.home))) throw safeFailure()
-    if (commandName === 'prepare') {
-      const now = new Date().toISOString()
-      state = { spec: s, baseline: '', phase: 'prepare', step: 'prepare', turn: 0, turnLimit: GUIDED_TURN_LIMIT,
-        readiness: Object.fromEntries(GUIDED_READINESS.map(key => [key, false])) as NativeState['readiness'], startedAt: now, updatedAt: now }
-      await prepare(s, state)
-      await verifyGuidedInstall(s, input.verifierSha256)
+
+  async function ad(s: GuidedSpec, args: string[]): Promise<any> {
+    try { return JSON.parse(await command(s, ['agent-director', ...args])) } catch { throw safeFailure() }
+  }
+  function control(s: GuidedSpec, state?: NativeState) {
+    return guidedAgent({ ad: args => {
+      if (state) checkOpen()
+      return ad(s, args)
+    }, now: Date.now, sleep: ms => Bun.sleep(ms), bot: botLaunch, observe: row => {
+      if (!state) return
+      if (row.instance_id === s.name) state.wizard = row
+      else if (row.instance_id === `cscb_${s.name}`) state.bot = row
+      else return
       save(state)
-      return { prepared: true, ...evidence() }
+    } })
+  }
+  async function waiting(s: GuidedSpec, id: string, deadline: number, state: NativeState): Promise<Row> {
+    return control(s, state).waiting(id, deadline)
+  }
+
+  async function stopWriter(role: 'wizard' | 'bot') {
+    const bot = role === 'bot', c = bot ? botLogin : wizardLogin
+    if (attempted !== role && (unsafe || login.active !== c)) return
+    // A successful daemon start alone says nothing about the Bot. Only
+    // the wizard spawn response or a verified Bot read permits teardown.
+    const row = bot ? botLaunch?.row : state.wizard
+    if (attempted === role && (row?.instance_id !== c.instance || row.agent !== (bot ? 'codex' : spec.agent))) {
+      attempted = undefined
+      unsafe = true
+      if (login.active === c) await login.finish(c, false)
+      throw safeFailure()
     }
-    state = JSON.parse(privateText(dirname(s.home), join(dirname(s.home), 'state.json'))) as NativeState
-    if (JSON.stringify(state.spec) !== JSON.stringify(s)) { state = undefined; throw safeFailure() }
-    if (commandName === 'diagnostics') return evidence()
-    if (!(GUIDED_PHASES as readonly string[]).includes(commandName)) throw safeFailure()
-    state.phase = commandName as GuidedPhase
-    if (commandName === 'wizard') {
+    const result = await retireGuidedWriter({
+      started: attempted === role,
+      stopServer: bot ? () => command(spec, ['claude-slack-channel-bots', 'stop', '--stop-bots'], undefined, 120_000) : undefined,
+      // Keep the last conversation row for its session and JSONL receipt.
+      retire: () => control(spec).retire(row!.instance_id),
+      finish: login.active === c ? stopped => login.finish(c, stopped) : undefined,
+    })
+    attempted = undefined
+    if (!result.ok) { unsafe = true; throw safeFailure() }
+  }
+
+  function prepareFolder(home: string, tag: 'wizard' | 'bot') {
+    mkdirSync(home, { mode: 0o700 })
+    mkdirSync(join(dirname(spec.home), `guard-${tag}`), { mode: 0o700 })
+    if (tag === 'bot') login.prepare(botLogin)
+    else if (spec.agent === 'codex') login.prepare(wizardLogin)
+    else wizardLogin.guard.check('prepare')
+  }
+
+  const { checkVerifier, checkSelector, verifyGuidedInstall, codexLaunches } = guidedCodexChecks({
+    readVerifier: path => readFileSync(path),
+    which: (s, name) => Bun.which(name, { PATH: nativeEnvironment(s).PATH, cwd: s.home }),
+    realpath: realpathSync,
+    privateText,
+    mode: path => lstatSync(path).mode,
+    command,
+  })
+
+  async function prepare(s: GuidedSpec, state: NativeState): Promise<NativeState> {
+    const root = dirname(s.home), originalBaseline = baseline()
+    if (existsSync(root)) throw new Error('Guided Setup scenario is not fresh')
+    mkdirSync(root, { recursive: true, mode: 0o700 })
+    state.baseline = originalBaseline
+    checkpoint(state, 'prepare')
+    for (const p of [s.home, s.directory, join(root, 'tmux')]) mkdirSync(p, { mode: 0o700 })
+    prepareFolder(wizardHome, 'wizard')
+    prepareFolder(s.folder, 'bot')
+    checkpoint(state, 'prepare-install')
+    await command(s, ['bun', 'install', '-g', '--ignore-scripts', '/tmp/package.tgz'], undefined, 600_000)
+    // Bun may return 1 for an already-trusted package. The installed link and
+    // generated package files, rather than that exit alone, decide readiness.
+    checkOpen()
+    checkpoint(state, 'prepare-trust')
+    await command(s, ['bun', 'pm', '-g', 'trust', 'claude-slack-channel-bots'], undefined, 120_000, [0, 1])
+    checkpoint(state, 'skill')
+    installedSkill(s)
+    state.skillTargetCorrect = true
+    checkpoint(state, 'prepare')
+    const config = join(s.home, '.config/agent-director')
+    mkdirSync(config, { recursive: true, mode: 0o700 })
+    // A test executable selector supplies documented native policy flags,
+    // keeping the Agent Folder free of harness-authored config.toml.
+    const selector = guidedCodexSelector(s)
+    writeFileSync(selector.path, selector.script, { mode: 0o700, flag: 'wx' })
+    writeFileSync(join(config, 'config.toml'), selector.config, { mode: 0o600, flag: 'wx' })
+    if (s.agent === 'claude') {
+      mkdirSync(join(s.home, '.claude'), { recursive: true, mode: 0o700 })
+      const key = process.env.ANTHROPIC_API_KEY
+      writeFileSync(join(s.home, '.claude.json'), JSON.stringify({ hasCompletedOnboarding: true, numStartups: 100,
+        projects: { [s.home]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true } },
+        customApiKeyResponses: { approved: key ? [key.slice(-20)] : [], rejected: [] } }), { mode: 0o600 })
+    }
+    return state
+  }
+
+  async function wizard(s: GuidedSpec, state: NativeState, secrets: readonly string[]): Promise<NativeState> {
+    const id = s.name
+    checkpoint(state, 'wizard-spawn')
+    checkSelector(s)
+    if (s.agent === 'codex') {
+      await login.activate(wizardLogin)
+      await login.beforeSpawn(wizardLogin)
+    }
+    checkOpen()
+    attempted = 'wizard'
+    // Never supply a first prompt in Codex argv. Inputs go through the
+    // structured waiting/send-keys contract, one attempt each.
+    state.wizard = await spawnGuidedWizard({ ad: args => ad(s, args) }, s)
+    save(state)
+    if (s.agent === 'codex') await login.launched(wizardLogin, state.wizard.instance_id)
+    const deadline = Date.now() + GUIDED_TIMEOUT_MS
+    let skillUsed = false
+    for (let turn = 0; turn < GUIDED_TURN_LIMIT; turn++) {
+      state.turn = turn + 1
+      checkpoint(state, 'wizard-turn')
+      const text = turn === 0 ? guidedPrompt(s, secrets) : 'The operator approves those choices. Continue the installed Guided Setup with the answers above. Write the configuration and instructions, then provide the terminal-only credentials and sign-in handoffs. Do not run them or start the server.'
+      const after = await submitWizard(s, state, id, text, deadline)
+      state.wizard = after
+      save(state)
+      const facts = inspect(s, state, await login.refresh())
+      skillUsed ||= facts.skillUsed
+      for (const key of ['skillUsed', 'credentialHandoff', 'loginHandoff', 'recommendedPolicy'] as const) state.readiness[key] = facts[key]
+      if (facts.violations) { unsafe = true; checkpoint(state, 'token-boundary'); throw safeFailure() }
+      let generated
+      try { generated = inspectGeneratedSetup(JSON.parse(privateText(dirname(s.home), join(s.state, 'config.json'))), privateText(dirname(s.home), s.instructions, GUIDED_INSTRUCTIONS_MAX_BYTES), s, installedTemplate(s)) } catch { /* another wizard turn may write them */ }
+      state.readiness.generatedSetupReady = !!generated && generatedSetupReady(generated)
+      save(state)
+      if (generated && generatedSetupReady(generated) && facts.skillUsed && facts.credentialHandoff && facts.loginHandoff && facts.recommendedPolicy) {
+        state.wizardReady = true
+        break
+      }
+      checkpoint(state, 'not-ready')
+    }
+    if (!skillUsed) { checkpoint(state, 'skill'); throw new Error(SKILL_UNAVAILABLE) }
+    if (!state.wizardReady) { checkpoint(state, 'turn-limit'); throw safeFailure() }
+    checkOpen()
+    checkpoint(state, 'credentials-terminal')
+    await command(s, ['python3', '-c', CREDENTIAL_TERMINAL, s.name, s.credentials], undefined, 120_000)
+    checkpoint(state, 'credentials-file')
+    const st = lstatSync(s.credentials)
+    if (!st.isFile() || st.isSymbolicLink() || (st.mode & 0o777) !== 0o600) throw safeFailure()
+    checkpoint(state, 'wizard-summary')
+    state.wizard = await submitWizard(s, state, id, 'The operator completed the credentials terminal command and will provide the signed-in Bot Agent Folder at launch. No token was shared in this chat. Leave the server stopped. Finish with a concise setup summary.', deadline)
+    save(state)
+    if (s.agent === 'codex') await login.idle(wizardLogin)
+    await stopWriter('wizard')
+    checkedScan(login.collectSecrets())
+    if (inspect(s, state, login.collectSecrets()).violations) { unsafe = true; checkpoint(state, 'token-boundary'); throw safeFailure() }
+    checkOpen()
+    checkpoint(state, 'server-start')
+    checkSelector(s)
+    await login.activate(botLogin)
+    await login.beforeSpawn(botLogin)
+    checkOpen()
+    attempted = 'bot'
+    botLaunch = { spec: s, requestedAt: Date.now() }
+    await command(s, ['claude-slack-channel-bots', 'start'], undefined, 180_000)
+    checkpoint(state, 'bot-waiting')
+    const bot = await waiting(s, `cscb_${s.name}`, Date.now() + 180_000, state)
+    checkpoint(state, 'bot-agent')
+    if (bot.agent !== 'codex') throw safeFailure()
+    state.bot = bot
+    save(state)
+    await login.launched(botLogin, bot.instance_id)
+    await login.idle(botLogin)
+    state.codex = codexLaunches(s, state, await login.refresh())
+    if (!validGuidedAuth(s, state.auth, 'wizard')) throw safeFailure()
+    save(state)
+    return state
+  }
+
+  async function submitWizard(s: GuidedSpec, state: NativeState, id: string, text: string, deadline: number) {
+    try { return await control(s, state).submit(id, text, deadline) }
+    catch (error) {
+      if (error instanceof GuidedWaitingDeadline) checkpoint(state, 'wizard-deadline')
+      throw error
+    }
+  }
+  async function finish(s: GuidedSpec, state: NativeState, replies: GuidedReply[]): Promise<GuidedProjection> {
+    // Terminate all Agents before final transcript reads; any failed retirement
+    // prevents a projection from claiming restored/complete.
+    state.bot = await control(s, state).get(state.bot!.instance_id)
+    save(state)
+    await stopWriter('bot')
+    const secrets = login.collectSecrets()
+    if (!validGuidedAuth(s, state.auth)) throw safeFailure()
+    if (!validGuidedCodex(s, state.codex)) throw safeFailure()
+    const codex = codexLaunches(s, state, secrets)
+    const facts = inspect(s, state, secrets)
+    const configText = privateText(dirname(s.home), join(s.state, 'config.json')), instructionText = privateText(dirname(s.home), s.instructions, GUIDED_INSTRUCTIONS_MAX_BYTES)
+    const generated = inspectGeneratedSetup(JSON.parse(configText), instructionText, s, installedTemplate(s))
+    const botText = transcript(s, state.bot!)
+    const botFacts = inspectGuidedConversation(botText, s, secrets, installedSkill(s))
+    for (const reply of replies) {
+      reply.instance = state.bot!.instance_id
+      reply.session = state.bot!.session_id ?? ''
+      reply.receivedInput = guidedInputReceived(botText, reply)
+    }
+    const scans = checkedScan(secrets)
+    scans.violations += facts.violations + botFacts.violations
+    for (const text of [configText, instructionText, JSON.stringify(replies)]) {
+      scans.sources++
+      scans.violations += rawViolations(text, secrets)
+    }
+    // Never export a contaminated reply, even on a failed row. The original
+    // bytes have already failed the raw scan above.
+    if (scans.violations) for (const reply of replies) reply.text = ''
+    const instructionsReview = safeInstructionsReview(instructionText, scans, secrets)
+    return { run: s.run, agent: s.agent, nonce: s.nonce, codex, auth: state.auth,
+      wizard: { instance: state.wizard!.instance_id, session: state.wizard!.session_id ?? '', skillTargetCorrect: state.skillTargetCorrect === true, facts },
+      bot: { instance: state.bot!.instance_id, session: state.bot!.session_id ?? '', agent: state.bot!.agent, fresh: true },
+      generated, instructionsReview, replies, scans, restored: baseline() === state.baseline }
+  }
+
+  function checkedScan(secrets: readonly string[]) {
+    try {
+      if (unsafe || login.failed || login.active || attempted || baseline() !== state.baseline) throw safeFailure()
+      botLogin.guard.check('cleanup')
+      wizardLogin.guard.check('cleanup')
+      const scans = scan(spec, secrets)
+      for (const output of commands) {
+        scans.sources++
+        scans.violations += rawViolations(output, secrets)
+      }
+      if (scans.violations) throw safeFailure()
+      return scans
+    } catch { unsafe = true; throw safeFailure() }
+  }
+
+  async function cleanup() {
+    await stopWriter('bot')
+    await stopWriter('wizard')
+    return checkedScan(login.collectSecrets())
+  }
+
+  async function run(phase: GuidedPhase, input: NativeInput) {
+    if (phase === 'cleanup') return cleanup()
+    checkOpen()
+    state.phase = phase
+    if (phase === 'prepare' && !prepared) {
+      await prepare(spec, state)
+      checkOpen()
+      await verifyGuidedInstall(spec, input.verifierSha256)
+      prepared = true
+      if (!validGuidedAuth(spec, state.auth, 'prepare')) throw safeFailure()
+      return { prepared: true, auth: state.auth }
+    }
+    if (phase === 'wizard' && prepared && !ready) {
       checkpoint(state, 'wizard-spawn')
       checkVerifier(input.verifierSha256)
-      const next = await wizard(s, state, collectSecrets(input.secrets))
-      return { instance: next.bot!.instance_id, session: next.bot!.session_id ?? '', codex: next.codex, ...evidence() }
+      const next = await wizard(spec, state, login.collectSecrets())
+      ready = true
+      return { instance: next.bot!.instance_id, session: next.bot!.session_id ?? '', codex: next.codex, auth: next.auth }
     }
-    if (commandName === 'finish') {
+    if (phase === 'finish' && ready && !finished) {
       checkpoint(state, 'finish')
-      return { ...await finish(s, state, input.secrets, input.replies ?? []), ...evidence() }
-    }
-    if (commandName === 'cleanup') {
-      checkpoint(state, 'cleanup')
-      if (existsSync(join(s.state, 'server.pid'))) await command(s, ['claude-slack-channel-bots', 'stop', '--stop-bots'])
-      await retire(s, state.bot, state)
-      await retire(s, state.wizard, state)
-      lifecycle(s, s.folder, 'bot').check('cleanup')
-      if (s.agent === 'codex') lifecycle(s, join(dirname(s.home), 'wizard-home'), 'wizard').check('cleanup')
-      if (baseline() !== state.baseline) throw new Error('Guided Setup baseline changed')
-      return scan(s, collectSecrets(input.secrets))
+      const result = await finish(spec, state, input.replies ?? [])
+      finished = true
+      if (result.scans.violations) { unsafe = true; throw safeFailure() }
+      return result
     }
     throw safeFailure()
-  } catch (error) {
-    throw new NativeFailure(error instanceof Error && error.message === SKILL_UNAVAILABLE ? 'skill_unavailable' : 'operation_failed', evidence())
   }
+
+  return { state, run, cleanup, get finished() { return finished }, get unsafe() { return unsafe || login.failed } }
+}
+
+/** No state file or secret transport between commands. The one driver stays
+ * alive until seal, and an interrupted client cannot start a second writer. */
+export function createGuidedNative(login = createGuidedLogin()) {
+  const scenarios = new Map<string, ReturnType<typeof createScenario>>()
+  let stopping = false, failed = false, uncertified = false
+  function checkOpen() { if (stopping || failed || uncertified || login.failed) throw safeFailure() }
+  const withhold = () => new Response(null, { status: 500 })
+  async function exported(value: unknown, status: number) {
+    const secrets = await login.refresh()
+    const text = JSON.stringify(value)
+    if (rawViolations(text, secrets)) { uncertified = true; throw safeFailure() }
+    return new Response(text, { status })
+  }
+  async function seal() {
+    for (const scenario of scenarios.values()) {
+      try { await scenario.cleanup() }
+      catch { uncertified = true }
+    }
+    if (login.active || login.failed || uncertified) return withhold()
+    await requestCodexLogin(GUIDED_NATIVE_ROOT, 'seal', GUIDED_NATIVE_ROOT)
+    return new Response('{"sealed":true}')
+  }
+  async function run(phase: string, raw: unknown): Promise<Response> {
+    if (phase === 'seal') return seal()
+    const input = raw as NativeInput, s = input.spec
+    const expected = guidedSpec(s.run, s.agent, s.nonce, s.model, s.channels, s.botUser, s.botId)
+    if (JSON.stringify(expected) !== JSON.stringify(s) || !under(GUIDED_NATIVE_ROOT, dirname(s.home))) throw safeFailure()
+    if (phase === 'prepare') {
+      checkOpen()
+      if (scenarios.has(s.home) || [...scenarios.values()].some(other => !other.finished || other.state.spec.agent === s.agent)) throw safeFailure()
+      scenarios.set(s.home, createScenario(s, login, checkOpen))
+    }
+    const scenario = scenarios.get(s.home)
+    if (!scenario || JSON.stringify(scenario.state.spec) !== JSON.stringify(s)) throw safeFailure()
+    try {
+      login.collectSecrets(input.secrets)
+      if (phase === 'prepare') await login.refresh()
+      const result = phase === 'diagnostics' ? {} : await scenario.run(phase as GuidedPhase, input)
+      if (uncertified || scenario.unsafe) return withhold()
+      if (phase === 'cleanup') return await exported(result, 200)
+      const evidence = guidedDiagnosticExport(scenario.state, await login.refresh())
+      return await exported({ ...result, ...evidence }, 200)
+    } catch (error) {
+      failed = true
+      // Stop and hand back a valid refresh even on a failed conversation,
+      // launch, evidence read or export. Never retry an uncertain handoff.
+      try {
+        await scenario.cleanup()
+        if (!uncertified && !scenario.unsafe && phase !== 'cleanup') {
+          const evidence = guidedDiagnosticExport(scenario.state, await login.refresh())
+          return await exported({ error_code: error instanceof Error && error.message === SKILL_UNAVAILABLE
+            ? 'skill_unavailable' : 'operation_failed', ...evidence }, 422)
+        }
+      } catch { /* no certified evidence */ }
+      uncertified = true
+      return withhold()
+    }
+  }
+  return { run, stop: () => { stopping = true } }
 }
 
 if (import.meta.main) {
   try {
-    const input = JSON.parse(await Bun.stdin.text())
-    const result = await guidedNativeMain(process.argv[2] ?? '', input)
-    console.log(JSON.stringify(result))
-  } catch (error) {
-    console.log(JSON.stringify({ error: 'Guided Setup contained operation failed; no raw output exported',
-      error_code: error instanceof NativeFailure ? error.error_code : 'operation_failed',
-      ...(error instanceof NativeFailure ? error.evidence : {}) }))
-    process.exitCode = 1
-  }
+    if (!existsSync('/etc/cscb-ci-image') || !process.env.CSCB_LIVE_TEST_HOST || !process.getuid?.()) throw safeFailure()
+    const phase = process.argv[2] ?? ''
+    if (phase === 'serve') {
+      const driver = createGuidedNative()
+      serveGuidedSession(driver.run, driver.stop)
+    } else {
+      if (![...GUIDED_PHASES, 'diagnostics', 'seal'].includes(phase)) throw safeFailure()
+      const result = await callGuidedSession(phase, await Bun.stdin.text())
+      console.log(result.text)
+      if (!result.ok) process.exitCode = 1
+    }
+  } catch { process.exitCode = 1 }
 }

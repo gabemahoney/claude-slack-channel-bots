@@ -6,13 +6,15 @@
  */
 import { createHash } from 'node:crypto'
 import { proveCollabCommit, readCollabEvidence, type CollabEvidence } from './collab1.ts'
-import { closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { closeSync, existsSync, lstatSync, mkdirSync, readdirSync, readSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs'
 import { isAbsolute, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { openLockFile } from '../ci-run.ts'
-import { archiveCommit, prepareContexts, preparationEnv, snapshotCandidate, treeDigest, verifyCandidateContexts } from './context.ts'
+import { checkBuildInputs, openLockFile } from '../ci-run.ts'
+import { archiveCommit, copyCheckedFile, inventory, LOGIN_ENTRIES, openCheckedFile, preparationEnv, readCheckedFile, requireInputFiles, requireOwnedDirectory, requireSeparateInputs, schedulerInputs, snapshotCandidate, treeDigest, verifyCandidateContexts, verifyContexts } from './context.ts'
 import { AI_SELECTION_REFUSALS, commitModules, fullCommit, inventoryCounts, makePlan, planningRefusalReason, selectedJobs, selectionMatches, selectedParts, type Modules, type Plan, type ScriptSelection } from './plan.ts'
-import { assertTimingSubmission, EXCLUSIVE_LIST_UNAVAILABLE, hasUnfinishedJobs, newState, recordedIsolation, runJobs, saveJson, SchedulerListError, submitArgs, unpinnedBursts, type RunState, type Scheduler, type Status } from './scheduler.ts'
+import { assertTimingSubmission, evidenceStatus, EXCLUSIVE_LIST_UNAVAILABLE, hasUnfinishedJobs, newState, recordedIsolation, runJobs, saveJson, saveText, SchedulerListError, submitArgs, unpinnedBursts, type RunState, type Scheduler, type Status } from './scheduler.ts'
+import { containsCredential, evidenceReader } from '../../ci-live/lib/credential-text.ts'
+import { retainFailureLine } from '../../tests/real-agent/ai-failure-diagnostics.ts'
 import { BURST_ISOLATION, JOBSCHED, type BurstIsolation } from './settings.ts'
 import { mergeVerdict, type CandidateIdentity, type Evidence, type Verdict } from './verdict.ts'
 
@@ -120,8 +122,8 @@ export function realScheduler(home: string): Scheduler {
  */
 export async function strictLatestAd(tree: string): Promise<void> {
   const lib: typeof import('../lib/ad-latest.ts') = await import(pathToFileURL(join(tree, 'scripts/lib/ad-latest.ts')).href)
-  const pins = lib.parseAdPins({ dockerfile: readFileSync(join(tree, 'docker/Dockerfile.test.base'), 'utf8'),
-    packageJson: readFileSync(join(tree, 'package.json'), 'utf8'), lockfile: readFileSync(join(tree, 'bun.lock'), 'utf8') })
+  const pins = lib.parseAdPins({ dockerfile: readCheckedFile(join(tree, 'docker/Dockerfile.test.base')).toString(),
+    packageJson: readCheckedFile(join(tree, 'package.json')).toString(), lockfile: readCheckedFile(join(tree, 'bun.lock')).toString() })
   if (!pins.ok) throw new Error(`Pinned AD admission: ${lib.formatAdCheckError(pins.error)}`)
   const result = await lib.checkLatestAd(pins.value, { fetchAd: lib.fetchReleasedAd,
     clock: { now: () => Date.now(), setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: handle => clearTimeout(handle as ReturnType<typeof setTimeout>) } })
@@ -130,7 +132,7 @@ export async function strictLatestAd(tree: string): Promise<void> {
 export async function resolveLatest(tree: string): Promise<string> {
   // Historical proof commits predate an exported resolver. Read their exact
   // endpoint from the matrix; do not import the working tree's moving policy.
-  const text = readFileSync(join(tree, 'scripts/real-agent-matrix.ts'), 'utf8')
+  const text = readCheckedFile(join(tree, 'scripts/real-agent-matrix.ts')).toString()
   const urls = [...text.matchAll(/https:\/\/storage\.googleapis\.com\/claude-code-dist-[a-z0-9-]+\/claude-code-releases\/latest/g)]
   if (urls.length !== 1) throw new Error('Runtime-latest endpoint drift')
   const response = await fetch(urls[0]![0], { signal: AbortSignal.timeout(30_000) })
@@ -151,33 +153,63 @@ function modelInputs(modules: Modules, parts: Plan['parts']): Pick<Plan, 'model'
   return { model: parts.includes('heavy') ? model : '', aiModel: parts.includes('heavy') ? aiModel : '', baseUrl: parts.includes('heavy') ? baseUrl : '' }
 }
 
-/** Stream retained files so a large /out payload never consumes its size in RAM. */
+/** Stream the whole source before retention. A redaction marker early in
+ * the file does not certify the remaining bytes. */
 export function hasRedaction(path: string): boolean {
   if (!lstatSync(path).isFile()) throw new Error('Retrieved evidence is not a regular file')
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW)
+  const fd = openCheckedFile(path)
   try {
-    const block = Buffer.alloc(64 * 1024), marker = Buffer.from('[REDACTED:')
-    let tail = Buffer.alloc(0), n: number
+    const block = Buffer.alloc(64 * 1024), decoder = new TextDecoder(), inspect = evidenceReader()
+    let n: number
     while ((n = readSync(fd, block, 0, block.length, null)) > 0) {
-      const bytes = Buffer.concat([tail, block.subarray(0, n)])
-      if (bytes.includes(marker)) return true
-      tail = Buffer.from(bytes.subarray(-marker.length))
+      inspect(decoder.decode(block.subarray(0, n), { stream: true }))
     }
-    return false
+    return inspect(decoder.decode())
   } finally { closeSync(fd) }
 }
-function collectTree(source: string, target: string): boolean {
-  if (!lstatSync(source).isDirectory()) throw new Error('Invalid /out directory')
-  mkdirSync(target, { recursive: true, mode: 0o700 })
-  let redacted = false
-  for (const name of readdirSync(source)) {
-    const src = join(source, name), dst = join(target, name), stat = lstatSync(src)
-    if (name.includes('[REDACTED:')) redacted = true
-    if (stat.isDirectory()) redacted = collectTree(src, dst) || redacted
-    else if (stat.isFile()) { redacted = hasRedaction(src) || redacted; copyFileSync(src, dst) }
-    else throw new Error('Unsafe retained evidence')
+const RESULT_FILES = [['run_log', 'run.log'], ['build_log', 'build.log'], ['result', 'result.json']] as const
+interface ResultPaths {
+  results_dir?: unknown; paths?: Record<string, unknown>; present?: Record<string, unknown>; out_dir?: unknown
+}
+/** preparationEnv supplies HOME and no scheduler data-dir override. Derive
+ * the job directory independently of the command's response. Finish the
+ * entire source inventory before creating even the first retained file. */
+function resultSources(home: string, id: string, doc: ResultPaths, item: Evidence, output: string) {
+  if (!/^[A-Za-z0-9_-]+$/.test(id) || !/^[A-Za-z0-9_-]+$/.test(item.key)) throw new Error('Invalid job identity')
+  const root = resolve(home, '.job-scheduler/jobs', id), out = join(root, 'out')
+  if ((doc.results_dir !== undefined && doc.results_dir !== root) || (doc.out_dir != null && doc.out_dir !== out)) {
+    throw new Error('Invalid result directory')
   }
+  const files = RESULT_FILES.flatMap(([field, name]) => {
+    const path = join(root, name)
+    if (doc.paths?.[field] !== undefined && doc.paths[field] !== path) throw new Error('Invalid result path')
+    if (doc.present?.[field] === true && doc.paths?.[field] === path) return [{ field, name, path }]
+    item.collectionProblems.push(`Missing ${name}`)
+    return []
+  })
+  requireSeparateInputs(process.env, root, out, output)
+  requireOwnedDirectory(root)
+  requireInputFiles(process.env, files.map(file => file.path))
+  if (doc.out_dir === out) requireOwnedDirectory(out)
+  return { files, entries: doc.out_dir === out ? inventory(out) : null }
+}
+function checkEvidenceTree(entries: ReturnType<typeof inventory>): boolean {
+  let redacted = false
+  for (const { rel, stat } of entries) {
+    if (rel.split('/').some(name => LOGIN_ENTRIES.includes(name)) || stat.uid !== process.getuid!()) throw new Error('Unsafe scheduler evidence')
+    if (containsCredential(rel)) throw new Error('Unsafe scheduler evidence')
+    if (rel.includes('[REDACTED:')) redacted = true
+  }
+  for (const { path, stat } of entries) if (stat.isFile()) redacted = hasRedaction(path) || redacted
   return redacted
+}
+function collectTree(entries: ReturnType<typeof inventory>, target: string) {
+  mkdirSync(target, { mode: 0o700 })
+  for (const { path, rel, stat } of entries) {
+    const dst = join(target, rel)
+    if (stat.isDirectory()) mkdirSync(dst, { mode: 0o700 })
+    else copyCheckedFile(path, dst)
+  }
 }
 export async function collect(output: string, state: RunState, scheduler: Scheduler, home: string, call = schedulerCall): Promise<Evidence[]> {
   const evidence: Evidence[] = []
@@ -186,35 +218,47 @@ export async function collect(output: string, state: RunState, scheduler: Schedu
     const item: Evidence = { key, id: record.id, status: null, runLog: null, oomKilled: null, oomNotes: [], redacted: false, collectionProblems: [] }
     evidence.push(item)
     try {
-      item.status = await scheduler.status(record.id)
+      const status = await scheduler.status(record.id)
       const result = await call(['results', '--json', record.id], home)
       if (result.code !== 0) throw new Error('Results unavailable')
       const doc = JSON.parse(result.text)
-      if (doc.id !== record.id) throw new Error('Result identity differs')
-      const dest = join(output, 'jobs', key); mkdirSync(dest, { recursive: true, mode: 0o700 })
+      if (doc.id !== record.id || status.id !== record.id) throw new Error('Result identity differs')
+      const { files, entries } = resultSources(home, record.id, doc, item, output)
+      if (entries) item.redacted = checkEvidenceTree(entries)
+      for (const { path } of files) item.redacted = hasRedaction(path) || item.redacted
+      item.status = evidenceStatus(output, state, key, status)
+      const dest = join(output, 'jobs', key)
+      requireOwnedDirectory(output)
+      requireOwnedDirectory(join(output, 'jobs'), true)
+      requireOwnedDirectory(dest, true)
+      checkEvidenceTree(inventory(dest))
       saveJson(join(dest, 'status.json'), item.status)
-      for (const [field, name] of [['run_log', 'run.log'], ['build_log', 'build.log'], ['result', 'result.json']]) {
-        if (doc.present?.[field!] !== true || typeof doc.paths?.[field!] !== 'string') { item.collectionProblems.push(`Missing ${name}`); continue }
-        const path: string = doc.paths[field!]
-        item.redacted = hasRedaction(path) || item.redacted
-        copyFileSync(path, join(dest, name!))
-        if (field === 'run_log') item.runLog = readFileSync(path, 'utf8')
+      for (const { field, name, path } of files) {
+        // Refresh a previous collection without following its destination.
+        const retained = join(dest, name), pending = retained + '.tmp'
         if (field === 'result') {
-          const r = JSON.parse(readFileSync(path, 'utf8'))
+          const r = JSON.parse(readCheckedFile(path).toString())
           item.oomKilled = typeof r.oom_killed === 'boolean' ? r.oom_killed : null
-          item.oomNotes = Array.isArray(r.oom_notes) ? r.oom_notes : []
-          if (r.run_log?.truncated) item.collectionProblems.push('Truncated run.log')
+          item.oomNotes = r.oom_notes?.length ? ['OOM'] : []
+          const truncated = !!r.run_log?.truncated
+          if (truncated) item.collectionProblems.push('Truncated run.log')
+          saveJson(retained, { oom_killed: item.oomKilled, oom_notes: item.oomNotes, run_log: { truncated } })
+          continue
         }
+        rmSync(pending, { force: true })
+        copyCheckedFile(path, pending)
+        renameSync(pending, retained)
+        if (field === 'run_log') item.runLog = readCheckedFile(retained).toString()
       }
-      if (typeof doc.out_dir === 'string') {
+      if (entries) {
         // A partial re-collection must not borrow files from an older copy.
         rmSync(join(dest, 'out'), { recursive: true, force: true })
-        item.redacted = collectTree(doc.out_dir, join(dest, 'out')) || item.redacted
+        collectTree(entries, join(dest, 'out'))
       }
       else item.collectionProblems.push('Missing /out evidence')
       const stats = doc.artifacts
       if (!stats || stats.truncated || stats.incomplete_reason || stats.skipped_unsafe_count > 0) item.collectionProblems.push('Incomplete /out collection')
-    } catch { item.collectionProblems.push('Evidence collection failed') }
+    } catch { item.runLog = null; item.collectionProblems.push('Evidence collection failed') }
   }
   return evidence
 }
@@ -228,17 +272,17 @@ function resultLine(commit: string, outcome: string, selective: boolean, identit
   return `SCHED-LANES ${selective ? 'SELECTIVE ' : ''}${outcome} ${commit}${candidateMode ? ` (${candidate})` : ''}`
 }
 function resultExit(passed: boolean, selective: boolean): number { return passed ? (selective ? 3 : 0) : 1 }
-export async function writeVerdict(output: string, tree: string, plan: Plan, verdict: Verdict, evidence: Evidence[], packageSha256: string, collab: CollabEvidence, kit?: KitProvenance): Promise<void> {
-  const diagnostic: typeof import('../../tests/real-agent/ai-failure-diagnostics.ts') = await import(pathToFileURL(join(tree, 'tests/real-agent/ai-failure-diagnostics.ts')).href)
+export async function writeVerdict(output: string, _tree: string, plan: Plan, verdict: Verdict, evidence: Evidence[], packageSha256: string, collab: CollabEvidence, kit?: KitProvenance): Promise<void> {
   const failurePath = join(output, 'real-agent-failures.jsonl')
   // Merging a resumed run replaces its derived evidence, never appends twice.
-  await Bun.write(failurePath, '')
+  saveText(failurePath, '')
   for (const job of (plan.selection ? selectedJobs(plan) : plan.jobs).filter(j => j.matrix || j.codex)) {
     saveJson(join(output, `${job.key}.json`), { selection: job.executor, commit: job.executor === 'scheduler' ? plan.commit : collab.manifest?.commit, packageSha256: job.executor === 'scheduler' ? packageSha256 : undefined, ...job.matrix,
       ...(job.codex ? { codexModel: plan.codexModel, codexNative: collab.native?.heavy, version: collab.native?.heavy.install.version } : {}),
       results: verdict.results[job.key] ?? [] })
     for (const line of evidence.find(e => e.key === job.key)?.runLog?.split('\n') ?? []) {
-      try { diagnostic.retainFailureLine(output, line, value => value, { job: job.key }) } catch { verdict.outcome = 'FAIL'; verdict.reasons.push('Malformed failure diagnostic') }
+      // Even a historical archive must use the merging kit's checked sink.
+      try { retainFailureLine(output, line, value => value, { job: job.key }) } catch { verdict.outcome = 'FAIL'; verdict.reasons.push('Malformed failure diagnostic') }
     }
   }
   const directory = collab.directory ?? join(output, 'collab1')
@@ -249,10 +293,14 @@ export async function writeVerdict(output: string, tree: string, plan: Plan, ver
     ...(selective ? { selective: true } : {}),
     ...(plan.candidate ? { candidate: { ...plan.candidate, identity: verdict.candidate ?? null, collab1: 'not on candidate' } } : {}),
     ...(plan.selection ? { selection: plan.selection, selectedCounts: executedCounts } : {}),
-    collab1: { directory, manifest: collab.manifest, proof: collab.proof, native: collab.native, problems: collab.problems }, evidence: evidence.map(({ runLog: _log, ...e }) => e) })
+    collab1: { directory, manifest: collab.manifest, proof: collab.proof, native: collab.native, problems: collab.problems },
+    evidence: evidence.map(({ key, id, status, oomKilled, oomNotes, redacted, collectionProblems }) => ({
+      key, id, oomKilled, oomNotes, redacted, collectionProblems,
+      status: status && { state: status.state, terminal: status.terminal, exit_code: status.exit_code },
+    })) })
   const heavyLine = `REAL-AGENT-VERDICT ${selective ? 'SELECTIVE ' : ''}${verdict.heavy} (${executedCounts.claude} Claude + ${executedCounts.codex} Codex invocations${plan.candidate ? '; Codex not on candidate' : ''})`
   const last = `${resultLine(plan.commit, verdict.outcome, selective, verdict.candidate, !!plan.candidate)}${verdict.reasons.length ? ` ${verdict.reasons.join('; ')}` : ''}`
-  await Bun.write(join(output, 'report.md'), [`# Scheduler lanes: ${plan.commit}`, '', heavyLine, '',
+  saveText(join(output, 'report.md'), [`# Scheduler lanes: ${plan.commit}`, '', heavyLine, '',
     ...kitReport(kit), `Collab1 directory: ${directory}`, '',
     ...selectedJobs(plan).filter(job => job.part === 'bursts').flatMap(job => [
       `Timing batch ${job.key}: ${job.cpus} CPUs, ${job.expectedSeconds} expected seconds, ${job.timeoutMinutes} minute timeout; scheduler exclusivity required.`,
@@ -291,13 +339,13 @@ async function writePreparationFailure(failure: PreparationFailure): Promise<voi
     ...(selective ? { selective: true } : {}),
     ...(candidateMode ? { candidate: { ...candidate, identity: null, collab1: 'not on candidate' } } : {}),
     ...(selection ? { selection } : {}) })
-  await Bun.write(join(output, 'report.md'), [...kitReport(kit), `Collab1 directory: ${directory}`, '', ...(candidateMode ? ['Non-gate candidate run; Collab1 Codex: not on candidate.', ''] : []), preparationFailureLine(failure), ''].join('\n'))
+  saveText(join(output, 'report.md'), [...kitReport(kit), `Collab1 directory: ${directory}`, '', ...(candidateMode ? ['Non-gate candidate run; Collab1 Codex: not on candidate.', ''] : []), preparationFailureLine(failure), ''].join('\n'))
 }
 /** Preflight can fail before execute owns a lock. Never replace another run. */
 async function writeOuterPreparationFailure(failure: PreparationFailure): Promise<void> {
   try {
     mkdirSync(failure.output, { recursive: true, mode: 0o700 })
-    if (!lstatSync(failure.output).isDirectory()) return
+    requireOwnedDirectory(failure.output)
     const opened = openLockFile(join(failure.output, '.lock'))
     if (!opened.ok) return
     try {
@@ -316,8 +364,14 @@ export async function execute(options: Options, mergeOnly = false, merge: MergeO
   if (mergeOnly && (!options.resume || options.dryRun)) throw new Error('Merge requires an existing run')
   if (!mergeOnly && (collab1Commit || collab1Dir)) throw new Error('Collab1 overrides require explicit merge')
   const collabOutput = collab1Dir === undefined ? output : collabDirectory(output, collab1Dir)
+  if (!mergeOnly) {
+    const { HOME, CODEX_HOME } = process.env
+    const inputs = checkBuildInputs({ HOME, CODEX_HOME }, repo, output, join(output, 'tree'), options.adCandidateDist)
+    if (!inputs.ok) throw new Error(inputs.reason)
+  }
   if (!options.resume && existsSync(output) && readdirSync(output).length) throw new Error('Output is not empty; use --resume with identical options')
   mkdirSync(output, { recursive: true, mode: 0o700 })
+  requireOwnedDirectory(output)
   const lock = openLockFile(join(output, '.lock'))
   if (!lock.ok) throw new Error('Cannot open run lock')
   if (lock.value.tryLock().kind !== 'taken') { lock.value.release(); throw new Error('Another driver holds this run') }
@@ -332,7 +386,7 @@ export async function execute(options: Options, mergeOnly = false, merge: MergeO
   const scheduler = deps.scheduler ?? realScheduler(schedulerHome)
   try {
     if (options.resume) {
-      state = JSON.parse(readFileSync(statePath, 'utf8')) as RunState
+      state = JSON.parse(readCheckedFile(statePath).toString()) as RunState
       // A new batch cannot reuse old job IDs, canaries or retained evidence.
       // Refuse before any status/collection call or replacement report write.
       const batches = state.plan.jobs.filter(job => job.part === 'bursts')
@@ -354,7 +408,8 @@ export async function execute(options: Options, mergeOnly = false, merge: MergeO
       if (mergeOnly && await hasUnfinishedJobs(state, scheduler)) return reportIncomplete(output, commit, 'recorded jobs are unfinished or unconfirmed', selectiveRun(state.plan), !!state.plan.candidate)
       if (!/^[a-f0-9]{64}$/.test(state.kitHash)) throw new Error('Invalid recorded kit hash')
       kit = { runKitHash: state.kitHash, mergingKitHash, ...(mergingKitHash !== state.kitHash ? { label: 'merged by a later kit' as const } : {}) }
-      if (treeDigest(tree) !== state.treeHash || Object.entries(state.contexts).some(([ctx, hash]) => treeDigest(join(output, ctx)) !== hash)) throw new Error('Recorded tree/context changed')
+      verifyContexts(output, state.contexts)
+      if (treeDigest(tree) !== state.treeHash) throw new Error('Recorded tree/context changed')
       if (!mergeOnly) {
         if (options.adCandidateDist !== state.plan.candidate?.sourceDir) throw new Error('Resume AD candidate options differ')
         if (state.plan.candidate && JSON.stringify(snapshotCandidate(tree, options.adCandidateDist!, state.plan.candidate.buildNonce)) !== JSON.stringify(state.plan.candidate)) throw new Error('AD candidate dist changed since this run')
@@ -366,13 +421,18 @@ export async function execute(options: Options, mergeOnly = false, merge: MergeO
       validatedSelection = rebuilt.selection
     } else {
       archiveCommit(repo, commit, output)
+      const inputs = schedulerInputs(tree, output, options.adCandidateDist)
+      const { kitHash, treeHash } = inputs.hashes()
       modules = await commitModules(tree)
       const candidate = options.adCandidateDist === undefined ? undefined : snapshotCandidate(tree, options.adCandidateDist)
       const models = options.selection ? { model: '', aiModel: '', baseUrl: '' } : modelInputs(modules, options.parts)
       const plan = makePlan(tree, modules, { commit, latest: await resolveLatest(tree), parts: options.parts, ...models, ...(candidate ? { candidate } : {}), ...(options.selection ? { selection: options.selection } : {}) })
       validatedSelection = plan.selection
       if (options.selection) Object.assign(plan, modelInputs(modules, selectedJobs(plan).map(job => job.part)))
-      state = newState(plan, treeDigest(tree), prepareContexts(tree, output, plan), burstIsolation); state.kitHash = treeDigest(import.meta.dir); state.packageSha256 = createHash('sha256').update(readFileSync(join(output, 'lane/package.tgz'))).digest('hex'); save()
+      state = newState(plan, treeHash, inputs.prepare(plan), burstIsolation)
+      state.kitHash = kitHash
+      state.packageSha256 = createHash('sha256').update(readCheckedFile(join(output, 'lane/package.tgz'))).digest('hex')
+      save()
       kit = { runKitHash: state.kitHash, mergingKitHash: state.kitHash }
       saveJson(join(output, 'plan.json'), { ...plan, inventoryCounts: inventoryCounts(plan) })
     }
@@ -415,7 +475,7 @@ export async function runSchedLanes(argv: string[], deps: DriverDeps = {}): Prom
   if (argv[0] === 'merge') {
     let selective = false
     try {
-      const { output, ...merge } = parseMergeArgs(argv), state: RunState = JSON.parse(readFileSync(join(output, 'jobs.json'), 'utf8'))
+      const { output, ...merge } = parseMergeArgs(argv), state: RunState = JSON.parse(readCheckedFile(join(output, 'jobs.json')).toString())
       selective = selectiveRun(state.plan)
       return await execute({ output, commit: fullCommit(state.plan.commit), parts: state.plan.parts, resume: true, dryRun: false }, true, merge, deps)
     } catch (error) { process.stdout.write(`SCHED-LANES ${selective ? 'SELECTIVE ' : ''}FAIL ${planningRefusalReason(error) ?? 'invalid merge directory'}\n`); return 2 }

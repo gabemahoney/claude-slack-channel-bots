@@ -7,9 +7,26 @@
  * can capture both.
  */
 
-import { appendFileSync } from 'node:fs'
+import { closeSync, constants, fstatSync, ftruncateSync, openSync, realpathSync, writeFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
 
 import type { Redactor } from './redact.ts'
+
+/** Closing reports rewrite the verdict and keep appending to run.log.
+ * A substituted results entry must never redirect those writes to a login. */
+export function writeRunOutput(path: string, text: string, append = false) {
+  try {
+    if (realpathSync.native(dirname(path)) !== resolve(dirname(path))) throw new Error()
+    const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK
+    const fd = openSync(path, append ? flags | constants.O_APPEND : flags, 0o600)
+    try {
+      const st = fstatSync(fd)
+      if (!st.isFile() || st.nlink !== 1 || st.uid !== process.getuid?.()) throw new Error()
+      if (!append) ftruncateSync(fd, 0)
+      writeFileSync(fd, text)
+    } finally { closeSync(fd) }
+  } catch { throw new Error('Unsafe or unwritable output entry') }
+}
 
 export interface RunLogDeps {
   redactor: Redactor
@@ -55,7 +72,7 @@ export function createRunLog(deps: RunLogDeps): RunLog {
       toFile(line)
     },
     attachFile(path) {
-      append = (line: string) => appendFileSync(path, `${line}\n`, { mode: 0o600 })
+      append = (line: string) => writeRunOutput(path, `${line}\n`, true)
     },
   }
 }

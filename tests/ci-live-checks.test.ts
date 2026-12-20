@@ -856,7 +856,7 @@ describe('the check list', () => {
   })
 
   test('the setup checks, Check 1 and original-item recovery are blocking', () => {
-    expect(PLAN_CHECKS.filter((c) => c.blocking).map((c) => c.id)).toEqual(['preflight', 'install', 'setup', 'GS-claude', 'GS-codex', '1', '24-teardown'])
+    expect(PLAN_CHECKS.filter((c) => c.blocking).map((c) => c.id)).toEqual(['preflight', 'install', 'setup', 'GS-claude', 'GS-codex', 'GS-complete', '1', '24-teardown'])
   })
 
   test("Part 11's invited-channel checks run 30 to 34 in order, after every Check 28 entry and before the closing 29a and 29b", () => {

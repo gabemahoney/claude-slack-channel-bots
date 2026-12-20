@@ -3,16 +3,19 @@
  * client checks execute only their version comparisons, never a client or
  * agent-director binary. Real image/runtime proof still belongs to /ci.
  */
-import { describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { AGENT_DELIVERY_FLOOR_VERSION, CODEX_BOTS_FLOOR_VERSION, PHASE1_FLOOR_VERSION } from '../src/ad-version-gate.ts'
 import { BELOW_CLIENT_MIN_VERSION, CLIENT_MIN_VERSION, PRE_CODEX_BOTS_AD_VERSION, CODEX_BOTS_VERSION, CODEX_BOTS_RC_VERSION, OLD_AD_VERSION, PRE_AGENT_DELIVERY_AD_VERSION } from './test-helpers/agent-director-versions.ts'
-import { CI_AD_CLIENT_VERSION, CI_AD_RUNTIME_COMMIT, CI_AD_RUNTIME_VERSION } from './test-helpers/ci-agent-director-versions.ts'
-import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
+import { CI_AD_ADMIN_SHA256, CI_AD_BINARY_SHA256, CI_AD_CLIENT_SHA256, CI_AD_CLIENT_VERSION, CI_AD_INSTALLER_SHA256, CI_AD_RUNTIME_COMMIT, CI_AD_RUNTIME_VERSION } from './test-helpers/ci-agent-director-versions.ts'
+import { makeFakeCodexHome } from './test-helpers/ci-run.ts'
+import { assertNoLeak, writtenFile } from './test-helpers/credentials.ts'
+import { makeFifo, mkfifoAvailable } from './test-helpers/fifo.ts'
+import { hostSafeChildEnv, resolveToolDir } from './test-helpers/host-safe-env.ts'
 
 const repo = join(import.meta.dir, '..')
 const source = (file: string) => readFileSync(join(repo, file), 'utf8')
@@ -23,27 +26,42 @@ function block(text: string, start: string, end: string): string {
   return text.slice(from, to)
 }
 
-function shell(program: string, extras: Record<string, string> = {}, files: Record<string, string> = {}) {
+const homes: string[] = []
+function scratchHome() {
   const home = mkdtempSync(join(tmpdir(), 'cscb-ad-runtime-'))
-  try {
-    for (const [name, contents] of Object.entries(files)) {
-      mkdirSync(dirname(join(home, name)), { recursive: true })
-      writeFileSync(join(home, name), contents)
-    }
-    const result = spawnSync('bash', ['-c', `set -euo pipefail\n${program}`], {
-      cwd: repo,
-      env: hostSafeChildEnv(home, {
-        tools: ['bash', 'bun', 'head', 'jq', 'cat', 'sed', 'mktemp', 'rm', 'grep', 'sha256sum', 'cp'],
-        extras: { TMPDIR: tmpdir(), SLACK_STATE_DIR: join(home, 'state'), ...extras },
-      }),
-      encoding: 'utf8', timeout: 3000,
-    })
-    expect(result.error).toBeUndefined()
-    expect(result.signal).toBeNull()
-    return result
-  } finally {
-    rmSync(home, { recursive: true, force: true })
+  homes.push(home)
+  return home
+}
+afterEach(() => {
+  for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true })
+})
+
+function shell(program: string, extras: Record<string, string> = {}, files: Record<string, string> = {}, home = scratchHome(), arg0 = 'fixture') {
+  for (const [name, contents] of Object.entries(files)) {
+    mkdirSync(dirname(join(home, name)), { recursive: true })
+    writeFileSync(join(home, name), contents)
   }
+  // A missing function in a fresh Bash must never fall through to a real
+  // git, gh or docker in the same directory as one of these tools.
+  const bin = join(home, 'bin')
+  mkdirSync(bin)
+  for (const tool of ['bash', 'bun', 'head', 'jq', 'cat', 'sed', 'mktemp', 'rm', 'grep', 'sha256sum', 'cp', 'ln']) {
+    const dir = resolveToolDir(tool)
+    if (!dir) throw new Error(`Missing fixture tool ${tool}`)
+    symlinkSync(join(dir, tool), join(bin, tool))
+  }
+  const result = spawnSync('bash', ['-c', `set -euo pipefail\n${program}`, arg0], {
+    cwd: repo,
+    env: hostSafeChildEnv(home, {
+      tools: [], pathDirs: [bin],
+      extras: { TMPDIR: tmpdir(), SLACK_STATE_DIR: join(home, 'state'), ...extras },
+    }),
+    encoding: 'utf8', timeout: 3000,
+  })
+  assertNoLeak(result)
+  expect(result.error).toBeUndefined()
+  expect(result.signal).toBeNull()
+  return result
 }
 
 describe('b.iy3 current AD runtime provenance', () => {
@@ -71,67 +89,313 @@ printf 'argument-validation-only\\n'
     expect(result.stdout).toBe(status === 0 ? 'argument-validation-only\n' : '')
   })
 
-  test.each(['valid', 'missing asset', 'missing manifest', 'bad manifest', 'bad bytes', 'relative kit', 'build failure'])('checked local kit: %s', mode => {
-    const assets = {
-      'agent-director-linux-amd64': 'inert CLI, never run',
-      'agent-director-admin-linux-amd64': 'inert admin, never run',
-      'install.sh': '#!/bin/sh\nexit 77\n',
-      [`agent-director-${CI_AD_CLIENT_VERSION}.tgz`]: 'inert tarball, never extracted on the host',
-    }
-    const digests = Object.fromEntries(Object.entries(assets).map(([name, bytes]) => [name, createHash('sha256').update(bytes).digest('hex')]))
-    const files: Record<string, string> = {
-      'docker/Dockerfile.test.base': [
-        `ARG AD_VERSION=${CI_AD_RUNTIME_VERSION}`, `ARG AD_CLIENT_VERSION=${CI_AD_CLIENT_VERSION}`,
-        `ARG AD_SHA256=${digests['agent-director-linux-amd64']}`, `ARG AD_ADMIN_SHA256=${digests['agent-director-admin-linux-amd64']}`,
-        `ARG AD_INSTALL_SH_SHA256=${digests['install.sh']}`, `ARG AD_CLIENT_TGZ_SHA256=${digests[`agent-director-${CI_AD_CLIENT_VERSION}.tgz`]}`,
-      ].join('\n') + '\n',
-      'kit/SHA256SUMS': Object.entries(digests).map(([name, digest]) => `${digest}  ${name}`).join('\n') + '\n',
-      'kit/private-file': 'must not enter the build context',
-      ...Object.fromEntries(Object.entries(assets).map(([name, bytes]) => [`kit/${name}`, bytes])),
-    }
-    if (mode === 'missing asset') delete files['kit/agent-director-linux-amd64']
-    if (mode === 'missing manifest') delete files['kit/SHA256SUMS']
-    if (mode === 'bad manifest') files['kit/SHA256SUMS'] = 'not the pinned manifest\n'
-    if (mode === 'bad bytes') files['kit/install.sh'] += 'corrupt\n'
+  const assets = [
+    ['agent-director-linux-amd64', 'AD_SHA256', CI_AD_BINARY_SHA256, 'inert CLI, never run'],
+    ['agent-director-admin-linux-amd64', 'AD_ADMIN_SHA256', CI_AD_ADMIN_SHA256, 'inert admin, never run'],
+    ['install.sh', 'AD_INSTALL_SH_SHA256', CI_AD_INSTALLER_SHA256, '#!/bin/sh\nexit 77\n'],
+    [`agent-director-${CI_AD_CLIENT_VERSION}.tgz`, 'AD_CLIENT_TGZ_SHA256', CI_AD_CLIENT_SHA256, 'inert tarball, never extracted on the host'],
+  ] as const
+  const leaves = ['SHA256SUMS', ...assets.map(([name]) => name)]
+  const overlap = 'non-runnable: Codex login home must be separate from all build inputs.\n'
+  const staged = ['alloc', ...assets.flatMap(() => ['grep', 'copy', 'hash']), 'copy']
+  const kitBuild = [...staged, 'gh', 'gh', 'docker']
+  const releaseBuild = ['alloc', 'git-rev-parse', 'git-show', 'gh', 'gh', 'docker']
+  const builder = join(repo, 'scripts/ci-base-build.sh')
+  // A checksum reader would open the synthetic login even for a wrong digest.
+  const outsideRecord = (path: string) => `${'0'.repeat(64)}  ${path}`
+
+  function runBuilder(home: string, login: ReturnType<typeof makeFakeCodexHome>, setup: string,
+    extras: Record<string, string> = {}, files: Record<string, string> = {}) {
+    const temp = join(home, extras.KIT_TEST_MODE === 'newline context' ? `tmp\n${outsideRecord(login.auth)}\n` : 'tmp')
+    const trace = join(home, 'calls')
+    mkdirSync(temp, { recursive: true })
+    writeFileSync(trace, '')
+    utimesSync(login.auth, 1, 1)
+    // Check every import in the new Bash before the builder runs, including
+    // the stand-ins that should never be called on a refusal.
     const result = shell(`
-cd "$HOME"
-CSCB_AD_KIT_DIR="$HOME/kit"
-[[ "$KIT_TEST_MODE" != 'relative kit' ]] || CSCB_AD_KIT_DIR=kit
-gh() { return 1; }
-docker() {
-    local arg context='' source=''
+mark() { printf '%s\\n' "$1" >> "$HOME/calls"; }
+mktemp() { mark alloc; command mktemp "$@"; }
+gh() { mark gh; return 1; }
+${setup}
+export -f mark mktemp git gh docker
+export CODEX_HOME="$LOGIN_HOME" BASH_ENV="$HOME/require-functions"
+exec bash "$BUILDER"
+`, { TMPDIR: temp, LOGIN_HOME: login.home, BUILDER: builder, ...extras }, {
+      ...files,
+      'require-functions': `declare -F mark mktemp git gh docker${extras.KIT_TEST_MODE ? ' bun grep cp sha256sum' : ''} >/dev/null || exit 97\n`,
+    }, home)
+    assertNoLeak(writtenFile(trace))
+    expect(readdirSync(temp).filter(name => name.startsWith('cscb-ci-ad-install-'))).toEqual([])
+    expect(lstatSync(login.auth).atimeMs).toBe(1000)
+    const calls = readFileSync(trace, 'utf8').split('\n').filter(Boolean)
+    return { result, calls, temp }
+  }
+
+  type KitOptions = { leaf?: string, client?: string, badPin?: string, reader?: { row: string, exit: string } }
+  function runKit(mode: string, { leaf, client = CI_AD_CLIENT_VERSION, badPin, reader }: KitOptions = {}) {
+    const home = scratchHome()
+    const login = makeFakeCodexHome(join(home, 'account'))
+    // Keep the unused checkout overlapping even with the default login location.
+    if (mode === 'unused checkout') symlinkSync(login.home, join(home, '.codex'))
+    const kit = mode === 'at login' || mode === 'alias' || mode === 'link/..' ? login.home
+      : mode === 'under login' ? join(login.home, 'kit')
+      : mode === 'contains login' ? dirname(login.home)
+      : join(home, mode === 'raw byte' || mode === 'U+FFFD' ? 'kit\uFFFD' : 'kit')
+    mkdirSync(kit, { recursive: true })
+    let selected = mode === 'relative kit' ? 'kit' : kit
+    if (mode === 'alias' || mode === 'link/..') {
+      // The lexical parent of the link is disjoint even in the link/.. case.
+      const alias = join(home, 'outside/jump')
+      mkdirSync(dirname(alias))
+      mkdirSync(join(kit, 'child'))
+      symlinkSync(mode === 'alias' ? kit : join(kit, 'child'), alias)
+      selected = mode === 'alias' ? alias : alias + '/..'
+    }
+    // Reproduce the linked CLI with the shipped recipe and matching manifest.
+    // Other cases have real matching digests through the last (client) asset.
+    const stock = (mode === 'login symlink' || mode === 'raw byte') && leaf === assets[0][0]
+    const recipe = [`ARG AD_VERSION=${CI_AD_RUNTIME_VERSION}`, `ARG AD_CLIENT_VERSION=${client}`]
+    const manifest = assets.map(([name, pin, shipped, bytes]) => {
+      const digest = stock ? shipped : createHash('sha256').update(bytes).digest('hex')
+      let value = digest
+      if (pin === badPin) {
+        // Keep the real manifest line so it can still match the second declaration.
+        if (mode === 'duplicate') recipe.push(`ARG ${pin}=${outsideRecord(login.auth)}`)
+        if (mode === 'repeated') recipe.push(`ARG ${pin}=${digest}`)
+        if (mode === 'uppercase') value = digest.toUpperCase()
+        if (mode === 'non-hex') value = 'g' + digest.slice(1)
+        if (mode === 'short') value = digest.slice(1)
+        if (mode === 'long') value = digest + '0'
+      }
+      recipe.push(`ARG ${pin}=${value}`)
+      writeFileSync(join(kit, name), bytes)
+      return `${digest}  ${name}\n`
+    }).join('')
+    writeFileSync(join(kit, 'SHA256SUMS'), mode === 'bad manifest' ? 'not the pinned manifest\n' : manifest)
+    writeFileSync(join(kit, 'private-file'), 'must not enter the build context')
+    if (mode === 'missing asset') unlinkSync(join(kit, assets[0][0]))
+    if (mode === 'missing manifest') unlinkSync(join(kit, 'SHA256SUMS'))
+    if (mode === 'bad bytes') writeFileSync(join(kit, 'install.sh'), 'corrupt\n')
+    const paths: (string | Buffer)[] = [login.auth, ...leaves.map(name => join(kit, name))]
+    const outside = join(home, 'outside')
+    if (reader?.row === '--file=') {
+      // Without --, grep takes the entire pattern (including both spaces
+      // and the asset name) as the option's filename.
+      writeFileSync(outside, 'harmless pattern\n')
+      symlinkSync(outside, join(home, `patterns  ${assets[0][0]}`))
+      utimesSync(outside, 1, 1)
+    }
+    if (mode === 'raw byte') {
+      // Linux keeps these siblings distinct. A lossy argv decoder sees only
+      // the regular U+FFFD kit when Bash actually selected the linked one.
+      const raw = Buffer.concat([Buffer.from(join(home, 'kit')), Buffer.of(0xff)])
+      mkdirSync(raw)
+      expect(lstatSync(raw).ino).not.toBe(lstatSync(kit).ino)
+      for (const name of leaves) {
+        const path = Buffer.concat([raw, Buffer.from('/' + name)])
+        if (name === leaf) symlinkSync(login.auth, path)
+        else writeFileSync(path, readFileSync(join(kit, name)))
+        paths.push(path)
+      }
+    } else if (leaf) {
+      const path = join(kit, leaf)
+      // A second name for the original file defeats a login-only link check.
+      if (mode === 'hard link') linkSync(path, join(home, 'unrelated'))
+      else {
+        unlinkSync(path)
+        if (mode === 'login symlink') symlinkSync(login.auth, path)
+        if (mode === 'dangling') symlinkSync(join(login.home, 'missing'), path)
+        if (mode === 'directory') mkdirSync(path)
+        if (mode === 'FIFO') makeFifo(path)
+      }
+    }
+    const watched = paths.filter(path => lstatSync(path, { throwIfNoEntry: false })?.isFile())
+    for (const path of watched) utimesSync(path, 1, 1)
+    const files = {
+      ...Object.fromEntries(['scripts/codex-login.ts', 'ci-live/lib/codex-auth.ts', 'ci-live/lib/codex-login-bridge.ts',
+        'ci-live/lib/redact.ts', 'ci-live/lib/strict-names.ts', 'src/codex-config-keys.ts', 'docker/Dockerfile.test.base.dockerignore']
+        .map(name => ['build/' + name, source(name)])),
+      'build/docker/Dockerfile.test.base': stock ? source('docker/Dockerfile.test.base') : recipe.join('\n') + '\n',
+    }
+    // Record before each operation, including in command substitutions. Never
+    // let a regressed grep or cp block on an unwritten FIFO in a grandchild.
+    const run = runBuilder(home, login, `
+cd "$HOME/build"
+bun() {
+    if [[ -z "$READER_EXIT" || "\${4-}" != -- || "\${5-}" != ${assets[0][1]} ]]; then
+        command bun "$@"
+        return
+    fi
+    # Forward the real reader output before injecting a late failure or row.
+    local rc=0
+    command bun "$@" || rc=$?
+    case "$READER_ROW" in
+        repeated|stale) printf '%s %s\\n' "$5" "$CLI_DIGEST" ;;
+        unknown) printf 'AD_UNKNOWN %s\\n' "$CLI_DIGEST" ;;
+        --file=) printf '%s --file=%s/patterns\\n' "$5" "$HOME" ;;
+    esac
+    mark "reader-$rc"
+    case "$READER_EXIT" in
+        SIGKILL)
+            [[ "$BASHPID" != "$$" ]] || { mark wrong-shell; return 99; }
+            kill -KILL "$BASHPID" || mark signal-failed ;;
+        73) return 73 ;;
+        *) return "$rc" ;;
+    esac
+}
+grep() {
+    if [[ "$2" == -- ]]; then mark grep; else mark missing-delimiter; fi
+    [[ ! -p "\${!#}" ]] && command grep "$@"
+}
+cp() {
+    mark copy
+    [[ ! -p "$1" ]] && command cp "$@" || return 1
+    if [[ "$KIT_TEST_MODE" == 'late link' && "$1" == */SHA256SUMS ]]; then
+        ln "$1" "$HOME/second-name" || return 1
+        mark linked
+    fi
+}
+sha256sum() { mark hash; command sha256sum "$@"; }
+git() { mark git; return 1; }
+docker() (
+    mark docker
+    local arg context='' source='' name
     for arg in "$@"; do
         case "$arg" in
             agent-director-install=*) context="\${arg#*=}" ;;
             AD_SOURCE=*) source="\${arg#*=}" ;;
         esac
     done
-    [[ "$source" == kit && -f "$context/SHA256SUMS" && -f "$context/install.sh" && ! -e "$context/private-file" ]] || return 91
+    [[ "$source" == kit && -d "$context" ]] || return 91
+    shopt -s dotglob nullglob
     set -- "$context"/*
-    [[ "$#" == 5 ]] || return 92
+    [[ "$#" == ${leaves.length} ]] || return 92
+    for name in ${leaves.join(' ')}; do
+        [[ -f "$context/$name" && ! -L "$context/$name" ]] || return 92
+    done
     printf 'context=%s\\n' "$context"
     [[ "$KIT_TEST_MODE" != 'build failure' ]] || return 47
-}
-source '${join(repo, 'scripts/ci-base-build.sh')}'
-`, { KIT_TEST_MODE: mode }, files)
+)
+export -f bun grep cp sha256sum
+export CSCB_AD_KIT_DIR="$SELECTED"
+if [[ "$KIT_TEST_MODE" == 'raw byte' ]]; then
+    CSCB_AD_KIT_DIR="$HOME/kit"$'\\xff'
+    [[ -d "$CSCB_AD_KIT_DIR" && ! "$CSCB_AD_KIT_DIR" -ef "$SELECTED" ]] || exit 93
+fi
+if [[ "$KIT_TEST_MODE" == 'unused checkout' ]]; then export CSCB_AD_SRC_DIR="$LOGIN_HOME"; fi
+`, {
+      KIT_TEST_MODE: mode, SELECTED: selected, CLI_DIGEST: manifest.slice(0, 64),
+      READER_ROW: reader?.row ?? '', READER_EXIT: reader?.exit ?? '',
+    }, files)
+    if (reader?.row === '--file=') expect(lstatSync(outside).atimeMs).toBe(1000)
+    return { ...run, unread: watched.every(path => lstatSync(path).atimeMs === 1000) }
+  }
+
+  test.each(['valid', 'missing asset', 'missing manifest', 'bad manifest', 'bad bytes', 'relative kit', 'build failure'])('checked local kit: %s', mode => {
+    const { result, calls } = runKit(mode)
+    expect(calls).not.toContain('missing-delimiter')
     expect(result.status).toBe(mode === 'valid' ? 0 : mode === 'build failure' ? 47 : 1)
     const context = /^context=(.+)$/m.exec(result.stdout)?.[1]
     if (mode === 'valid' || mode === 'build failure') {
+      expect(calls).toEqual(kitBuild)
       expect(context).toBeDefined()
       expect(existsSync(context!)).toBe(false)
       expect(result.stderr).toBe('')
     } else {
       expect(context).toBeUndefined()
-      expect(result.stderr).toContain('non-runnable:')
+      expect(calls).not.toContain('docker')
+      expect(calls).not.toContain('gh')
+      expect(result.stderr).toContain('non-runnable: ' + {
+        'missing asset': 'cannot stage local AD kit asset',
+        'missing manifest': 'CSCB_AD_KIT_DIR holds no SHA256SUMS',
+        'bad manifest': 'local AD kit manifest differs',
+        'bad bytes': 'local AD kit digest mismatch',
+        'relative kit': 'CSCB_AD_KIT_DIR must be absolute',
+      }[mode])
     }
   })
 
+  describe('fresh Bash kit preflight', () => {
+    function expectRefused(mode: string, reason: string, options?: KitOptions,
+      expectedCalls = mode === 'login symlink' || mode === 'hard link' ? ['alloc'] : []) {
+      const { result, calls, unread } = runKit(mode, options)
+      expect([result.status, result.stdout, result.stderr]).toEqual([1, '', reason])
+      expect(unread).toBe(true)
+      expect(calls).toEqual(expectedCalls)
+    }
+
+    test.each(['at login', 'under login', 'contains login', 'alias', 'link/..'])(
+      'refuses root %s before allocation', mode => expectRefused(mode, overlap))
+
+    test.each([assets[0][0], 'SHA256SUMS'])(
+      'refuses raw 0xff kit with linked %s beside a regular U+FFFD kit before allocation',
+      leaf => expectRefused('raw byte', overlap, { leaf }))
+
+    function unsafeLeaf(mode: string, leaf: string) {
+      const missing = leaf === 'SHA256SUMS' ? 'CSCB_AD_KIT_DIR holds no SHA256SUMS' : `cannot stage local AD kit asset ${leaf}`
+      expectRefused(mode, mode === 'login symlink' || mode === 'hard link' ? overlap : `non-runnable: ${missing}\n`, { leaf })
+    }
+    test.each(['login symlink', 'dangling', 'hard link', 'directory'].flatMap(mode => leaves.map(leaf => [mode, leaf] as const)))(
+      'refuses %s at %s before reading any kit file', unsafeLeaf)
+    test.skipIf(!mkfifoAvailable()).each(leaves)(
+      'refuses FIFO at %s before reading any kit file (requires mkfifo)', leaf => unsafeLeaf('FIFO', leaf))
+
+    test.each([
+      ['traversal', 'x/../../.codex/auth.json'], ['slash', 'bad/child'], ['backslash', 'bad\\child'],
+      ['duplicate', `x\nARG AD_CLIENT_VERSION=${CI_AD_CLIENT_VERSION}`],
+    ] as const)('rejects %s in the client pin before staging', (_kind, value) => {
+      expectRefused('invalid pin', 'non-runnable: invalid local AD kit client version\n', { client: value })
+    })
+
+    test.each([
+      ...assets.flatMap(([, pin]) => ['duplicate', 'non-hex', 'short', 'long'].map(kind => [kind, pin] as const)),
+      // Two otherwise valid declarations still violate uniqueness. Uppercase
+      // hex has the correct length but is not a canonical recipe pin.
+      ['repeated', assets[0][1]], ['uppercase', assets[0][1]],
+    ] as const)('rejects %s digest pin %s before reading any kit file', (kind, pin) => {
+      expectRefused(kind, `non-runnable: local AD kit manifest differs from ${pin}\n`, { badPin: pin })
+    })
+
+    test.each([
+      ['none', '73'], ['none', 'SIGKILL'], ['repeated', '0'], ['unknown', '0'],
+      ['--file=', '0'], ['--file=', '73'], ['stale', 'preserved'],
+    ] as const)('rejects pin reader with extra row %s and exit %s before allocation', (row, exit) => {
+      const stale = row === 'stale'
+      const reason = stale ? `manifest differs from ${assets[0][1]}` : 'pins unavailable'
+      expectRefused(stale ? 'repeated' : 'valid', `non-runnable: local AD kit ${reason}\n`, {
+        reader: { row, exit }, badPin: stale ? assets[0][1] : undefined,
+      }, [stale ? 'reader-65' : 'reader-0'])
+    })
+
+    test('a newline context cannot add an outside file to the checksum input', () => {
+      const { result, calls, temp } = runKit('newline context')
+      expect(calls).toEqual(kitBuild)
+      expect([result.status, result.stderr]).toEqual([0, ''])
+      expect(temp.includes('\n') && result.stdout.startsWith(`context=${temp}/cscb-ci-ad-install-`)).toBe(true)
+    })
+
+    test.each(['unused checkout', 'U+FFFD'])('stages exactly five kit files (%s)', mode => {
+      const { result, calls } = runKit(mode)
+      expect(calls).toEqual(kitBuild)
+      expect([result.status, result.stderr]).toEqual([0, ''])
+      expect(result.stdout).toMatch(/^context=.+\n$/)
+    })
+
+    test('refuses a new manifest link after staging before credentials or Docker', () => {
+      const { result, calls } = runKit('late link')
+      expect(calls).toEqual([...staged, 'linked'])
+      expect([result.status, result.stdout, result.stderr]).toEqual([1, '', overlap])
+    })
+  })
+
   test('base build selects the approved runtime installer tag, regardless of source checkout HEAD', () => {
-    const result = shell(`
-CSCB_AD_SRC_DIR="$HOME/source-checkout"
-export CSCB_AD_SRC_DIR
+    const home = scratchHome()
+    const { result, calls } = runBuilder(home, makeFakeCodexHome(join(home, 'account')), `
+export CSCB_AD_SRC_DIR="$HOME/source-checkout"
 git() {
-    [[ "$1" == -C && "$2" == "$CSCB_AD_SRC_DIR" ]] || return 91
+    mark "git-$3"
+    [[ "$1" == -C && "$2" == "$HOME/source-checkout" ]] || return 91
     shift 2
     case "$1" in
         rev-parse) [[ "$*" == "rev-parse --verify --quiet refs/tags/"* ]] || return 92 ;;
@@ -140,8 +404,8 @@ git() {
     esac
 }
 # No credential discovery or real build: all calls terminate here.
-gh() { return 1; }
 docker() {
+    mark docker
     [[ "$1" == build ]] || return 94
     local arg context=''
     for arg in "$@"; do
@@ -150,11 +414,43 @@ docker() {
     [[ -n "$context" && -f "$context/install.sh" ]] || return 95
     cat "$context/install.sh"
 }
-source scripts/ci-base-build.sh
 `)
+    expect(calls).toEqual(releaseBuild)
     expect(result.status).toBe(0)
     expect(result.stderr).toBe('')
     expect(result.stdout.trim()).toBe(`installer from v${CI_AD_RUNTIME_VERSION}:skills/install-agent-director/install.sh`)
+  })
+
+  describe.each(['default', 'strict'])('sourcing in %s Bash', policy => {
+    // Use a pipe for /dev/stdin. A second read of a regular file can replay
+    // the script, hiding the empty stream that a second Bash would see.
+    test.each(['source "$BUILDER"', '. "$BUILDER"', 'source "$0"', '. /dev/stdin < <(cat "$BUILDER")'])(
+      'refuses %s before any tool call and returns control to the unchanged caller', form => {
+        const home = scratchHome(), trace = join(home, 'calls')
+        const tools = ['bun', 'sed', 'mktemp', 'rm', 'grep', 'cp', 'sha256sum', 'git', 'gh', 'docker']
+        // Record a return separately from EXIT so an early exit 1 cannot pass.
+        const result = shell(`
+${policy === 'default' ? 'set +eu +o pipefail' : ''}
+${tools.map(name => `${name}() { echo called >> "$HOME/calls"; return 91; }`).join('\n')}
+export -f ${tools.join(' ')}
+trap 'echo caller-exit >> "$HOME/calls"' EXIT
+before="$(trap -p EXIT)"
+options="$SHELLOPTS"
+BASE_TAG=caller
+set -- 'caller arg' '' last
+status=0
+${form} || status=$?
+[[ "$BASE_TAG" == caller && "$SHELLOPTS" == "$options" && "$(trap -p EXIT)" == "$before" ]] || exit 98
+[[ $# == 3 && $1 == 'caller arg' && $2 == '' && $3 == last ]] || exit 99
+echo returned >> "$HOME/calls"
+exit "$status"
+`, { BUILDER: builder, TMPDIR: home }, { calls: '' }, home, form === 'source "$0"' ? builder : 'fixture')
+        assertNoLeak(writtenFile(trace))
+        expect([result.status, result.stdout, result.stderr]).toEqual([
+          1, '', 'non-runnable: sourcing is unsupported. Run bash scripts/ci-base-build.sh.\n',
+        ])
+        expect(readFileSync(trace, 'utf8')).toBe('returned\ncaller-exit\n')
+      })
   })
 
   test.each([

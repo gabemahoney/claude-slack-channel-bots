@@ -1888,13 +1888,17 @@ function prepareRole(run: RunContext, cscbVersion: string, source: RoleSource, r
 
 /** Complete runner implementations reviewed for safe ACK batching. */
 export const REVIEWED_TIMING_RUNNER_SHA256 = Object.freeze([
-  // v0.19.2-v0.19.5 and current main: tests/runner.sh:206-244 checks process
+  // v0.19.2-v0.19.5: tests/runner.sh:206-244 checks process
   // identities and retires every survivor except the remembered baseline.
   // Lines 331-334 hold the shared performance lock; 373-382 clear that baseline
   // exception and require verified cleanup, then acquire the exclusive lock
   // before script execution/ACK measurement at 385-395. Cleanup failure skips
   // ACK. The guard remains held through post-script cleanup at 403-427.
   '1632fab888035df0375b3752ee0abbb3a4af5ada73198735f4d049a6d738a5c1',
+  // 0.20: same pre-ACK cleanup and exclusive lock. A lost cleanup record
+  // still blocks later scripts and the final retry runs under the guard.
+  // Only verified cleanup unlocks it, and a lost record withholds done.
+  'cee6ffc0c6d73fd2a8e6765e4ad443f73046487391d3051c6013358b462c09a7',
 ])
 function assertAckCleanupCapability(context: string, cscbVersion: string): void {
   let observed = 'unavailable'

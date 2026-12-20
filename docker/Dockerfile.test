@@ -6,6 +6,7 @@ RUN bash /opt/cscb-ci/install-real-codex.sh --verify /opt/codex/0.179.0/codex
 COPY --chmod=0755 docker/ad-client-check.sh /opt/agent-director/check/ad-client-check.sh
 
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+COPY ci-live/lib/codex-auth.ts ci-live/lib/codex-login-bridge.ts ci-live/lib/credential-text.ts /ci-live/lib/
 
 # Bash integration tests — runner.sh, the test scripts and their fixtures.
 COPY tests /tests
@@ -18,6 +19,7 @@ COPY testplans /test-repo/testplans
 # useradd + chown pay that overhead once.
 # Precreate the regular-file target for the read-only performance lock mount.
 RUN chmod +x /usr/local/bin/entrypoint.sh && \
+    chmod 0644 /ci-live/lib/*.ts && \
     chmod +x /tests/runner.sh /tests/integration/*.sh && \
     touch /run/cscb-ci-performance.lock && \
     useradd -m -s /bin/bash testuser && \

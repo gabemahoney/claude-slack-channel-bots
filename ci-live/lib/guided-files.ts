@@ -1,8 +1,9 @@
 /** Bounded, descriptor-checked reads of contained evidence. No real paths are
  * selected on import; callers must supply the private scenario root. */
-import { constants, closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync, readdirSync } from 'node:fs'
+import { constants, closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs'
 import { isAbsolute, join, relative } from 'node:path'
 import { countKnownSecrets, countTokenShaped } from './redact.ts'
+import { readStrictNames } from './strict-names.ts'
 
 export function privateBytes(root: string, path: string, limit = 64 * 1024 * 1024): Buffer {
   try {
@@ -13,7 +14,8 @@ export function privateBytes(root: string, path: string, limit = 64 * 1024 * 102
     const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
     try {
       const opened = fstatSync(fd)
-      if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino || opened.size !== before.size) throw new Error()
+      if (!opened.isFile() || opened.nlink !== 1 || opened.uid !== before.uid
+        || opened.dev !== before.dev || opened.ino !== before.ino || opened.size !== before.size) throw new Error()
       const bytes = Buffer.alloc(before.size)
       let offset = 0
       while (offset < bytes.length) {
@@ -23,7 +25,8 @@ export function privateBytes(root: string, path: string, limit = 64 * 1024 * 102
       }
       const after = lstatSync(path), final = fstatSync(fd)
       if (after.isSymbolicLink() || after.nlink !== 1 || after.dev !== before.dev || after.ino !== before.ino
-        || final.size !== before.size || final.mtimeMs !== before.mtimeMs || after.size !== before.size || realpathSync(path) !== path) throw new Error()
+        || final.nlink !== 1 || final.uid !== before.uid || final.size !== before.size || final.mtimeMs !== before.mtimeMs
+        || after.size !== before.size || realpathSync(path) !== path) throw new Error()
       return bytes
     } finally { closeSync(fd) }
   } catch { throw new Error('Guided Setup evidence file unavailable or invalid') }
@@ -46,12 +49,16 @@ export function scanGuidedFiles(root: string, excluded: ReadonlySet<string>, sec
   function walk(dir: string) {
     if (seen.has(dir)) return
     seen.add(dir)
-    for (const name of readdirSync(dir)) {
+    const entries = readStrictNames(dir)
+    if (!entries.ok) throw new Error(entries.reason)
+    for (const name of entries.names) {
       const path = join(dir, name)
-      if (excluded.has(path)) continue
+      if (rawViolations(relative(root, path), secrets)) throw new Error('Credential in Guided Setup evidence name')
       const st = lstatSync(path)
+      if (excluded.has(path)) continue
       if (st.isSymbolicLink()) {
         const target = realpathSync(path), part = relative(root, target)
+        if (rawViolations(part, secrets)) throw new Error('Credential in Guided Setup evidence name')
         if (!part || part === '..' || part.startsWith('../') || isAbsolute(part) || excluded.has(target)) throw new Error('Guided Setup evidence contains an unverified alias')
         const targetStat = lstatSync(target)
         if (targetStat.isDirectory()) walk(target)

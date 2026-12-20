@@ -25,7 +25,7 @@
  */
 
 import { afterEach, describe, expect, test } from 'bun:test'
-import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import ts from 'typescript'
@@ -79,6 +79,7 @@ import {
   createProcessTable,
   createSignalRecorder,
   createSpawnRecorder,
+  fakeCodexGrant,
   linkOutOfRunDir,
   makeFullPassResults,
   makeStatus,
@@ -86,6 +87,7 @@ import {
   realScriptFileName,
   runDirIn,
   writeOffShapeResults,
+  writeStatus,
   type FakeProcessOptions,
   type FakeProcessTable,
   type ResultsFileChange,
@@ -342,7 +344,7 @@ function writtenLine(text: string, stream: string): string {
 
 /** Builds one case's verb harness (see the API above). */
 function verbHarness(options: VerbHarnessOptions = {}): VerbHarness {
-  const root = mkdtempSync(join(tmpdir(), 'ci-verdict-'))
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'ci-verdict-')))
   const tempDir = join(root, 'tmp')
   const home = join(root, 'home')
   const worktreeRoot = join(root, 'worktree')
@@ -381,6 +383,7 @@ function verbHarness(options: VerbHarnessOptions = {}): VerbHarness {
     const deps: ReaderDeps = {
       env: inner.env,
       worktreeRoot: inner.worktreeRoot,
+      pinRunDir: inner.pinRunDir,
       clock,
       readRunFile: (path) => {
         const read = inner.readRunFile(path)
@@ -392,8 +395,9 @@ function verbHarness(options: VerbHarnessOptions = {}): VerbHarness {
         record({ dep: 'runPathKind', path, kind })
         return kind
       },
-      removeRunDir: (path) => {
-        const removed = inner.removeRunDir(path)
+      removeRunDir: (path, proof) => {
+        const removed = inner.removeRunDir(path, proof)
+        assertNoLeak(removed)
         record({ dep: 'removeRunDir', path, ok: removed.ok })
         return removed
       },
@@ -1142,9 +1146,13 @@ function reportRefusedStatus(h: VerbHarness, kind: runner.RefusalKind, reason: s
   return h.status({ pid: REPORTED_PID, phase: 'refused', refusal: { kind, reason, details } })
 }
 
-/** A selective reader needs only display data. A bare PASS must also prove the full gate. */
+/** Display needs the summary. Cleanup also needs the matching verdict and original arguments. */
 function selectiveSummaryResults() {
-  return { runId: RUN_ID, pid: REPORTED_PID, timingSummary: reportTimingSummary() }
+  return {
+    runId: RUN_ID, pid: REPORTED_PID, timingSummary: reportTimingSummary(),
+    verdict: selectiveVerdictLine([23], runner.PASS_VERDICT),
+    invocation: { args: [runner.numberFormOf(23)], selective: true, faults: [] },
+  }
 }
 
 function reportSummaryResults(timingSummary = reportTimingSummary()): runner.Results {
@@ -2189,7 +2197,10 @@ interface RetentionRun {
 
 /** The outcomes after which the run directory is removed. */
 const REMOVED_ROWS: ReadonlyArray<readonly [string, RetentionRun]> = [
-  ['a full PASS', { files: fullPassFiles }],
+  ['a full PASS', { files: h => ({
+    ...fullPassFiles(h),
+    shards: [{ shard: 1, dockerLog: 'done', scriptLogs: { [realScriptFileName(1)]: 'done' } }],
+  }) }],
   ['a selective PASS', { ciArgs: () => [runner.numberFormOf(23)], files: (h) => ({ status: reportRunningStatus(h), results: selectiveSummaryResults(), verdict: selectiveVerdictLine([23], runner.PASS_VERDICT) }) }],
   ['a refusal', { files: (h) => ({ status: reportRefusedStatus(h, null, 'a refusal summary', ['a detail']) }) }],
 ]
@@ -2277,6 +2288,181 @@ describe('redaction', () => {
 })
 
 describe('retention (the reader half of contract)', () => {
+  function expectRetainedRefusal(result: VerbResult, dir: string, status: RunStatus) {
+    expect(result.stdout).toEqual(reader.notRunLines(status.refusal!))
+    expect(result.exitCode).toBe(reader.REPORT_EXIT_NOT_RUN)
+    expect(result.stderr).toEqual([reader.removalFailedLine(dir)])
+  }
+
+  function expectRetainedPass(result: VerbResult, dir: string, selective = false) {
+    const [, , , line, code] = PASS_FORMS[selective ? 1 : 0]!
+    expect(result.stdout).toEqual([line(), ...reportTimingSummary()])
+    expect(result.exitCode).toBe(code())
+    expect(result.stderr).toEqual([reader.removalFailedLine(dir)])
+  }
+
+  function replaceWithCopy(dir: string) {
+    renameSync(dir, dir + '.original')
+    cpSync(dir + '.original', dir, { recursive: true })
+  }
+
+  function plantLogin(h: VerbHarness, dir: string) {
+    const auth = join(dir, 'auth.json'), grant = fakeCodexGrant('retention')
+    writeFileSync(auth, grant.bytes, { mode: 0o600, flag: 'wx' })
+    h.markPlanted(auth)
+    const inode = lstatSync(auth).ino
+    return () => {
+      expect(lstatSync(auth, { throwIfNoEntry: false })?.ino).toBe(inode)
+      expect(readFileSync(auth).equals(grant.bytes)).toBe(true)
+    }
+  }
+
+  test.each(['old refusal at the selected home', 'stray login at the run root', 'nested login in a package', 'nested login in an assigned shard'] as const)(
+    'retains every entry for %s', async kind => {
+      const h = verbHarness(), status = reportRefusedStatus(h, null, 'missing prerequisites')
+      const pass = kind === 'nested login in an assigned shard'
+      const old = kind === 'old refusal at the selected home'
+      const dir = h.buildRun(pass ? { ...fullPassFiles(h), shards: [{ shard: 1, dockerLog: 'done' }] } : old ? {} : { status })
+      let home = dir
+      if (old) {
+        writeStatus(dir, status)
+        await h.clock.advanceTo(reader.runDeadline(status, RUN_ID).graceEndsMs + 1)
+      } else if (kind !== 'stray login at the run root') {
+        home = join(pass ? runner.shardSubdirectoryPath(dir, 1) : runner.packageDirPath(dir), '.codex')
+        mkdirSync(home, { recursive: true, mode: runner.RUN_DIR_MODE })
+      }
+      const checkLogin = plantLogin(h, home)
+      const before = treeSnapshot(h.root)
+      const env = old ? { ...h.env, CODEX_HOME: home } : h.env
+      const result = await h.run(reportArgv(REPORTED_PID), { deps: { env } })
+      expect(removalsOf(result)).toEqual(old ? [] : [{ path: dir, ok: false }])
+      expect(treeSnapshot(h.root)).toEqual(before)
+      checkLogin()
+      if (pass) expectRetainedPass(result, dir)
+      else expectRetainedRefusal(result, dir, status)
+    },
+  )
+
+  test.each(['lexical', 'physical'] as const)('link/.. reads and cleans only the physical run when the refusal is in the %s directory', async where => {
+    const h = verbHarness(), status = reportRefusedStatus(h, null, 'missing prerequisites')
+    const link = join(h.root, 'link'), sub = join(h.tempDir, 'sub')
+    mkdirSync(sub)
+    symlinkSync(sub, link)
+    const env = { ...h.env, TMPDIR: link + '/..' }
+    const lexical = join(h.root, RUN_DIR_PREFIX + RUN_ID), physical = join(h.tempDir, RUN_DIR_PREFIX + RUN_ID)
+    const refusal = buildRunDirectory(where === 'physical' ? h.tempDir : h.root, { runId: RUN_ID, status })
+    const other = where === 'physical' ? lexical : physical
+    mkdirSync(other, { mode: runner.RUN_DIR_MODE })
+    const checkLogin = plantLogin(h, other)
+    const pack = runner.packageDirPath(refusal)
+    mkdirSync(pack, { mode: runner.RUN_DIR_MODE })
+    writeFileSync(join(pack, 'one.tgz'), 'package')
+    const before = treeSnapshot(lexical, { extended: where === 'lexical' })
+    const result = await h.run(reportArgv(reader.PID_ARGUMENT_NONE), { deps: { env } })
+    checkLogin()
+    expect(treeSnapshot(lexical, { extended: where === 'lexical' })).toEqual(before)
+    expect(result.stderr).toEqual([])
+    if (where === 'lexical') {
+      expect(result.stdout).toEqual([reader.RUNNER_DIED_TEXT, reader.resultsLine(physical)])
+      expect(result.exitCode).toBe(reader.REPORT_EXIT_FAIL)
+      expect(removalsOf(result)).toEqual([])
+    } else {
+      expect(result.stdout).toEqual(reader.notRunLines(status.refusal!))
+      expect(result.exitCode).toBe(reader.REPORT_EXIT_NOT_RUN)
+      expect(removalsOf(result)).toEqual([{ path: physical, ok: true }])
+      expect(readdirSync(h.tempDir)).toEqual(['sub'])
+    }
+  })
+
+  test.each([
+    'legacy status', 'wrong run', 'wrong PID', 'past grace', 'future start', 'late launch', 'inconsistent deadline',
+    'copied run', 'nonprivate directory', 'missing HOME', 'selected ancestor', 'missing descendant',
+    'selected alias', 'default alias with override', 'hard-linked log', 'linked tarball', 'second tarball',
+  ] as const)('prints the refusal but preserves the complete run for %s', async kind => {
+    const h = verbHarness(), status = reportRefusedStatus(h, null, 'refused', ['detail'])
+    const dir = h.buildRun({ status, runnerLog: { pid: REPORTED_PID, lineCount: 2 } })
+    const env: Record<string, string> = { ...h.env }
+    const bound = runner.readStatusFile(dir)!
+    switch (kind) {
+      case 'legacy status': writeStatus(dir, status); break
+      case 'wrong run': writeStatus(dir, { ...bound, runId: OTHER_RUN_ID }); break
+      case 'past grace': await h.clock.advanceTo(reader.runDeadline(status, RUN_ID).graceEndsMs + 1); break
+      case 'future start':
+      case 'late launch': {
+        const start = (kind === 'future start' ? runStartMs() : reader.runDeadline(null, RUN_ID).deadlineMs) + 1000
+        writeStatus(dir, { ...bound, startedAt: runner.formatUtcTime(start), deadline: runner.statusDeadline(start, STATUS_DEADLINE_MINUTES) })
+        await h.clock.advanceTo(start - (kind === 'future start' ? 1 : 0))
+        break
+      }
+      case 'inconsistent deadline': writeStatus(dir, { ...bound, deadline: { ...bound.deadline, minutes: 1 } }); break
+      case 'copied run':
+        replaceWithCopy(dir)
+        expect(runner.runDirectoryId(dir)).not.toBe(bound.directoryId)
+        break
+      case 'nonprivate directory': chmodSync(dir, 0o755); break
+      case 'missing HOME': delete env.HOME; break
+      case 'selected ancestor': env.CODEX_HOME = h.tempDir; break
+      case 'missing descendant': env.CODEX_HOME = join(dir, 'missing'); break
+      case 'selected alias':
+        env.CODEX_HOME = join(h.root, 'selected')
+        symlinkSync(dir, env.CODEX_HOME)
+        break
+      case 'default alias with override':
+        symlinkSync(dir, join(h.home, '.codex'))
+        env.CODEX_HOME = join(h.root, 'other')
+        break
+      case 'hard-linked log': linkSync(join(dir, runner.RUNNER_LOG_FILE_NAME), join(h.root, 'other')); break
+      case 'linked tarball':
+      case 'second tarball': {
+        const pack = runner.packageDirPath(dir)
+        mkdirSync(pack, { mode: runner.RUN_DIR_MODE })
+        if (kind === 'linked tarball') symlinkSync(join(dir, runner.RUNNER_LOG_FILE_NAME), join(pack, 'one.tgz'))
+        else for (const name of ['one.tgz', 'two.tgz']) writeFileSync(join(pack, name), name)
+      }
+    }
+    const before = treeSnapshot(h.root, { extended: true })
+    const result = await h.run(reportArgv(kind === 'wrong PID' ? OTHER_PID_ARGUMENT : REPORTED_PID), { deps: { env } })
+    expectRetainedRefusal(result, dir, status)
+    expect(treeSnapshot(h.root, { extended: true })).toEqual(before)
+  })
+
+  test('a bare path cannot authorize removal, even with a valid PASS on disk', () => {
+    const h = verbHarness(), dir = h.buildRun(fullPassFiles(h))
+    const before = treeSnapshot(h.root, { extended: true })
+    const result = createRealRunFileDeps().removeRunDir(dir)
+    assertNoLeak(result)
+    expect(result).toEqual({ ok: false, error: 'Run directory cleanup could not be verified' })
+    expect(treeSnapshot(h.root, { extended: true })).toEqual(before)
+  })
+
+  test.each(['directory', 'status', 'results'] as const)('rechecks the %s after printing a full PASS', async kind => {
+    const h = verbHarness(), dir = h.buildRun(fullPassFiles(h))
+    let before: string[] | undefined
+    const result = await h.run(reportArgv(REPORTED_PID), { deps: { writeStdout() {
+      if (before) return
+      if (kind === 'directory') replaceWithCopy(dir)
+      else if (kind === 'status') writeStatus(dir, runner.readStatusFile(dir)!, { kind: 'pid', pid: OTHER_PID_ARGUMENT })
+      else writeOffShapeResults(dir, reportSummaryResults())
+      before = treeSnapshot(h.root, { extended: true })
+    } } })
+    expectRetainedPass(result, dir)
+    expect(treeSnapshot(h.root, { extended: true })).toEqual(before!)
+  })
+
+  test.each(['run', 'PID', 'arguments', 'verdict'] as const)('selective PASS displays but cannot remove results with mismatched %s', async kind => {
+    const h = verbHarness(), original = selectiveSummaryResults()
+    const results = { ...original }
+    if (kind === 'run') results.runId = OTHER_RUN_ID
+    if (kind === 'PID') results.pid = OTHER_PID_ARGUMENT
+    if (kind === 'arguments') results.invocation = { ...original.invocation, args: [runner.numberFormOf(24)] }
+    if (kind === 'verdict') results.verdict = runner.PASS_VERDICT
+    const dir = h.buildRun({ status: reportRunningStatus(h), results, verdict: original.verdict })
+    const before = treeSnapshot(dir, { extended: true })
+    const result = await h.run(reportArgv(REPORTED_PID, GRACE_NONE, original.invocation.args))
+    expectRetainedPass(result, dir, true)
+    expect(treeSnapshot(dir, { extended: true })).toEqual(before)
+  })
+
   test.each(REMOVED_ROWS)('removed after %s, only once every report line is printed', async (_label, row) => {
     const h = verbHarness()
     const runDir = h.buildRun(row.files(h))
@@ -2285,6 +2471,7 @@ describe('retention (the reader half of contract)', () => {
 
     expect(removalsOf(result)).toEqual([{ path: runDir, ok: true }])
     expect(readdirSync(h.tempDir)).not.toContain(basename(runDir))
+    expect(result.stderr).toEqual([])
     expect(result.stdout.length).toBeGreaterThan(0)
     expect(callOrder(result, 'writeStdout', 'removeRunDir')).toEqual([...result.stdout.map(() => 'writeStdout'), 'removeRunDir'])
   })
@@ -2300,7 +2487,7 @@ describe('retention (the reader half of contract)', () => {
     expect(treeSnapshot(h.tempDir, { extended: true })).toEqual(before)
   })
 
-  test('the removal takes only that run directory: a sibling run directory, an unrelated file and the targets of links out of it are untouched, the links removed as links', async () => {
+  test('links retain the entire run, sibling run, unrelated file and both link targets', async () => {
     const h = verbHarness()
     const runDir = h.buildRun(fullPassFiles(h))
     const sibling = h.buildRun({ runId: OTHER_RUN_ID, status: h.status({ runId: OTHER_RUN_ID, pid: OTHER_PID_ARGUMENT, phase: 'merge' }), verdict: runner.PASS_VERDICT })
@@ -2312,6 +2499,7 @@ describe('retention (the reader half of contract)', () => {
     writeFileSync(outsideFile, 'kept\n')
     linkOutOfRunDir(runDir, outside, 'link-to-directory')
     linkOutOfRunDir(runDir, outsideFile, 'link-to-file')
+    const runBefore = treeSnapshot(runDir, { extended: true })
     const siblingBefore = treeSnapshot(sibling, { extended: true })
     const outsideBefore = treeSnapshot(outside, { extended: true })
     const unrelatedEntry = (): string[] => treeSnapshot(h.tempDir, { extended: true }).filter((line) => line.startsWith(`${basename(unrelated)}:`))
@@ -2319,8 +2507,10 @@ describe('retention (the reader half of contract)', () => {
 
     const result = await h.run(reportArgv(REPORTED_PID))
 
-    expect(removalsOf(result)).toEqual([{ path: runDir, ok: true }])
-    expect(readdirSync(h.tempDir).sort()).toEqual([basename(sibling), basename(unrelated)].sort())
+    expect(removalsOf(result)).toEqual([{ path: runDir, ok: false }])
+    expectRetainedPass(result, runDir)
+    expect(treeSnapshot(runDir, { extended: true })).toEqual(runBefore)
+    expect(readdirSync(h.tempDir).sort()).toEqual([basename(runDir), basename(sibling), basename(unrelated)].sort())
     expect(treeSnapshot(sibling, { extended: true })).toEqual(siblingBefore)
     expect(treeSnapshot(outside, { extended: true })).toEqual(outsideBefore)
     expect(unrelatedBefore.length).toBe(1)
@@ -2355,7 +2545,7 @@ describe('retention (the reader half of contract)', () => {
     expect(result.stdout).toEqual([reader.FULL_PASS_TEXT, ...reportTimingSummary()])
     expect(result.exitCode).toBe(reader.REPORT_EXIT_FULL_PASS)
     expect(result.stderr).toEqual([reader.removalFailedLine(runDir)])
-    expect(result.stderr[0]).toContain(runDir)
+    expect(result.stderr[0]).toBe(`ci-verdict: automatic cleanup incomplete for ${runDir}. Verify ownership, physical path and contents before deleting anything.`)
     expect(callOrder(result, 'writeStdout', 'removeRunDir', 'writeStderr')).toEqual([
       ...result.stdout.map(() => 'writeStdout'),
       'removeRunDir',

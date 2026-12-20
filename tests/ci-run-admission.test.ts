@@ -22,7 +22,8 @@
  * SPDX-License-Identifier: MIT
  */
 
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
+import { withLoginReadSpies } from './test-helpers/login-read-spies.ts'
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -84,6 +85,7 @@ import {
   admissionLockPath,
   buildReservation,
   busyLockRefusal,
+  checkBuildInputs,
   CI_LIVE_CONTAINER_LABEL,
   CI_LIVE_CONTAINER_LABEL_VALUE,
   formatLockHolder,
@@ -92,6 +94,7 @@ import {
   LOCK_FILE_NAME,
   LOCK_POLL_MS,
   LOCK_WAIT_MS,
+  openLockFile,
   ownerLabelledUntaggedImageFilters,
   ownerUntaggedImageFilters,
   parseLockHolder,
@@ -604,7 +607,7 @@ console.log(JSON.stringify({ listed: names.length, onLock, held }))
   let children: { kill(signal?: number | NodeJS.Signals): void; readonly exited: Promise<number> }[]
 
   beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), 'ci-run-admission-e5a-'))
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'ci-run-admission-e5a-')))
     processes = createProcessTable()
     clock = createFakeClock()
     builts = []
@@ -810,6 +813,74 @@ console.log(JSON.stringify({ listed: names.length, onLock, held }))
   // --- .S2: the admission lock (busy lock) ---
 
   describe('the admission lock', () => {
+    test.each(['hard link', 'symlink', 'foreign owner', 'directory'] as const)(
+      'refuses a %s under a login override without altering either login or the lock', async kind => {
+        const { home, lockDir, lockPath } = build()
+        const selected = makeFakeCodexHome(root)
+        const login = join(home!, '.codex', 'auth.json')
+        mkdirSync(join(home!, '.codex'), { mode: RUN_DIR_MODE })
+        const original = fakeCodexGrant('default').bytes
+        writeFileSync(login, original, { mode: WRITTEN_FILE_MODE })
+        if (kind === 'hard link') linkSync(login, lockPath)
+        if (kind === 'symlink') symlinkSync(login, lockPath)
+        if (kind === 'directory') mkdirSync(lockPath)
+        if (kind === 'foreign owner') writeFileSync(lockPath, 'prior holder')
+        const env = { HOME: home!, ...selected.env }
+        expect(checkBuildInputs(env, join(root, 'repo'))).toEqual({ ok: true })
+        const before = treeSnapshot(root), inode = statSync(login).ino
+        const uid = process.getuid!()
+        const owner = kind === 'foreign owner' ? spyOn(process, 'getuid').mockReturnValue(uid + 1) : undefined
+        let outcome: LockTake
+        try { outcome = await takeAtOnce(lockDir, taker()) } finally { owner?.mockRestore() }
+        assertNoLeak(outcome)
+        expect(statSync(login).ino).toBe(inode)
+        expect(readFileSync(login).equals(original)).toBe(true)
+        expect(readFileSync(selected.auth).equals(fakeCodexGrant().bytes)).toBe(true)
+        expect(treeSnapshot(root)).toEqual(before)
+        expect(outcome).toEqual({ kind: 'error', error: `the lock file could not be opened: ${UNSAFE_ENTRY_REASON}` })
+      },
+    )
+
+    test.skipIf(!mkfifoAvailable())('refuses an admission FIFO without waiting for a writer (requires mkfifo)', () => {
+      const { lockPath } = build()
+      makeFifo(lockPath)
+      const child = runInFakeHome({ home: root, modulePath: join(import.meta.dir, '..', RUNNER_PATH_SUFFIX),
+        input: lockPath, timeoutMs: CHILD_TIME_LIMIT_MS, tools: [], call: `
+          const opened = mod.openLockFile(input)
+          if (opened.ok) opened.value.release()
+          console.log(JSON.stringify(opened))` })
+      assertNoLeak(child)
+      expect(child.observedHomedir).toBe(root)
+      expect(child.status).toBe(0)
+      expect(child.stderr).toBe('')
+      expect(JSON.parse(child.payloadStdout)).toEqual({ ok: false, error: `the lock file could not be opened: ${UNSAFE_ENTRY_REASON}` })
+    }, CHILD_CASE_TIMEOUT_MS)
+
+    test.each(['hard link', 'replacement'] as const)('a %s after acquisition blocks further lock operations', kind => {
+      const { lockPath } = build()
+      const opened = openLockFile(lockPath)
+      if (!opened.ok) throw new Error(opened.error)
+      const lock = opened.value, saved = lockPath + '.saved'
+      try {
+        expect(lock.tryLock()).toEqual({ kind: 'taken' })
+        expect(lock.writeText('a longer holder record')).toEqual({ ok: true, value: null })
+        expect(lock.writeText('short')).toEqual({ ok: true, value: null })
+        expect(lock.readText()).toEqual({ ok: true, value: 'short' })
+        if (kind === 'hard link') linkSync(lockPath, saved)
+        else {
+          renameSync(lockPath, saved)
+          writeFileSync(lockPath, 'successor', { mode: WRITTEN_FILE_MODE })
+        }
+        const before = treeSnapshot(root, { extended: true })
+        const attempt = lock.tryLock(), read = lock.readText(), write = lock.writeText('x')
+        assertNoLeak({ attempt, read, write })
+        expect(treeSnapshot(root, { extended: true })).toEqual(before)
+        expect(attempt).toEqual({ kind: 'error', error: UNSAFE_ENTRY_REASON })
+        expect(read).toEqual({ ok: false, error: `the lock file could not be read: ${UNSAFE_ENTRY_REASON}` })
+        expect(write).toEqual({ ok: false, error: `the lock file could not be written: ${UNSAFE_ENTRY_REASON}` })
+      } finally { lock.release() }
+    })
+
     test('a missing lock directory and lock file are created 0700 and 0600', async () => {
       const built = build({ layout: 'home-only' })
       expect(existsSync(built.lockDir)).toBe(false)
@@ -3877,17 +3948,61 @@ describe('admission: admission readings, /ci-live, commitments, fits and refusal
 })
 
 // the shared admission contract used by /ci and the heavy leg.
-import { CODEX_RELEASE, codexProbeArgs, parseCodexProbe } from '../scripts/ci-run.ts'
-import { acquireCodexLogin, readCodexLogin, CODEX_LOGIN_LOCK_WAIT_MS } from '../scripts/codex-login.ts'
-import { makeFakeCodexHome, makeFakeCodexLogin } from './test-helpers/ci-run.ts'
+import { CODEX_RELEASE, codexProbeArgs, maskScannedValues, parseCodexProbe, REDACTION_PLACEHOLDER } from '../scripts/ci-run.ts'
+import { acquireCodexLogin, readCodexLogin, realCodexLoginDeps, CODEX_LOGIN_LOCK_WAIT_MS, CODEX_LOGIN_RECOVERY, UNSAFE_ENTRY_REASON } from '../scripts/codex-login.ts'
+import { acquireCodexLogin as acquireLiveLogin } from '../ci-live/lib/codex-login.ts'
+import { fakeCodexGrant, fakeLoginVolume, makeFakeCodexHome, makeFakeCodexLogin, replacePrivateLogin } from './test-helpers/ci-run.ts'
 import { decodeCodexHostConfigKeys } from '../src/codex-config-keys.ts'
-import { symlinkSync, unlinkSync } from 'node:fs'
+import { symlinkSync, unlinkSync, linkSync, renameSync, writeSync, fsyncSync, fstatSync, ftruncateSync } from 'node:fs'
+import { expectRejection } from './test-helpers/promise-assertions.ts'
+import { makeFifo, mkfifoAvailable } from './test-helpers/fifo.ts'
+import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
 
 describe('the memory guard: Codex login admission', () => {
   let root: string
-  beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'ci-codex-admission-')) })
+  beforeEach(() => { root = realpathSync(mkdtempSync(join(tmpdir(), 'ci-codex-admission-'))) })
   afterEach(() => { rmSync(root, { recursive: true, force: true }) })
   const acquire = (fake: ReturnType<typeof makeFakeCodexLogin>, extra = {}) => acquireCodexLogin({ env: { HOME: root }, uid: 1000, deps: fake.deps, ...extra })
+  const clean = { retire: async () => true, scan: async () => true }
+  function checkRecovery(error: unknown, value?: string) {
+    assertNoLeak(error)
+    expect(error instanceof Error && error.message === CODEX_LOGIN_RECOVERY && !('cause' in error)).toBe(true)
+    // Allow Bun's own location fields, but no extra diagnostics, even nested ones.
+    const plainKeys = Reflect.ownKeys(new Error(CODEX_LOGIN_RECOVERY))
+    expect(error instanceof Error && Reflect.ownKeys(error).every(key => plainKeys.includes(key))).toBe(true)
+    if (value) expect(error instanceof Error && typeof error.stack === 'string' && !error.stack.includes(value)).toBe(true)
+  }
+  function expectRecovery(action: () => unknown, value?: string) {
+    let error: unknown
+    try { action() } catch (caught) { error = caught }
+    checkRecovery(error, value)
+  }
+  async function diskLease(initial?: Buffer) {
+    const fixture = makeFakeCodexHome(root)
+    if (initial) writeFileSync(fixture.auth, initial)
+    const uid = process.getuid!()
+    const fake = makeFakeCodexLogin(createFakeClock(), uid)
+    fake.deps.readLogin = (path, retain) => { fake.events.push('host'); return readCodexLogin(path, uid, retain) }
+    fake.deps.resolveLogin = realpathSync
+    const retained = new Set<string>()
+    const lease = await acquire(fake, { env: fixture.env, uid, retainSecrets: (values: string[]) => values.forEach(value => retained.add(value)) })
+    const home = mkdtempSync(join(root, 'active-')), other = mkdtempSync(join(root, 'inactive-'))
+    const volume = fakeLoginVolume(fixture.auth)
+    function recordWrites(events: string[], maxWrite = Infinity) {
+      const inode = statSync(fixture.auth).ino
+      return lease.start(volume, {
+        write(fd, bytes, offset, length, position) {
+          if (fstatSync(fd).ino !== inode) return writeSync(fd, bytes, offset, length, position)
+          events.push('write')
+          return writeSync(fd, bytes, offset, Math.min(maxWrite, length), position)
+        },
+        truncate(fd, size) { events.push('truncate'); ftruncateSync(fd, size) },
+        sync(fd) { events.push('sync'); fsyncSync(fd) },
+        unlink(file) { events.push('remove'); unlinkSync(file) },
+      })
+    }
+    return { fixture, fake, lease, retained, home, other, path: join(home, 'auth.json'), volume, recordWrites }
+  }
 
   const imageId = 'sha256:' + 'a'.repeat(64)
   const release = JSON.stringify(CODEX_RELEASE)
@@ -3907,12 +4022,12 @@ describe('the memory guard: Codex login admission', () => {
 printf '%s\\n' '${release}'\n`)
       if (kind === 'linked') symlinkSync(source, checker)
       else if (kind !== 'missing') writeFileSync(checker, readFileSync(source, 'utf8') + (kind === 'stale' ? '# stale\n' : ''))
-      const args = codexProbeArgs(root, imageId)
+      const args = codexProbeArgs(root, imageId, {})
       const at = args.indexOf('-euc')
       expect(args.slice(0, at)).toEqual(['--network=none', '--pull=never', '--read-only', '--user', 'testuser', '--entrypoint', '/bin/bash', imageId])
       const command = args[at + 1]!.replace('/opt/cscb-ci/install-real-codex.sh', '"$HOME/image-checker"')
       const child = spawnSync('/bin/bash', ['-euc', command, ...args.slice(at + 2)], {
-        env: hostSafeChildEnv(root, { tools: ['sha256sum', 'id'], pathDirs: [root] }), encoding: 'utf8', timeout: 5000,
+        env: hostSafeChildEnv(root, { tools: ['sha256sum', 'id'], pathDirs: [root] }), encoding: 'utf8', timeout: 2000,
       })
       assertNoLeak({ args, stdout: child.stdout, stderr: child.stderr })
       expect(child.error).toBeUndefined()
@@ -3949,7 +4064,7 @@ printf '%s\\n' '${release}'\n`)
         ['profiles', 'private', 'provider'], ['profiles', 'private'], ['profiles'],
       ])
       assertNoLeak({ hostConfigKeys: lease.hostConfigKeys, model: lease.model, events: fake.events })
-    } finally { lease.release() }
+    } finally { await lease.close(clean) }
   })
 
   test.each(['test-model', 'org/model:version', 'model_1.2', '-model'])('reads the top-level model %s without host reasoning settings', async model => {
@@ -3960,10 +4075,70 @@ printf '%s\\n' '${release}'\n`)
     expect(paths).toEqual([join(root, 'override/config.toml')])
     expect(lease.model).toBe(model)
     expect(fake.held()).toBe(true)
-    lease.release(); lease.release()
-    expect(fake.releases()).toBe(1)
-    expect(lease.secretValues()).toEqual([])
+    expectRecovery(() => lease.release())
+    expect(fake.releases()).toBe(0)
+    const error = await expectRejection(lease.close(clean))
+    assertNoLeak(error)
+    expect(error).toMatchObject({ message: CODEX_LOGIN_RECOVERY })
+    expect(fake.held()).toBe(true)
     assertNoLeak({ model: lease.model, source: lease.source, events: fake.events })
+  })
+
+  const configUnavailable = 'Codex config key projection is unavailable'
+  test.each(['symlink', 'hardlink', 'directory', 'wrong owner', 'invalid UTF-8', 'oversized'])(
+    'CI config refuses %s before login admission', async kind => {
+      const { config, env, auth } = makeFakeCodexHome(root), uid = process.getuid!()
+      const clean = join(root, 'clean'), locks: string[] = []
+      const deps = realCodexLoginDeps(path => { locks.push(path); throw new Error('unexpected lock') })
+      renameSync(config, clean)
+      if (kind === 'symlink') symlinkSync(auth, config)
+      if (kind === 'hardlink') linkSync(auth, config)
+      if (kind === 'directory') mkdirSync(config)
+      if (kind === 'oversized') writeFileSync(config, readFileSync(clean, 'utf8').padEnd(1024 * 1024 + 1))
+      if (kind === 'invalid UTF-8') writeFileSync(config, Buffer.concat([readFileSync(clean), Buffer.of(35, 255)]))
+      if (kind === 'wrong owner') {
+        writeFileSync(config, readFileSync(clean))
+        const read = deps.readConfig
+        deps.readConfig = path => {
+          const owner = spyOn(process, 'getuid').mockReturnValue(uid + 1)
+          try { return read(path) } finally { owner.mockRestore() }
+        }
+      }
+      await withLoginReadSpies(clean, async (reads, clear) => {
+        const checkReads = () => kind === 'invalid UTF-8' ? expect(reads()).toBeGreaterThan(0) : expect(reads()).toBe(0)
+        let caught: unknown
+        try { deps.readConfig(config) } catch (error) { caught = error }
+        assertNoLeak(caught)
+        expect(caught).toMatchObject({ message: configUnavailable })
+        checkReads()
+        // A multi-link login would fail build preflight before the config check.
+        if (kind === 'hardlink') { unlinkSync(config); linkSync(clean, config) }
+        clear()
+        const error = await expectRejection(acquireCodexLogin({ env, uid, deps }))
+        assertNoLeak({ error, locks })
+        expect(error).toMatchObject({ message: configUnavailable })
+        checkReads()
+        expect(locks).toEqual([])
+      })
+      expect(readFileSync(auth).equals(fakeCodexGrant().bytes)).toBe(true)
+    })
+
+  test.each(['1 MiB', 'parent alias'])('CI config admits a regular file at %s', async kind => {
+    const login = makeFakeCodexHome(root), uid = process.getuid!()
+    const lock = makeFakeCodexLogin(createFakeClock(), uid)
+    const deps = realCodexLoginDeps(lock.deps.openLock)
+    let home = login.home
+    if (kind === 'parent alias') { home = join(root, 'legacy'); symlinkSync(login.home, home) }
+    else writeFileSync(login.config, readFileSync(login.config, 'utf8').padEnd(1024 * 1024))
+    const lease = await acquireCodexLogin({ env: { CODEX_HOME: home }, uid, deps })
+    try {
+      expect(lock.held()).toBe(true)
+      assertNoLeak({ model: lease.model, keys: lease.hostConfigKeys, source: lease.source })
+      expect(lease.model).toBe(login.model)
+      expect(lease.source).toBe(login.auth)
+    } finally { await lease.close(clean) }
+    expect(lock.releases()).toBe(1)
+    assertNoLeak(lock.events)
   })
 
   test.each(['', '[profiles.only]\nmodel="profile-model"', 'model=1', 'model=""', 'model="bad model"', 'model="bad\\nmodel"', 'model="bad@model"', 'model="bad\\"model"', 'not valid toml'])('refuses unusable top-level config row %# before locking', async text => {
@@ -3971,11 +4146,11 @@ printf '%s\\n' '${release}'\n`)
     fake.deps.readConfig = () => text
     let error: unknown
     try { await acquire(fake) } catch (caught) { error = caught }
+    assertNoLeak(error)
     expect(error).toBeInstanceOf(Error)
     expect((error as Error).message).toContain(join(root, '.codex/config.toml'))
     expect(fake.events).toEqual([])
     expect(fake.releases()).toBe(0)
-    assertNoLeak(error)
   })
 
   test.each(['config', 'login', 'resolve', 'lock'] as const)('masks secret-bearing %s read/lock errors and releases acquired descriptors', async operation => {
@@ -3985,12 +4160,31 @@ printf '%s\\n' '${release}'\n`)
     if (operation === 'login') fake.deps.readLogin = fail
     if (operation === 'resolve') fake.deps.resolveLogin = fail
     if (operation === 'lock') fake.deps.openLock = fail
-    let error: unknown
-    try { await acquire(fake) } catch (caught) { error = caught }
+    const error = await expectRejection(acquire(fake))
+    assertNoLeak({ error, events: fake.events })
     expect(error).toBeInstanceOf(Error)
     expect(fake.held()).toBe(false)
     expect(fake.releases()).toBe(operation === 'login' || operation === 'resolve' ? 1 : 0)
-    assertNoLeak(error)
+  })
+
+  test.each(['tryLock', 'release'] as const)('masks a thrown %s during failed Codex admission and attempts one close', async operation => {
+    const fake = makeFakeCodexLogin(createFakeClock())
+    fake.deps.openLock = () => ({
+      tryLock() {
+        fake.events.push('try')
+        if (operation === 'tryLock') throw new Error(fakeToken('', 'lock-attempt'))
+        return { kind: 'taken' }
+      },
+      release() {
+        fake.events.push('close')
+        if (operation === 'release') throw new Error(fakeToken('', 'lock-release'))
+      },
+    })
+    fake.deps.readLogin = () => { fake.events.push('read'); throw new Error(fakeToken('', 'login-read')) }
+    const error = await expectRejection(acquire(fake))
+    assertNoLeak({ error, events: fake.events })
+    expect(error).toMatchObject({ message: operation === 'tryLock' ? 'Could not take the Codex login lock' : CODEX_LOGIN_RECOVERY })
+    expect(fake.events).toEqual(operation === 'tryLock' ? ['config', 'try', 'close'] : ['config', 'try', 'read', 'close'])
   })
 
   test.each([{ uid: 1001 }, { mode: 0o644 }, { mode: 0o400 }, { mode: 0o1600 }])('refuses owner/mode patch %j without repairing the login', async patch => {
@@ -3998,9 +4192,9 @@ printf '%s\\n' '${release}'\n`)
     fake.setLogin({ ...fake.login(), identity: { ...fake.login().identity, ...patch } })
     let error: unknown
     try { await acquire(fake) } catch (caught) { error = caught }
+    assertNoLeak(error)
     expect((error as Error).message).toMatch(/owned.*0600/)
     expect(fake.releases()).toBe(1)
-    assertNoLeak(error)
   })
 
   test('waits to just before the fixed 30-minute lock deadline and takes the released lock', async () => {
@@ -4015,7 +4209,8 @@ printf '%s\\n' '${release}'\n`)
     await clock.advance(1)
     const lease = await pending
     expect(fake.held()).toBe(true)
-    lease.release()
+    await lease.close(clean)
+    lease.release(); lease.release()
     expect(fake.releases()).toBe(1)
     assertNoLeak(fake.events)
   })
@@ -4029,52 +4224,380 @@ printf '%s\\n' '${release}'\n`)
     if (outcome === 'timeout') await clock.advance(CODEX_LOGIN_LOCK_WAIT_MS)
     if (outcome === 'interrupt') { stopped = true; await clock.advance(250) }
     await pending
+    assertNoLeak({ error, events: fake.events })
     expect((error as Error).message).toMatch(outcome === 'timeout' ? /30 minutes/ : outcome === 'interrupt' ? /interrupted/ : /lock/)
     expect(fake.reads()).toBe(0)
     expect(fake.held()).toBe(false)
     expect(outcome === 'lock-error' ? fake.events.at(-1) : fake.releases()).toBe(outcome === 'lock-error' ? 'closed' : 1)
     expect(clock.pendingCount()).toBe(0)
-    assertNoLeak(error)
   })
 
-  test('postcheck retains both token generations and checks identity after refresh', async () => {
-    const fake = makeFakeCodexLogin(createFakeClock()), lease = await acquire(fake)
-    const original = lease.secretValues(), rotated = fakeToken('', 'rotated-login')
-    fake.setLogin({ ...fake.login(), json: { tokens: { access_token: rotated }, metadata: 'not-secret' } })
-    lease.postcheck()
-    expect(lease.secretValues().includes(rotated)).toBe(true)
-    expect(original.every(value => lease.secretValues().includes(value))).toBe(true)
-    expect(lease.secretValues().includes('not-secret')).toBe(false)
-    // The returned set cannot mutate the lease's scan values.
+  const tokenLengths = [
+    ...(['access_token', 'refresh_token', 'id_token', 'OPENAI_API_KEY', 'OPENAI_API_KEY (supplementary)'] as const)
+      .flatMap(field => [15, 16].map(length => [field, length] as const)),
+    ...(['tokens.bearer', 'other_sessions[0].tokens.bearer', 'backup.tokens.bearer', 'tokens.api__key'] as const)
+      .flatMap(field => [3, 15, 16].map(length => [field, length] as const)),
+    ['tokens.extra[0].opaque', 3], ['tokens.extra.account_id', 3], ['tokens.token_type', 6],
+    ['refresh_token', 0], ['other_sessions[0].tokens.refresh_token', 0], ['extra.refresh_token', 0],
+    ['OPENAI_API_KEY', 0], ['tokens.api__key', 0],
+  ] as const
+
+  function boundaryGrant(field: typeof tokenLengths[number][0], length: number) {
+    // Even an empty claims object must be valid JSON. These values are shorter
+    // than the leak sentinel, so also check for the exact value without echoing it.
+    const supplementary = field === 'OPENAI_API_KEY (supplementary)'
+    const prefix = field === 'id_token' ? `h.${Buffer.from('{}').toString('base64url')}.` : supplementary ? '\u{1f511}' : ''
+    const metadata = field === 'tokens.token_type'
+    const value = metadata ? 'Bearer' : length === 0 ? ''
+      : prefix + fakeToken('', `${field}-g2-Q${length}z`).slice([...prefix].length - length)
+
+    // Rotate the earlier access and later client secret independently. Neither
+    // can be recovered from the old grant if collection stops at a bad field.
+    function document(generation: 'initial' | 'rotated') {
+      const rotated = generation === 'rotated'
+      const client_secret = fakeToken('', `client-${generation}`)
+      if (field === 'OPENAI_API_KEY' || supplementary) {
+        const access_token = fakeToken('', `access-${generation}`)
+        const OPENAI_API_KEY = rotated ? value : fakeToken('', 'api-g1z')
+        return {
+          json: { auth_mode: 'apikey', before: { access_token }, OPENAI_API_KEY, client_secret },
+          values: [access_token, OPENAI_API_KEY, client_secret].filter(Boolean),
+        }
+      }
+      const grant = fakeCodexGrant(generation).json
+      let fields: Record<string, unknown> = {}
+      const values = [client_secret]
+      if (field === 'other_sessions[0].tokens.bearer' || field === 'other_sessions[0].tokens.refresh_token') {
+        const saved = fakeCodexGrant(`saved-${generation}`).json
+        if (rotated) {
+          if (field === 'other_sessions[0].tokens.refresh_token') saved.tokens.refresh_token = value
+          else Object.assign(saved.tokens, { bearer: value })
+        }
+        fields.other_sessions = [saved]
+        values.push(...Object.values(saved.tokens))
+      } else if (rotated) {
+        if (field === 'access_token' || field === 'refresh_token' || field === 'id_token') {
+          grant.tokens[field] = value
+        } else {
+          values.push(value)
+          const { tokens } = grant
+          fields = {
+            'tokens.bearer': { tokens: { ...tokens, bearer: value } },
+            'tokens.api__key': { tokens: { ...tokens, api__key: value } },
+            'tokens.token_type': { tokens: { ...tokens, token_type: value } },
+            'tokens.extra[0].opaque': { tokens: { ...tokens, extra: [{ opaque: value }] } },
+            'tokens.extra.account_id': { tokens: { ...tokens, extra: { account_id: value } } },
+            'backup.tokens.bearer': { backup: { tokens: { bearer: value } } },
+            'extra.refresh_token': { extra: { refresh_token: value } },
+          }[field]
+        }
+      }
+      values.push(...Object.values(grant.tokens))
+      return { json: { ...grant, ...fields, client_secret }, values: values.filter(Boolean) }
+    }
+    const { json: initial, values: originals } = document('initial')
+    const { json, values } = document('rotated')
+    const all = [...originals, ...values]
+    expect([...value].length === length && values.includes(value) === (length > 0)).toBe(true)
+    expect(value.length === (supplementary ? length + 1 : length)).toBe(true)
+    expect(all.every((v, i) => all.every((other, j) => i === j || !other.includes(v)))).toBe(true)
+    return { accepted: metadata || length === 16, value, values, all, json,
+      bytes: Buffer.from(JSON.stringify(json)), initial: Buffer.from(JSON.stringify(initial)) }
+  }
+
+  function checkRetained(expected: string[], actual: Iterable<string>) {
+    const seen = new Set(actual)
+    expect(seen.has('')).toBe(false)
+    expect(seen.size === expected.length && expected.every(v => seen.has(v))).toBe(true)
+    expect(expected.every(v => maskScannedValues(v, seen) === REDACTION_PLACEHOLDER)).toBe(true)
+  }
+
+  test.each([
+    ...tokenLengths.map(([field, length]) => [field, length, 'file'] as const),
+    ['access_token', 15, 'disagreeing object'], ['access_token', 16, 'disagreeing object'],
+    ['backup.tokens.bearer', 15, 'disagreeing object'], ['backup.tokens.bearer', 16, 'disagreeing object'],
+    ['extra.refresh_token', 0, 'disagreeing object'],
+  ] as const)('CI admission checks %s at %i characters from exact bytes (%s)', async (field, length, source) => {
+    const { accepted, bytes, value, values } = boundaryGrant(field, length)
+    const { auth, env } = makeFakeCodexHome(root), uid = process.getuid!()
+    writeFileSync(auth, bytes)
+    const lock = makeFakeCodexLogin(createFakeClock(), uid)
+    const deps = realCodexLoginDeps(lock.deps.openLock)
+    if (source === 'disagreeing object') {
+      const { json } = boundaryGrant(field, accepted ? 15 : 16)
+      deps.readLogin = path => ({ identity: lock.login().identity, bytes: readFileSync(path), json })
+    }
+    const retained = new Set<string>()
+    const pending = acquireCodexLogin({ env, uid, deps, retainSecrets: seen => seen.forEach(v => retained.add(v)) })
+    if (!accepted) checkRecovery(await expectRejection(pending), value)
+    else {
+      const lease = await pending
+      expect(lock.held()).toBe(true)
+      checkRetained(values, lease.secretValues())
+      assertNoLeak(lease)
+      expect(JSON.stringify(lease).includes(value)).toBe(false)
+      await lease.close(clean)
+    }
+    assertNoLeak(lock.events)
+    checkRetained(values, retained)
+    expect(lock.events).toEqual(['locked', 'released'])
+    expect(lock.held()).toBe(false)
+    expect(readFileSync(auth).equals(bytes)).toBe(true)
+  })
+
+  test.each(tokenLengths)('CI handoff checks rotated %s at %i characters before write-back', async (field, length) => {
+    const { accepted, initial, bytes, value, all } = boundaryGrant(field, length)
+    const { fixture, fake, lease, retained, home, other, path, recordWrites } = await diskLease(initial)
+    const inode = statSync(fixture.auth).ino, next = join(other, 'auth.json')
+    const checkHost = () => {
+      expect(statSync(fixture.auth).ino === inode).toBe(true)
+      expect(readFileSync(fixture.auth).equals(accepted ? bytes : initial)).toBe(true)
+    }
+    const events: string[] = []
+    const session = recordWrites(events)
+    const close = () => lease.close({
+      async retire() { events.push('retire'); return true },
+      async scan() { events.push('scan'); return true },
+    })
+    session.activate(home)
+    writeFileSync(path + '.new', bytes, { mode: 0o600, flag: 'wx' })
+    renameSync(path + '.new', path)
+    const finish = () => session.finish(home, () => true)
+    if (!accepted) {
+      expectRecovery(finish, value)
+      checkHost()
+      checkRetained(all, retained)
+      checkRetained(all, lease.secretValues())
+      expect(readFileSync(path).equals(bytes)).toBe(true)
+      // A valid file on retry must not clear the failed handoff.
+      writeFileSync(path, initial)
+      expectRecovery(finish, value)
+      expectRecovery(() => session.activate(other), value)
+      checkRecovery(await expectRejection(close()), value)
+      expectRecovery(() => lease.release(), value)
+      expect(events).toEqual(['retire'])
+      expect(readFileSync(path).equals(initial)).toBe(true)
+      expect(existsSync(next)).toBe(false)
+      expect(fake.held()).toBe(true)
+      expect(fake.releases()).toBe(0)
+    } else {
+      finish()
+      checkHost()
+      expect(existsSync(path)).toBe(false)
+      session.activate(other)
+      expect(readFileSync(next).equals(bytes)).toBe(true)
+      session.finish(other, () => true)
+      session.seal()
+      await close()
+      expect(events).toEqual(['write', 'truncate', 'sync', 'remove', 'remove', 'retire', 'scan'])
+      expect(fake.releases()).toBe(1)
+    }
+    checkHost()
+    checkRetained(all, retained)
+    checkRetained(all, lease.secretValues())
+    assertNoLeak({ events: fake.events, lease })
+    if (value) expect(JSON.stringify(lease).includes(value)).toBe(false)
+  })
+
+  test('Codex rename refresh persists before reuse, keeps the inode and retains every observed generation through release', async () => {
+    const { fixture, fake, lease, retained, home, other, path, recordWrites } = await diskLease()
+    const before = statSync(fixture.auth), events = fake.events
+    const session = recordWrites(events, 41)
+    expect(existsSync(path)).toBe(false)
+    session.activate(home)
+    expect(statSync(path).mode & 0o777).toBe(0o600)
+    expect(statSync(path).nlink).toBe(1)
+    expect(statSync(path).ino).not.toBe(before.ino)
+    expect(existsSync(join(other, 'auth.json'))).toBe(false)
+    const b = replacePrivateLogin(path, 'intermediate')
+    session.observe(home)
+    session.observe(home)
+    expect(readFileSync(path).equals(b.bytes)).toBe(true)
+    const c = replacePrivateLogin(path, 'final')
+    lease.collect()
+    expect(Object.values(c.json.tokens).every(value => retained.has(value))).toBe(true)
+    expect(readFileSync(fixture.auth).equals(fakeCodexGrant().bytes)).toBe(true)
+    session.finish(home, () => { events.push('stopped'); return true })
+    expect(existsSync(path)).toBe(false)
+    expect(statSync(fixture.auth).ino).toBe(before.ino)
+    expect(readFileSync(fixture.auth).equals(c.bytes)).toBe(true)
+    expect(events.filter(e => e === 'write').length).toBeGreaterThan(1)
+    expect(events.indexOf('write')).toBeGreaterThan(events.indexOf('stopped'))
+    expect(events.slice(events.indexOf('truncate'), events.indexOf('remove') + 1)).toEqual(['truncate', 'sync', 'host', 'host', 'remove'])
+    const writes = events.filter(e => e === 'write').length
+    session.activate(other)
+    expect(readFileSync(join(other, 'auth.json')).equals(c.bytes)).toBe(true)
+    session.finish(other, () => true)
+    expect(events.filter(e => e === 'write')).toHaveLength(writes)
+    expect(events.filter(e => e === 'sync')).toHaveLength(1)
+    session.seal()
+    await lease.close({ retire: async () => { events.push('retired'); return true }, scan: async () => { events.push('scan'); return true } })
+    expect(events.slice(-4)).toEqual(['retired', 'host', 'scan', 'released'])
+    const reads = events.length
     lease.secretValues().splice(0)
-    expect(lease.secretValues().length).toBe(original.length + 1)
-    lease.release()
-    assertNoLeak({ source: lease.source, model: lease.model, events: fake.events })
+    const initial = fakeCodexGrant()
+    const originals = Object.values(initial.json.tokens)
+    for (const grant of [initial, b, c]) {
+      expect(() => assertNoLeak(grant.json.tokens.id_token)).toThrow('contains LEAK_SENTINEL')
+      for (const value of Object.values(grant.json.tokens)) {
+        expect(retained.has(value) && lease.secretValues().includes(value)).toBe(true)
+        expect(maskScannedValues(value, originals) === value).toBe(grant !== initial)
+        expect(maskScannedValues(value, lease.secretValues().filter(other => other !== value)) === value).toBe(true)
+        assertNoLeak(maskScannedValues(value, lease.secretValues()))
+      }
+    }
+    expect(lease.secretValues()).toHaveLength(9)
+    expect(events).toHaveLength(reads)
+    assertNoLeak({ events, lease: JSON.stringify(lease), read: JSON.stringify(readCodexLogin(fixture.auth)) })
   })
 
-  test.each([{ ino: 11 }, { dev: 2 }, { uid: 1001 }, { mode: 0o644 }])('postcheck rejects changed identity %j with the recovery command', async patch => {
-    const fake = makeFakeCodexLogin(createFakeClock()), lease = await acquire(fake)
-    const rotated = fakeToken('', 'postcheck-rotated')
-    fake.setLogin({ identity: { ...fake.login().identity, ...patch }, json: { refresh_token: rotated } })
-    let error: unknown
-    try { lease.postcheck() } catch (caught) { error = caught }
-    expect((error as Error).message).toContain('codex login --device-auth')
-    expect(lease.secretValues().includes(rotated)).toBe(true)
-    lease.release()
-    assertNoLeak(error)
+  test.each(['same-inode', 'same-grant-new-bytes', 'replacement', 'linked', 'wrong-mode', 'missing', 'unsafe-private',
+    'invalid-id', 'duplicate', 'rollback', 'unstopped', 'overlap', 'wrong-storage', 'zero', 'interrupted', 'truncate', 'sync', 'readback', 'unlink'] as const)(
+    'Codex guarded persistence refuses %s and cannot reacquire or unlock on retry', async kind => {
+      const { fixture, fake, lease, home, other, path, volume } = await diskLease()
+      const before = statSync(fixture.auth)
+      let writes = 0, scans = 0, retirements = 0
+      const session = lease.start(kind === 'wrong-storage' ? { ...volume, _fsType: () => 0 } : volume, {
+        write(fd, bytes, offset, length, position) {
+          if (fstatSync(fd).ino === before.ino) {
+            writes++
+            if (kind === 'zero') return 0
+            if (kind === 'interrupted') {
+              if (offset) throw Object.assign(new Error(fakeToken('', 'interrupt')), { code: 'EINTR' })
+              return writeSync(fd, bytes, offset, 7, position)
+            }
+          }
+          return writeSync(fd, bytes, offset, length, position)
+        },
+        truncate(fd, size) {
+          if (kind === 'truncate') throw new Error(fakeToken('', 'truncate'))
+          ftruncateSync(fd, size)
+        },
+        sync(fd) {
+          if (kind === 'sync') throw new Error(fakeToken('', 'io'))
+          fsyncSync(fd)
+          if (kind === 'readback') writeFileSync(fixture.auth, fakeCodexGrant('external').bytes)
+          fake.events.push('sync-returned')
+        },
+        unlink(file) { if (kind !== 'unlink') unlinkSync(file) },
+      })
+      let expected = fakeCodexGrant().bytes
+      const attempt = () => {
+        session.activate(home)
+        const grant = replacePrivateLogin(path, 'next')
+        if (kind === 'overlap') return session.activate(other)
+        if (kind === 'same-inode') { expected = fakeCodexGrant('foreign').bytes; writeFileSync(fixture.auth, expected) }
+        if (kind === 'same-grant-new-bytes') { expected = Buffer.concat([expected, Buffer.from('\n')]); writeFileSync(fixture.auth, expected) }
+        if (kind === 'replacement') replacePrivateLogin(fixture.auth, 'initial')
+        if (kind === 'linked') linkSync(fixture.auth, join(root, 'alias'))
+        if (kind === 'wrong-mode') chmodSync(fixture.auth, 0o640)
+        if (kind === 'missing') renameSync(fixture.auth, join(root, 'saved'))
+        if (kind === 'unsafe-private') linkSync(path, join(root, 'private-alias'))
+        if (kind === 'invalid-id') { grant.json.tokens.id_token = 'invalid'; writeFileSync(path, JSON.stringify(grant.json)) }
+        if (kind === 'duplicate') writeFileSync(path, grant.bytes.toString().replace('{', '{"auth_mode":"chatgpt",'))
+        if (kind === 'rollback') { session.observe(home); replacePrivateLogin(path, 'initial') }
+        session.finish(home, () => kind !== 'unstopped')
+      }
+      expectRecovery(attempt)
+      expect(existsSync(join(other, 'auth.json'))).toBe(false)
+      if (!['zero', 'interrupted', 'truncate', 'sync', 'readback', 'unlink'].includes(kind)) {
+        expect(writes).toBe(0)
+        expect(readFileSync(kind === 'missing' ? join(root, 'saved') : fixture.auth).equals(expected)).toBe(true)
+      } else expect(writes).toBeGreaterThan(0)
+      // An unsuccessful descriptor read-back must never reach the separate
+      // host path recheck (commit), even though that too would reject it.
+      if (kind === 'readback') expect(fake.events.at(-1)).toBe('sync-returned')
+      expectRecovery(() => session.activate(other))
+      expectRecovery(() => session.seal())
+      const error = await expectRejection(lease.close({ retire: async () => { retirements++; return true }, scan: async () => { scans++; return true } }))
+      const retry = await expectRejection(lease.close(clean))
+      assertNoLeak({ error, retry, events: fake.events })
+      expect(error).toMatchObject({ message: CODEX_LOGIN_RECOVERY })
+      expect(retry).toBe(error)
+      expect([retirements, scans, fake.releases()]).toEqual([1, 0, 0])
+      expect(fake.held()).toBe(true)
+    })
+
+  test.each(['dev', 'ino', 'uid', 'mode', 'source', 'bytes', 'retirement', 'scan'] as const)(
+    'Codex closing %s mismatch remains fatal after a successful cleanup retry', async kind => {
+      const fake = makeFakeCodexLogin(createFakeClock()), lease = await acquire(fake)
+      const events = fake.events
+      const error = await expectRejection(lease.close({
+        async retire() {
+          events.push('retired')
+          const next = fake.login()
+          if (kind === 'source') fake.deps.resolveLogin = () => join(root, 'replacement')
+          else if (kind === 'bytes') fake.setLogin({ identity: next.identity, ...fakeCodexGrant('changed') })
+          else if (kind !== 'retirement' && kind !== 'scan') fake.setLogin({ ...next, identity: { ...next.identity, [kind]: next.identity[kind] + 1 } })
+          return kind !== 'retirement'
+        },
+        async scan() { events.push('scan'); return false },
+      }))
+      const retry = await expectRejection(lease.close(clean))
+      assertNoLeak({ error, retry, events })
+      expect(error).toMatchObject({ message: CODEX_LOGIN_RECOVERY })
+      expect(retry).toBe(error)
+      expect(events.includes('scan')).toBe(kind === 'scan')
+      expect(fake.held()).toBe(true)
+      expectRecovery(() => lease.release())
+      expect(fake.releases()).toBe(0)
+      assertNoLeak(events)
+    })
+
+  test.each((['symlink', 'hardlink', 'normalized'] as const).flatMap(kind => ['ci', 'live'].map(owner => [kind, owner] as const)))(
+    'Codex build alias %s refuses %s admission before config or lock', async (kind, owner) => {
+      const fake = makeFakeCodexLogin(createFakeClock())
+      const fixture = makeFakeCodexHome(root)
+      let home = fixture.home
+      if (kind === 'normalized') {
+        mkdirSync(join(root, 'away/deep'), { recursive: true })
+        symlinkSync(join(root, 'away/deep'), join(root, 'jump'))
+        symlinkSync(join(import.meta.dir, '../skills'), join(root, 'inputs'))
+        home = root + '/jump/../inputs'
+      } else if (kind === 'hardlink') linkSync(fixture.auth, join(root, 'alias'))
+      else { renameSync(fixture.auth, join(root, 'alias')); symlinkSync(join(root, 'alias'), fixture.auth) }
+      const admission = owner === 'live' ? acquireLiveLogin : acquireCodexLogin
+      const error = await expectRejection(admission({ env: { CODEX_HOME: home }, uid: process.getuid!(), deps: fake.deps }))
+      assertNoLeak(error)
+      expect((error as Error).message).toBe('Codex login home must be separate from all build inputs.')
+      expect(fake.events).toEqual([])
+    })
+
+  test.skipIf(!mkfifoAvailable())('Codex descriptor rejects FIFO without waiting for a writer (requires mkfifo)', () => {
+    const fifo = join(root, 'auth.json')
+    makeFifo(fifo)
+    const child = runInFakeHome({ home: root, modulePath: join(import.meta.dir, '../scripts/codex-login.ts'),
+      input: fifo, timeoutMs: 2000, tools: [], call: `
+        const { assertNoLeak } = await import(${JSON.stringify(join(import.meta.dir, 'test-helpers/credentials.ts'))})
+        try { mod.realCodexLoginDeps(() => { throw new Error() }).readConfig(input) } catch (error) {
+          assertNoLeak(error)
+          if (!(error instanceof Error) || error.message !== ${JSON.stringify(configUnavailable)}) throw new Error('unexpected config FIFO failure')
+          console.log(error.message)
+        }
+        try { mod.readCodexLogin(input) } catch (error) {
+          assertNoLeak(error)
+          if (!(error instanceof Error) || error.message !== mod.CODEX_LOGIN_RECOVERY) throw new Error('unexpected FIFO failure')
+          console.log(error.message)
+        }` })
+    expect(child.observedHomedir).toBe(root)
+    assertNoLeak(child)
+    expect(child.status).toBe(0)
+    expect(child.payloadStdout).toBe(configUnavailable + '\n' + CODEX_LOGIN_RECOVERY + '\n')
+    expect(child.stderr).toBe('')
   })
 
-  test.each(['symlink', 'directory', 'malformed', 'oversize'] as const)('descriptor reader rejects a fake %s login without exposing its bytes', kind => {
+  test.each(['symlink', 'directory', 'hardlink', 'malformed', 'oversize'] as const)('descriptor reader rejects a fake %s login without exposing its bytes', kind => {
     const fixture = makeFakeCodexHome(root)
     const target = join(root, 'target')
     if (kind === 'symlink') { unlinkSync(fixture.auth); writeFileSync(target, '{}'); symlinkSync(target, fixture.auth) }
     if (kind === 'directory') { unlinkSync(fixture.auth); mkdirSync(fixture.auth) }
+    if (kind === 'hardlink') linkSync(fixture.auth, target)
     if (kind === 'malformed') writeFileSync(fixture.auth, fakeToken('', 'invalid-json'))
     if (kind === 'oversize') writeFileSync(fixture.auth, ' '.repeat(1024 * 1024 + 1))
     let error: unknown
     try { readCodexLogin(fixture.auth) } catch (caught) { error = caught }
-    expect(error).toBeInstanceOf(Error)
     assertNoLeak(error)
+    expect(error).toMatchObject({ message: CODEX_LOGIN_RECOVERY })
   })
 
   test('descriptor reader accepts only scratch JSON and reports its identity without copying it', () => {

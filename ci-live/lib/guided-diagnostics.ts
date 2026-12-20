@@ -1,6 +1,6 @@
 /** The only native failure/state fields allowed across the container boundary.
  * Both sides validate this vocabulary; no error, pane or transcript is input. */
-import { GUIDED_TURN_LIMIT, validGuidedCodex, type GuidedSpec, type GuidedProjection } from './guided-setup.ts'
+import { GUIDED_TURN_LIMIT, validGuidedAuth, validGuidedCodex, type GuidedSpec, type GuidedProjection } from './guided-setup.ts'
 import { rawViolations } from './guided-files.ts'
 import { Redactor } from './redact.ts'
 
@@ -54,13 +54,14 @@ export function guidedFailureReason(phase: GuidedPhase, value: unknown, secrets:
 export function safeGuidedState(value: unknown, secrets: readonly string[], spec?: GuidedSpec): string | undefined {
   const v = object(value)
   if (v.codex !== undefined && (!spec || !validGuidedCodex(spec, v.codex))) return undefined
+  if (v.auth !== undefined && (!spec || !validGuidedAuth(spec, v.auth, 'partial'))) return undefined
   const row = (value: unknown) => {
     const r = object(value)
     return { instance_id: identifier(r.instance_id), session_id: identifier(r.session_id),
       state: member(r.state, GUIDED_AD_STATES), launch_started_at: timestamp(r.launch_started_at), state_changed_at: timestamp(r.state_changed_at) }
   }
   const projected = { ...guidedFailureMetadata(v), wizard: row(v.wizard), bot: row(v.bot),
-    codex: v.codex,
+    codex: v.codex, auth: v.auth,
     startedAt: timestamp(v.startedAt), updatedAt: timestamp(v.updatedAt) }
   const text = JSON.stringify(projected, null, 2) + '\n'
   if (Buffer.byteLength(text) > GUIDED_STATE_MAX_BYTES || rawViolations(text, secrets)) return undefined
@@ -79,6 +80,8 @@ export function readGuidedState(value: unknown, secrets: readonly string[], spec
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
     const text = safeGuidedState(parsed, secrets, spec)
     if (finish && (!spec || !validGuidedCodex(spec, finish.codex) || !validGuidedCodex(spec, parsed.codex) || text !== value
+      || !validGuidedAuth(spec, finish.auth) || !validGuidedAuth(spec, parsed.auth)
+      || JSON.stringify(parsed.auth) !== JSON.stringify(finish.auth)
       || parsed.phase !== 'finish' || parsed.wizard?.instance_id !== finish.wizard.instance
       || parsed.wizard?.session_id !== finish.wizard.session || parsed.bot?.instance_id !== finish.bot.instance
       || parsed.bot?.session_id !== finish.bot.session)) return undefined

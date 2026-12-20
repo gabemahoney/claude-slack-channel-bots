@@ -1,5 +1,6 @@
 /** Test 78 failure snapshots and slow-turn diagnostics. Importing performs no I/O or native calls. */
 import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, realpathSync, writeFileSync } from 'node:fs'
+import { createConnection } from 'node:net'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 import { BOT_LEGS, BOT_SLACK_TOOLS, botAssertionState, botSelector, botReadinessReason, botShimOptions, recentReasons } from '../integration/fixtures/codex-bot-records.ts'
 import { shimCommand, shimWords } from '../integration/fixtures/transcript-receipts.ts'
@@ -244,6 +245,8 @@ function slowTurns(rollout: ReturnType<typeof projectCodexRollout>, window: LegW
 export async function captureBotFailureEvidence(options: {
   root: string; home: string; directory: string; stateDir: string; shimLog: string
   row: (id: string) => Promise<string>; redact: (text: string) => string
+  scan?: (value: string | Buffer) => void
+  stage?: (name: string, text: string) => void
   leg?: LegWindow
 }, env: NodeJS.ProcessEnv): Promise<{ files: number; bytes: number; incomplete: boolean }> {
   const root = realpathSync(options.root), destination = resolve(options.directory)
@@ -251,7 +254,7 @@ export async function captureBotFailureEvidence(options: {
   // an existing parent alias. A failed snapshot remains available to the scan.
   if (realpathSync(dirname(destination)) !== dirname(destination)) throw new Error('unsafe-evidence-destination')
   const slowOnly = options.leg?.slowOnly
-  if (!slowOnly) mkdirSync(destination, { mode: 0o700 })
+  if (!slowOnly && !options.stage) mkdirSync(destination, { mode: 0o700 })
   let files = 0, bytes = 0, visited = 0, incomplete = false
   const debug = debugLogRedactor(env)
   const redact = (text: string) => options.redact(scrubDiagnosticText(text.split('\n').map(debug).join('\n'), env))
@@ -260,6 +263,8 @@ export async function captureBotFailureEvidence(options: {
     return part !== '' && !part.startsWith('..') && !part.startsWith('/') && realpathSync(path) === path
   }
   const keep = (name: string, text: string) => {
+    options.scan?.(name)
+    options.scan?.(text)
     if (files >= BOT_FAILURE_MAX_FILES || bytes >= BOT_FAILURE_TOTAL_BYTES) { incomplete = true; return }
     // Redacting encoded JSON can consume the backslash before a closing quote.
     // Scrub decoded strings (including keys) and only then serialize them.
@@ -282,6 +287,12 @@ export async function captureBotFailureEvidence(options: {
     const length = Buffer.byteLength(text)
     if (length > BOT_FAILURE_FILE_BYTES || bytes + length > BOT_FAILURE_TOTAL_BYTES) { text = WITHHELD; incomplete = true }
     if (bytes + Buffer.byteLength(text) > BOT_FAILURE_TOTAL_BYTES) return
+    options.scan?.(text)
+    if (options.stage) {
+      options.stage(name, text)
+      files++; bytes += Buffer.byteLength(text)
+      return
+    }
     const path = join(destination, name)
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
     const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600)
@@ -311,6 +322,7 @@ export async function captureBotFailureEvidence(options: {
       // Drop partial boundary lines before decoding. A byte limit may
       // split a multibyte Slack message even when all intact rows are valid.
       let data = buffer.subarray(0, length)
+      options.scan?.(data)
       if (log) {
         if (offset) data = data.subarray(data.includes(10) ? data.indexOf(10) + 1 : data.length)
         if (data.length && data.at(-1) !== 10) { data = data.subarray(0, data.lastIndexOf(10) + 1); incomplete = true }
@@ -337,7 +349,9 @@ export async function captureBotFailureEvidence(options: {
         if (binding?.instance !== 'cscb_codex78' || typeof binding.session !== 'string'
           || typeof binding.path !== 'string' || !binding.path.endsWith('.jsonl') || !underRoot(home)) throw new Error()
         if (sessions.has(binding.session)) return
-        const rollout = projectCodexRollout(readCodexCapture(home, binding.path), binding.session)
+        const bytes = readCodexCapture(home, binding.path)
+        options.scan?.(bytes)
+        const rollout = projectCodexRollout(bytes, binding.session)
         sessions.add(binding.session)
         if (rollout.incomplete) incomplete = true
         tails.push(...slowTurns(rollout, window, latest))
@@ -350,7 +364,7 @@ export async function captureBotFailureEvidence(options: {
       for (const binding of saved) visit(binding, !current && binding === saved.at(-1))
     } catch { incomplete = true }
     if (!tails.length) return
-    if (slowOnly) mkdirSync(destination, { mode: 0o700 })
+    if (slowOnly && !options.stage) mkdirSync(destination, { mode: 0o700 })
     if (tails.length > BOT_FAILURE_SUMMARY_ROWS) incomplete = true
     tails.sort((a, b) => a.startedAt - b.startedAt)
     keep('codex-rollout-tail.json', JSON.stringify(tails.slice(-BOT_FAILURE_SUMMARY_ROWS)) + '\n')
@@ -402,6 +416,7 @@ export async function captureBotFailureEvidence(options: {
   for (const id of ['cscb_codex78', 'cscb_peer78']) {
     try {
       const text = await options.row(id)
+      options.scan?.(text)
       if (Buffer.byteLength(text) > BOT_FAILURE_FILE_BYTES) throw new Error()
       const value = JSON.parse(text)
       if (value.instance_id !== id) throw new Error()
@@ -420,7 +435,9 @@ export async function captureBotFailureEvidence(options: {
     const binding = current ?? JSON.parse(read(join(root, 'codex-bot/bindings.json'))).at(-1)
     if ((!current && binding?.instance !== 'cscb_codex78') || typeof binding?.session !== 'string'
       || typeof binding.path !== 'string' || !binding.path.endsWith('.jsonl')) throw new Error()
-    const result = toolSummary(readCodexCapture(home, binding.path), binding.session)
+    const bytes = readCodexCapture(home, binding.path)
+    options.scan?.(bytes)
+    const result = toolSummary(bytes, binding.session)
     if (result.incomplete) incomplete = true
     return result.rows
   })
@@ -439,7 +456,7 @@ export async function captureBotFailureEvidence(options: {
       if (!underRoot(path)) throw new Error()
       const stat = lstatSync(path)
       if (stat.isDirectory()) {
-        mkdirSync(join(destination, name), { recursive: true, mode: 0o700 })
+        if (!options.stage) mkdirSync(join(destination, name), { recursive: true, mode: 0o700 })
         // Generated names are ASCII. Foreign/credential-shaped names never leave scratch.
         for (const entry of readdirSync(path).sort()) {
           // The remote export validator refuses these basenames regardless of
@@ -458,12 +475,46 @@ export async function captureBotFailureEvidence(options: {
   return { files, bytes, incomplete }
 }
 
-if (import.meta.main) {
-  try {
-    if (!existsSync('/etc/cscb-ci-image')) throw new Error()
-    const { codexContainment, under } = await import('./codex-guards.ts')
-    const paths = codexContainment(process.env, realpathSync)
-    const [directory, stateDir, shimLog, startUs, endUs, mode] = process.argv.slice(2)
+/** The one Test 78 owner keeps generations and pending exports in memory
+ * across CLI invocations. Only bounded commands travel over this socket. */
+export async function botLoginRequest(root: string, command: string, args: string[] = []) {
+  await new Promise<void>((resolve, reject) => {
+    const socket = createConnection(join(root, 'login.sock'))
+    const refuse = () => { socket.destroy(); reject(new Error('private-evidence-required')) }
+    let response = ''
+    socket.on('error', refuse)
+    socket.setTimeout(60000, refuse)
+    socket.on('connect', () => socket.end(JSON.stringify([command, ...args])))
+    socket.on('data', data => { response += data; if (response.length > 2) refuse() })
+    socket.on('end', () => response === 'ok' ? resolve() : refuse())
+  })
+}
+
+export function exportBotEvidence(pending: Map<string, Map<string, string>>, scan: (text: string) => void) {
+  for (const [directory, files] of pending) {
+    scan(directory)
+    for (const [name, text] of files) { scan(name); scan(text) }
+    if (realpathSync(dirname(directory)) !== dirname(directory)) throw new Error('unsafe-evidence-destination')
+  }
+  for (const [directory, files] of pending) {
+    if (!files.size) continue
+    mkdirSync(directory, { mode: 0o700 })
+    for (const [name, text] of files) {
+      const path = join(directory, name)
+      mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+      if (realpathSync(dirname(path)) !== dirname(path)) throw new Error('unsafe-evidence-destination')
+      writeFileSync(path, text, { flag: 'wx', mode: 0o600 })
+    }
+  }
+}
+
+export async function stageBotEvidence(paths: { root: string; home: string }, args: string[],
+    scan: (value: string | Buffer) => void, stage: (name: string, text: string) => void, onStopped: () => void) {
+    const { under } = await import('./codex-guards.ts')
+    const [abort, directory, stateDir, shimLog, startUs, endUs, mode] = args
+    const name = basename(directory!)
+    if (directory !== join('/test-results', BOT_FAILURE_DIRECTORY, name)
+        || !(name === 'exit' || BOT_LEGS.some(value => value === name))) throw new Error()
     const leg = startUs ? { from: Math.floor(Number(startUs) / 1000), until: Math.floor(Number(endUs) / 1000),
       slowOnly: mode === 'slow-only' } : undefined
     if (leg && (!Number.isSafeInteger(leg.from) || !Number.isSafeInteger(leg.until) || leg.from > leg.until)) throw new Error()
@@ -485,11 +536,26 @@ if (import.meta.main) {
           chunks.push(chunk)
         }
         if (await child.exited !== 0) throw new Error()
-        return Buffer.concat(chunks).toString('utf8')
+        const text = Buffer.concat(chunks).toString('utf8')
+        scan(text)
+        if (name === 'exit' && id === 'cscb_codex78') {
+          const value = JSON.parse(text)
+          if (value.instance_id === id && value.cwd === join(paths.root, 'work', 'codex78')
+              && ['codex', 'claude'].includes(value.agent) && value.state === 'ended') onStopped()
+        }
+        return text
       } finally { clearTimeout(timer) }
     }
-    const result = await captureBotFailureEvidence({ root: paths.root, home: paths.home, directory, stateDir, shimLog, leg, row, redact: redactSlackLogText }, process.env)
-    if (result.incomplete) console.error('recorded: codex-bot failure evidence incomplete')
+    return captureBotFailureEvidence({ root: paths.root, home: paths.home, directory, stateDir, shimLog, leg, row, scan, stage,
+      redact: redactSlackLogText }, { ...process.env, BOT_ABORT_AFTER_LEG: abort })
+}
+
+if (import.meta.main) {
+  try {
+    if (!existsSync('/etc/cscb-ci-image')) throw new Error()
+    const { codexContainment } = await import('./codex-guards.ts')
+    const paths = codexContainment(process.env, realpathSync)
+    await botLoginRequest(paths.root, 'retain', [process.env.BOT_ABORT_AFTER_LEG ?? '', ...process.argv.slice(2)])
   } catch {
     console.error('recorded: codex-bot failure evidence unavailable'); process.exitCode = 1
   }

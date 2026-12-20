@@ -17,6 +17,13 @@ actual="$("/opt/claude-code/$version/claude" --version)"
 [[ "${actual%% *}" == "$version" ]] || exit 1
 printf 'recorded: matrix native Claude %s\n' "$actual"
 export REAL_AGENT_CLAUDE_VERSION="$version"
+# Local jobs forward only CI names. The scheduler entry has already
+# translated its corresponding inputs inside the disposable container.
+if [[ -n "${CI_ANTHROPIC_API_KEY:-}" ]]; then
+    export ANTHROPIC_API_KEY="$CI_ANTHROPIC_API_KEY" ANTHROPIC_BASE_URL="${CI_ANTHROPIC_BASE_URL:-}" ANTHROPIC_MODEL="$CI_ANTHROPIC_MODEL"
+    export REAL_AGENT_AI_MODEL="${CI_ANTHROPIC_AI_MODEL:-$CI_ANTHROPIC_MODEL}"
+    unset CI_ANTHROPIC_API_KEY CI_ANTHROPIC_BASE_URL CI_ANTHROPIC_MODEL CI_ANTHROPIC_AI_MODEL
+fi
 [[ -n "${ANTHROPIC_MODEL:-}" ]] || exit 64
 # only AI invocations may use an explicitly selected model.
 # Refusal fallback stays disabled; a classifier stop never selects a model.

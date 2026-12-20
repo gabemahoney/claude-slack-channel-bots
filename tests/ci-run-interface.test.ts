@@ -201,7 +201,7 @@ describe('module properties', () => {
 
   test('runtime loads use built-ins and the import-safe Codex policy, with no production modules', () => {
     const specifiers = runtimeSpecifiers(stripComments(runnerSource()))
-    const allowed = (specifier: string): boolean => specifier.startsWith('node:') || specifier === 'bun' || specifier === 'bun:ffi' || specifier === './codex-login.ts' || specifier === './safe-docker-inspect.ts' || specifier === './lib/ad-latest.ts' || specifier === SHARED_MEMORY_MEASURE
+    const allowed = (specifier: string): boolean => specifier.startsWith('node:') || specifier === 'bun' || specifier === 'bun:ffi' || specifier === './codex-login.ts' || specifier === './codex-auth-evidence.ts' || specifier === './safe-docker-inspect.ts' || specifier === './lib/ad-latest.ts' || specifier === SHARED_MEMORY_MEASURE
 
     expect(specifiers.length).toBeGreaterThan(0)
     expect(specifiers.filter((specifier) => !allowed(specifier))).toEqual([])

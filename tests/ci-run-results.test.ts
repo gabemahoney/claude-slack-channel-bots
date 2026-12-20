@@ -28,11 +28,13 @@
  * SPDX-License-Identifier: MIT
  */
 
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
+import { withLoginReadSpies } from './test-helpers/login-read-spies.ts'
+import * as fs from 'node:fs'
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { CODEX_LOGIN_TARGET } from '../scripts/codex-login.ts'
+import { acquireCodexLogin, CODEX_LOGIN_TARGET } from '../scripts/codex-login.ts'
 import { decideReport, judgeVerdict, REPORT_EXIT_SELECTIVE_PASS, secretMask } from '../scripts/ci-verdict.ts'
 
 import { atomicTempFileName, checkResultsOwnership, readIntegrityEvidence, CANARY_FILE_NAME, CANARY_LENGTH, CI_LABEL, CI_LABEL_VALUE, CPUS_PER_SHARD, DEPENDENCY_FINGERPRINT_FILE_NAME, FAIL_PREFIX, formatHexRecord, formatResultFile, formatResultLine, formatResultSeconds, INJECTED_FAILURE_TEXT, injectedFailureLine, PACKAGE_SHA256_FILE_NAME, parseHexRecord, parseResultFileText, parseResultLine, parseResults, readFileText, readHexRecord, readResultFile, RESULT_FILE_NAME, RESULT_WORD_DONE, RESULT_WORD_END, RESULT_WORD_FAIL, RESULT_WORD_NOTRUN, RESULT_WORD_PASS, RESULT_WORD_START, RESULTS_FORMAT_VERSION, SHA256_HEX_LENGTH, SHARD_DIR_PREFIX, SHARD_MEMORY_CAP_BYTES, SHARD_PIDS_LIMIT, serializeResults, UNREADABLE_READING, VERDICT_FILE_NAME, WRITTEN_FILE_MODE, writeVerdictFile, type ResultEvent, type Results, type ScriptResult, createFaultController, driftBuildFailedReason, FAULT_POLL_INTERVAL_MS, faultStoppedShardFirstReason, faultText, fileNameNumberForm, leakMountTarget, parseCiArguments, parseFault, retagBuildFailedReason, runStoppedFirstReason, SCRIPT_LOG_SUFFIX, shardEndedFirstReason, shardLimitReachedFirstReason, shardNeverStartedReason, shardStartedWithoutItReason, tagMoveFailedReason, type Assignment, type Fault, type FaultController, type FaultNotice, type FiringRecord, type FiringState, type ShardCause, type ShardMount, type ShardStart } from '../scripts/ci-run.ts'
@@ -573,6 +575,9 @@ describe('shared runner helpers: results.json', () => {
     const codexNative = results.codexNative!
     for (const change of [
       { codexNative: undefined }, { codexNative: { ...codexNative, extra: true } },
+      ...[undefined, '/tmp', '/tmp:ro'].map(codexTmpfs => ({ shards: results.shards.map(shard => ({
+        ...shard, inspection: { ...shard.inspection, codexTmpfs },
+      })) })),
       { invocation: { ...results.invocation, args: ['test-2'] } }, { invocation: { ...results.invocation, selective: true } },
       { failures: [{ line: 'FAIL: synthetic', shard: 1 }] }, { skippedChecks: ['schedule-coverage'] },
     ]) {
@@ -1196,6 +1201,8 @@ describe('shard management: shard containers (to)', () => {
           const assigned = codex ? [realScriptFileName(1), 'test-999-fmk-real-codex.sh'] : [realScriptFileName(1), realScriptFileName([32, 44, 45, 65][index]!)]
           expect(valuesOf(spawn.argv, '--cpus')).toEqual([String(e9.shardCpus(assigned))])
           expect(valuesOf(spawn.argv, '--mount').filter(mount => mount.includes(CODEX_LOGIN_TARGET))).toHaveLength(codex ? 1 : 0)
+          expect(valuesOf(spawn.argv, '--tmpfs')).toEqual(codex ? [e9.CODEX_TMPFS] : [])
+          expect(valuesOf(spawn.argv, '--ulimit')).toEqual(codex ? ['core=0'] : [])
         }
         expect(env).toEqual(original)
       }
@@ -1405,6 +1412,7 @@ describe('shard management: shard containers (to)', () => {
       const rig = shardRig()
       const inspection: shardHelpers.FakeInspection = {
         imageId: PINNED_IMAGE_ID,
+        tmpfs: null, ulimits: null,
         mounts: [
           { source: rig.tarballPath, target: e9.INTEGRITY_TARBALL_MOUNT_TARGET, rw: false },
           { source: rig.shardDir(1), target: e9.INTEGRITY_RESULTS_MOUNT_TARGET, rw: true },
@@ -2792,6 +2800,8 @@ import * as integrityHelper from './test-helpers/ci-run.ts'
 import { assertNoLeak as integrityAssertNoLeak, fakeToken as integrityFakeToken, writtenFile as integrityWrittenFile, assertNoLeak } from './test-helpers/credentials.ts'
 import { createFakeClock as integrityCreateFakeClock, type FakeClock as IntegrityFakeClock, createFakeClock, type FakeClock } from './test-helpers/fake-clock.ts'
 import { makeFifo as integrityMakeFifo, mkfifoAvailable as integrityMkfifoAvailable } from './test-helpers/fifo.ts'
+import { spawnSync } from 'node:child_process'
+import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { treeSnapshot as integrityTreeSnapshot } from './test-helpers/tree-snapshot.ts'
 import { callsOf as integrityCallsOf, maskLiterals as integrityMaskLiterals, stripComments as integrityStripComments } from './test-helpers/source-audit.ts'
 
@@ -3108,13 +3118,20 @@ describe('integrity checks: integrity checks and secret-scan', () => {
     expect(outcome.skippedChecks).toEqual([])
   }
 
-  test.each(['valid', 'missing', 'readonly', 'wrong-source', 'directory', 'wrong-target', 'duplicate', 'ordinary-shard', 'extra-script'] as const)('E7: Codex mount %s is judged against its dedicated assignment', kind => {
+  test.each(['valid', 'no-tmpfs', 'wrong-tmpfs', 'scratch-bind', 'account-bind', 'config-bind', 'missing', 'readonly', 'wrong-source', 'directory', 'wrong-target', 'duplicate', 'ordinary-shard', 'extra-script'] as const)('E7: Codex mount %s is judged against its dedicated assignment', kind => {
     const codex = 'test-999-fmk-real-codex.sh'
     const run = integrityRun({ shards: 1, assigned: scripts => [[scripts.testOne, codex]] })
     const source = join(root, 'codex-home/auth.json')
     let inputs: IntegrityEntryInputs = { ...run.inputs, codexLoginSource: source }
     const mount = { source, target: '/run/codex-login/auth.json', readOnly: false }
-    inputs = withShard(inputs, 1, shard => withInspection(shard, inspection => ({ mounts: [...inspection.mounts, mount] })))
+    inputs = withShard(inputs, 1, shard => withInspection(shard, inspection => ({
+      codexTmpfs: kind === 'no-tmpfs' ? undefined : kind === 'wrong-tmpfs' ? '/tmp' : integrityRunner.CODEX_TMPFS,
+      mounts: [...inspection.mounts, mount],
+    })))
+    if (kind.endsWith('-bind')) inputs = withShard(inputs, 1, shard => withInspection(shard, inspection => ({
+      mounts: [...inspection.mounts, { source: kind === 'account-bind' ? root : join(root, 'codex-home'),
+        target: kind === 'scratch-bind' ? '/tmp/scratch/auth.json' : '/home/testuser/.codex', readOnly: true }],
+    })))
     if (kind === 'missing') inputs = withShard(inputs, 1, shard => withInspection(shard, inspection => ({ mounts: inspection.mounts.filter(item => item !== mount) })))
     if (kind === 'readonly') inputs = withShard(inputs, 1, shard => withInspection(shard, inspection => ({ mounts: inspection.mounts.map(item => item === mount ? { ...item, readOnly: true } : item) })))
     if (kind === 'wrong-source' || kind === 'directory') inputs = withShard(inputs, 1, shard => withInspection(shard, inspection => ({ mounts: inspection.mounts.map(item => item === mount ? { ...item, source: kind === 'directory' ? join(root, 'codex-home') : join(root, 'other-auth.json') } : item) })))
@@ -3126,6 +3143,21 @@ describe('integrity checks: integrity checks and secret-scan', () => {
     integrityAssertNoLeak(failures)
   })
 
+  // Test 78 selector retries and receipt mutations use the actual driver
+  // timeline through this gate reader in codex-bot-evidence.test.ts.
+  test.each([true, false])('Test 41 same-home handoff carries the native receipt across activation (%s)', carry => {
+    const script = realScriptFileName(41), rows = shardHelpers.fakeAuthRows(script)
+    const next = rows.findIndex(row => row.instance === 'cscb_codex_gate')
+    expect(rows[next - 1]).toMatchObject({ checkpoint: 'cleanup', persistenceVerified: true, nativeSpawnRecorded: true })
+    expect(rows[next]).toMatchObject({ checkpoint: 'before-activation', authPhase: 'absent', scratchConfigPresent: true })
+    rows[next]!.nativeSpawnRecorded = carry
+    const path = integrityRunner.shardScriptLogPath(root, script)
+    writeFileSync(path, [`recorded: codex-native ${JSON.stringify(integrityRunner.CODEX_RELEASE)}`, 'recorded: codex-model test/model:1',
+      ...shardHelpers.fakeAuthLines(script, 0, rows), ''].join('\n'))
+    expect(integrityRunner.hasCodexGateEvidence(root, script, 'test/model:1', 2)).toBe(carry)
+    integrityAssertNoLeak(integrityWrittenFile(path))
+  })
+
   test.each([41, 78])('result coverage requires complete, unique and bound driver records for Test %i', number => {
     const script = realScriptFileName(number), model = 'test/model:1'
     const run = integrityRun({ shards: 1, assigned: scripts => [[scripts.testOne, script]] })
@@ -3133,7 +3165,10 @@ describe('integrity checks: integrity checks and secret-scan', () => {
     const install = JSON.stringify(integrityRunner.CODEX_RELEASE)
     const gate = `recorded: codex-native ${install}\nrecorded: codex-model ${model}\n`
     const bot = `recorded: codex-bot native=${install} model=${model}\n`
-    const valid = number === 41 ? gate : bot
+    const native = number === 41 ? gate : bot
+    const auth = shardHelpers.fakeAuthLines(script).join('\n') + '\n'
+    const valid = native + auth
+    expect(integrityRunner.verifyCodexAuth(script, 0, auth.trimEnd().split('\n')).ok).toBe(true)
     const inputs = { ...run.inputs, codexModel: model, codexNative: { imageId: PINNED_IMAGE_ID, install: integrityRunner.CODEX_RELEASE } }
     const read = () => readIntegrityEvidence(run.runDir, [1], [], model)
     const coverage = (data: IntegrityEntryInputs = inputs) => integrityRunner.checkResultCoverage(data, read())
@@ -3144,7 +3179,12 @@ describe('integrity checks: integrity checks and secret-scan', () => {
       withShard(inputs, 1, shard => withInspection(shard, () => ({ imageId: foreign })))]) {
       expect(coverage(change)).toHaveLength(1)
     }
-    for (const log of ['', valid.trimEnd(), valid + valid, valid.replace(model, 'foreign'), valid.replace(install, '{}'),
+    expect(integrityRunner.hasCodexGateEvidence(run.shardDir(1), script, model, number === 41 ? 2 : 1)).toBe(true)
+    expect(integrityRunner.hasCodexGateEvidence(run.shardDir(1), script, model, 0)).toBe(false)
+    for (const log of [native, native + 'recorded: codex-auth-symlink true\n', valid.replace('"persistenceVerified":true', '"persistenceVerified":false'),
+      valid.replace('before-activation', 'activation'), valid.replace('"privateHome":true', '"privateHome":true,"privateHome":true'),
+      valid.replace('auth-cleaned true', 'auth-cleaned false'), valid.replace(script + ':0', script + ':1'),
+      valid.replace('before-removal', 'unknown'), valid + auth, '', valid.trimEnd(), valid + valid, valid.replace(model, 'foreign'), valid.replace(install, '{}'),
       valid.replace(integrityRunner.CODEX_RELEASE.version, '0.0.1'), number === 41 ? bot : gate, valid + 'recorded: codex-native invalid\n']) {
       writeFileSync(path, log)
       const failures = coverage()
@@ -3605,6 +3645,162 @@ describe('integrity checks: integrity checks and secret-scan', () => {
   // .S5: secret-scan, the masking writers and the runner log's masking.
 
   describe('secret-scan (check 12)', () => {
+    test.each(['symlink', 'hardlink', 'regular'].flatMap(kind => ['first use', 'after append'].map(phase => [kind, phase] as const)))(
+      'runner log refuses %s and stays closed after restoration (%s)', (kind, phase) => {
+        const started = phase === 'after append'
+        const login = integrityHelper.makeFakeCodexHome(root), errors: string[] = []
+        const path = join(newRunDir(), RUNNER_LOG_FILE_NAME), saved = join(root, 'saved')
+        const log = createRunnerLog(path, { onAppendError: reason => errors.push(reason) })
+        if (started) {
+          log('first')
+          expect(statSync(path).mode & 0o777).toBe(0o600)
+          fs.renameSync(path, saved)
+        }
+        if (kind === 'symlink') symlinkSync(login.auth, path)
+        else if (kind === 'hardlink') fs.linkSync(login.auth, path)
+        else {
+          writeFileSync(path, 'untouched')
+          // A new writer may adopt a private file. An active one may never switch inodes.
+          chmodSync(path, started ? 0o600 : 0o644)
+        }
+        log.childOutput('redirected')
+        expect(readFileSync(login.auth).equals(integrityHelper.fakeCodexGrant().bytes)).toBe(true)
+        if (kind === 'regular') expect(readFileSync(path, 'utf8')).toBe('untouched')
+        rmSync(path)
+        if (started) fs.renameSync(saved, path)
+        log.error(new Error('late'))
+        assertNoLeak({ errors, log: started ? integrityWrittenFile(path) : [] })
+        expect(errors).toEqual(Array(2).fill('Unsafe or unreadable output entry'))
+        if (started) expect(readFileSync(path, 'utf8')).toBe('first\n')
+        else expect(existsSync(path)).toBe(false)
+      })
+
+    test.each(['removed', 'incomplete', 'removal failed'] as const)('protected scan disposition: %s', kind => {
+      const run = newRunDir(), batch = join(run, 'batch')
+      const token = integrityHelper.fakeCodexGrant('rotated').json.tokens.refresh_token
+      const raw = join(batch, 'raw'), safe = join(batch, 'safe')
+      mkdirSync(batch, { mode: 0o700 })
+      writeFileSync(raw, token)
+      writeFileSync(safe, 'retain only after a complete scan')
+      if (kind === 'incomplete') fs.linkSync(raw, join(batch, 'alias'))
+      // Simulate both a refused unlink and a failed recursive cleanup, even as root.
+      const unlink = fs.unlinkSync, remove = fs.rmSync
+      const file = spyOn(fs, 'unlinkSync').mockImplementation(path => {
+        if (kind === 'removal failed' && path === raw) throw new Error('unlink failed')
+        unlink(path)
+      })
+      const tree = spyOn(fs, 'rmSync').mockImplementation((path, options) => {
+        if (String(path).startsWith(join(root, '.cscb-withheld-'))) throw new Error('cleanup failed')
+        remove(path, options)
+      })
+      try {
+        const failures = integrityRunner.secretScan(batch, [token], null, null, true, run)
+        assertNoLeak({ failures, retained: integrityWrittenFile(run) })
+        expect(readdirSync(run)).toEqual(['batch'])
+        expect(statSync(batch).mode & 0o777).toBe(0o700)
+        expect(failures).toEqual([integrityFailure('secret-scan', kind === 'removed' ? 'raw' : 'Unsafe or unreadable output entry', null)])
+        const siblings = readdirSync(root).filter(name => name.startsWith('.cscb-withheld-'))
+        if (kind === 'removed') {
+          expect(readdirSync(batch)).toEqual(['safe'])
+          expect(siblings).toEqual([])
+          return
+        }
+        expect(readdirSync(batch)).toEqual([])
+        expect(siblings).toHaveLength(1)
+        const isolated = join(root, siblings[0]!)
+        expect(statSync(isolated).mode & 0o777).toBe(0o700)
+        expect(readFileSync(join(isolated, 'rejected/raw'), 'utf8') === token).toBe(true)
+        expect(readFileSync(join(isolated, 'rejected/safe'), 'utf8')).toBe('retain only after a complete scan')
+      } finally { tree.mockRestore(); file.mockRestore() }
+    })
+
+    test('late reads and runner logs refuse a linked parent even with safe or absent leaves', async () => {
+      const login = integrityHelper.makeFakeCodexHome(root), alias = join(newRunDir(), 'redirect')
+      const error = 'Unsafe or unreadable output entry', errors: string[] = []
+      const log = createRunnerLog(join(alias, RUNNER_LOG_FILE_NAME), { onAppendError: reason => errors.push(reason) })
+      const saved = join(login.home, RESULT_FILE_NAME)
+      writeFileSync(saved, 'done\n', { mode: 0o600 })
+      symlinkSync(login.home, alias)
+      await withLoginReadSpies(saved, (reads, clear) => {
+        expect(readFileText(saved)).toEqual({ kind: 'text', text: 'done\n' })
+        expect(reads('file')).toBeGreaterThan(0)
+        clear()
+        const result = readResultFile(alias), text = readFileText(join(alias, 'auth.json'))
+        assertNoLeak({ result, text })
+        expect(reads()).toBe(0)
+        expect(result).toEqual({ kind: 'unreadable', error })
+        expect(text).toEqual({ kind: 'unreadable', error })
+      })
+      log('first')
+      createRunnerLog(join(alias, RESULT_FILE_NAME), { onAppendError: reason => errors.push(reason) })('append')
+      expect(existsSync(join(login.home, RUNNER_LOG_FILE_NAME))).toBe(false)
+      expect(readFileSync(saved, 'utf8')).toBe('done\n')
+      rmSync(alias)
+      mkdirSync(alias)
+      log('restored')
+      assertNoLeak({ errors, restored: integrityWrittenFile(alias) })
+      expect(errors).toEqual([error, error, error])
+      expect(readdirSync(alias)).toEqual([])
+      expect(readFileSync(login.auth).equals(integrityHelper.fakeCodexGrant().bytes)).toBe(true)
+    })
+
+    test.each(['symlink', 'hardlink'] as const)('late %s to a successor login never supplies result, log or evidence bytes', async kind => {
+      const login = integrityHelper.makeFakeCodexHome(root), uid = process.getuid!()
+      const lock = integrityHelper.makeFakeCodexLogin(createFakeClock(), uid, login.auth)
+      const lease = await acquireCodexLogin({ env: login.env, uid, deps: lock.deps })
+      const run = newRunDir(), script = realScriptFileName(1)
+      const events = [startEvent(script), endEvent(script, 'pass', 1), DONE_EVENT]
+      const dir = writeShardDir(run, { shard: 1, resultFile: events, canary: canaryOf(1), scriptLogs: { [script]: 'safe\n' } })
+      const log = integrityRunner.shardScriptLogPath(dir, script)
+      const status = () => integrityRunner.protectedShardStatus(dir, [script], { kind: 'events', events })
+      const scan = (values: string[], discard = false) => integrityRunner.secretScan(dir, values, null, null, discard)
+      await lease.close({ retire: async () => true, scan: async () => scan(lease.secretValues(), true).length === 0 })
+      expect(lock.held()).toBe(false)
+      expect(lock.releases()).toBe(1)
+      const reads = lock.reads(), stale = lease.secretValues()
+      login.writeLogin('successor')
+      const successor = integrityHelper.fakeCodexGrant('successor')
+      const fresh = Object.values(successor.json.tokens)
+      expect(stale.includes(login.tokens.refresh) && fresh.every(token => !stale.includes(token))).toBe(true)
+      const names = [CANARY_FILE_NAME, RESULT_FILE_NAME, logName(script)].sort()
+      await withLoginReadSpies(log, (reads, clear) => {
+        const clean = readIntegrityEvidence(run, [1]).shards[0]!
+        expect(clean.resultFile).toEqual({ kind: 'events', events })
+        expect(clean.canary).toEqual({ kind: 'value', value: canaryOf(1) })
+        expect(status().safe).toBe(true)
+        expect(scan(stale)).toEqual([])
+        expect(reads('file')).toBeGreaterThan(0)
+        expect(reads('chunk')).toBeGreaterThan(0)
+        assertNoLeak(clean)
+        for (const name of names) {
+          const path = join(dir, name)
+          rmSync(path)
+          if (kind === 'symlink') symlinkSync(login.auth, path)
+          else fs.linkSync(login.auth, path)
+        }
+        clear()
+        const result = readResultFile(dir), text = readFileText(log), late = status()
+        const evidence = readIntegrityEvidence(run, [1], fresh).shards[0]!
+        const scans = [scan(stale), scan(fresh)], protectedScan = scan(stale, true)
+        expect(reads()).toBe(0)
+        assertNoLeak({ result, text, late, evidence, scans, protectedScan })
+        const error = 'Unsafe or unreadable output entry'
+        expect(result).toEqual({ kind: 'unreadable', error })
+        expect(text).toEqual({ kind: 'unreadable', error })
+        expect(late.safe).toBe(false)
+        expect(evidence.resultFile).toEqual({ kind: 'unreadable', error: kind === 'symlink' ? 'not a regular file' : error })
+        expect(evidence.dir).toEqual({ kind: 'listed', entries: names.map(path => ({
+          path, type: kind === 'symlink' ? 'symlink' : 'file', error: kind === 'symlink' ? null : error, text: null, heldCanaries: null,
+        })) })
+        // Ordinary scans inspect only the link text. Protected scans refuse both kinds.
+        const expected = kind === 'symlink' ? [] : [integrityFailure('secret-scan', names.join(', ') + ' not readable', null)]
+        expect(scans).toEqual([expected, expected])
+        expect(protectedScan).toEqual([integrityFailure('secret-scan', error, null)])
+      })
+      expect(lock.reads()).toBe(reads)
+      expect(readFileSync(login.auth).equals(successor.bytes)).toBe(true)
+    })
+
     /** Shard k's docker.log with `text` added. */
     const inDockerLog = (k: number, text: string): RunChange['files'] => ({ [k]: (clean: ShardDirSpec) => ({ ...clean, dockerLog: `${clean.dockerLog}${text}\n` }) })
     const inRunnerLog = (text: string) => (run: IntegrityRun): void => run.inputs.log(`a line before the scan: ${text}`)
@@ -3673,15 +3869,41 @@ describe('integrity checks: integrity checks and secret-scan', () => {
     test('an entry named after a value never shows it: every line from the entry is masked, checks 1–11 included', () => {
       expectFailures({ files: { 1: (clean) => ({ ...clean, foreignFiles: { [SECRETS.key]: `${SECRETS.key}\n` } }) } }, () => [
         integrityFailure('results-ownership', `${shardName(1)} holds the file ${P}, which is not one of its files`, 1),
-        integrityFailure('secret-scan', `${shardName(1)}/${P}`, null),
+        integrityFailure('secret-scan', 'credential in evidence name', null),
       ])
     })
 
-    test.skipIf(!integrityMkfifoAvailable())('a file the scan cannot read (a FIFO, named after a value) gives the not-readable failure, and its runner-log line is masked (skipped where mkfifo is missing)', () => {
-      const { outcome } = entryWith({ disk: (run) => integrityMakeFifo(join(run.runDir, PACKAGE_DIR_NAME, SECRETS.ghToken)) })
-      expect(outcome.failures).toEqual([integrityFailure('secret-scan', `${PACKAGE_DIR_NAME}/${P} not readable`, null)])
-      expect(outcome.logAdded).toContain(`${PACKAGE_DIR_NAME}/${P}`)
-    })
+    for (const kind of ['ordinary', 'credential']) {
+      test.skipIf(!integrityMkfifoAvailable())(`refuse a ${kind} FIFO name without blocking (requires mkfifo)`, () => {
+        const name = kind === 'ordinary' ? kind : SECRETS.ghToken
+        const { inputs, runDir } = integrityRun()
+        integrityMakeFifo(join(runDir, PACKAGE_DIR_NAME, name))
+        const logBefore = readFileSync(inputs.log.path, 'utf8')
+        // A regression to a blocking open must fail only this case. Rebuild
+        // the actual log writer in the child and keep the inputs off argv.
+        const program = `
+          import { runIntegrity, createRunnerLog } from ${JSON.stringify(INTEGRITY_RUNNER_PATH)}
+          const inputs = JSON.parse(await Bun.stdin.text())
+          console.log(JSON.stringify(runIntegrity({ ...inputs, log: createRunnerLog(inputs.log) })))
+        `
+        const child = spawnSync(process.execPath, ['--no-env-file', '-e', program], {
+          cwd: root, env: hostSafeChildEnv(root, { tools: [] }), timeout: 2000, encoding: 'utf8',
+          input: JSON.stringify({ ...inputs, log: inputs.log.path }),
+        })
+        integrityAssertNoLeak({ stdout: child.stdout, stderr: child.stderr, error: child.error })
+        expect(child.signal).toBeNull()
+        expect(child.error).toBeUndefined()
+        expect(child.status).toBe(0)
+        const logAfter = readFileSync(inputs.log.path, 'utf8')
+        expect(logAfter.startsWith(logBefore)).toBe(true)
+        const outcome = { ...JSON.parse(child.stdout), logAdded: logAfter.slice(logBefore.length) }
+        const reason = name === 'ordinary' ? `${PACKAGE_DIR_NAME}/ordinary not readable` : 'credential in evidence name'
+        expect(outcome.failures).toEqual([integrityFailure('secret-scan', reason, null)])
+        if (name === 'ordinary') expect(outcome.logAdded).toContain(`${PACKAGE_DIR_NAME}/ordinary`)
+        else expect(outcome.logAdded).toBe('')
+        integrityAssertNoLeak({ failures: outcome.failures, log: outcome.logAdded })
+      })
+    }
 
     test('while the entry runs, no scanned file but the runner log changes', () => {
       const run = integrityRun({ files: { 1: (clean, { testOne }) => ({ ...clean, dockerLog: `${SECRETS.key}\n`, scriptLogs: { ...clean.scriptLogs, [testOne]: `${SECRETS.ghToken}\n` } }) } })

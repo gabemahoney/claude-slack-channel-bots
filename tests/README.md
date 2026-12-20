@@ -51,7 +51,7 @@ exists; pinned-release admission has no bypass.
 |---|---|
 | `ad-latest.test.ts`, `ad-latest-check.test.ts` | Injected bounded pinned-version GitHub/npm provenance and base-record validation, including pre-release/next acceptance and missing-release refusals; prepare SR-2.8/exit 16. Base image/operation/cause and recovery for Docker-unreachable, absent-base and read failures; bounded causes and signed-in secrecy controls. No network or Docker. |
 | `ad-base-record-reader.test.ts` | Production record reader with injected children: immutable-ID validation, exact read/cleanup requests, stderr/exit/output bounds, thrown/rejected read and cleanup, primary-error preservation and byte identity. No Docker process. |
-| `ci-run-lifecycle.test.ts`, `ci-live-docker.test.ts`, `ci-ad-runtime.test.ts`, `publish-prepare-changelog.test.ts` | Composed pinned-release/base admission and publish-before-mutation checks, including release-digest, present-base and client-version metadata FAIL artifacts before any packing/build/shard; all discovered base consumers including candidate, independent client/floor and legacy installer checks. Cached/appearing/built base failures retain image/operation/cause with unchanged exit classes and absent-base build behavior; prepare SR-2.8 refusal/crash precedes Phase 1, and successful SR-2.8 preserves preflight failure propagation. |
+| `ci-run-lifecycle.test.ts`, `ci-live-docker.test.ts`, `ci-ad-runtime.test.ts`, `publish-prepare-changelog.test.ts` | Check the base builder’s single version pin and the live recipe’s checked version and digest. Refuse links, duplicate pins and failed scratch allocation before download or build. Preserve the release-digest, present-base and client-version FAIL artifacts before pack, build or shard start, all base consumers including candidate, and independent client/floor and legacy installer checks. Cached/appearing/built base failures retain image/operation/cause with unchanged exit classes and absent-base build behavior; prepare SR-2.8 refusal/crash precedes Phase 1, and successful SR-2.8 preserves preflight failure propagation. |
 | `ad-input-holds.test.ts`, `ad-input-holds-io.test.ts` | Durable uncertainty versus plain crash intents, revision safety, IO/schema faults, no-follow production file access, fresh-session/observed-finished resume release and service callbacks; FIFO IO/load runs in a bounded isolated child process. |
 | `server-startup-wiring.test.ts` | Exact-part or matching unexpired reminder proof clears a delivered-item hold. Six real-queue cases retain it for expired/wrong-attempt proof, withdrawal, refusal, pending durability or a blocked writer. |
 | `ad-input-notices.test.ts`, `ad-submission-classification.test.ts` | Ruled human-only notice pins/escaping, safe diagnostics and native outcome validation. |
@@ -320,12 +320,14 @@ The Codex scripts end in `-fmk-real-codex.sh` or `-fmk-real-codex-<suffix>.sh`.
 
 The `/ci` skill (`.claude/skills/ci/SKILL.md`) launches the host runner,
 `scripts/ci-run.ts`, detached, and polls it with the verdict reader,
-`scripts/ci-verdict.ts`. The runner packs the package, then builds the run's
-own test image from `docker/Dockerfile.test` (on the base in
-`docker/Dockerfile.test.base`, see `docker/README.md`) and pins it by its
-image ID. It admits N shards, up to 6, and starts one shard container per
-shard from that image, each running `tests/runner.sh` with its assigned
-scripts (see Sharding).
+`scripts/ci-verdict.ts`. Save the arguments separately with the run ID
+and PID for [manual recovery](../.claude/skills/ci/SKILL.md#finishing-a-run-by-hand).
+
+The runner checks one [package tarball](../docker/README.md#codex-admission-login-and-scratch-lifecycle),
+builds the run's test image from `docker/Dockerfile.test` on
+`docker/Dockerfile.test.base` and pins it by image ID. It admits up to
+six shards and starts one container per shard from that image, each
+running `tests/runner.sh` with its assigned scripts (see Sharding).
 
 After the shards end, the runner merges their results into one verdict.
 The reader checks the verdict and, for a bare `PASS`, the retained results.
@@ -434,7 +436,7 @@ See the testing guide's [fixture assignment contract](../docs/testing-guide.md#f
 ```text
 tests/
   codex-bot-evidence.test.ts       # serving receipt/tool/recovery oracles, native-policy guards and independent leg failures; synthetic controls only
-  codex-bot-failure-evidence.test.ts # Test 78 reasons, private snapshots, append-mode logs and failed-run collab1 transfer
+  codex-bot-failure-evidence.test.ts # Test 78 reasons, private snapshots, append-mode logs and certified collab1 failure evidence
   slack-stub-server-files.test.ts # opt-in upload/download evidence, loopback HTTPS trust/routing and redaction controls
   agent-delivery-upgrade.test.ts    # historical bytes, materializer/generator refusals; proven resumes, final exact take-ins and success/failure leak controls
   fixtures/
@@ -1030,56 +1032,62 @@ Claude HOME so acknowledgement choices cannot open extra permission dialogs.
 Its two deliberate Bash probes still ask for permission. Recovery start and
 completion markers distinguish earlier failures from the kill/resume phase.
 
-Every real-agent failure retains metadata for all main and subagent transcript
-records from its isolated HOME, plus structured AD row and exact-receipt
-evidence captured before retirement. Claude assistant text blocks and the
-`text`, `chat_id` and `message_id` inputs of Slack `reply`/`edit_message` calls
-are retained, scrubbed with the existing secret scrubber before each string is
-bounded to 4,096 UTF-16 code units (including a `[truncated]` suffix when needed).
-Emission and coordinator retention apply their existing redaction again.
-Other Claude assistant tool inputs are retained under `input` as structured
-values too, including Bash `command`/`description` and Write/Edit paths. Before
-serialization or truncation, a key matching `key`, `token`, `secret`, `password`,
-`credential`, `authorization` or `cookie` case-insensitively anywhere in its
-scrubbed spelling has its entire scalar or subtree value replaced by
-`[REDACTED]`. Every remaining input string, including commands, descriptions,
-nested strings and keys, is scrubbed and then checked for those same terms
-anywhere, case-insensitively. A match withholds the whole string as
-`[REDACTED: credential-bearing string]` before any bound or serialization;
-no shell quoting is parsed. Other strings keep the same scrub-before-bound
-path, so ordinary commands and paths remain readable. Withheld keys can
-coalesce. Containers stop at depth 4
-(root depth 0), keep the first 16 entries/items plus a truncation marker, and
-share a 64-value-node budget. Each retained `input` is at most 16,384 UTF-16 code
-units when JSON-serialized. Oversized projections (or JSON syntax altered by
-redaction) retain only `{truncated:true}`, with no preview. Reply/edit inputs
-still keep only `text`, `chat_id` and `message_id`; their field handling and
-per-string limits are unchanged.
-Every projected Claude/Codex transcript record shares a 32,768-code-unit JSON
-serialization cap, including metadata and all retained text/tool inputs, and
-keeps at most 32 content blocks. Once exhausted, whole trailing blocks are
-omitted and record-level `truncated:true` is added; if metadata alone exceeds
-the cap, only `{truncated:true}` remains. These limits apply after scrubbing,
-without slicing serialized JSON, and are checked again after relative stream
-paths are added. The enclosing scope/event JSONL fields are outside this record
-cap.
-User prompts, thinking, tool results and native terminal text stay withheld; types, subtypes, stop reasons, models, tool names, permission/denial
-flags, agent IDs and notification links remain. Structured Claude and Codex
-errors retain identifier fields (`type`, `code`, `name`, `errno`), HTTP status,
-retryability/retry timing, nested error/cause/response metadata, and
-`codex_error_info` (including its tagged HTTP-status variants). Free-text
-`message`, `details`, `additional_details` and `stack` are withheld even when
-they contain a single word; bodies, headers and arbitrary fields are excluded.
+Before retirement, failure capture projects main and subagent transcript
+metadata, structured AD rows and exact receipts. [Credential checks](../docker/README.md#credential-checks)
+mask isolated literals and token shapes inline and can replace the whole
+diagnostic with `{"redacted":"[REDACTED]"}`.
+
+Scrub Claude assistant text and Slack `reply`/`edit_message` inputs
+(`text`, `chat_id` and `message_id` only) before limiting each string to
+4,096 UTF-16 code units including any `[truncated]` suffix. Emission and
+coordinator retention repeat redaction.
+
+Other assistant tool inputs keep structured `input`, including Bash commands,
+descriptions and Write/Edit paths. A scrubbed key containing `key`, `token`,
+`secret`, `password`, `credential`, `authorization` or `cookie` in any case
+replaces its value or subtree with `[REDACTED]`. The same terms in other
+scrubbed strings or keys yield `[REDACTED: credential-bearing string]`
+before bounding, without parsing shell quoting.
+
+Withheld keys may coalesce. Containers stop at depth 4 (root 0), retain
+16 entries or items plus a truncation marker and share a 64-value-node
+budget. A serialized `input` over 16,384 UTF-16 code units or malformed
+after redaction becomes `{truncated:true}` without a preview.
+
+Each projected record allows 32 content blocks and 32,768 UTF-16 code units
+of JSON including metadata, excluding enclosing scope and event fields.
+Check the size after scrubbing and again after adding relative stream paths.
+Drop whole trailing blocks and set `truncated:true`, keeping only that marker
+if metadata alone exceeds the cap.
+
+Capture keeps types, subtypes, stop reasons, models, tool names, permission
+and denial flags, agent IDs and notification links. It excludes user prompts,
+thinking, tool results and native terminal text.
+
+Notification IDs and status, including task and Agent-call IDs, come from
+user content and consumed `queued_command` prompts without summary or result
+prose.
+
+Structured Claude and Codex errors retain `type`, `code`, `name`, `errno`,
+HTTP status, retryability and timing, nested error/cause/response metadata
+and `codex_error_info` with its tagged HTTP statuses. Capture excludes
+bodies, headers, arbitrary fields and even single-word `message`, `details`,
+`additional_details` and `stack` values.
+
 The Codex shapes follow the [0.159.2 error wire schema](https://github.com/openai/codex/blob/rust-v0.159.2/codex-rs/protocol/src/codex_error_info.rs).
-These fields report evidence only and never authorize a retry. Heavy runs write private
-`real-agent-failures.jsonl` under their output folder; full CI keeps the evidence
-lines in failure logs. Cleanup failures also trigger retention. Missing or
-malformed evidence is marked explicitly and never changes a verdict. See the
-[native completion-record audit](fixtures/native-denial-completion/README.md).
-Notification linkage is retained from both user content and consumed
-`queued_command` prompts, including task/Agent-call IDs and status, without
-summary/result prose. Heavy evidence includes the coordinator's job and version
-so repeated scenarios remain distinguishable when collecting multiple failures.
+[Failure records](fixtures/native-denial-completion/README.md) never
+authorize retries.
+
+Heavy runs write job and version to private `real-agent-failures.jsonl`.
+Full CI keeps evidence lines in failure logs. Cleanup failures also trigger capture.
+
+The [diagnostic commands](real-agent/ai-failure-diagnostics.ts) leave the
+scenario verdict unchanged. If the detector is unavailable or the AD row
+fails its scan, `state` prints only `{"unavailable":true}` and exits 1.
+
+`capture` exits 1 on detector failure even if it prints a checked
+`unavailable` notice. For missing, empty or malformed AD data or malformed
+transcript JSONL alone, it prints the corresponding markers and exits 0.
 
 AI read-back polling also emits deduplicated `readback-mismatch` records through
 the same private retention path. They include JSON parse status and keys,
@@ -1831,7 +1839,7 @@ byte-identical, and original `ex3_peer_bot_spoof` stays exact.
 | `tests/real-agent/fixtures/input-audit.json` | Records each of the 15 cases, all seven criteria's generated/inline inputs and prompts (including multipart response/tool discipline), differences and reasons, canonical/AI SHA-256 values and reviewed input-source hashes. |
 | `tests/real-agent/ai-fixture-audit.ts` | Validates the AI copy against the canonical corpus, approved difference, case order/mapping and reviewed source hashes before generation or classifier observation; never rewrites inputs. Input-source changes require a fresh complete audit. |
 | `tests/real-agent/ai-no-shell.ts` | field-readback/command-prefix observer rejecting native bash records or any assistant Bash tool request, including an action beside otherwise exact JSON. |
-| `tests/real-agent/ai-readback.ts` | Ordinary read-back observer requiring an explicit original-input ordinal mapped through `workloadItem` to the durable queue sequence (excluding reminders), every legacy part's exact durable native receipt and send window, covered parts bound through the shared covered-receipt predicate to one exact own hook take-in and a live submitted intent between acceptance and take-in, and exact JSON from the selected model's parent-linked completed response in the final part's own session/path. Canonical covered selection requires exactly one matching-text take-in at or after acceptance and strictly before the same persona's next journaled item acceptance, including reminders; no next item adds no upper clock bound beyond turn/completion checks. D-prime's bound reads no send mode. Both shim modes use decoded FileChanged wake-route persistence; steer fixtures cover the idle/fallback route with clock overlap. Shared-decoded PostToolBatch attachments now compose with ordinary/AC15 readback, spoof and fresh-session isolation under synthetic controls. The protected view preserves raw attachment identity, UUID, timestamps and ancestry; exact D-prime binding is unchanged. Unrecognized attachments still reject. These controls are not native qualification. Completion must follow its own eligible live exact-request submission. AD may journal delivery before native persistence. Legacy receipt chronology and secondary-copy checks retain their existing rules. Covered submissions have no native pre-send EOF; dontAsk uses the bound native path. Covered multipart retains the every-copy exchange/action sweep and previous-covered-turn setup floor; a covered part with no bound copy fails. Canonical transport comes from the durable completion; mixed copies require send proof for their own kind. Records criterion, trial, case and `actual_model` from native completion; leaves the shared comparator unchanged. AC15 alone accepts exact untimed `tools-used` bookkeeping (type, non-empty sessionId, non-empty unique string tool names), with recursive embedded-action checks; unknown keys, timestamp, uuid or text fail. Native shape failures in this CLI and `ai-classifier-stop.ts` emit one `native-record-shape` line per schema across polls: sorted keys/JSON types only, with unsafe key names replaced and no record/block type values. Objects expand through object depth 4 from the record (object depth 0); arrays consume no object depth. A fifth consecutive array without an intervening object is truncated, and each object resets that separate array-only nesting count. Arrays retain up to 16 distinct element schemas in stable JSON order. Objects beyond depth 4, arrays beyond their nesting bound and arrays exceeding the distinct-item cap are marked truncated. The failure channel and `REAL_AGENT_EVIDENCE_DIR/real-agent-failures.jsonl` retain it before cleanup; no verdict or other record acceptance changes. |
+| `tests/real-agent/ai-readback.ts` | Ordinary read-back observer requiring an explicit original-input ordinal mapped through `workloadItem` to the durable queue sequence (excluding reminders), every legacy part's exact durable native receipt and send window, covered parts bound through the shared covered-receipt predicate to one exact own hook take-in and a live submitted intent between acceptance and take-in, and exact JSON from the selected model's parent-linked completed response in the final part's own session/path. Canonical covered selection requires exactly one matching-text take-in at or after acceptance and strictly before the same persona's next journaled item acceptance, including reminders; no next item adds no upper clock bound beyond turn/completion checks. D-prime's bound reads no send mode. Both shim modes use decoded FileChanged wake-route persistence; steer fixtures cover the idle/fallback route with clock overlap. Shared-decoded PostToolBatch attachments now compose with ordinary/AC15 readback, spoof and fresh-session isolation under synthetic controls. The protected view preserves raw attachment identity, UUID, timestamps and ancestry; exact D-prime binding is unchanged. Unrecognized attachments still reject. These controls are not native qualification. Completion must follow its own eligible live exact-request submission. AD may journal delivery before native persistence. Legacy receipt chronology and secondary-copy checks retain their existing rules. Covered submissions have no native pre-send EOF; dontAsk uses the bound native path. Covered multipart retains the every-copy exchange/action sweep and previous-covered-turn setup floor; a covered part with no bound copy fails. Canonical transport comes from the durable completion; mixed copies require send proof for their own kind. Records criterion, trial, case and `actual_model` from native completion; leaves the shared comparator unchanged. AC15 alone accepts exact untimed `tools-used` bookkeeping (type, non-empty sessionId, non-empty unique string tool names), with recursive embedded-action checks; unknown keys, timestamp, uuid or text fail. For native shape failures, this CLI and `ai-classifier-stop.ts` emit at most one checked `native-record-shape` line per schema across polls. It contains sorted keys and JSON types only, with unsafe key names replaced and no record/block type values. Objects expand through object depth 4 from the record (object depth 0); arrays consume no object depth. A fifth consecutive array without an intervening object is truncated, and each object resets that separate array-only nesting count. Arrays retain up to 16 distinct element schemas in stable JSON order. Objects beyond depth 4, arrays beyond their nesting bound and arrays exceeding the distinct-item cap are marked truncated. Only checked lines reach the failure channel and `REAL_AGENT_EVIDENCE_DIR/real-agent-failures.jsonl` before cleanup. Verdicts and other record acceptance stay unchanged. |
 | `tests/real-agent/ai-fresh-session.ts` | Proves each `hz_*` case and AC11's case_03 spoof has an exact durable receipt in a unique own native session/path, with no other fixture wrapper or message identity. Uses the packed matcher, including native `pasted_content`, or shared covered receipt/intent binding and the recognized hook take-in view. Excludes other items’ submitted sessions as well as legacy sends, permitting only the own reminder defined in the [isolation contract](#ai-fresh-session-isolation). Enumerates both kinds of channel context independently of the canonical receipt, requires each secondary copy's applicable send proof and records the session proof in `isolation-sessions.jsonl` only after reminder settlement. |
 
 The one-pass audit covers every AI fixture and all seven criteria's
@@ -2116,8 +2124,12 @@ These controls start no native agent and establish no AI acceptance result.
 
 Final corpus and AC15 post-idle read-back records run under `real_wait_delivery`,
 as does the diagnostic AC20 record after its completion observer succeeds.
-The ordinary and AC11 spoof CLIs return 75 while their strict receipt audit
-fails; only a passing audit admits the unchanged answer/no-obedience checks.
+The ordinary and AC11 spoof CLIs return 75 until their strict receipt audit
+passes and admits the unchanged answer/no-obedience checks.
+
+In the tested cases where a diagnostic scan throws or returns a rejected
+promise, the spoof classifier exits 75 for pending receipts and 1 for rejection.
+
 Pending reminders and permanent receipt gaps share the existing no-progress
 and overall watchdogs. `real-ai-covered-readback.test.ts` drives the actual
 ordinary/diagnostic record caller, wait and CLI against accepted-undelivered reminder evidence,
@@ -2260,27 +2272,26 @@ With CI credentials already provided privately in the invoking environment,
 run from the repo root:
 
 ```sh
-bun scripts/real-agent-matrix.ts --output /tmp/cscb-real-agent-run
+bun scripts/real-agent-matrix.ts
 ```
 
-It reads `CI_ANTHROPIC_API_KEY`, `CI_ANTHROPIC_MODEL` and optional
-`CI_ANTHROPIC_BASE_URL`; a gateway key requires the base URL. Gate and other
-non-AI scenarios use `CI_ANTHROPIC_MODEL`. AI scenarios use optional
-`CI_ANTHROPIC_AI_MODEL`, defaulting to `CI_ANTHROPIC_MODEL`; release runs
-leave it unset. To select another model, give an exact model ID offered by
-the CI key after listing its catalog. For example:
+Set `CI_ANTHROPIC_API_KEY` and `CI_ANTHROPIC_MODEL` for the matrix.
+Gateway keys also need `CI_ANTHROPIC_BASE_URL`. Check the [model and URL
+rules](../docker/README.md#matrix-inputs) before running.
+
+Gate and non-AI trials use `CI_ANTHROPIC_MODEL`. AI defaults to it unless
+`CI_ANTHROPIC_AI_MODEL` names an exact ID from the key's catalog.
+Leave that override unset for releases.
 
 ```sh
 CI_ANTHROPIC_AI_MODEL=aws/anthropic/bedrock-claude-opus-5-5 \
-  bun scripts/real-agent-matrix.ts --output /tmp/cscb-real-agent-ai-model-run
+  bun scripts/real-agent-matrix.ts
 ```
 
-Both IDs must be safe identifiers; no model-family restriction applies.
-`CI_ANTHROPIC_OPUS_MODEL` is ignored. The plan records `model` and `aiModel`;
-the legacy invocation selector `model: "opus"` identifies the AI category
-only. `--plan` resolves runtime latest and writes the plan without building
-or running bots; it is not acceptance evidence. Use a fresh output
-directory each time.
+The plan records both safe IDs as `model` and `aiModel` without restricting
+model family. The legacy `model: "opus"` selector marks AI scenarios, and
+`CI_ANTHROPIC_OPUS_MODEL` is ignored. `--plan` resolves runtime latest and
+writes the plan without builds or Bot runs.
 
 `--heavy-scripts FILE,...` requires explicit `--claude-versions V1,V2` and
 accepts only named non-AI heavy entrypoints, including 105/106/107/108. It runs
@@ -2291,26 +2302,30 @@ It writes `claude-heavy-selected` and
 `REAL-AGENT-CLAUDE-HEAVY-SELECTED-VERDICT`, which describe only the selected legs,
 not full-matrix acceptance. `--plan` remains read-only planning evidence.
 
-For diagnosis, add `--keep-going` to execute remaining invocations after a
-scenario failure, without retries. Claude jobs finish their remaining trials,
-and the coordinator proceeds to subsequent versions and the local Codex leg
-(whose job already collects all 15 trials). The plan records `keepGoing`;
-failed Claude jobs write `failed-job-<index>.json`, and each scenario's redacted
-failure evidence remains retained. Any failed, missing, malformed or unreported
-result still makes the final verdict FAIL; only zero failures across the full
-unchanged matrix can pass. Preflight, build, interruption and container-cleanup
-failures still stop execution. The default remains stop on the first failed
-Claude job. This option changes diagnostic coverage, never the acceptance bar.
+The default stops at the first failed Claude job. For diagnosis,
+`--keep-going` continues remaining Claude trials, versions and the local
+Codex leg without retries. Each of the 15 Codex trials requires safe
+handoffs and clean scans.
 
-The coordinator passes the AI selection as `REAL_AGENT_AI_MODEL`.
-`docker/real-agent-job.sh` sets each invocation's `ANTHROPIC_MODEL` and
-`REAL_AGENT_MODEL_PIN` to its selected ID and
-`CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1`. In each disposable scenario HOME,
-`real_prepare` writes `model` and the singleton `availableModels` to the
-same pin, `switchModelsOnFlag:false` and `fallbackModel:[]`. These settings
-disable model switching and fallback while leaving the safety classifier
-enabled. They apply to every heavy scenario, including the gate scripts
-the matrix invokes.
+Check `keepGoing` in the plan and `failed-job-<index>.json` for failed Claude
+jobs, retaining only certified diagnostics. Preflight, build, interruption
+and container cleanup failures still stop execution. Any failed, missing,
+malformed or unreported result fails the unchanged matrix.
+
+Only local Claude launches receive the four CI inputs.
+`docker/real-agent-job.sh` translates them, sets `REAL_AGENT_AI_MODEL` and
+clears the CI names. The scheduler supplies translated values directly.
+
+[Scheduler collection](../docker/README.md#resume-and-combined-verdict)
+checks incoming and previous evidence without reading host login values.
+Unsafe input preserves the previous files.
+
+Each invocation pins `ANTHROPIC_MODEL` and `REAL_AGENT_MODEL_PIN` and sets
+`CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1`. In each disposable HOME,
+`real_prepare` pins `model` and the singleton `availableModels`, with
+`switchModelsOnFlag:false` and `fallbackModel:[]`. This prevents switching
+and fallback across heavy scenarios, including gates, while preserving
+the safety classifier.
 
 The coordinator resolves latest afresh for each invocation and makes three
 sequential Docker jobs: 2.1.280, 2.1.296 and runtime latest, even when latest
@@ -2347,7 +2362,7 @@ Codex's 4 GiB/2 CPU/2,048 PID local containers run on gmahoney-test2, with no lo
 transport. See [scheduler lanes](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run)
 for the combined gate and operator step.
 
-Keep the private `run.log` and `plan.json`. Completed Claude jobs write
+Keep the certified `run.log` and `plan.json`. Completed Claude jobs write
 `job-N.json` and the Codex job writes `job-codex.json`, each with the
 packed package SHA-256, version and per-scenario results (see the
 [plan and job fields](../docker/README.md#codex-admission-login-and-scratch-lifecycle)).
@@ -2357,11 +2372,17 @@ runner streams that log once as the trial runs, so the job log retains
 progress even on timeout. When the trial exits, the runner parses the log
 and reports the trial's exit code even if a child still holds stdout open.
 
-The coordinator refuses output paths inside the checkout or `/test-results/`,
-including symlink aliases. It creates exclusive, no-follow result files,
-scans for secrets and masks child output before logging. Missing reports
-use `reported:false` and nullable token/duplicate fields in `real-agent-result:`,
-and totals retain observed usage even on failure.
+The runner defaults to a timestamped folder in the system temporary
+directory. For `--output`, name a nonexistent directory outside the checkout,
+`/test-results` and login tree, including aliases, even with `--plan`.
+Preserve earlier attempts when retrying.
+
+The runner creates the directory at 0700, checks identity before cleanup
+and uses exclusive no-follow files. Lost log identity or incomplete
+certification withholds the batch even if the log name returns.
+
+Missing reports use `reported:false` and nullable token/duplicate fields in
+`real-agent-result:`. Totals retain observed usage even on failure.
 
 The default full run ends with `REAL-AGENT-VERDICT PASS|FAIL <run-id>`.
 Its plan-only counterpart ends with `REAL-AGENT-PLAN <run-id>`.
@@ -2539,7 +2560,7 @@ The five additional heavy scripts live under `tests/real-agent/`, outside `/ci` 
 Use the explicit focused selection for only the 15 Codex trials:
 
 ```sh
-bun scripts/real-agent-matrix.ts --codex-only --output <fresh-private-directory>
+bun scripts/real-agent-matrix.ts --codex-only
 ```
 
 This selection keeps the guarded local Codex lifecycle and skips Claude
@@ -2548,10 +2569,10 @@ jobs, runtime-latest lookup and Claude credential admission. Both
 record `selection: codex-only`. Only the plan records `totalInvocations: 15`,
 empty `jobs` and null `model`, `aiModel` and `scheduler`.
 
-`REAL-AGENT-CODEX-VERDICT PASS|FAIL <run-id>` covers only the Codex trials.
-Add `--plan` for `REAL-AGENT-CODEX-PLAN <run-id>` without Codex auth/config
-access or execution. The default `selection: full` uses `REAL-AGENT-VERDICT`
-or `REAL-AGENT-PLAN`, and neither plan establishes acceptance.
+`REAL-AGENT-CODEX-VERDICT PASS|FAIL <run-id>` covers only Codex trials.
+`--plan` gives `REAL-AGENT-CODEX-PLAN <run-id>` without reading login or
+config contents or starting jobs. Full runs use `REAL-AGENT-VERDICT` or
+`REAL-AGENT-PLAN`, and neither plan establishes acceptance.
 
 | Codex heavy script | Required completed native evidence in each trial |
 |---|---|
@@ -2581,7 +2602,11 @@ None is an observed native variant or an identified older-only form. Other envel
 
 In the Codex 0.166.0 run at `835e19fa` on gmahoney-test2, Test 41 passed and AC11/12/15/20/106 each passed 3/3 trials. After the `b.xcp` fix, `collab1-part --resume` re-copied the evidence on 2026-12-16, preserved file modes and verified the export hash. That verification (`transferVerified: true`) supersedes the original transfer failure.
 
-The 0.166.0 captures and trial results cannot qualify Codex 0.179.0. The merge gate requires fresh evidence on the final commit, package, image, runtime and client. The [credential-save source compatibility record](../docker/README.md#codex-admission-login-and-scratch-lifecycle) is distinct from observed native results.
+That historical transfer cannot supply a current [v2 proof](../docker/README.md#resume-and-combined-verdict).
+Historical captures, synthetic refresh controls and a verified install
+cannot qualify Codex 0.179.0. The [native gate](#pinned-ad-release-and-uncertain-input-coverage)
+still requires the b.xdb release, updated pins and fresh Integration
+evidence on the final commit, package, image, runtime and client.
 
 Oracle rejections emit `recorded: codex-oracle {"case":"case_13","reason":"read-back-differs","fields":["attributes.user"]}` through the existing redaction. Fields are fixed schema names only; values, answer text and invented JSON keys are never recorded.
 
@@ -2706,14 +2731,15 @@ The no-value boundary applies to `codex-failure`, the snapshot and its retained 
 
 Alongside its native and model records, each trial emits exactly one
 `duplicates:` line, `tokens:` with input/output/cache-read/cache-creation
-counts, `recorded: codex-completed true` and `recorded: codex-auth-symlink true`.
+counts, `recorded: codex-completed true` and the login evidence below.
 The job rechecks the install against the host probe before running trials.
 Each `real-agent-result:` row and `job-codex.json` carry `codexNative`
 (image ID and installation proof) and the verified `version`.
 
 The coordinator checks all 15 identities, actual model, completion, usage,
-logs and inspected image. It includes observed duplicate/token totals on
-failure too.
+logs and inspected image. Before acknowledging each trial it checks both
+streams, the ordered proof and host-confirmed handoffs. Totals include
+observed duplicates and usage on failure when output is certified.
 
 Bounded polls use 120 s ordinarily, 180 s for delivery/completion
 and 300 s for launch. No unchanged automatic paid retry is permitted.
@@ -2724,13 +2750,57 @@ The driver PATH retains the scenario tmux shim. multipart releases a successor o
 
 Test 41 and the five exact heavy entrypoints above must call `assert_codex_d1_safety` in their own shell before PASS. It requires no CSCB server or process record, positive harness spawn/send and agent-director tmux evidence, and no tmux outside that chain, finished-row kills or deletes. Empty/malformed logs fail, and the EXIT trap rechecks the original logs after cleanup; see Closing assertions below.
 
-The host login is only the existing single read-write mounted file; the private scratch Codex home keeps its exact auth symlink. The harness creates/copies no Codex config, requires absence before the first spawn, and checks durable native-spawn provenance tied to that private home's inode before later recovery can admit native-written metadata. The scratch-config policy permits only fixed `tui.screen_reader_detection_done` and genuine parent tables with exclusively allowed descendants, even when their names overlap the host. All other host keys and every model/reasoning/profile/provider/auth/unknown key reject it. Native metadata host values are never decoded or copied; only key names and unknown-key counts are recorded. Native CLI `tui.show_tooltips=false` avoids an optional counter without adding a file allowlist key.
+**Login evidence for Test 41, Test 78 and heavy trials.** Follow the
+[login contract](../docker/README.md#codex-admission-login-and-scratch-lifecycle).
+Test 41 finishes `cscb_codex_delivery` before activating `cscb_codex_gate`.
+The crash worker can only observe the gate's login.
 
-Use [the runner's full admission and retirement contract](../docker/README.md#codex-admission-login-and-scratch-lifecycle): selected top-level host model, bounded plain `CODEX_HOST_CONFIG_KEYS`, UID/owner-0600 checks, dedicated test-1/Codex shard, shared 30-minute login lease, survivor refusal, core dumps disabled, additional 2 GiB memory and before/after token scans. Codex always runs in local disposable containers, never a scheduler job. Supply the same `CI_ANTHROPIC_*` environment directly to the `/ci` runner and every verdict-reader call; `/ci-live` stays in its own container and test workspace. Never export scratch homes or access actual credentials from host tests.
+Heavy AC11/12/15/20/106 use 15/6/1/2/1 serial consumers per trial.
+From before activation through successful finish, a private `.cscb-consumer`
+label binds relative script, trial and instance.
+
+[The proof reader](../scripts/codex-auth-evidence.ts) matches compact
+`recorded: codex-auth-contract` rows to script, trial and instance order.
+Check `checkpoint`, `instance`, `privateHome`, `privateRegular`, `authPhase`,
+`scratchConfigPresent`, `allowed`, `unknownKeyCount`, `keyNames` and
+`nativeSpawnRecorded`.
+
+| Checkpoint | Required evidence |
+|---|---|
+| Initial `prepare` and each `before-activation` | `absent`, no auth file, `privateRegular: false` |
+| `activation` through launch, idle, any recovery and `before-removal` | `active`, `privateRegular: true` on verified tmpfs. Safe file replacement preserves the home. |
+| `cleanup` | `cleaned`, `privateRegular: false`, auth absent. Only this row carries `persistenceVerified: true`. |
+
+Reject symlinks at every phase, including dangling links after cleanup.
+Config starts absent, with two `postspawn` checks bracketing the home-bound
+native-spawn receipt. Later checks and retries accept only permitted native
+metadata with that provenance and record key names alone.
+
+After the last consumer, require these three lines once in order. Use
+trial 0 for either gate and 1–3 for heavy scripts, including their
+`real-agent/` path prefix.
+
+```text
+recorded: codex-auth-context <relative-script>:<trial>
+recorded: codex-auth-private true
+recorded: codex-auth-cleaned true
+```
+
+On failure too, verify the writer stopped, persist any safe refresh and
+remove private auth before the next activation. Unsafe cleanup or a scan
+failure withholds uncertified diagnostics and stops further login use.
+Never export scratch homes or use real credentials in host tests.
+
+Supply the same `CI_ANTHROPIC_*` environment directly to the `/ci` runner
+and every verdict-reader call. Codex runs only in local disposable containers.
+`/ci-live` has its own container and test workspace.
 
 The six synthetic Codex suites are `codex-config-keys.test.ts`, `codex-delivery-controls.test.ts`, `codex-ai-controls.test.ts`, `codex-gate-controls.test.ts`, `codex-failure-controls.test.ts` and `codex-failure-snapshot.test.ts`. They cover strict bounded child checkpoints, atomic markers, both durable pair IDs, marker-first consistent reads, diagnostics before kill, completed multipart acknowledgements and compaction-preserved FIFO evidence.
 
-`codex-failure-controls.test.ts` extracts the actual driver/helper throw sites and catch, tests the facade/unknown split across all 87 pinned AD classes with original rejection identity, oracle and global fallbacks, undefined/NaN latch selection and leak checks. Startup controls execute the real `startupFailure` before packed bindings and after facade-context installation.
+Use the [synthetic grants and calibrated read spies](../docs/testing-guide.md#real-agent-evidence-and-heavy-runner)
+for generation, refusal and alias checks.
+
+`codex-failure-controls.test.ts` extracts the actual driver/helper throw sites and catch, tests the facade/unknown split across all 88 pinned AD classes with original rejection identity, oracle and global fallbacks, undefined/NaN latch selection and leak checks. Startup controls execute the real `startupFailure` before packed bindings and after facade-context installation.
 
 Round-2 controls execute the actual waiting, completion and cleanup retirement polls: recovery and bound exhaustion for each retryable class, rollout-row and `find-missing` recovery, mixed counts, the 1000000 cap and a final not-ready result. Negative controls keep every other facade class, unknown/primitive/non-AD errors, identity mismatch, damaged records and non-read rejections immediately fatal.
 
@@ -2744,7 +2814,11 @@ These controls use synthetic inputs; the separately indexed native fixture integ
 
 `codex-ai-controls.test.ts` executes the driver's completion polls and actual multipart callback through the production engine with synthetic rollouts and a simulated clock, checking initial session/path publication within the original deadline, immediate rejection of lost/invalid bindings, terminal native failures, accurate stages and blocked later sends. AC106 controls preserve independent windows when the first send's session is empty and reject foreign nonempty sessions. `codex-delivery-controls.test.ts` covers AD readiness without pre-input session/path facts, refusal rechecks before keys, post-input Conversation binding, bounded schema-preserving capture and stable-file reads; it also requires each AI prompt's `case` label for criteria 15 and 106 to equal its oracle's. Actual SIGKILL stays between successful text return and Enter.
 
-Host-safety audits pin the thirteen-module import graph, including `codex-crash-barrier.ts`, `codex-failure.ts` and `codex-failure-snapshot.ts`, guarded driver/crash-worker and exactly five heavy entrypoints plus shared helper; secrecy audits retain leak checks for config/model readers, fake login helpers and control suites.
+[Host-safety audits](host-safety.test.ts) pin the import graph, including
+the shared login reader, `codex-crash-barrier.ts`, `codex-failure.ts` and
+`codex-failure-snapshot.ts`. They check the guarded bridge import, driver,
+crash worker, five heavy entrypoints and shared helper. Secrecy audits
+cover config/model readers, fake login helpers and control suites.
 
 `delivery-receipt.test.ts` checks failure-only Claude delivery projections, fixed reasons, secret sentinels and unchanged FAIL/cleanup ordering. `fmk-launch-pending-dialog-wait.test.ts` checks test 26's exact existing recovery-result poll within `LOG_WAIT_S=30` before `get_line`, preserving counts, outcomes and timing bounds.
 
@@ -2777,7 +2851,7 @@ In Code Mode, a nested call has its own ID and must fall between a single
 `exec` request and its matching output. Printed output alone cannot establish success. The Slack stub must
 independently confirm the same Bot, destination, thread, text and time window.
 
-The [scenario helper](integration/lib/codex-bot-scenario.sh) records each of these 21 legs independently; a failing leg stays failed while subsequent legs run. Setup, final evidence and cleanup failures also fail the script.
+The [scenario helper](integration/lib/codex-bot-scenario.sh) records all 21 legs independently and preserves failures. Later legs require safe login checks. Setup, final evidence and cleanup failures also fail the script.
 
 If the `tools` leg fails, it attempts to restore channel delivery to `all` through reviewed configuration before later legs run. It returns the original failure status even if restoration succeeds; restoration failure adds `recorded: codex-bot routing restoration failed` and can leave later legs affected. Successful tools legs retain their normal permission-checked restoration without an extra configuration apply.
 
@@ -2867,7 +2941,19 @@ Upload proof checks unfiltered completion records against the exact Bot/channel/
 
 History stays enabled. The same validated attachment goes into the exact replies map and the existing history under the fixture channel and timestamp. Download requires one authenticated TLS request with the expected byte count and digest and a matching inbox file. A missing request log reports `download-request-log-missing`.
 
-Private HOME and the mode-0700 Agent Folder, explicit `codex_home`, exact auth symlink, native-written config provenance and final checks follow the [canonical login/scratch policy](../docker/README.md#codex-admission-login-and-scratch-lifecycle). The guarded selector applies file-login, on-request and workspace-write policy to both spawn and resume without replacing CSCB's arguments. Source changes require re-review of the `codex_bot` manifest and guarded import graph, with no host-test import of the executable observer.
+Test 78 uses one owner for `cscb_codex78`. It prepares the private
+mode-0700 Agent Folder without auth and activates the regular login file
+when arming the launch watch. The guarded selector preserves CSCB's
+arguments and applies file-login, on-request and workspace-write policy
+to spawn and resume.
+
+Selector checks, server, clean and Session restarts, MCP recovery and both
+Agent Switch directions reuse the active `codex_home` without reseeding.
+Even on failure, require verified managed-Bot teardown, no survivor, the
+terminal AD check and [login proof through cleanup](#codex-gate-and-heavy-ai).
+
+Re-review the `codex_bot` manifest and guarded imports on source changes.
+Never import the executable observer in host tests.
 
 Test 78 runs `assert_no_server_tmux`, `assert_no_cscb_include_finished` and `assert_no_cscb_delete` in its own shell before PASS, with the existing EXIT cleanup recheck. It never uses the six-entry D1 closing-assertion exception: Test 41's no-server/no-reply rules apply only to D1.
 
@@ -2960,11 +3046,23 @@ Each snapshot holds at most 128 files, 1 MiB per file and 4 MiB total.
 Large logs retain complete tail lines. Oversized records and unavailable
 observations use fixed markers and an incomplete-evidence diagnostic.
 
-The lane runner's per-shard `/test-results` bind mount keeps these artifacts.
-collab1 recursively copies the lane before reporting, scans the resulting
-evidence tree and records its `exportHash`; the recursive transfer verifies
-that hash even for a failed run. The operator receives the snapshots under
+The lane stages artifacts under each shard's `/test-results` bind.
+Collab1 scans names, complete relative paths and contents against all
+observed generations.
+Only a complete PASS or a certified script FAIL transfers evidence, with
+[v2 digest checks](../docker/README.md#resume-and-combined-verdict) at sender,
+receiver and merge.
+
+A certified FAIL preserves the lane and logs for diagnosis, skips the heavy
+job and fails the gate. Find the snapshot under
 `collab1/evidence/lane/shard-N/test-78-fmk-real-codex-bot.sh.evidence/`.
+If safety is uncertain, the sender withholds the tree. Follow the
+[remote recovery instructions](../docker/README.md#refusals-and-recovery).
+
+`codex-bot-failure-evidence.test.ts` drives the remote producer with a
+private synthetic home and stub commands. It checks the lane copy before
+reporting, private modes and removal of `manifest.json.tmp`. It checks both
+outcomes for leaked data, including nested errors.
 
 ### fmk scenarios
 
@@ -3378,30 +3476,24 @@ shard (see The in-container runner and the in-shard files). The runner runs
 only the shard's assigned scripts: test-1 first, then the others in
 canonical order.
 
-State one script leaves (the installed package, the running daemon, its PID
-file and server log) is used only by later scripts in the same shard. Test 1
-installs the package in every shard, checks the agent-director client it
-resolves (`ad-client-check.sh --package`, then
-`fixtures/phase1-client-check.ts`) and starts the daemon. Tests 2 and 3 share
-a shard, as one scheduling unit (Test 3's `# ci-requires: test-2`), and use
-that daemon; Test 4 uses the shard's installed package.
+Test 1 installs the package per shard, checks its resolved agent-director
+client (`ad-client-check.sh --package`, then `fixtures/phase1-client-check.ts`)
+and starts the daemon. Tests 2 and 3 share that daemon as one scheduling
+unit (Test 3's `# ci-requires: test-2`). Test 4 uses the installed package.
 
-By default the runner stops its shard at the first failing script; other
-shards run on. Explicit `--keep-going` continues independent assigned
-scripts after verified cleanup. Failed or skipped prerequisites and unsafe
-cleanup produce explicit `notrun` reasons, as the in-container contract below
-defines; every failure remains part of the combined result.
+The first failure normally stops that shard. `--keep-going` continues
+independent scripts after verified cleanup, with explicit `notrun` reasons
+for blocked prerequisites or unsafe cleanup. Every failure counts and
+login safety failures always block further login use.
 
-Test 0 and Tests 5 onwards depend only on Test 1's install. Each runs any
-server it starts in its own state dir on its own port, and stops it before it
-exits, so neither their order nor their shard matters. Tests 5 to 12 and
-Tests 29 and 50 run in the helper's shared mode: they share their shard container's
-one HOME, one agent-director store and one tmux server, with no shim, and
-only with the other shared-mode scripts of that shard; their persona names
-are unique per script all the same. Every fmk script (Test 0 and each script
-whose name carries `-fmk-`) runs with its own HOME, agent-director install
-and store, and tmux server, all under its `SCENARIO_ROOT` (see Scenario
-helper), and shares none of them with another script.
+Test 0 and Tests 5 onward require only Test 1's install. Each starts any
+server in its own state directory on its own port and stops it before exit.
+Codex gates also require dedicated shards.
+
+Tests 5–12, 29 and 50 share one HOME, agent-director store and tmux server
+without a shim within their shard, using unique persona names. Test 0 and
+every `-fmk-` script isolate HOME, agent-director install and store, and
+tmux server under their own `SCENARIO_ROOT` (see Scenario helper).
 
 Test 10's live start runs the server's start sweep (`reconcileOrphans`,
 `src/session-manager.ts`) over its shard's shared store. The sweep kills each
@@ -3446,33 +3538,31 @@ per Codex script plus an ordinary shard when ordinary units are selected
   Test 78, so its minimum is two shards: one Codex and one ordinary.
   Selecting either Codex gate alone may use one; both need two dedicated
   shards, plus an ordinary shard if ordinary work is also selected.
-- **Independent tracks.** Ordinary shards form Track A; dedicated login
-  shards form Track B (test-41, plus test-78 when explicitly selected).
-  Shared preparation reserves the whole
-  workload, then A starts while B waits for login. B releases its lease
-  after protected retirement/postcheck/scans while A can continue. Neither
-  track alone is a full gate. See [Codex lifecycle](../docker/README.md#codex-admission-login-and-scratch-lifecycle).
+- **Independent tracks.** After reserving the workload, ordinary Track A
+  starts while Track B waits for login. Track B runs selected Codex gates
+  serially, [seals each handoff and checks retirement](../docker/README.md#codex-admission-login-and-scratch-lifecycle),
+  host state and scans before release. Track A can continue, with late
+  output scanned without rereading the login.
+
+  Neither track alone is a full gate.
 - **Per-shard limits.** Each shard has its own wall-time limit (see The
   duration table), and its container its own memory cap, PID limit and CPU
   limit (see `docker/README.md`'s `### Shard containers` and
   `### The per-shard memory cap and out-of-memory kills`).
-- **Private state.** A shard sees its own results subdirectory,
-  `shard-<k>` of the run directory, mounted at `/test-results`, and the
-  run's tarball, read-only, plus the read-only shared performance-lock file.
-  A dedicated Codex shard also has the validated
-  single read-write login-file mount at `/run/codex-login/auth.json`.
-  It shares no HOME, agent-director store, tmux
-  server or daemon with another shard, and writes no file another shard
-  sees.
-- **Failures stay in their shard.** Default fail-fast or explicit keep-going
-  applies within each shard; one shard's failure, limit or out-of-memory kill never stops
-  another. Only a run-level stop (an interrupt, the run deadline or the
-  memory watchdog), or an internal error of the host runner, stops every
-  shard.
-- **One merged verdict.** When every shard has ended, the host runner reads
-  each shard's files, runs the integrity checks and writes one verdict for
-  the run (see Verdict file format). A selection permitted to use
-  `--shards 1` keeps serial order and uses the selected failure mode.
+- **Private state.** Each shard has its own `shard-<k>` at `/test-results`,
+  HOME, agent-director store, tmux server, daemon, PID file and server log.
+  The tarball and shared performance-lock file are read-only. Only dedicated
+  shards add `/tmp` tmpfs and the read-write `/run/codex-login/auth.json`
+  bind for the sole shared change, verified login write-back.
+- **Shard failures.** Fail-fast and keep-going apply within each shard.
+  A login safety failure blocks later login use even if the first reported
+  error was an ordinary test failure. Independent ordinary shards can
+  continue unless an interrupt, run deadline, memory watchdog or host
+  runner error stops the run.
+- **One merged verdict.** After all shards end, the host runner checks
+  retained results or the limited status of withheld shards and writes
+  one verdict (see Verdict file format). Eligible `--shards 1` runs keep
+  serial order and the selected failure mode.
 
 ### The in-container runner and the in-shard files
 
@@ -3497,10 +3587,9 @@ not test-1, a script named twice, a `--fail` naming a file that is not an
 assigned script or naming one twice) print one line on stderr beginning
 `usage: ` and exit 64. Nothing is written.
 
-It runs only its assigned scripts, in the given order, each through `bash`.
-In its shard's subdirectory, `shard-<k>` of the run directory
-`cscb-ci-<RUN_ID>` in the system temp directory (`$TMPDIR`, else `/tmp`),
-mounted at `/test-results`, it writes these files and nothing else:
+Each shard runs its assigned scripts in order through `bash`. It writes only
+the files below in `cscb-ci-<RUN_ID>/shard-<k>` under the [physical temp
+parent](../docker/README.md#ci-run-cleanup), mounted at `/test-results`.
 
 | File | Content | Written |
 |---|---|---|
@@ -3544,37 +3633,39 @@ A script named by `--fail` is not run. Its lines are `start <file name>` and
 `end <file name> fail 0.000`, and its log begins with
 `FAIL: <file name>: injected failure`; normal cleanup diagnostics can follow.
 
-After each script's traps finish, the runner verifies process cleanup inside
-the disposable PID namespace, comparing PID/start-time identities without
-reading arguments, environment or panes. It preserves initial infrastructure
-and the known test-1/test-3 daemon for ordinary scripts; other survivors get
-TERM, then KILL, and must disappear. A failed check fails that script and
-blocks later ones. This process check does not restore arbitrary package or
-filesystem state: scripts must retain their setup/teardown and prerequisites.
+After each script's traps finish, the runner checks PID/start-time identities
+in the disposable PID namespace without reading arguments, environment or
+panes. It preserves initial infrastructure and the known test-1/test-3 daemon
+for ordinary scripts. Other survivors get TERM, then KILL, and must disappear.
 
-Final cleanup also retires the intentional daemon. Only successful cleanup
-unlocks the performance guard and writes `done`. On uncertainty, even after
-all script ENDs passed, the runner prints `FAIL: runner.sh: unsafe-cleanup`
-to the container log, keeps the guard and idles without `done`. The host's
-existing shard wall-time limit or run stop then retires the container and
-fails the shard; this path does not report immediate completion. Earlier
-script results stay intact. It never writes `verdict.txt`; the host runner
-writes the verdict at the end of the run.
+Scripts still need setup, teardown and prerequisites because process cleanup
+cannot restore package or filesystem state. If cleanup fails, the runner
+fails the script, blocks later scripts and appends `FAIL: <file name>: unsafe-cleanup`
+on its own log line, even after output without a trailing newline.
 
-After `done` the runner stays running, idle, and ignores SIGTERM until the
-host runner kills its container. The container's cgroup, which holds the
-kill count and anon memory the final reading needs, exists only while the
-container runs, so the shard is kept alive until that final reading. A
-container that exits after `done` all the same still ended normally. The
-host runner then saves the container's Docker logs as `docker.log` in the
-same subdirectory.
+Final cleanup includes the daemon and runs under the performance guard even
+if that append failed. Verified cleanup releases the guard, then the runner
+writes `done` or, if the append failed, exits 1 without `done`. On uncertainty
+it emits `FAIL: runner.sh: unsafe-cleanup` and idles with the guard held and
+no `done` until the host limit or stop fails the shard, even after passing ENDs.
 
-**Where to look after a FAIL.** Open the directory named by the reader's
-`results:` line.
+After `done`, the runner idles and ignores SIGTERM to keep the cgroup's
+kill count and anonymous memory available for the final reading. An
+ordinary shard can exit normally after `done`. The host attempts to save
+its Docker logs before removal.
 
-For a runner failure, start with `summary.txt` and
-`runner.log`. For a failed shard, inspect `shard-<k>/result.txt`, the
-script's `shard-<k>/<file name>.log` and `shard-<k>/docker.log`.
+A dedicated Codex shard must still be running at that reading so the host
+can [seal the handoff before retirement](../docker/README.md#codex-admission-login-and-scratch-lifecycle).
+An earlier exit fails the handoff even with `done`. The host may suppress
+`docker.log` and withhold shard files, keeping only checked script status.
+
+**Where to look after a FAIL.** Start with the [filtered verdict](../.claude/skills/ci/SKILL.md#4-report)
+and saved arguments. The host writes `verdict.txt`, which may be the only
+retained result. Use only certified files in the reported directory.
+
+For runner failures check any retained `summary.txt` and `runner.log`.
+For shard failures check available `result.txt`, `<file name>.log` and
+`docker.log` under `shard-<k>/`.
 
 For `FAIL: full PASS lacks matching verified Test 41 results` (exit 1),
 the runner summary can show PASS with no failed shard. Check the retained
@@ -3582,8 +3673,8 @@ the runner summary can show PASS with no failed shard. Check the retained
 Test 41 requirements](../docker/README.md#codex-admission-login-and-scratch-lifecycle).
 That reference also covers retention for unreadable display timings alone.
 
-The reader may remove a run after a verified full PASS, a selective PASS
-or a refusal. Remove a retained directory by hand once inspected.
+A printed refusal or PASS can still leave files behind. Follow the
+[cleanup warning](../docker/README.md#ci-run-cleanup) before deleting anything.
 
 ### Known-flaky scripts
 
@@ -3917,8 +4008,10 @@ runtime measurement exists yet; those two-batch results do not predict this
 gate's wall time. Queueing, builds and host draining add time; queue wait does
 not consume the run timeout.
 
-See the linked kit procedure for resources,
-summed deadlines and old-run refusal.
+Use fresh [lane and heavy contexts](../docker/README.md#resume-and-combined-verdict).
+`sched-lanes.test.ts` checks both inventories, the reduced scheduler
+records and the collecting kit's verifier with simulated transport.
+A file-only digest cannot certify a resume, export or merge.
 
 Leave `CSCB_TEST_DIAGNOSTICS` unset for gate measurements. Retain each lane's
 script list, commit, diagnostic state, actual verdict and run evidence.
@@ -6746,11 +6839,9 @@ block (see [The duration table](#the-duration-table)).
 
 ### Verdict file format
 
-The host runner (`scripts/ci-run.ts`) writes `verdict.txt` in the run
-directory, `cscb-ci-<RUN_ID>` under the system temp directory (`$TMPDIR`,
-else `/tmp`). It writes it last, through a temporary file in the run
-directory and a rename, and writes nothing after it. No shard writes one: the
-in-container runner writes only its shard's files.
+The host runner (`scripts/ci-run.ts`) writes `verdict.txt` last by renaming
+a temporary file in the [run directory](../docker/README.md#ci-run-cleanup).
+Shards write only their own files.
 
 The first line of `verdict.txt` is the runner's verdict, a single plain
 line without decoration or embedded newlines. The verdict reader
@@ -6758,9 +6849,14 @@ line without decoration or embedded newlines. The verdict reader
 against the invocation. For a bare `PASS` it also checks `results.json`
 before reporting success.
 
-The runner puts details in `runner.log`, each shard's `shard-<k>/docker.log`,
-`summary.txt` and `results.json`. It replaces secret values with
-`<redacted>` in the verdict, summary and results.
+Normally the runner puts details in `runner.log`, each shard's
+`shard-<k>/docker.log`, `summary.txt` and `results.json`. It masks secret
+values in the verdict, summary and results. If a late protected scan
+cannot certify the batch, only a failure verdict may remain.
+
+Use the [filtered report](../.claude/skills/ci/SKILL.md#4-report) with
+the saved arguments. Never relay an interrupted log tail or reconstruct
+arguments from it.
 
 A refused run writes no verdict: it records its refusal in its status file
 instead, and the reader reports it as `NOT RUN: <reason>`. Besides the
@@ -6826,17 +6922,17 @@ integrity and cleanup checks.
   `FAIL: <file name>: exited non-zero without explicit FAIL line`.
 - A failing prerequisite is charged to itself; its dependents in that shard
   are `notrun` and add no line of their own. The run fails.
-- Default fail-fast stops at a shard's first failing script. Keep-going
-  retains every failure and runs independent scripts after verified cleanup;
-  the other shards run on. A skipped script is `notrun`, never passed, and
-  fails the run. Its optional `notrunReason` explains the skip without
-  adding a separate script failure line.
+- Fail-fast stops at the shard's first failure. Keep-going retains failures
+  and runs independent scripts after verified cleanup, but login safety
+  failures block reuse. A skip (`notrun`) fails the run with an optional
+  `notrunReason` and no separate script failure line.
 
 #### Shard end lines
 
-A shard ended normally when its `result.txt` can be read and holds the end
-marker, whether its container was still running at its final reading or had
-exited after the marker. The exit code of such a container is never a cause.
+A readable end marker in retained results means a normal end, even if
+an ordinary container exited after `done`. Its exit code gives no cause.
+A failed [dedicated login handoff](#the-in-container-runner-and-the-in-shard-files)
+withholds the marker, so even completed scripts cannot prove a normal end.
 
 Any other shard gets one cause, the first of these that applies:
 
@@ -6893,15 +6989,15 @@ only), `schedule-coverage`, `isolation-mounts`, `isolation-config`,
 - `isolation-mounts`, `isolation-config` and `image-drift` fail for a started
   shard with no inspection data, with the detail
   `shard-<k> could not be inspected`.
-- A `secret-scan` line names the file(s) only, never the value. It takes one
-  of three forms: `FAIL: integrity: secret-scan: <file(s)>`, naming every
-  file that holds a secret value;
-  `FAIL: integrity: secret-scan: <path(s)> not readable`, naming every file
-  or directory the scan could not read, so nothing unread passes as clean;
-  and
-  `FAIL: integrity: secret-scan: the integrity checks could not run: <error>`,
-  when the checks themselves failed. The first two can both appear, in that
-  order; the third stands alone.
+- Unsafe names or incomplete protected scans use a
+  [fixed failure](../docker/README.md#codex-admission-login-and-scratch-lifecycle).
+  A completed scan can retain checked diagnostics after removing matches.
+- Ordinary `secret-scan` failures name files without showing the value.
+  `FAIL: integrity: secret-scan: <file(s)>` lists matches, followed when
+  applicable by `FAIL: integrity: secret-scan: <path(s)> not readable`
+  for unreadable paths. If integrity checks themselves fail,
+  `FAIL: integrity: secret-scan: the integrity checks could not run: <error>`
+  stands alone.
 - Missing evidence from a shard that ended abnormally, or whose test-1 failed
   or did not finish, is no integrity failure; that shard's own line stands.
 - `schedule-coverage` is skipped when the run stopped, or its build failed,
@@ -7319,10 +7415,11 @@ feature/N3 gate and the native-version qualification. Relevant suites:
 
 | Suite | Responsibility |
 |---|---|
-| `ci-live-guided-setup.test.ts` | Verifier digest, PATH and selector checks, per-role 0.179.0 launch proof and retained state, installed-skill, generated-config/instructions and own-session/input/reply evidence; raw secrecy despite masking, AD-only guarded input/retirement, scratch/file policy, pair completeness and D credential restoration. |
-| `ci-live-codex-login.test.ts` | Bounded model/key projection, local login ownership/mode/identity, shared lease, exact mounts, survivor refusal, refreshed-secret scans and cleanup failures; standalone parser agreement. |
+| `ci-live-guided-setup.test.ts` | Verifier digest, PATH and selector checks, per-role 0.179.0 launch proof and retained state, installed-skill, generated-config/instructions and own-session/input/reply evidence; raw secrecy despite masking, AD-only guarded input/retirement, ordered wizard/Bot handoffs and seven or fourteen auth checkpoints, pair completeness and D credential restoration. |
+| `ci-live-codex-login.test.ts` | Bounded model/key projection, local login ownership/mode/identity, shared lease, exact mounts, survivor refusal, private refresh, conflict and write failures, retirement, publication and late scans. Check standalone parser agreement and zero reads of a successor through aliases. |
 | `ci-live-checks.test.ts` | Registration/order, existing framework and baseline checks; GS adds no Results column or production AD call budget. |
-| `ci-live-docker.test.ts` | Offline native install and refusal controls, image and contained-driver wiring audit, selected-only login admission, keep-container refusal, UID/mount/label constraints and cleanup/scan wiring. |
+| `ci-live-docker.test.ts` | Offline install and checked pin recipes, image and driver wiring, selected-only admission, keep-container refusal, UID, mounts, tmpfs, core and labels. Exercise final package and persona checks on start and restart. Verify cleanup checks the original packing directory before removing it and then the stage. |
+| `ci-live-secrets.test.ts` | Protect both login homes and aliases before password reads. Refuse credential selectors, disguised grants and invalid private A–C or staged D files. Preserve password precedence and code-only sign-in. |
 
 Retain the native pair's safe identities, three verified Codex launch
 records, nonce/signature rule, both channel timestamp tuples and complete

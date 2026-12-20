@@ -5,7 +5,8 @@
  * (`liveBuildFailureMessage`), and one guard, `assertSafeRunArgs`, which every
  * `docker run` passes before it is spawned. It accepts only the flags `buildRunArgs` uses
  * (`-d`, `--init`, `--name`, `--hostname`, `--label`, `--memory`,
- * `--memory-swap`, `--pids-limit`, `--mount`, `--env`/`-e`) in any spelling
+ * `--memory-swap`, `--pids-limit`, `--mount`, `--env`/`-e`, and Guided
+ * Setup's fixed `--tmpfs` and `--ulimit`) in any spelling
  * (`--flag value`, `--flag=value`, `-eVALUE`), then the image and nothing
  * after it, and on top of that:
  * - the resource caps are required: `--memory`, `--memory-swap` and
@@ -16,7 +17,7 @@
  *   published port (the server's 3100 is the container's own), never
  *   `--privileged`, a host namespace (`--pid`, `--ipc`, `--uts`, `--userns`,
  *   `--cgroupns`), `--volumes-from`, `-v`/`--volume` or an env file;
- * - a mount only as `type=bind`, never of the host's `~/.claude`, anything
+ * - a host mount only as `type=bind`, never of the host's `~/.claude`, anything
  *   under it, or any directory holding it (`$HOME`, `/home`, `/`), by its
  *   lexical or its real path; with only the fields `buildRunArgs` writes
  *   (`type`, the source, the target, a bare `readonly`, in any of docker's
@@ -31,10 +32,13 @@
  * value.
  */
 
-import { realpathSync } from 'node:fs'
+import { lstatSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
 
 import { countTokenShaped } from './redact.ts'
+import { GUIDED_NATIVE_ROOT } from './guided-setup.ts'
+import { privateBytes } from './guided-files.ts'
+import { CODEX_LOGIN_TARGET, CODEX_LOGIN_RECOVERY, refuseLoginInBuildInputs } from './codex-auth.ts'
 import type { ProcResult, SpawnFn } from './proc.ts'
 
 export const BASE_IMAGE = 'cscb-ci-base:v20'
@@ -122,6 +126,35 @@ export function isLiveContainerName(name: string): boolean {
  * values include the Claude key).
  */
 export const INSPECT_OWNER_FORMAT = `{{.Id}}\t{{json .Config.Labels}}`
+
+// The selector and installed package must execute on this mount.
+export function guidedTmpfsOptions(): string {
+  return `rw,nosuid,nodev,exec,mode=0700,uid=${process.getuid!()},gid=${process.getgid!()}`
+}
+
+export function assertGuidedContainer(output: string, id: string, mounts: readonly Mount[], owner = process.pid) {
+  try {
+    // Only the wrapper's sanitized, single-container response is admissible.
+    const rows = JSON.parse(output)
+    if (!Array.isArray(rows) || rows.length !== 1) throw new Error()
+    const { Id, Config, State, Mounts: listed, HostConfig } = rows[0]
+    if (Id !== id || !CONTAINER_ID_RE.test(id) || State.Running !== true || 'Env' in Config
+      || Config.Labels[CONTAINER_LABEL_KEY] !== '1' || Config.Labels[CONTAINER_OWNER_LABEL_KEY] !== String(owner)
+      || Config.Labels['cscb.codex-login'] !== 'true') throw new Error()
+    const storage = HostConfig.Tmpfs
+    if (Object.keys(storage).length !== 1 || storage[GUIDED_NATIVE_ROOT] !== guidedTmpfsOptions()
+      || !Array.isArray(listed) || mounts.length !== 3) throw new Error()
+    // Docker may expose --tmpfs only in HostConfig.Tmpfs. The bridge
+    // independently checks actual mountinfo, mount IDs and statfs.
+    const scratch = listed.filter(m => m.Type === 'tmpfs')
+    if (scratch.length > 1 || scratch.some(m => m.Destination !== GUIDED_NATIVE_ROOT || m.Source || m.RW !== true)
+      || listed.length !== mounts.length + scratch.length) throw new Error()
+    for (const m of mounts) {
+      const found = listed.filter(e => e.Destination === m.target)
+      if (found.length !== 1 || found[0].Type !== 'bind' || found[0].Source !== m.source || found[0].RW !== !m.readOnly) throw new Error()
+    }
+  } catch { throw new Error(CODEX_LOGIN_RECOVERY) }
+}
 
 /** Who owns the container of a name, as `docker inspect --format INSPECT_OWNER_FORMAT` tells. */
 export type ContainerOwnership =
@@ -233,6 +266,58 @@ export interface Mount {
   readOnly: boolean
 }
 
+export function assertLiveBuildInputs(loginHome: string, inputs: readonly string[]) {
+  const result = refuseLoginInBuildInputs(loginHome, inputs)
+  if (!result.ok) throw new Error(result.reason)
+}
+
+const LIVE_IMAGE_FILES = ['docker/Dockerfile.live', 'docker/install-real-codex.sh', 'docker/live/entrypoint.sh',
+  'docker/live/cscb-live-helpers.sh', 'docker/live/cscb-live-preflight.sh']
+export const GUIDED_DRIVER_FILES = ['guided-native.ts', 'guided-login.ts', 'guided-session.ts', 'codex-auth.ts', 'codex-login-bridge.ts',
+  'guided-setup.ts', 'guided-agent.ts', 'guided-files.ts', 'strict-names.ts', 'guided-diagnostics.ts', 'codex-scratch.ts',
+  'codex-config-keys.ts', 'redact.ts', 'live-config.ts', 'personas.ts'] as const
+type GuidedSource = typeof GUIDED_DRIVER_FILES[number] | 'install-real-codex.sh'
+
+function driverPath(file: GuidedSource) {
+  if (file === 'install-real-codex.sh') return join('docker', file)
+  return join(file === 'guided-native.ts' ? 'docker/live' : 'ci-live/lib', file)
+}
+
+// Check the entire inventory before either operation reads its first file.
+// A link from an input to a separate login need not change the login's nlink.
+function assertLiveSources(repo: string, loginHome: string) {
+  const paths = [...LIVE_IMAGE_FILES, ...GUIDED_DRIVER_FILES.map(driverPath)].map(file => join(repo, file))
+  assertLiveBuildInputs(loginHome, [repo, ...paths])
+  for (const path of paths) {
+    const st = lstatSync(path, { throwIfNoEntry: false })
+    if (!st?.isFile() || st.nlink !== 1) throw new Error('Live build source is not a regular single-link file')
+  }
+}
+
+/** Read the full driver before admission. Installation and verifier hashing
+ * use only these bytes, even if a checkout path changes later. */
+export function readGuidedSources(repo: string, loginHome: string) {
+  assertLiveSources(repo, loginHome)
+  const sources = new Map<GuidedSource, string>()
+  for (const file of [...GUIDED_DRIVER_FILES, 'install-real-codex.sh'] as const) {
+    const text = privateBytes(repo, join(repo, driverPath(file))).toString('utf8')
+    sources.set(file, file === 'install-real-codex.sh' ? text : text.replaceAll('../../ci-live/lib/', './'))
+  }
+  return (file: GuidedSource) => sources.get(file)!
+}
+
+// BuildKit sees just the five image files. Finish every checked read before
+// creating the context so a refused source leaves nothing staged.
+export function stageLiveBuildContext(repo: string, stage: string, loginHome: string) {
+  const context = join(stage, 'context')
+  assertLiveBuildInputs(loginHome, [stage, context])
+  assertLiveSources(repo, loginHome)
+  const files = LIVE_IMAGE_FILES.map(file => ({ file, bytes: privateBytes(repo, join(repo, file)) }))
+  mkdirSync(join(context, 'docker/live'), { mode: 0o700, recursive: true })
+  for (const { file, bytes } of files) writeFileSync(join(context, file), bytes, { flag: 'wx', mode: 0o600 })
+  return context
+}
+
 export interface ImageBuildSpec {
   repoRoot: string
   uid: number
@@ -243,11 +328,13 @@ export interface ImageBuildSpec {
    * for an image of that name in a registry.
    */
   agentDirectorDir?: string
+  loginHome?: string
   tag?: string
 }
 
 export function buildImageArgs(spec: ImageBuildSpec): string[] {
   if (!spec.agentDirectorDir) throw new Error('buildImageArgs needs the staged agent-director binary dir (agentDirectorDir)')
+  if (spec.loginHome) assertLiveBuildInputs(spec.loginHome, [spec.repoRoot, spec.agentDirectorDir])
   return [
     'build',
     '-f',
@@ -338,7 +425,7 @@ export function buildRunArgs(spec: RunSpec): string[] {
   for (const [key, value] of Object.entries(spec.labels ?? {})) args.push('--label', `${key}=${value}`)
   // The caps every run has (the guard requires them): --memory-swap equal to --memory, so no swap on top.
   args.push('--memory', CONTAINER_MEMORY, '--memory-swap', CONTAINER_MEMORY, '--pids-limit', String(CONTAINER_PIDS_LIMIT))
-  if (spec.codex) args.push('--ulimit', 'core=0')
+  if (spec.codex) args.push('--ulimit', 'core=0', '--tmpfs', `${GUIDED_NATIVE_ROOT}:${guidedTmpfsOptions()}`)
   for (const m of spec.mounts) {
     args.push('--mount', `type=bind,source=${m.source},target=${m.target}${m.readOnly ? ',readonly' : ''}`)
   }
@@ -366,7 +453,7 @@ export function realPathOrLexical(path: string): string {
 
 /** The `docker run` flags `buildRunArgs` uses; the guard refuses every other flag. */
 const RUN_BOOLEAN_FLAGS = new Set(['-d', '--detach', '--init'])
-const RUN_VALUE_FLAGS = new Set(['--name', '--hostname', '--label', '--memory', '--memory-swap', '--pids-limit', '--mount', '--env', '-e', '--ulimit'])
+const RUN_VALUE_FLAGS = new Set(['--name', '--hostname', '--label', '--memory', '--memory-swap', '--pids-limit', '--mount', '--env', '-e', '--ulimit', '--tmpfs'])
 
 /** The resource caps every `docker run` must set, each once. */
 const RUN_LIMIT_FLAGS = ['--memory', '--memory-swap', '--pids-limit'] as const
@@ -477,7 +564,7 @@ function parseRunMount(spec: string): Map<string, string> {
   return fields
 }
 
-function checkRunMount(spec: string, hostClaude: readonly string[], realPath: (p: string) => string): void {
+function checkRunMount(spec: string, hostClaude: readonly string[], realPath: (p: string) => string) {
   const fields = parseRunMount(spec)
   const source = fields.get('source')
   if (!source) throw new Error('docker run --mount needs a source')
@@ -488,6 +575,7 @@ function checkRunMount(spec: string, hostClaude: readonly string[], realPath: (p
       if (within(guarded, path)) throw new Error("docker run must not mount a directory that holds the host's ~/.claude")
     }
   }
+  return fields
 }
 
 /** A flag and its attached value: `--flag=value`, `-eVALUE`, or the flag alone. */
@@ -511,6 +599,8 @@ export function assertSafeRunArgs(args: readonly string[], home: string, realPat
   const limits = new Map<RunLimitFlag, number>()
   let i = 1
   let coreLimit = false
+  let scratch = false
+  const mounts: Map<string, string>[] = []
   for (; i < args.length; i++) {
     const arg = args[i] as string
     if (!arg.startsWith('-') || arg === '-') break
@@ -530,7 +620,11 @@ export function assertSafeRunArgs(args: readonly string[], home: string, realPat
     }
     const value = attached ?? args[++i]
     if (value === undefined) throw new Error(`docker run ${flag} needs a value`)
-    if (flag === '--mount') checkRunMount(value, hostClaude, realPath)
+    if (flag === '--mount') mounts.push(checkRunMount(value, hostClaude, realPath))
+    if (flag === '--tmpfs') {
+      if (scratch || value !== `${GUIDED_NATIVE_ROOT}:${guidedTmpfsOptions()}`) throw new Error(CODEX_LOGIN_RECOVERY)
+      scratch = true
+    }
     if (flag === '--env' || flag === '-e') checkRunEnv(value)
     if (flag === '--ulimit') {
       if (coreLimit || value !== 'core=0') throw new Error('docker run permits exactly one core=0 limit')
@@ -546,6 +640,13 @@ export function assertSafeRunArgs(args: readonly string[], home: string, realPat
   if (i >= args.length) throw new Error('docker run names no image')
   if (i !== args.length - 1) throw new Error('docker run must not pass a command after the image')
   checkRunLimits(limits)
+  if (scratch || coreLimit || mounts.some(m => m.get('target') === CODEX_LOGIN_TARGET)) {
+    const expected = [CONTAINER_TARBALL, CONTAINER_CREDENTIALS_DIR, CODEX_LOGIN_TARGET]
+    if (!scratch || !coreLimit || mounts.length !== expected.length || expected.some(target =>
+      mounts.filter(m => m.get('target') === target && m.has('readonly') === (target !== CODEX_LOGIN_TARGET)).length !== 1)) {
+      throw new Error(CODEX_LOGIN_RECOVERY)
+    }
+  }
 }
 
 /** The `docker stats --no-stream --format` the memory watchdog reads: memory use / limit, then the PID count. */

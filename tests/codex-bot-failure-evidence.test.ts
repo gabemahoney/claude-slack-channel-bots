@@ -1,5 +1,4 @@
 /** Synthetic failure diagnostics/transport only; no Docker, AD or native agent. */
-import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { afterEach, describe, expect, test } from 'bun:test'
 import { cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
@@ -9,20 +8,36 @@ import ts from 'typescript'
 import { BOT_EVIDENCE_FAILURE_REASONS, BOT_LEGS, botEvidenceFailureReason, recordBotAssertion } from './integration/fixtures/codex-bot-records.ts'
 import { BOT_FAILURE_DIRECTORY, BOT_FAILURE_FILE_BYTES, BOT_FAILURE_TOTAL_BYTES, BOT_FAILURE_MAX_FILES, BOT_FAILURE_SUMMARY_ROWS, botJournalSummary, botJournalObservations, captureBotFailureEvidence } from './real-agent/bot-failure-evidence.ts'
 import { redactSlackLogText } from '../src/slack-log-redaction.ts'
-import { collectCollab, remoteDirectory } from '../scripts/sched-lanes/collab1.ts'
-import { assertExportableEvidence } from '../scripts/sched-lanes/collab1-remote.ts'
+import { collectCollab, readCollabEvidence, remoteDirectory } from '../scripts/sched-lanes/collab1.ts'
+import { commitModules, makePlan } from '../scripts/sched-lanes/plan.ts'
+import { assertExportableEvidence, readManifest } from '../scripts/sched-lanes/collab1-remote.ts'
 import { treeDigest } from '../scripts/sched-lanes/context.ts'
 import { checkResultsOwnership, firstFailLine, readIntegrityEvidence, type IntegrityInputs } from '../scripts/ci-run.ts'
 import * as proof from './integration/fixtures/codex-bot-records.ts'
 import { receiptJournal } from './integration/fixtures/transcript-receipts.ts'
 import { CODEX_HOST, CODEX_MODEL } from '../scripts/sched-lanes/settings.ts'
-import { assertNoLeak, fakeToken, BOT_TOKEN_PREFIX, LEAK_SENTINEL } from './test-helpers/credentials.ts'
+import { assertNoLeak, fakeToken, BOT_TOKEN_PREFIX, LEAK_SENTINEL, writtenFile } from './test-helpers/credentials.ts'
+import { readCodexLogin } from '../ci-live/lib/codex-auth.ts'
+import { createCodexScan } from './real-agent/codex-guards.ts'
+import { exportBotEvidence } from './real-agent/bot-failure-evidence.ts'
+import { expectCredentialSafeRefusal, syntheticGrants } from './test-helpers/codex-driver-grants.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
 
 const roots: string[] = []
 const scratch = () => { const path = mkdtempSync(join(tmpdir(), 'cscb-bot-failure-')); roots.push(path); return path }
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
+// Digest and transfer preflights resolve the selected login even for synthetic snapshots.
+function withPrivateLoginHome<T extends unknown[]>(body: (...args: T) => Promise<void>) {
+  return async (...args: T) => {
+    const prior = process.env.CODEX_HOME
+    process.env.CODEX_HOME = scratch()
+    try { await body(...args) } finally {
+      if (prior === undefined) delete process.env.CODEX_HOME
+      else process.env.CODEX_HOME = prior
+    }
+  }
+}
 const fixtures = join(import.meta.dir, 'integration/fixtures')
 const shell = readFileSync(join(import.meta.dir, 'integration/lib/codex-bot-scenario.sh'), 'utf8')
 const declaration = (name: string) => shell.match(new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`, 'm'))![0]
@@ -864,25 +879,26 @@ bot_pause_for_switch before.json
     for (const id of ['cscb_codex78', 'cscb_peer78']) expect(JSON.parse(kept[`ad-${id}.json`])).toEqual({ unavailable: true })
     assertNoLeak({ result, kept })
   })
-  test('previous evidence and aliased output parents cannot be overwritten', async () => {
+  test('previous evidence and aliased output parents cannot be overwritten', withPrivateLoginHome(async () => {
     const f = setup()
-    await captureBotFailureEvidence(f.options, {})
+    const result = await captureBotFailureEvidence(f.options, {})
     const digest = treeDigest(f.output)
-    await expectRejectionToThrow(captureBotFailureEvidence(f.options, {}))
+    await expectCredentialSafeRefusal(captureBotFailureEvidence(f.options, {}), { code: 'EEXIST' })
     expect(treeDigest(f.output)).toBe(digest)
     symlinkSync(f.output, join(f.root, 'alias'))
-    await expectRejectionToThrow(captureBotFailureEvidence({ ...f.options, directory: join(f.root, 'alias/next') }, {}))
+    await expectCredentialSafeRefusal(captureBotFailureEvidence({ ...f.options, directory: join(f.root, 'alias/next') }, {}), 'unsafe-evidence-destination')
     expect(existsSync(join(f.output, 'next'))).toBe(false)
-    assertNoLeak(tree(f.options.directory))
-  })
+    assertNoLeak({ result, files: writtenFile(f.output) })
+  }))
   test('runner admits this directory only for Test 78 and rejects nested links', async () => {
     const f = setup()
-    await captureBotFailureEvidence(f.options, {})
+    const result = await captureBotFailureEvidence(f.options, {})
+    assertNoLeak({ result, files: writtenFile(f.output) })
     expect(ownership(f)).toEqual([])
     expect(ownership(f, 'test-41-fmk-real-codex.sh').length).toBeGreaterThan(0)
     symlinkSync(f.shimLog, join(f.options.directory, 'unsafe'))
     expect(ownership(f).length).toBeGreaterThan(0)
-    expect(() => assertExportableEvidence(f.output)).toThrow('credential path refused in evidence')
+    await expectCredentialSafeRefusal(() => assertExportableEvidence(f.output), 'credential path refused in evidence')
   })
 })
 
@@ -1158,14 +1174,79 @@ test.each(['pass', 'script-failure', 'exit-hook-failure'])('actual scenario EXIT
   assertNoLeak({ stdout: child.stdout, stderr: child.stderr })
 })
 
+describe('Test 78 pre-projection and archive certification', () => {
+  function generations() {
+    const f = setup(), mount = join(f.root, 'mount'), auth = join(f.options.home, '.codex', 'auth.json')
+    const grants = syntheticGrants('original', 'refreshed'), scan = createCodexScan()
+    for (const [path, name] of [[mount, 'original'], [auth, 'refreshed']] as const) {
+      writeFileSync(path, JSON.stringify(grants[name]), { flag: 'wx', mode: 0o600 })
+      scan.collect(readCodexLogin(path))
+    }
+    const files = new Map<string, string>(), pending = new Map([[f.options.directory, files]])
+    const options = { ...f.options, scan: scan.check, stage: (name: string, text: string) => files.set(name, text) }
+    return { f, grants, scan, files, pending, options }
+  }
+  test('staged evidence is invisible until every file is certified', async () => {
+    const { f, grants, scan, pending, options } = generations()
+    const originalOnly = createCodexScan()
+    originalOnly.collect(readCodexLogin(join(f.root, 'mount')))
+    for (const value of Object.values(grants.refreshed!.tokens)) expect(() => originalOnly.check(value)).not.toThrow()
+    const result = await captureBotFailureEvidence(options, {})
+    expect(existsSync(options.directory)).toBe(false)
+    exportBotEvidence(pending, scan.check)
+    expect(tree(options.directory)['server.log']).toBe('server waiting\n')
+    assertNoLeak({ result, files: writtenFile(f.output) })
+  })
+  for (const [generation, field] of ['original', 'refreshed'].flatMap(generation =>
+    ['access_token', 'refresh_token', 'id_token'].map(field => [generation, field] as const))) {
+    test.each(['row', 'transcript', 'stdout', 'private-log', 'archive', 'archive-name'])('%s fails before export for ' + generation + ' ' + field, async kind => {
+      const h = generations(), secret = h.grants[generation]!.tokens[field as "access_token" | "refresh_token" | "id_token"]
+      const { f, scan, options, files, pending } = h
+      if (kind === 'row') options.row = async id => JSON.stringify({ instance_id: id, cause: { access_token: secret } })
+      if (kind === 'transcript') writeFileSync(f.rollout, jsonLines([sessionHeader, { type: 'private', message: secret }]))
+      if (kind === 'stdout') writeFileSync(join(f.bot, 'launch.out'), secret + '\n')
+      if (kind === 'private-log') writeFileSync(join(f.stateDir, 'server.log'), secret + '\n')
+      await expectCredentialSafeRefusal(async () => {
+        assertNoLeak(await captureBotFailureEvidence(options, {}))
+        if (kind === 'archive') files.set('late.log', secret)
+        if (kind === 'archive-name') files.set(secret, 'safe')
+        exportBotEvidence(pending, scan.check)
+      })
+      expect(existsSync(options.directory)).toBe(false)
+      await expectCredentialSafeRefusal(() => scan.check('later output'))
+      assertNoLeak(writtenFile(f.output))
+    })
+  }
+})
+
+const patternGuard = 'if (evidenceFlagged(evidence, detected)) throw new Error(LOGIN_REFUSAL)'
+
 function requireExportValidationBeforeHash(text: string) {
   const source = ts.createSourceFile('collab1-remote.ts', text, ts.ScriptTarget.Latest, true)
   const main = source.statements.find((node): node is ts.FunctionDeclaration => ts.isFunctionDeclaration(node) && node.name?.text === 'remoteMain')
   const statements = main?.body?.statements.find(ts.isTryStatement)?.tryBlock.statements ?? []
   const call = (node: ts.Expression, name: string) => ts.isCallExpression(node)
     && ts.isIdentifier(node.expression) && node.expression.text === name
-    && node.arguments.length === 1 && ts.isIdentifier(node.arguments[0]!) && node.arguments[0]!.text === 'evidence'
-  const validation = statements.findIndex(node => ts.isExpressionStatement(node) && call(node.expression, 'assertExportableEvidence'))
+    && node.arguments.length === (name === 'treeDigest' ? 2 : 1)
+    && ts.isIdentifier(node.arguments[0]!) && node.arguments[0]!.text === 'evidence'
+    && (name !== 'treeDigest' || ts.isStringLiteral(node.arguments[1]!) && node.arguments[1]!.text === 'scanned-evidence')
+  const scan = statements.flatMap(node => ts.isVariableStatement(node) ? [...node.declarationList.declarations] : [])
+    .find(d => d.name.getText(source) === 'scan')?.initializer
+  if (!scan || !ts.isArrowFunction(scan) || !ts.isBlock(scan.body)) throw new Error('missing scanner')
+  const tokens = (code: string) => {
+    const scanner = ts.createScanner(ts.ScriptTarget.Latest, true, ts.LanguageVariant.Standard, code)
+    const result: string[] = []
+    while (scanner.scan() !== ts.SyntaxKind.EndOfFileToken) result.push(scanner.getTokenText())
+    return result
+  }
+  expect(tokens(scan.body.getText(source))).toEqual(tokens(`{
+    assertExportableEvidence(dir, secrets)
+    if (!secrets.size || ci.secretScan(dir, secrets, null, ci.createRunnerLog(join(root, 'export-scan.log'))).length) throw new Error(LOGIN_REFUSAL)
+  }`))
+  const validation = statements.findIndex(node => ts.isExpressionStatement(node) && call(node.expression, 'scan'))
+  const expectedGuard = tokens(patternGuard).join(' ')
+  const pattern = statements.findIndex(node => ts.isIfStatement(node)
+    && tokens(node.getText(source)).join(' ') === expectedGuard)
   const hash = statements.findIndex(node => {
     if (!ts.isExpressionStatement(node) || !ts.isBinaryExpression(node.expression)) return false
     const { left, right, operatorToken } = node.expression
@@ -1174,29 +1255,141 @@ function requireExportValidationBeforeHash(text: string) {
       && call(right, 'treeDigest')
   })
   expect(validation).toBeGreaterThanOrEqual(0)
-  expect(hash).toBeGreaterThanOrEqual(0)
-  expect(validation).toBeLessThan(hash)
+  expect(pattern).toBeGreaterThan(validation)
+  expect(hash).toBeGreaterThan(pattern)
 }
 
 describe('remoteMain export validation wiring', () => {
   const source = readFileSync(join(import.meta.dir, '../scripts/sched-lanes/collab1-remote.ts'), 'utf8')
-  const validation = '    assertExportableEvidence(evidence)', hash = '    manifest.exportHash = treeDigest(evidence)'
-  test('the current executable validator call precedes the hash assignment', () => {
+  const validation = '    scan(evidence)', hash = "    manifest.exportHash = treeDigest(evidence, 'scanned-evidence')"
+  // Mutate only the sender's guard, leaving the earlier resume check intact.
+  const checks = /    scan\(evidence\)\s*if\s*\(\s*evidenceFlagged\b[^{};]*?LOGIN_REFUSAL\s*\)/
+  test('the retained-value scan and full pattern check precede the hash assignment in order', () => {
     requireExportValidationBeforeHash(source)
   })
   test.each([
     ['missing call', source.replace(validation, '')],
-    ['comment-only call', source.replace(validation, '    // assertExportableEvidence(evidence)')],
-    ['string-only call', source.replace(validation, '    "assertExportableEvidence(evidence)"')],
+    ['comment-only call', source.replace(validation, '    // scan(evidence)')],
+    ['string-only call', source.replace(validation, '    "scan(evidence)"')],
     ['call after hash', source.replace(validation, '').replace(hash, `${hash}\n${validation}`)],
+    ['missing pattern check', source.replace(checks, validation)],
+    ['pattern check before retained values', source.replace(checks, `    ${patternGuard}\n${validation}`)],
+    ['pattern check after hash', source.replace(checks, validation).replace(hash, `${hash}\n    ${patternGuard}`)],
+    ['ignored pattern result', source.replace(checks, `${validation}\n    evidenceFlagged(evidence, detected)`)],
     ['missing hash', source.replace(hash, '')],
+    ['unqualified evidence hash', source.replace(hash, '    manifest.exportHash = treeDigest(evidence)')],
+    ['unscanned generations', source.replace(/ci\.secretScan\(\s*dir\s*,\s*secrets/, 'ci.secretScan(dir, new Set()')],
+    ['unvalidated paths', source.replace(/assertExportableEvidence\(\s*dir\s*,\s*secrets\s*\)/, '')],
   ])('rejects an in-memory source copy with %s', (_name, changed) => {
     expect(changed).not.toBe(source)
     expect(() => requireExportValidationBeforeHash(changed)).toThrow()
   })
 })
 
-test('collab1 failed-run manifest hashes and transfers all retained snapshot files', async () => {
+const botScript = 'test-78-fmk-real-codex-bot.sh'
+const scriptLog = botScript + '.log'
+const failLine = 'FAIL: codex-bot ad-not-ready'
+const fullLog = 'native identity\n' + (failLine + '\n').repeat(3000) + 'recorded: codex-bot n3 FAIL\n'
+// Opaque values distinguish the retained-generation check from token-shape detection.
+const retainedLabels = { initial: 'access-initialz', rotated: 'access-rotatedz' }
+const splitLabel = 'refresh-rotatedz/second'
+type FailureScenario = 'FAIL' | 'missing signal' | 'bare exit 1' | 'mismatched selective FAIL report'
+
+// As in the scheduler's isolated remote harness, only the synthetic host,
+// runner modules and local command adapters stand in for the remote VM.
+function produceSnapshot(lane: string, outcome: 'PASS' | FailureScenario) {
+  const root = scratch(), home = scratch(), bin = join(root, 'bin'), scripts = join(import.meta.dir, '../scripts')
+  const commit = 'a'.repeat(40), manifest = join(root, 'manifest.json'), evidence = join(root, 'evidence')
+  mkdirSync(bin)
+  mkdirSync(join(home, '.codex'), { mode: 0o700 })
+  writeFileSync(join(home, '.codex/config.toml'), `model = "${CODEX_MODEL}"\n`, { mode: 0o600 })
+  for (const dir of ['tree', 'kit/base']) {
+    mkdirSync(join(root, dir, 'docker'), { recursive: true })
+    writeFileSync(join(root, dir, 'docker/install-real-codex.sh'), '# inert fixture\n')
+  }
+  writeFileSync(join(root, 'tree/docker/Dockerfile.test'), 'FROM fixture-base\n')
+  writeFileSync(join(bin, 'docker'), '#!/bin/sh\n[ "$1" = build ]\n', { mode: 0o700 })
+  const failed = outcome !== 'PASS'
+  const selection = 'test-1 test-41 test-78'
+  const verdict = `SELECTIVE (${selection}): ${failed ? failLine : 'PASS'}`
+  const reportFailure = outcome === 'mismatched selective FAIL report' ? 'FAIL: codex-bot switch-queued-input-lost' : failLine
+  mkdirSync(join(root, 'tree/scripts'))
+  writeFileSync(join(root, 'tree/scripts/ci-verdict.ts'), 'export * from ' + JSON.stringify(join(scripts, 'ci-verdict.ts')))
+  writeFileSync(join(lane, 'verdict.txt'), verdict + '\n', { mode: 0o600 })
+  // The report may consume the original lane. It must already have been copied.
+  writeFileSync(join(bin, 'bun'), `#!/bin/sh
+    [ "$1" = install ] && exit 0
+    [ "$1" = scripts/ci-verdict.ts ] && [ "$2" = report ] && [ -f ../evidence/lane/results.json ] || exit 64
+    ${outcome === 'bare exit 1' ? 'exit 1' : ''}
+    printf '%s\\n' 'SELECTIVE (not a gate result): ${failed ? reportFailure : 'PASS: ' + selection}'
+    exit ${failed ? 1 : 3}
+  `, { mode: 0o700 })
+  const mount = { source: join(home, '.codex/auth.json'), target: '/run/codex-login/auth.json', readOnly: false }
+  const argv = ['docker', 'run', '--detach', '--name', 'shard-1', '--mount', `type=bind,source=${mount.source},target=${mount.target}`,
+    '--env', 'CODEX_TEST_MODEL', '--env', 'CODEX_HOST_CONFIG_KEYS', 'sha256:' + 'b'.repeat(64), 'runner.sh']
+  writeFileSync(join(lane, 'runner.log'), 'docker run: ' + JSON.stringify(argv) + '\n', { mode: 0o600 })
+  writeFileSync(join(lane, 'results.json'), JSON.stringify({
+    verdict,
+    scripts: [{ script: botScript, shard: 1, result: failed ? 'fail' : 'pass', seconds: 1, failLine: failed ? failLine : null }],
+    shards: [{ shard: 1, endedNormally: true, inspection: { mounts: [mount] } }],
+    failures: failed ? [{ line: failLine, shard: 1 }] : [], cleanupFailures: [], codexModel: CODEX_MODEL,
+  }, null, 2), { mode: 0o600 })
+  const child = runInFakeHome({ home, cwd: root, tools: [], pathDirs: [bin], timeoutMs: 3000,
+    modulePath: join(scripts, 'sched-lanes/plan.ts'),
+    input: { root, lane, scripts, commit, host: CODEX_HOST, model: CODEX_MODEL, outcome,
+      generations: [[retainedLabels.initial], [retainedLabels.rotated, splitLabel]] },
+    call: `
+      const { mock } = await import('bun:test')
+      const os = await import('node:os'), fs = await import('node:fs')
+      const { root, lane, scripts, commit, host, model } = input
+      const { assertNoLeak, fakeToken } = await import(scripts + '/../tests/test-helpers/credentials.ts')
+      const codex = await import(scripts + '/codex-login.ts')
+      const ci = { ...await import(scripts + '/ci-run.ts'), validateRun: () => ({ ok: true }),
+        baseImageNameOf: () => ({ ok: true, name: 'fixture-base' }), createRealRunnerDeps: () => ({}),
+        main(_, deps) {
+          for (const labels of input.generations) deps.retainCodexSecrets(labels.map(label => fakeToken('', label)))
+          if (input.outcome !== 'PASS' && input.outcome !== 'missing signal') deps.onCodexTestFailure?.()
+          return 0
+        },
+        runDirPath: () => lane, parseResults: text => ({ ok: true, value: JSON.parse(text) }) }
+      let heavyRuns = 0
+      const matrix = { assertCodexJobLog() {}, runMatrix({ output }) {
+        heavyRuns++
+        if (input.outcome !== 'PASS') throw new Error('heavy job after Test 78 failure')
+        fs.mkdirSync(output)
+        return true
+      } }
+      mock.module('node:os', () => ({ ...os, hostname: () => host }))
+      mock.module(scripts + '/sched-lanes/plan.ts', () => ({ ...mod, commitModules: async () => ({ ci, codex, matrix }) }))
+      const entry = scripts + '/sched-lanes/collab1-remote.ts'
+      process.argv = [process.execPath, entry, root, commit, model, 'scripts/ci-run.ts', '20261206t000000z-slcodex1']
+      process.umask(0o022)
+      const { remoteMain } = await import(entry)
+      try { await remoteMain(root, commit, model) } catch (error) {
+        assertNoLeak(error)
+        throw error
+      }
+      if (heavyRuns !== (input.outcome === 'PASS' ? 1 : 0)) throw new Error('unexpected heavy job count')
+    ` })
+  assertNoLeak(child)
+  expect(child.observedHomedir).toBe(home)
+  expect(child.status).toBe(0)
+  expect(child.payloadStdout).toBe('')
+  expect(child.stderr).toBe('')
+  expect(lstatSync(manifest, { throwIfNoEntry: false })?.isFile()).toBe(true)
+  expect(lstatSync(evidence, { throwIfNoEntry: false })?.isDirectory()).toBe(true)
+  const scanLog = join(root, 'export-scan.log')
+  assertNoLeak({ evidence: writtenFile(evidence), manifest: writtenFile(manifest),
+    logs: writtenFile(join(root, 'logs')), scan: existsSync(scanLog) ? writtenFile(scanLog) : undefined })
+  expect(lstatSync(evidence).mode & 0o7777).toBe(0o700)
+  expect(lstatSync(manifest).mode & 0o7777).toBe(0o600)
+  expect(existsSync(manifest + '.tmp')).toBe(false)
+  const status = readManifest(root)
+  assertNoLeak(status)
+  return { manifest: status, evidence, remote: remoteDirectory(commit, '1234567890abcdef') }
+}
+
+async function snapshotFixture() {
   const f = setup()
   const token = fakeToken(BOT_TOKEN_PREFIX)
   // Exercise the actual remote export boundary on credential-bearing input,
@@ -1209,21 +1402,39 @@ test('collab1 failed-run manifest hashes and transfers all retained snapshot fil
   mkdirSync(join(f.bot, 'nested/deeper'))
   mkdirSync(join(f.bot, 'nested/deeper/auth.json'))
   writeFileSync(join(f.bot, 'nested/deeper/auth.json/credential.txt'), token)
-  expect(() => assertExportableEvidence(f.bot)).toThrow('credential path refused in evidence')
-  await captureBotFailureEvidence(f.options, {})
-  const scriptLog = 'test-78-fmk-real-codex-bot.sh.log'
-  const fullLog = 'native identity\n' + 'FAIL: codex-bot ad-not-ready\n'.repeat(3000) + 'recorded: codex-bot n3 FAIL\n'
-  writeFileSync(join(f.shard, scriptLog), fullLog)
-  const remoteEvidence = join(f.root, 'remote-evidence'), output = join(f.root, 'collected')
-  mkdirSync(remoteEvidence)
-  cpSync(f.runDir, join(remoteEvidence, 'lane'), { recursive: true })
-  assertExportableEvidence(remoteEvidence)
-  const remote = remoteDirectory('a'.repeat(40), '1234567890abcdef')
-  const manifest = { version: 1, commit: 'a'.repeat(40), hostname: CODEX_HOST, model: CODEX_MODEL,
-    startedAt: '2026-12-16T00:00:00Z', endedAt: '2026-12-16T00:01:00Z', laneExit: 0, reportExit: 1,
-    heavyExit: 0, outcome: 'FAIL', reason: 'Codex runner or report failed', exportHash: treeDigest(remoteEvidence) }
+  await expectCredentialSafeRefusal(() => assertExportableEvidence(f.bot), 'credential path refused in evidence')
+  const captured = await captureBotFailureEvidence(f.options, {})
+  assertNoLeak({ captured, files: writtenFile(f.output) })
+  writeFileSync(join(f.shard, scriptLog), fullLog, { mode: 0o600 })
+  return f
+}
+
+type Snapshot = ReturnType<typeof produceSnapshot>
+
+async function checkLegacyFailure(root: string, { manifest, remote }: Snapshot) {
+  const failed = join(root, 'failed'), stale = join(root, 'stale')
+  const failure = { ...manifest, outcome: 'FAIL', reportExit: 1, reason: 'Codex runner or report failed' }
   const calls: string[][] = []
-  const result = await collectCollab({ async call(argv) {
+  const refused = await collectCollab({ async call(argv) {
+    calls.push(argv)
+    return { code: 0, text: JSON.stringify({ ...failure, exportHash: null }) }
+  } }, remote, failed)
+  assertNoLeak({ refused, calls, files: writtenFile(failed) })
+  expect(refused).toMatchObject({ outcome: 'FAIL', exportHash: null, reason: 'collab1 setup, runner or evidence failed; inspect locally' })
+  expect(existsSync(join(failed, 'collab1/evidence'))).toBe(false)
+  expect(calls.some(call => call[0] === 'scp')).toBe(false)
+  await expectCredentialSafeRefusal(collectCollab({ async call(argv) {
+    calls.push(argv)
+    return { code: 0, text: JSON.stringify(failure) }
+  } }, remote, stale), 'collab1 export hash missing')
+  expect(existsSync(stale)).toBe(false)
+  expect(calls.some(call => call[0] === 'scp')).toBe(false)
+  assertNoLeak(calls)
+}
+
+function receiver({ evidence: remoteEvidence, manifest, remote }: Snapshot, output: string) {
+  const calls: string[][] = []
+  const transfer = { async call(argv: string[]) {
     calls.push(argv)
     if (argv[0] === 'scp') {
       expect(argv.slice(0, 4)).toEqual(['scp', '-r', '-p', `${CODEX_HOST}:${remote}/evidence`])
@@ -1231,11 +1442,42 @@ test('collab1 failed-run manifest hashes and transfers all retained snapshot fil
       return { code: 0, text: '' }
     }
     return { code: 0, text: JSON.stringify(manifest) }
-  } }, remote, output)
-  expect(result.outcome).toBe('FAIL')
+  } }
+  const collect = async () => {
+    const result = await collectCollab(transfer, remote, output)
+    assertNoLeak({ result, calls, files: writtenFile(output) })
+    expect(result).toEqual(manifest)
+  }
+  return { collect, calls, destination: join(output, 'collab1/evidence') }
+}
+
+const certifiedFailure = { outcome: 'FAIL', reason: 'Codex lane test failed', laneExit: 0, reportExit: 1, heavyExit: null }
+
+test.each(['PASS', 'FAIL'] as const)('collab1 transfers the complete certified Test 78 snapshot once on %s', withPrivateLoginHome(async (outcome: 'PASS' | 'FAIL') => {
+  const f = await snapshotFixture()
+  const snapshot = produceSnapshot(f.runDir, outcome)
+  const { manifest, evidence: remoteEvidence } = snapshot
+  if (outcome === 'PASS') {
+    expect(manifest).toMatchObject({ outcome: 'PASS', laneExit: 0, reportExit: 3, heavyExit: 0 })
+    await checkLegacyFailure(f.root, snapshot)
+  } else {
+    expect(manifest).toMatchObject(certifiedFailure)
+    expect(readdirSync(remoteEvidence).sort()).toEqual(['lane', 'logs'])
+  }
+  expect(lstatSync(join(remoteEvidence, 'lane'), { throwIfNoEntry: false })?.isDirectory()).toBe(true)
+  expect(treeDigest(join(remoteEvidence, 'lane'))).toBe(treeDigest(f.runDir))
+  expect(manifest.exportHash).toBe(treeDigest(remoteEvidence))
+  expect(readFileSync(join(remoteEvidence, 'lane/shard-1', scriptLog), 'utf8')).toBe(fullLog)
+  assertExportableEvidence(remoteEvidence)
+  const output = join(f.root, 'collected')
+  const { collect, calls, destination } = receiver(snapshot, output)
+  await collect()
   expect(calls.filter(call => call[0] === 'scp')).toHaveLength(1)
-  const destination = join(output, 'collab1/evidence')
-  expect(treeDigest(destination)).toBe(manifest.exportHash)
+  await collect()
+  expect(calls.filter(call => call[0] === 'scp')).toHaveLength(1)
+  expect(lstatSync(destination).mode & 0o7777).toBe(0o700)
+  expect(lstatSync(join(destination, 'lane/shard-1', scriptLog)).mode & 0o7777).toBe(0o600)
+  expect(manifest.exportHash).toBe(treeDigest(destination))
   expect(readFileSync(join(destination, 'lane/shard-1', scriptLog), 'utf8')).toBe(fullLog)
   const kept = join(destination, 'lane/shard-1', BOT_FAILURE_DIRECTORY, 'switch-codex')
   const retained = tree(kept)
@@ -1250,8 +1492,74 @@ test('collab1 failed-run manifest hashes and transfers all retained snapshot fil
   expect(retained['agent-director-shim.log']).toBe('get cscb_codex78\n')
   for (const id of ['cscb_codex78', 'cscb_peer78']) expect(JSON.parse(retained[`ad-${id}.json`]).instance_id).toBe(id)
   expect(Object.keys(retained).some(path => path.split('/').some(name => name === 'auth.json' || name === '.codex'))).toBe(false)
-  const remoteSource = readFileSync(join(import.meta.dir, '../scripts/sched-lanes/collab1-remote.ts'), 'utf8')
-  expect(remoteSource).toContain("cpSync(laneDir, join(evidence, 'lane'), { recursive: true })")
-  requireExportValidationBeforeHash(remoteSource)
-  assertNoLeak({ result, calls, files: retained })
-})
+  expect(Object.keys(retained).length).toBeLessThanOrEqual(BOT_FAILURE_MAX_FILES)
+  const sizes = Object.values(retained).map(text => Buffer.byteLength(text))
+  expect(Math.max(...sizes)).toBeLessThanOrEqual(BOT_FAILURE_FILE_BYTES)
+  expect(sizes.reduce((total, size) => total + size, 0)).toBeLessThanOrEqual(BOT_FAILURE_TOTAL_BYTES)
+  if (outcome === 'FAIL') {
+    const repo = join(import.meta.dir, '..'), modules = await commitModules(repo)
+    const plan = makePlan(repo, modules, { commit: manifest.commit, latest: '2.1.999', parts: ['codex'],
+      model: 'fixture/model', aiModel: 'fixture/ai', baseUrl: 'https://example.invalid' })
+    const merged = await readCollabEvidence(output, plan, modules, repo)
+    assertNoLeak({ merged, files: writtenFile(output) })
+    expect(merged.manifest).toEqual(manifest)
+    expect(merged.problems).toEqual(['collab1 runner/report failed or not run'])
+    expect(merged.native).toBeUndefined()
+    expect(merged.results).toEqual([])
+    expect(manifest.exportHash).toBe(treeDigest(destination))
+  }
+}))
+
+async function expectWithheld(f: ReturnType<typeof setup>, outcome: FailureScenario) {
+  const snapshot = produceSnapshot(f.runDir, outcome)
+  const { collect, calls, destination } = receiver(snapshot, join(f.root, 'collected'))
+  await collect()
+  expect(calls.filter(call => call[0] === 'scp')).toHaveLength(0)
+  expect(existsSync(destination)).toBe(false)
+  const reported = outcome === 'bare exit 1' || outcome === 'mismatched selective FAIL report'
+  expect(snapshot.manifest).toMatchObject({ outcome: 'FAIL', exportHash: null, laneExit: 0, reportExit: reported ? 1 : null, heavyExit: null,
+    reason: 'Codex evidence withheld. Check the runner and run codex login --device-auth on the host if refresh is uncertain.' })
+  expect(readdirSync(snapshot.evidence)).toEqual(reported ? ['lane'] : [])
+}
+
+const withholdingCases = ['missing signal', 'contaminated snapshot', 'bare exit 1', 'mismatched selective FAIL report'] as const
+test.each([...withholdingCases])('collab1 withholds failed Test 78 evidence for %s',
+  withPrivateLoginHome(async (kind: typeof withholdingCases[number]) => {
+    const f = await snapshotFixture()
+    // A blanket refusal of failed lanes must not satisfy any safety check.
+    const clean = produceSnapshot(f.runDir, 'FAIL')
+    if (kind === 'contaminated snapshot') writeFileSync(join(f.options.directory, 'server.log'), fakeToken('', retainedLabels.rotated))
+    await expectWithheld(f, kind === 'contaminated snapshot' ? 'FAIL' : kind)
+    expect(clean.manifest).toMatchObject(certifiedFailure)
+    expect(clean.manifest.exportHash).toBe(treeDigest(clean.evidence))
+  }))
+
+function encodeValue(value: string, unicode = false) {
+  return [...value].map(c => {
+    const hex = c.charCodeAt(0).toString(16)
+    return unicode ? '\\u' + hex.padStart(4, '0') : '%' + hex
+  }).join('')
+}
+
+test.each(['one encoded name', 'literal components', 'separately encoded components'])(
+  'collab1 refuses a rotated value spanning a slash in %s', withPrivateLoginHome(async (kind: string) => {
+    const f = await snapshotFixture()
+    const value = fakeToken('', splitLabel)
+    const names = kind === 'one encoded name' ? [encodeValue(value)]
+      : value.split('/').map(part => kind === 'literal components' ? part : encodeValue(part))
+    expect(names.length).toBe(kind === 'one encoded name' ? 1 : 2)
+    if (names.length === 2) mkdirSync(join(f.options.directory, names[0]!), { mode: 0o700 })
+    writeFileSync(join(f.options.directory, ...names), 'ordinary', { mode: 0o600 })
+    await expectWithheld(f, 'FAIL')
+  }))
+
+for (const [generation, label] of Object.entries(retainedLabels)) {
+  test.each(['filename', 'log', 'JSON-escaped log'])('collab1 refuses the encoded ' + generation + ' value in a %s',
+    withPrivateLoginHome(async (kind: string) => {
+      const f = await snapshotFixture()
+      const encoded = encodeValue(fakeToken('', label), kind === 'JSON-escaped log')
+      if (kind === 'filename') writeFileSync(join(f.options.directory, encoded), 'ordinary')
+      else writeFileSync(join(f.shard, scriptLog), fullLog + encoded + '\n')
+      await expectWithheld(f, 'FAIL')
+    }))
+}

@@ -2,39 +2,50 @@
  * secrecy-scan.ts — the closing scan over everything the run wrote on the
  * host side (the results dir, run.log, the container's docker logs): per
  * file, how many token-shaped strings and how many occurrences of a secret
- * value the process knows. It reports counts and file names only, never a
- * match. The run passes only when every count is 0.
+ * value the process knows. Only checked names may appear in the report.
+ * An unsafe entry or incomplete read fails the scan without naming it.
  *
  * File access is injected (`ScanFs`), so tests scan an in-memory tree.
  */
 
-import { readFileSync, readdirSync, statSync } from 'node:fs'
-import { join } from 'node:path'
+import { lstatSync, realpathSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
 
 import { countKnownSecrets, countTokenShaped } from './redact.ts'
+import { privateBytes } from './guided-files.ts'
+import { readStrictNames, UNSAFE_ENTRY_REASON } from './strict-names.ts'
 
 export interface ScanFs {
-  /** Every regular file under `dir`, recursively. */
-  listFiles(dir: string): string[]
+  /** Check names before descent, including empty directories. */
+  listFiles(dir: string, checkName: (path: string) => void): string[]
   readFile(path: string): string
 }
 
 export const nodeScanFs: ScanFs = {
-  listFiles(dir) {
+  listFiles(dir, checkName) {
     const out: string[] = []
     const walk = (d: string): void => {
-      for (const entry of readdirSync(d).sort()) {
+      if (!lstatSync(d).isDirectory() || realpathSync.native(d) !== resolve(d)) throw new Error(UNSAFE_ENTRY_REASON)
+      const entries = readStrictNames(d)
+      if (!entries.ok) throw new Error(entries.reason)
+      for (const entry of entries.names.sort()) {
         const path = join(d, entry)
-        const st = statSync(path)
+        checkName(path)
+        const st = lstatSync(path)
         if (st.isDirectory()) walk(path)
-        else if (st.isFile()) out.push(path)
+        else if (st.isFile() && st.nlink === 1) out.push(path)
+        else throw new Error(UNSAFE_ENTRY_REASON)
       }
     }
     walk(dir)
     return out
   },
-  readFile: (path) => readFileSync(path, 'latin1'),
+  // No-follow, nonblocking open with regular-file and identity checks
+  // around the read. A late scan must never follow a link into a login.
+  readFile: path => privateBytes(dirname(path), path).toString('latin1'),
 }
+
+const UNSAFE_NAME = 'Credential in output name'
 
 export interface ScanCount {
   source: string
@@ -45,6 +56,7 @@ export interface ScanCount {
 export interface ScanReport {
   counts: ScanCount[]
   total: number
+  refusal?: string
 }
 
 export function scanText(source: string, text: string, secrets: readonly string[]): ScanCount {
@@ -75,12 +87,28 @@ export function scanOutputs(
 ): ScanReport {
   const counts: ScanCount[] = []
   const inFiles = latin1Spellings(secrets)
-  for (const dir of dirs) {
-    for (const file of fs.listFiles(dir)) counts.push(scanText(file, fs.readFile(file), inFiles))
+  let refusal: string | undefined
+  function checkName(name: string) {
+    if (countTokenShaped(name) || countKnownSecrets(name, inFiles)) {
+      refusal = UNSAFE_NAME
+      throw new Error(UNSAFE_NAME)
+    }
   }
-  for (const { source, text } of extra) counts.push(scanText(source, text, secrets))
+  try {
+    for (const dir of dirs) {
+      checkName(dir)
+      for (const file of fs.listFiles(dir, checkName)) {
+        checkName(file)
+        counts.push(scanText(file, fs.readFile(file), inFiles))
+      }
+    }
+    for (const { source, text } of extra) {
+      checkName(source)
+      counts.push(scanText(source, text, secrets))
+    }
+  } catch { refusal ??= UNSAFE_ENTRY_REASON }
   const total = counts.reduce((n, c) => n + c.tokenShaped + c.knownSecrets, 0)
-  return { counts, total }
+  return refusal ? { counts, total: total + 1, refusal } : { counts, total }
 }
 
 /** One line per source with a non-zero count, plus a total. Names and numbers only. */
@@ -88,6 +116,7 @@ export function describeScan(report: ScanReport): string[] {
   const lines = report.counts
     .filter((c) => c.tokenShaped + c.knownSecrets > 0)
     .map((c) => `${c.source}: ${c.tokenShaped} token-shaped, ${c.knownSecrets} known-secret`)
+  if (report.refusal) lines.push(report.refusal)
   lines.push(`secrecy scan: ${report.counts.length} sources, ${report.total} finding(s)`)
   return lines
 }

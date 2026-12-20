@@ -1,5 +1,5 @@
 /** D1 production-module driver. Executable only inside a disposable CI shard.
- * Login contents are never read here; all rollout/home files remain private. */
+ * Only certified observations leave the private tmpfs. */
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { randomBytes } from 'node:crypto'
@@ -9,7 +9,7 @@ if (!existsSync('/etc/cscb-ci-image')) {
   process.exit(2)
 }
 
-const { codexContainment, codexArguments, configureScratchCodex, createScratchCodexLifecycle, codexRetirementCheckpoint, readCodexCapture, verifyCodexInstall, CODEX_AUTH_MOUNT, CODEX_NO_REPLY, under } = await import('./codex-guards.ts')
+const { codexContainment, codexArguments, configureScratchCodex, createScratchCodexLifecycle, createCodexScan, loginSummary, codexRetirementCheckpoint, readCodexCapture, verifyCodexInstall, CODEX_AUTH_MOUNT, CODEX_NO_REPLY, under } = await import('./codex-guards.ts')
 let paths: ReturnType<typeof codexContainment>
 try { paths = codexContainment(process.env, realpathSync) }
 catch { console.error('FAIL: codex-delivery: refused: scratch HOME/TMUX_TMPDIR, unset TMUX and selected model are required'); process.exit(2) }
@@ -20,7 +20,8 @@ if (!under('/test-repo/node_modules', realpathSync(pkg))) {
   process.exit(2)
 }
 const crashProtocol = await import('./codex-crash-barrier.ts')
-const { projectFailureState } = await import('./ai-failure-diagnostics.ts')
+const { projectFailureState, captureFailureEvidence } = await import('./ai-failure-diagnostics.ts')
+const { requestCodexLogin, observeCodexLogin } = await import('../../ci-live/lib/codex-login-bridge.ts')
 const failure = await import('./codex-failure.ts')
 const failureSnapshot = await import('./codex-failure-snapshot.ts')
 
@@ -43,6 +44,11 @@ let crashBarrier = false
 let multipartSend: ((params: any) => Promise<any>) | undefined
 const shim = join(paths.home, '.config/agent-director/bin/agent-director')
 const shimLog = join(paths.home, '.config/agent-director/bin/agent-director-shim.log')
+const scan = createCodexScan()
+const pendingOutput: string[] = [], rawRecords: string[] = []
+let completedLogins = 0
+let activeLogin = false, stopUncertain = false
+const borrowed = ['crash-worker', 'deliver', 'recover'].includes(process.argv[2] ?? '')
 let scratchLifecycle: ReturnType<typeof createScratchCodexLifecycle> | undefined
 let verifiedInstall: NonNullable<ReturnType<typeof verifyCodexInstall>>
 let crashProgress: import('./codex-crash-barrier.ts').CrashProgress = { version: 1, pid: process.pid, instance: 'cscb_codex_gate',
@@ -85,40 +91,81 @@ function privateDirectory(path: string) {
   mkdirSync(path, { recursive: true, mode: 0o700 })
   if (lstatSync(path).isSymbolicLink() || !under(paths.root, realpathSync(path))) throw failure.harnessError('private-directory-invalid', {}, 'private directory escapes scratch root')
 }
-function authSymlink() {
+async function authContract(checkpoint: 'prepare' | 'postidle' | 'recovery' | 'final') {
   if (!scratchLifecycle) throw failure.harnessError('scratch-lifecycle-unprepared', {}, 'scratch Codex lifecycle is not prepared')
-  scratchLifecycle.check('on-error')
+  if (borrowed || activeLogin) return scratchLifecycle.observe(checkpoint)
+  if (checkpoint === 'prepare') return scratchLifecycle.absent(checkpoint)
+  if (checkpoint !== 'final') throw failure.harnessError('scratch-lifecycle-unprepared')
 }
-function authContract(checkpoint: 'prepare' | 'postspawn' | 'postidle' | 'final') {
-  if (!scratchLifecycle) throw failure.harnessError('scratch-lifecycle-unprepared', {}, 'scratch Codex lifecycle is not prepared')
-  scratchLifecycle.check(checkpoint)
+async function finishLogin(stopped: boolean) {
+  if (!activeLogin) return
+  activeLogin = false // a lost acknowledgement must never cause a second finish
+  await scratchLifecycle!.finish(() => stopped && !stopUncertain)
+  completedLogins++
+  certifyRecords()
+}
+function certifyRecords() {
+  for (const raw of rawRecords) scan.check(raw)
+  scan.check(pendingOutput.join('\n'))
+  for (const file of receipts.transcriptFiles(join(codexHome, 'sessions'))) scan.check(readCodexCapture(codexHome, file))
+}
+async function publishOutput() {
+  if (borrowed) return // only the owner publishes or finalizes this home
+  if (!completedLogins || activeLogin || stopUncertain) throw new Error('Codex login cleanup unverified')
+  certifyRecords()
+  const command = process.argv[2]
+  const ac = Number(process.argv[3]), trial = Number(process.env.REAL_AGENT_TRIAL)
+  if (command === 'gate') pendingOutput.push(...loginSummary('test-41-fmk-real-codex.sh', 0))
+  if (command === 'ai') pendingOutput.push(...loginSummary(`real-agent/test-${100 + ac}-fmk-real-codex-ai-ac${ac}.sh`, trial))
+  // The shell hook must never re-read raw native data after this process
+  // drops its generations. Seal its exact projection while we still have them.
+  const diagnostics: string[] = []
+  for (const file of [join(paths.root, 'real-final-states.jsonl'), join(stateDir, 'crash-progress.json'), join(stateDir, 'crash-after-text.json'),
+    ...failureSnapshot.CODEX_FAILURE_MODES.map(mode => join(stateDir, 'failure-evidence', `codex-failure-${mode}.json`))]) {
+    if (!entryExists(file)) continue
+    const stat = lstatSync(file)
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 1024 * 1024 || realpathSync(file) !== file) throw new Error('unsafe failure record')
+    scan.check(readFileSync(file))
+  }
+  await captureFailureEvidence('codex', join(codexHome, 'sessions'), {
+    scenario: command === 'ai' ? `test-${100 + ac}-fmk-real-codex-ai-ac${ac}` : 'test-41-fmk-real-codex',
+    trial: process.env.REAL_AGENT_TRIAL ?? '',
+  }, join(paths.root, 'real-final-states.jsonl'), line => diagnostics.push(line), join(stateDir, 'failure-evidence'))
+  const report = diagnostics.join('\n') + '\n'
+  const output = pendingOutput.join('\n') + '\n'
+  scan.check(report)
+  scan.check(output)
+  process.stdout.write(output + report)
 }
 function log(line: string) { appendFileSync(join(stateDir, 'server.log'), `[${new Date().toISOString()}] ${line}\n`, { mode: 0o600 }) }
 function record(label: string, value: unknown) {
-  console.log(`recorded: codex-${label} ${observation.redactRealObservation(JSON.stringify(value), process.env)}`)
+  const raw = JSON.stringify(value)
+  rawRecords.push(raw)
+  pendingOutput.push(`recorded: codex-${label} ${observation.redactRealObservation(raw, process.env)}`)
 }
 
 async function prepare() {
-  // All guards above precede process/state access. Never inspect the login bytes.
+  // All guards above precede process/state access.
   if (!existsSync(CODEX_AUTH_MOUNT) || !lstatSync(CODEX_AUTH_MOUNT).isFile() || lstatSync(CODEX_AUTH_MOUNT).isSymbolicLink()
     || realpathSync(CODEX_AUTH_MOUNT) !== CODEX_AUTH_MOUNT || !lstatSync(shim).isFile() || !under(paths.home, realpathSync(shim))
     || !readFileSync(shim, 'utf8').includes('CSCB_CI_AGENT_DIRECTOR_SHIM_MARKER')) throw failure.harnessError('login-or-shim-contract-invalid', {}, 'single login mount and scenario shim are required')
   privateDirectory(codexHome)
   if ((lstatSync(codexHome).mode & 0o777) !== 0o700) throw failure.harnessError('codex-home-mode-invalid', {}, 'Codex home must be 0700')
-  const auth = join(codexHome, 'auth.json')
-  if (!entryExists(auth)) {
-    const { symlinkSync } = await import('node:fs')
-    symlinkSync(CODEX_AUTH_MOUNT, auth)
-  }
+  scan.collect(await observeCodexLogin('/tmp', CODEX_AUTH_MOUNT))
+  if (process.argv[2] === 'crash-worker') instance = 'cscb_codex_gate'
   privateDirectory(work); privateDirectory(stateDir)
   crashCheckpoint('startup')
   // The package owns the strict TOML/key policy. No host settings are copied.
   const { checkCodexScratchConfigKeys } = await import(join(pkg, 'src/codex-config-keys.ts'))
   scratchLifecycle = createScratchCodexLifecycle({ root: paths.root, home: codexHome, stateDir,
     hostProjection: process.env.CODEX_HOST_CONFIG_KEYS, checkConfigKeys: checkCodexScratchConfigKeys,
-    onCheck: (checkpoint, contract) => console.log(`recorded: codex-auth-contract ${JSON.stringify({ checkpoint, instance, ...contract })}`),
+    scan, request: requestCodexLogin, observeLogin: observeCodexLogin,
+    consumer: () => process.argv[2] === 'ai'
+      ? `real-agent/test-${100 + Number(process.argv[3])}-fmk-real-codex-ai-ac${Number(process.argv[3])}.sh:${Number(process.env.REAL_AGENT_TRIAL)}:${instance}`
+      : `test-41-fmk-real-codex.sh:0:${instance}`,
+    onCheck: (checkpoint, contract) => pendingOutput.push(`recorded: codex-auth-contract ${JSON.stringify({ checkpoint, instance, ...contract })}`),
   })
-  authContract('prepare')
+  await authContract('prepare')
   process.env.CODEX_HOME = codexHome
   const install = verifyCodexInstall(argv => Bun.spawnSync(argv, {
     stdin: 'ignore', stdout: 'pipe', stderr: 'ignore', env: { PATH: '/usr/bin:/bin' },
@@ -126,11 +173,11 @@ async function prepare() {
   if (!install) {
     throw failure.harnessError('native-codex-version-mismatch', {}, 'native Codex version mismatch')
   }
-  authContract('prepare')
+  await authContract('prepare')
   // Resolve config only inside scratch; no copied host settings.
   configureScratchCodex(paths.root, paths.home, install.selected)
   verifiedInstall = install
-  console.log(`recorded: codex-native ${JSON.stringify(install.release)}`)
+  pendingOutput.push(`recorded: codex-native ${JSON.stringify(install.release)}`)
 }
 
 function startupFailure(error?: unknown): never {
@@ -138,10 +185,6 @@ function startupFailure(error?: unknown): never {
   // Preparation has no native agent/snapshot. This projection contains literals only.
   console.log(`recorded: codex-startup-failure ${JSON.stringify(failureContext.map(error))}`)
   console.error('FAIL: codex-delivery: guarded native preparation failed')
-  if (entryExists(join(codexHome, 'auth.json'))) {
-    try { authSymlink(); console.log('recorded: codex-auth-symlink true') }
-    catch { console.error('FAIL: codex-delivery: scratch auth/config contract failed') }
-  }
   process.exit(1)
 }
 await prepare().catch(startupFailure)
@@ -353,7 +396,7 @@ async function waiting() {
     // b.e37: native readiness precedes hook-owned session/rollout facts.
     // Genuine input, then rollout(), supplies the conversation binding.
     if (r.state !== 'waiting') return
-    authContract('postidle')
+    await authContract('postidle')
     return r
   })
 }
@@ -372,13 +415,16 @@ async function sendWaiting(params: Record<string, unknown>) {
 }
 async function retire(label: string, capture?: () => Promise<void>) {
   stage = `${label}-retire`; lastKey = null
-  await failureContext.adCall('kill', () => client.kill({ instance_id: instance }))
-  await retired(instance)
+  try {
+    await failureContext.adCall('kill', () => client.kill({ instance_id: instance }))
+    await retired(instance)
+  } catch (error) { stopUncertain = true; throw error }
   liveInstances.delete(instance)
   await capture?.()
   await poll('retired rollout', async () => { await rollout(); return true }, 30000, 'scenario', `${label}-retire`)
   const retiredRow = await poll('retired row state', row, 30000, 'scenario', `${label}-retire`)
   record('retired', { label, instance, method: 'kill-and-find-missing', state: retiredRow.state, retired: true })
+  await finishLogin(true)
 }
 async function retired(id: string) {
   // AD 0.12 kill proves process exit but deliberately leaves the stored state.
@@ -393,11 +439,13 @@ async function start(label = 'delivery', instructions = 'For observation probes,
   instance = `cscb_codex_${label.replaceAll('-', '_')}`
   lastRow = null; lastRollout = null
   writeFileSync(join(work, 'AGENTS.md'), `${tagDescription}\n${instructions}\n`, { mode: 0o600 })
+  await scratchLifecycle!.activate()
+  activeLogin = true
+  await scratchLifecycle!.beforeSpawn()
   liveInstances.add(instance)
-  scratchLifecycle!.beforeSpawn()
   await failureContext.adCall('spawn', () => client.spawn({ agent: 'codex', cwd: work, instance_id: instance, label: ['tag_prompt=1'], relay_mode: 'on',
     extra_env: { CODEX_HOME: codexHome }, agent_args: codexArguments(paths.model) }))
-  scratchLifecycle!.afterSpawn(instance)
+  await scratchLifecycle!.afterSpawn(instance)
   stage = `${label}-idle`
   const ready = await waiting()
   record('launch', { label, instance, agent: 'codex', version: verifiedInstall.release.version, relay: 'on', tagPrompt: true,
@@ -486,6 +534,8 @@ async function captureNativeRecords() {
   const calls = receipts.shimSends(receipts.readShimLog(shimLog)).filter(call => call.instanceId === instance && fixed.includes(call.text))
   const inputs = [...new Set(calls.map(call => call.text))].map(text => ({ text, sentAt: Math.min(...calls.filter(call => call.text === text).map(call => call.at)) }))
   const bytes = readCodexCapture(codexHome, r.jsonl_path)
+  await scratchLifecycle!.collect()
+  scan.check(bytes)
   const capture = evidence.projectCodexReceiptCapture(bytes, r.session_id, inputs, Date.now())
   // Bind the same authoritative identity even when the old parser never read
   // this rollout. Projection did its own session_meta ownership validation.
@@ -525,11 +575,9 @@ function nativeTotals() {
 async function summary(duplicates: number, completed: boolean) {
   await rollout()
   const tokens = nativeTotals()
-  authContract('final')
-  console.log(`duplicates: ${duplicates}`)
-  console.log(`tokens: ${JSON.stringify(tokens)}`)
-  console.log(`recorded: codex-model ${paths.model}`)
-  if (completed) console.log('recorded: codex-completed true')
+  await authContract('final')
+  pendingOutput.push(`duplicates: ${duplicates}`, `tokens: ${JSON.stringify(tokens)}`, `recorded: codex-model ${paths.model}`)
+  if (completed) pendingOutput.push('recorded: codex-completed true')
 }
 
 async function gate() {
@@ -589,6 +637,7 @@ async function gate() {
     await child.exited
     if (child.signalCode !== 'SIGKILL') throw failure.harnessError('crash-sigkill-unconfirmed', {}, 'harness was not actually killed with SIGKILL')
     record('harness-crash', { pid: child.pid, signal: child.signalCode, seq: crashItem.seq, afterText: true, beforeEnter: true })
+    await authContract('recovery')
     await buildEngine()
     for (const item of queue.items(key)) if (!item.delivered) await delivered(item.accepted.seq)
     // buildEngine's queue start compacted the open crash item, dropping any
@@ -803,7 +852,16 @@ try {
   }
   try { await failureContext.adCall('close', () => client.close()); captureCleanup.transportClosed = true }
   catch (error) { retainCaughtFailure(error, 'cleanup: transport close'); console.error('FAIL: codex-delivery: transport cleanup failed'); process.exitCode = 1 }
-  try { authContract('final'); captureCleanup.authChecked = true; console.log('recorded: codex-auth-symlink true') }
-  catch (error) { retainCaughtFailure(error, 'cleanup: auth contract'); console.error('FAIL: codex-delivery: scratch auth/config lifecycle contract failed'); process.exitCode = 1 }
-  if (queue && ['gate', 'ai'].includes(process.argv[2] ?? '')) record('capture-cleanup', captureCleanup)
+  try {
+    if (borrowed) await authContract('final')
+    else await finishLogin(captureCleanup.nativeRetired)
+    captureCleanup.authChecked = true
+    if (queue && ['gate', 'ai'].includes(process.argv[2] ?? '')) record('capture-cleanup', captureCleanup)
+    await publishOutput()
+  } catch (error) {
+    process.exitCode = 1
+    try { retainCaughtFailure(error, 'cleanup: auth contract') } catch { /* unsafe output stays private */ }
+    try { await scratchLifecycle!.reject() } catch { /* the bridge also fails closed */ }
+    console.error('FAIL: codex-delivery: scratch auth/config lifecycle contract failed')
+  }
 }

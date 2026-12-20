@@ -163,7 +163,7 @@ export function openWorkspace(o: WorkspaceOptions, mode: 'real' | 'dry-run'): Wo
     store = new SecretStore({ fs: nodeSecureFs, paths: livePathsIn(join(dryDir, 'config')), env: {}, redactor: o.redactor, dryRun: true, realConfigDir })
     o.redactor.addSecret(stub.workspace.configToken)
     o.redactor.addSecret(stub.workspace.refreshToken)
-    o.redactor.addSecret(password)
+    o.redactor.addSecret(password, 'slack-password')
     const box = stub.workspace.mailbox
     store.seedDryRun({
       configToken: stub.workspace.configToken,

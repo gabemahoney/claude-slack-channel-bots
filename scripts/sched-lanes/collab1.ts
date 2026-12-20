@@ -1,19 +1,18 @@
 /** Operator transport and copied-back Codex evidence; never imported for SSH side effects. */
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { lstatSync, mkdirSync, writeFileSync } from 'node:fs'
+import { evidenceFlagged } from './collab1-scan.ts'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type { CodexImageProof } from '../ci-run.ts'
-import { baseDockerfile, command, preparationEnv, stageCodexInstaller, stageUbuntuAptHelper, treeDigest } from './context.ts'
+import { BASE_SCRIPTS, baseDockerfile, checkBaseInputs, command, copyCheckedFile, preparationEnv, readBaseRecipe, readCheckedFile,
+  requireInputFiles, requireOwnedDirectory, requireSeparateInputs, stageCodexInstaller, stageUbuntuAptHelper, treeDigest } from './context.ts'
 import { saveJson } from './scheduler.ts'
 import { CODEX_HOST, CODEX_MODEL, CODEX_CI_ARGS, CODEX_GATE_SCRIPTS } from './settings.ts'
-import { COLLAB_RECOVERY_REFUSALS, fullCommit, planningRefusalReason, requireCollabCodex, type Modules, type Plan } from './plan.ts'
+import { assertExportableEvidence, checkedManifest, readManifest, requireRefreshableCodex, type CollabManifest } from './collab1-remote.ts'
+import { COLLAB_RECOVERY_REFUSALS, fullCommit, planningRefusalReason, type Modules, type Plan } from './plan.ts'
 
 export { CODEX_CI_ARGS } from './settings.ts'
-export interface CollabManifest {
-  version: 1; commit: string; hostname: string; model: string; startedAt: string; endedAt: string
-  laneExit: number | null; reportExit: number | null; heavyExit: number | null
-  outcome: 'PASS' | 'FAIL'; reason: string; exportHash: string | null
-}
+export type { CollabManifest } from './collab1-remote.ts'
 export interface CollabCommitProof {
   schedulerCommit: string; collab1Commit: string
   objects: { path: string; scheduler: string; collab1: string }[]
@@ -26,10 +25,8 @@ export interface CollabEvidence {
 export interface Transfer {
   call(argv: string[], input?: Uint8Array): Promise<{ code: number; text: string }>
 }
-/** Integration includes its lib/ and fixtures/. Unit tests and documentation
- * may change with the runner; the executed tests and shared inputs may not. */
-export const COLLAB_PROOF_PATHS = ['tests/integration', 'tests/real-agent', 'tests/fixtures', 'tests/test-helpers', 'tests/runner.sh', 'tests/ci-durations.tsv',
-  'docker/install-real-codex.sh', 'docker/real-agent-codex-job.sh'] as const
+import { COLLAB_PROOF_PATHS } from './collab-proof.ts'
+export { COLLAB_PROOF_PATHS } from './collab-proof.ts'
 export function proveCollabCommit(repo: string, schedulerCommit: string, collab1Commit: string, home: string, run = command): CollabCommitProof {
   const commits = [fullCommit(schedulerCommit), fullCommit(collab1Commit)]
   const env = { ...preparationEnv(home), GIT_CONFIG_NOSYSTEM: '1', GIT_NO_REPLACE_OBJECTS: '1' }
@@ -51,22 +48,46 @@ export function remoteDirectory(commit: string, id: string): string {
 }
 /** No host-key/BatchMode options: only the operator's pinned SSH configuration. */
 export function sshArgs(command: string): string[] { return ['ssh', CODEX_HOST, command] }
+const KIT_SCRIPTS = ['collab1-remote.ts', 'collab1-scan.ts', 'context.ts', 'plan.ts', 'settings.ts', 'collab-proof.ts']
+const KIT_LIBS = ['codex-auth.ts', 'strict-names.ts', 'credential-text.ts']
+const NAME_EXPORTS = "export { readStrictNames, UNSAFE_ENTRY_REASON } from '../ci-live/lib/strict-names.ts'\n"
+
+/** The operator checks the entire kit and archive before importing the
+ * archived runners. A direct staging call gets the same input checks. */
+export function collabKitInputs(tree: string, stage: string) {
+  const lib = join(import.meta.dir, '../../ci-live/lib')
+  requireSeparateInputs(process.env, tree, join(tree, 'docker'), stage, import.meta.dir)
+  checkBaseInputs(tree)
+  requireInputFiles(process.env, [...KIT_LIBS.map(name => join(lib, name)), ...KIT_SCRIPTS.map(name => join(import.meta.dir, name))])
+  return () => {
+    const base = readBaseRecipe(tree), recipe = baseDockerfile(base)
+    mkdirSync(join(stage, 'base/docker'), { recursive: true })
+    stageUbuntuAptHelper(tree, join(stage, 'base'), base)
+    writeFileSync(join(stage, 'base/Dockerfile'), recipe)
+    stageCodexInstaller(tree, join(stage, 'base'))
+    for (const name of BASE_SCRIPTS) copyCheckedFile(join(tree, 'docker', name), join(stage, 'base/docker', name))
+    const scripts = join(stage, 'scripts/sched-lanes')
+    mkdirSync(scripts, { recursive: true })
+    mkdirSync(join(stage, 'ci-live/lib'), { recursive: true })
+    for (const name of KIT_LIBS) copyCheckedFile(join(lib, name), join(stage, 'ci-live/lib', name))
+    for (const name of KIT_SCRIPTS) copyCheckedFile(join(import.meta.dir, name), join(scripts, name))
+    // Only the filename exports are needed by the standalone kit. The
+    // login bridge and full admission code belong to the archived runners.
+    writeFileSync(join(stage, 'scripts/codex-login.ts'), NAME_EXPORTS, { flag: 'wx' })
+  }
+}
 export function stageCollabKit(tree: string, stage: string): void {
-  mkdirSync(join(stage, 'base/docker'), { recursive: true })
-  const base = readFileSync(join(tree, 'docker/Dockerfile.test.base'), 'utf8')
-  stageUbuntuAptHelper(tree, join(stage, 'base'), base)
-  writeFileSync(join(stage, 'base/Dockerfile'), baseDockerfile(base))
-  stageCodexInstaller(tree, join(stage, 'base'))
-  for (const name of ['ad-client-check.sh', 'install-real-agents.sh']) copyFileSync(join(tree, 'docker', name), join(stage, 'base/docker', name))
-  for (const name of ['collab1-remote.ts', 'context.ts', 'plan.ts', 'settings.ts']) copyFileSync(join(import.meta.dir, name), join(stage, name))
+  collabKitInputs(tree, stage)()
 }
 export async function startCollab(transfer: Transfer, remote: string, archive: Uint8Array, kit: string, commit: string, beforeLaunch: () => void = () => {}): Promise<void> {
   // The directory must be new. Uploads cannot launch the runner.
   // Keep the run private, but preserve checkout modes inside Docker contexts.
-  const unpack = `umask 077; mkdir -p -m 700 cscb-sched-lanes && chmod 700 cscb-sched-lanes && mkdir -m 700 ${shellWord(remote)} && umask 022 && mkdir ${shellWord(remote + '/tree')} && tar -x -C ${shellWord(remote + '/tree')}`
+  if (remote !== remoteDirectory(fullCommit(commit), remote.slice(-16))) throw new Error('Invalid collab1 run identity')
+  const unpack = `umask 077; test "$(pwd -P)" = "$HOME" && ! test -L cscb-sched-lanes && mkdir -p -m 700 cscb-sched-lanes && test -O cscb-sched-lanes && test -d cscb-sched-lanes && chmod 700 cscb-sched-lanes && mkdir -m 700 ${shellWord(remote)} && umask 022 && mkdir ${shellWord(remote + '/tree')} && tar -x -C ${shellWord(remote + '/tree')}`
   if ((await transfer.call(sshArgs(unpack), archive)).code !== 0) throw new Error('collab1 SSH/archive failed; check operator host-key, bastion and reachability (no retry)')
   if ((await transfer.call(['scp', '-r', kit, `${CODEX_HOST}:${remote}/kit`])).code !== 0) throw new Error('collab1 SCP kit failed (no retry)')
-  const runner = `umask 022; export PATH="$HOME/.local/bin:$PATH"; exec bun "$HOME/${remote}/kit/collab1-remote.ts" "$HOME/${remote}" ${commit} ${CODEX_MODEL}`
+  // The in-process CI owner must match the ordinary PID/argv liveness rule.
+  const runner = `umask 022; export PATH="$HOME/.local/bin:$PATH"; exec bun "$HOME/${remote}/kit/scripts/sched-lanes/collab1-remote.ts" "$HOME/${remote}" ${commit} ${CODEX_MODEL} scripts/ci-run.ts "$(date -u +%Y%m%dt%H%M%Sz)-slcodex1"`
   // SCP can apply the remote shell's restrictive mask. Repair only the plain
   // kit beneath the private run; a failed chmod must prevent the background start.
   // Keep pre-start diagnostics on collab1, outside the exported evidence.
@@ -75,41 +96,67 @@ export async function startCollab(transfer: Transfer, remote: string, archive: U
   beforeLaunch()
   if ((await transfer.call(sshArgs(launch))).code !== 0) throw new Error('collab1 launch unconfirmed; resume only, never relaunch')
 }
+/** Bundle the collecting kit in memory. Never execute a retained module,
+ * preload, package file or config on the host holding the evidence. */
+async function collectionCommand(remote: string): Promise<string> {
+  if (!/^cscb-sched-lanes\/[a-f0-9]{40}-[a-f0-9]{16}$/.test(remote)) throw new Error('Invalid collab1 run identity')
+  const manifest = shellWord(remote + '/manifest.json')
+  const modules = [...KIT_SCRIPTS.map(name => 'scripts/sched-lanes/' + name),
+    ...KIT_LIBS.map(name => 'ci-live/lib/' + name)]
+  const sources = modules.map(name => join(import.meta.dir, '../..', name))
+  requireInputFiles(process.env, sources)
+  const files: Record<string, string> = { '/kit/scripts/codex-login.ts': NAME_EXPORTS }
+  modules.forEach((name, i) => { files['/kit/' + name] = readCheckedFile(sources[i]!).toString() })
+  files['/kit/verify.ts'] = `import { exportManifest } from './scripts/sched-lanes/collab1-remote.ts'
+    import { requireInputFiles } from './scripts/sched-lanes/context.ts'
+    process.env.HOME = process.env.RUN_HOME
+    process.chdir(process.env.HOME)
+    requireInputFiles(process.env, ${JSON.stringify([...modules, 'scripts/codex-login.ts'].map(name => remote + '/kit/' + name))})
+    process.stdout.write(JSON.stringify(exportManifest("${remote}")))`
+  const built = await Bun.build({ entrypoints: ['/kit/verify.ts'], files, target: 'bun', minify: true, define: { 'import.meta.main': 'false' } })
+  if (!built.success || built.outputs.length !== 1) throw new Error('collab1 verifier unavailable')
+  const check = await built.outputs[0]!.text()
+  return `for i in $(seq 1 1920); do
+    if test -L ${manifest} || test -e ${manifest}; then
+      (cd / && /usr/bin/env -i RUN_HOME="$HOME" HOME=/ PATH="$HOME/.local/bin:$PATH" bun --no-env-file --config=/dev/null -e ${shellWord(check)}) 2>/dev/null
+      exit $?
+    fi
+    sleep 15
+    if test "$i" -ge 8 && ! test -f ${shellWord(remote + '/started')} && ! test -e ${manifest} && ! test -L ${manifest}; then exit 125; fi
+  done; exit 124`
+}
 export async function collectCollab(transfer: Transfer, remote: string, output: string): Promise<CollabManifest> {
-  // One bounded blocking wait. Resume only reads this existing run.
-  const wait = `for i in $(seq 1 1920); do if test -f ${shellWord(remote + '/manifest.json')}; then cat ${shellWord(remote + '/manifest.json')}; exit; fi; sleep 15; if test "$i" -ge 8 && ! test -f ${shellWord(remote + '/started')} && ! test -f ${shellWord(remote + '/manifest.json')}; then exit 125; fi; done; exit 124`
-  const response = await transfer.call(sshArgs(wait))
+  const response = await transfer.call(sshArgs(await collectionCommand(remote)))
   if (response.code === 125) throw new Error(COLLAB_RECOVERY_REFUSALS.neverStarted)
   if (response.code !== 0) throw new Error('collab1 unreachable or unfinished; verify operator SSH host key/bastion, then resume')
-  let manifest: CollabManifest
-  try { manifest = JSON.parse(response.text) } catch { throw new Error('collab1 manifest missing or malformed') }
-  if (manifest.version !== 1 || manifest.hostname !== CODEX_HOST || !/^[a-f0-9]{40}$/.test(manifest.commit)) throw new Error('collab1 manifest identity differs')
-  mkdirSync(join(output, 'collab1'), { recursive: true, mode: 0o700 })
-  saveJson(join(output, 'collab1/manifest.json'), manifest)
-  if (manifest.exportHash !== null) {
-    if (!/^[a-f0-9]{64}$/.test(manifest.exportHash)) throw new Error('collab1 export hash missing')
-    const destination = join(output, 'collab1/evidence')
-    if (existsSync(destination)) {
-      if (treeDigest(destination) !== manifest.exportHash) throw new Error('Existing collab1 evidence differs; never overlay it')
-    } else if ((await transfer.call(['scp', '-r', '-p', `${CODEX_HOST}:${remote}/evidence`, destination])).code !== 0) throw new Error('collab1 SCP evidence failed')
+  const manifest = checkedManifest(response.text)
+  if (!remote.startsWith(`cscb-sched-lanes/${manifest.commit}-`)) throw new Error('collab1 returned another commit')
+  const root = join(output, 'collab1'), path = join(root, 'manifest.json'), destination = join(root, 'evidence')
+  requireSeparateInputs(process.env, output)
+  requireOwnedDirectory(output, true)
+  requireOwnedDirectory(root, true)
+  if (lstatSync(path, { throwIfNoEntry: false })) requireInputFiles(process.env, [path])
+  // A dangling link must not be treated as a fresh SCP destination.
+  const existing = lstatSync(destination, { throwIfNoEntry: false })
+  if (existing) {
+    requireOwnedDirectory(destination)
+    assertExportableEvidence(destination)
+    if (treeDigest(destination) !== manifest.exportHash) throw new Error('Existing collab1 evidence differs; never overlay it')
+  }
+  saveJson(path, manifest)
+  if (manifest.exportHash !== null && !existing) {
+    if ((await transfer.call(['scp', '-r', '-p', `${CODEX_HOST}:${remote}/evidence`, destination])).code !== 0) throw new Error('collab1 SCP evidence failed')
+    assertExportableEvidence(destination)
     if (treeDigest(destination) !== manifest.exportHash) throw new Error('Incomplete collab1 evidence transfer')
   }
   return manifest
 }
-/** Reuse the commit's existing pattern scrubber as an additional local leak detector.
- * Actual login generations stay on collab1 and are scanned by the local runners. */
-export function scanCopiedFiles(root: string, scrub: (text: string, env: NodeJS.ProcessEnv) => string): boolean {
-  let flagged = false
-  for (const name of readdirSync(root)) {
-    const path = join(root, name), st = lstatSync(path)
-    if (scrub(name, {}) !== name || name === 'auth.json' || name === '.codex') flagged = true
-    if (st.isDirectory()) flagged = scanCopiedFiles(path, scrub) || flagged
-    else if (st.isFile()) {
-      const text = readFileSync(path, 'utf8')
-      if (scrub(text, {}) !== text) flagged = true
-    } else throw new Error('Unsafe collab1 evidence entry')
-  }
-  return flagged
+
+type Scrub = (text: string, env: NodeJS.ProcessEnv) => string
+
+/** Merge checks copied patterns independently. Login generations stay on collab1. */
+export function scanCopiedFiles(root: string, scrub: Scrub): boolean {
+  return evidenceFlagged(root, text => scrub(text, {}) !== text)
 }
 function hasImageRecord(log: string, proof: CodexImageProof): boolean {
   const lines = log.split('\n').filter(line => line.startsWith('recorded: codex-image'))
@@ -117,7 +164,7 @@ function hasImageRecord(log: string, proof: CodexImageProof): boolean {
 }
 
 async function checkCollabLane(files: string, plan: Plan, modules: Modules, tree: string): Promise<CodexImageProof> {
-  const lane = modules.ci.parseResults(readFileSync(join(files, 'lane/results.json'), 'utf8'))
+  const lane = modules.ci.parseResults(readCheckedFile(join(files, 'lane/results.json')).toString())
   const jobs = CODEX_GATE_SCRIPTS.map(script => plan.jobs.find(j => j.executor === 'collab1' && !j.codex && j.scripts[1] === script))
   if (!lane.ok) throw new Error('collab1 lane results malformed')
   const r = lane.value
@@ -138,12 +185,12 @@ async function checkCollabLane(files: string, plan: Plan, modules: Modules, tree
       return shards.length !== 1 || !shards[0]!.endedNormally || r.scripts.find(s => s.script === job!.scripts[1])?.shard !== shards[0]!.shard
     })) throw new Error('collab1 test-1/test-41/test-78 incomplete')
   const reader: typeof import('../ci-verdict.ts') = await import(pathToFileURL(join(tree, 'scripts/ci-verdict.ts')).href)
-  const verdictLine = readFileSync(join(files, 'lane/verdict.txt'), 'utf8').split('\n')[0]!
+  const verdictLine = readCheckedFile(join(files, 'lane/verdict.txt')).toString().split('\n')[0]!
   const judged = reader.judgeFirstLine(CODEX_CI_ARGS, verdictLine)
   if (r.verdict !== verdictLine) throw new Error('collab1 lane verdict failed')
   if (!judged.valid || !judged.pass || !judged.selective || judged.injected) throw new Error('collab1 lane verdict failed')
   if (!modules.ci.isCodexImageProof(r.codexNative) ||
-      !hasImageRecord(readFileSync(join(files, 'lane', modules.ci.RUNNER_LOG_FILE_NAME), 'utf8'), r.codexNative)) {
+      !hasImageRecord(readCheckedFile(join(files, 'lane', modules.ci.RUNNER_LOG_FILE_NAME)).toString(), r.codexNative)) {
     throw new Error('collab1 gate native identity differs')
   }
   for (const script of CODEX_GATE_SCRIPTS) {
@@ -155,18 +202,18 @@ async function checkCollabLane(files: string, plan: Plan, modules: Modules, tree
 }
 
 function checkCollabHeavy(files: string, plan: Plan, modules: Modules): { proof: CodexImageProof; results: CollabEvidence['results'] } {
-  const heavy = JSON.parse(readFileSync(join(files, 'heavy/job-codex.json'), 'utf8'))
+  const heavy = JSON.parse(readCheckedFile(join(files, 'heavy/job-codex.json')).toString())
   if (Object.keys(heavy).sort().join(',') !== 'codexModel,codexNative,packageSha256,results,selection,version' ||
       heavy.selection !== 'codex-only' || heavy.codexModel !== CODEX_MODEL || !/^[a-f0-9]{64}$/.test(heavy.packageSha256)) throw new Error('collab1 heavy metadata differs')
-  const final = JSON.parse(readFileSync(join(files, 'heavy/codex-final.json'), 'utf8'))
-  const imageId = readFileSync(join(files, 'heavy/codex-image.id'), 'utf8').trim()
-  const log = readFileSync(join(files, 'heavy/run.log'), 'utf8')
+  const final = JSON.parse(readCheckedFile(join(files, 'heavy/codex-final.json')).toString())
+  const imageId = readCheckedFile(join(files, 'heavy/codex-image.id')).toString().trim()
+  const log = readCheckedFile(join(files, 'heavy/run.log')).toString()
   if (!modules.ci.isCodexImageProof(heavy.codexNative) || heavy.version !== heavy.codexNative.install.version ||
       heavy.codexNative.imageId !== imageId || final.imageId !== imageId || final.running !== false || final.oomKilled !== false ||
-      final.exitCode !== 0 || !hasImageRecord(log, heavy.codexNative)) throw new Error('collab1 heavy native identity differs')
+      final.codexTmpfs !== modules.ci.CODEX_TMPFS || final.exitCode !== 0 || !hasImageRecord(log, heavy.codexNative)) throw new Error('collab1 heavy native identity differs')
   const results = heavy.results.map((row: unknown) => modules.matrix.parseResultLine(`real-agent-result: ${JSON.stringify(row)}`))
   modules.matrix.assertCodexJobComplete(plan.jobs.find(j => j.codex)!.codex!, results, CODEX_MODEL, imageId)
-  for (const source of [log, readFileSync(join(files, 'heavy/codex-docker.log'), 'utf8')]) {
+  for (const source of [log, readCheckedFile(join(files, 'heavy/codex-docker.log')).toString()]) {
     modules.matrix.assertCodexJobLog(source, heavy.codexNative)
     const rows = source.split('\n').filter(l => l.startsWith('real-agent-result')).map(l => modules.matrix.parseResultLine(l))
     if (rows.some(r => r === null) || JSON.stringify(rows) !== JSON.stringify(results)) throw new Error('collab1 heavy log/results differ')
@@ -180,15 +227,24 @@ export async function readCollabEvidence(output: string, plan: Plan, modules: Mo
   const root = join(output, 'collab1'), files = join(root, 'evidence')
   const evidence: CollabEvidence = { directory: root, problems: [], results: [], ...(proof ? { proof } : {}) }
   try {
-    const m: CollabManifest = JSON.parse(readFileSync(join(root, 'manifest.json'), 'utf8')); evidence.manifest = m
+    requireSeparateInputs(process.env, root)
+    const m = readManifest(root)
+    evidence.manifest = m
     if (proof && proof.schedulerCommit !== plan.commit) throw new Error('collab1 proof scheduler commit differs')
     if (m.version !== 1 || m.commit !== (proof?.collab1Commit ?? plan.commit) || m.hostname !== CODEX_HOST || m.model !== CODEX_MODEL) throw new Error('collab1 identity/model differs')
     if (!Number.isFinite(Date.parse(m.startedAt)) || !Number.isFinite(Date.parse(m.endedAt)) || Date.parse(m.endedAt) < Date.parse(m.startedAt)) throw new Error('collab1 times invalid')
     if (m.outcome !== 'PASS' || m.laneExit !== 0 || m.reportExit !== 3 || m.heavyExit !== 0) evidence.problems.push('collab1 runner/report failed or not run')
-    if (!m.exportHash || treeDigest(files) !== m.exportHash) throw new Error('collab1 evidence missing or changed')
+    if (!m.exportHash) throw new Error('collab1 evidence missing or changed')
+    assertExportableEvidence(files)
+    if (treeDigest(files) !== m.exportHash) throw new Error('collab1 evidence missing or changed')
     const diagnostics: typeof import('../../tests/real-agent/ai-failure-diagnostics.ts') = await import(pathToFileURL(join(tree, 'tests/real-agent/ai-failure-diagnostics.ts')).href)
-    if (scanCopiedFiles(files, diagnostics.scrubDiagnosticText)) evidence.problems.push('collab1 copied evidence failed existing secret scanner')
-    requireCollabCodex(modules)
+    if (scanCopiedFiles(files, diagnostics.scrubDiagnosticText)) {
+      evidence.problems.push('collab1 copied evidence failed existing secret scanner')
+      return evidence
+    }
+    requireRefreshableCodex(modules)
+    // A certified failed lane retains diagnostics only. No heavy job ran.
+    if (m.outcome === 'FAIL') return evidence
     const lane = await checkCollabLane(files, plan, modules, tree)
     const heavy = checkCollabHeavy(files, plan, modules)
     evidence.results = heavy.results

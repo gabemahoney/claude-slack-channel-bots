@@ -4,7 +4,7 @@ import { assertCoverage, assertSelection, planningRefusalReason, requireCollabCo
 import { jobContext, jobName, placementProblem, type PlacementState, type Status } from './scheduler.ts'
 import { PARTS } from './settings.ts'
 import type { CollabEvidence } from './collab1.ts'
-import { lstatSync, readFileSync } from 'node:fs'
+import { readCheckedFile } from './context.ts'
 import { join } from 'node:path'
 
 export interface Evidence {
@@ -23,11 +23,10 @@ export interface Verdict {
 /** Only actual overlay output, never a Dockerfile command or arbitrary log text. */
 function candidateIdentity(output: string, job: Job): CandidateIdentity {
   const path = join(output, 'jobs', job.key, 'build.log')
-  if (!lstatSync(path).isFile()) throw new Error('candidate overlay build log missing')
   const version = '[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?'
   const marker = new RegExp(`^candidate AD overlay: runtime=(${version}) commit=([a-fA-F0-9]{7,64}) client=(${version}) \\(local dist\\)$`)
   let identity: CandidateIdentity | undefined
-  for (const raw of readFileSync(path, 'utf8').split('\n')) {
+  for (const raw of readCheckedFile(path).toString().split('\n')) {
     // Classic builds emit the line directly; BuildKit prefixes output with step/time.
     const line = raw.replace(/\r$/, '').replace(/^#[0-9]+ [0-9]+(?:\.[0-9]+)? /, '')
     if (!line.startsWith('candidate AD overlay:')) continue
@@ -89,7 +88,7 @@ export function mergeVerdict(output: string, plan: Plan, evidence: Evidence[], m
     const item = matches.length === 1 ? matches[0]! : undefined
     if (item) {
       problems.push(...schedulerProblems(output, plan, job, item, identity))
-      if (plan.candidate && plan.parts.includes(job.part)) {
+      if (plan.candidate && plan.parts.includes(job.part) && !item.collectionProblems.length) {
         try {
           const found = candidateIdentity(output, job)
           if (candidate && JSON.stringify(found) !== JSON.stringify(candidate)) throw new Error('candidate overlay identities differ')
@@ -118,7 +117,9 @@ export function mergeVerdict(output: string, plan: Plan, evidence: Evidence[], m
     }
     if (problems.length) { outcomes[job.key] = 'FAIL'; parts[job.part] = 'FAIL'; reasons.push(...problems.map(p => `${job.key}: ${p}`)) }
   }
-  const integrity = burstIntegrityProblems(output, plan, modules, identity)
+  // Never reopen a stale destination after collection refused to refresh it.
+  const integrity = jobs.some(job => job.part === 'bursts' && !evidence.some(e => e.key === job.key && !e.collectionProblems.length))
+    ? ['burst integrity: evidence unavailable'] : burstIntegrityProblems(output, plan, modules, identity)
   if (integrity.length) { parts.bursts = 'FAIL'; reasons.push(...integrity) }
   if (plan.selection) {
     if (collab.results.length || collab.manifest || collab.proof || collab.native || collab.problems.includes('evidence for unselected collab1 part')) reasons.push('extra evidence for unselected collab1 part')

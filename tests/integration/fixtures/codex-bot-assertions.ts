@@ -1,7 +1,70 @@
 /** Test 78 guarded observation/fixture CLI. All retained native data is private. */
-import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { randomBytes } from 'node:crypto'
+import { createServer } from 'node:net'
+
+/** Only this owner spans the short-lived selector and assertion CLIs. It
+ * serializes checks, never sends credentials and releases no partial output. */
+function createBotOwner(lifecycle: ReturnType<typeof import('../../real-agent/codex-guards.ts').createScratchCodexLifecycle>,
+    instance: string, authority: string, publish: (passed: boolean) => void, retain: (args: string[], stopped: () => void) => Promise<void>) {
+  let prepared = false, active = false, launched = false, stopped = false, terminal = false, closed = false
+  const refuse = () => { throw new Error('private-evidence-required') }
+  return async (op: string, args: string[]) => {
+    if (closed) return refuse()
+    if (['server-stopped', 'finish', 'abort'].includes(op) && (args.length !== 1 || args[0] !== authority)) return refuse()
+    if (op === 'prepare' && !prepared) {
+      lifecycle.absent()
+      prepared = true
+    } else if (op === 'watch-launch' && prepared && !active) {
+      await lifecycle.activate()
+      active = true
+      await lifecycle.beforeSpawn()
+    } else if (!active) return refuse()
+    else if (op === 'launched' && !launched) {
+      await lifecycle.afterSpawn(instance)
+      launched = true
+    } else if (op === 'finish' || op === 'abort') {
+      closed = true
+      await lifecycle.finish(() => stopped && terminal)
+      if (op === 'finish' && !launched) return refuse()
+      publish(op === 'finish')
+    } else {
+      if (stopped && op === 'selector') return refuse()
+      await lifecycle.observe(op)
+      if (op === 'server-stopped') stopped = true
+      if (op === 'terminal' && stopped) terminal = true
+      if (op === 'retain') await retain(args, () => { if (stopped) terminal = true })
+    }
+  }
+}
+
+function serveBotLogin(root: string, handle: (op: string, args: string[]) => Promise<void>, refuse: () => Promise<never>) {
+  let queue = Promise.resolve()
+  const server = createServer({ allowHalfOpen: true }, socket => {
+    let text = ''
+    socket.setTimeout(60000, () => socket.destroy())
+    socket.on('error', () => socket.destroy())
+    socket.on('data', chunk => { text += chunk; if (text.length > 4096) socket.destroy() })
+    socket.on('end', () => {
+      queue = queue.then(async () => {
+        const parts = JSON.parse(text)
+        if (!Array.isArray(parts) || !parts.every(x => typeof x === 'string') || !/^[a-z0-9-]{1,64}$/.test(parts[0])) throw new Error()
+        const [op, ...args] = parts
+        await handle(op, args)
+        if (op === 'finish' || op === 'abort') server.close()
+        socket.end('ok')
+      }).catch(async () => {
+        server.close()
+        try { await refuse() } catch { /* never acknowledge an uncertain finish */ }
+        socket.destroy()
+        console.log('FAIL: codex-bot login verification failed')
+        process.exitCode = 1
+      })
+    })
+  })
+  server.listen(join(root, 'login.sock'), () => writeFileSync(join(root, 'login-ready'), '', { flag: 'wx', mode: 0o600 }))
+}
 
 async function main() {
   if (!existsSync('/etc/cscb-ci-image')) throw new Error('image-required')
@@ -17,7 +80,7 @@ async function main() {
     mkdirSync(path, { recursive: true, mode: 0o700 }); chmodSync(path, 0o700)
     if (realpathSync(path) !== path || !guard.under(paths.root, path)) throw new Error('private-directory-required')
   }
-  if (command === 'prepare') { privateDir(dir); privateDir(home); privateDir(work) }
+  if (command === 'serve-login') { privateDir(dir); privateDir(home); privateDir(work) }
   for (const path of [dir, home]) if (realpathSync(path) !== path || lstatSync(path).isSymbolicLink() || (lstatSync(path).mode & 0o777) !== 0o700) throw new Error('private-directory-required')
   const read = (path: string, limit = 32 * 1024 * 1024) => {
     const stat = lstatSync(path)
@@ -31,16 +94,53 @@ async function main() {
     return bytes.split('\n').filter(Boolean).map(line => JSON.parse(line))
   }
   const save = (name: string, value: unknown) => writeFileSync(join(dir, name), JSON.stringify(value), { mode: 0o600 })
-  const { checkCodexScratchConfigKeys } = await import(join(pkg, 'src/codex-config-keys.ts'))
-  if (command === 'prepare') {
-    const mount = lstatSync(guard.CODEX_AUTH_MOUNT)
-    if (!mount.isFile() || mount.isSymbolicLink() || realpathSync(guard.CODEX_AUTH_MOUNT) !== guard.CODEX_AUTH_MOUNT) throw new Error('login-mount-required')
-    symlinkSync(guard.CODEX_AUTH_MOUNT, join(home, 'auth.json'))
+  const bot = await import('../../real-agent/bot-failure-evidence.ts')
+  const check = (op: string) => bot.botLoginRequest(paths.root, op)
+  const authority = () => {
+    const value = readFileSync(0, 'utf8').trim()
+    if (!/^[a-f0-9-]{36}$/.test(value)) throw new Error('private-evidence-required')
+    return value
   }
-  const lifecycle = guard.createScratchCodexLifecycle({ root: paths.root, home, stateDir: dir,
-    hostProjection: process.env.CODEX_HOST_CONFIG_KEYS, checkConfigKeys: checkCodexScratchConfigKeys })
-  // First launch watcher holds beforeSpawn across actual production startup.
-  if (command !== 'watch-launch') lifecycle.check(command)
+  if (command === 'server-stopped') {
+    // The CLI can return zero after skipping an unreadable configuration
+    // or reporting a survivor. Neither is positive teardown evidence.
+    const lines = read(join(paths.root, 'stop.out')).toString('utf8').split('\n')
+    if (!lines.includes('[slack] stop --stop-bots: gracefully exiting managed bots')
+        || lines.some(line => line.includes('Process outlived kill'))) throw new Error('stop-start-bots-not-stopped')
+  }
+  if (command === 'serve-login') {
+    const { checkCodexScratchConfigKeys } = await import(join(pkg, 'src/codex-config-keys.ts'))
+    const { requestCodexLogin, observeCodexLogin } = await import('../../../ci-live/lib/codex-login-bridge.ts')
+    const scan = guard.createCodexScan(), checks: string[] = []
+    if (paths.model !== 'gpt-6.1-sol') throw new Error('native-version-mismatch')
+    try { scan.collect(await observeCodexLogin('/tmp', guard.CODEX_AUTH_MOUNT)) } catch { throw new Error('login-mount-required') }
+    const lifecycle = guard.createScratchCodexLifecycle({ root: paths.root, home, stateDir: dir, scan,
+      consumer: () => `test-78-fmk-real-codex-bot.sh:0:${instance}`,
+      request: requestCodexLogin, receiptInstance: instance, observeLogin: observeCodexLogin, hostProjection: process.env.CODEX_HOST_CONFIG_KEYS,
+      checkConfigKeys: checkCodexScratchConfigKeys, onCheck: (checkpoint, contract) =>
+        checks.push(`recorded: codex-auth-contract ${JSON.stringify({ checkpoint, instance, ...contract })}`) })
+    const pending = new Map<string, Map<string, string>>()
+    const publish = (passed: boolean) => {
+      for (const b of json(join(dir, 'bindings.json'))) scan.check(guard.readCodexCapture(home, b.path))
+      const raw = read(join(paths.root, 'bot-output.log'))
+      scan.check(raw)
+      const output = [raw.toString('utf8'), ...checks, ...guard.loginSummary('test-78-fmk-real-codex-bot.sh', 0),
+        passed ? 'PASS: test-78-fmk-real-codex-bot' : 'FAIL: codex-bot scenario failed'].join('\n') + '\n'
+      scan.check(output)
+      bot.exportBotEvidence(pending, scan.check)
+      process.stdout.write(output)
+    }
+    const owner = createBotOwner(lifecycle, instance, authority(), publish, async (args, stopped) => {
+      const files = new Map<string, string>()
+      const result = await bot.stageBotEvidence(paths, args, scan.check, (name, text) => files.set(name, text), stopped)
+      if (result.incomplete) checks.push('recorded: codex-bot failure evidence incomplete')
+      pending.set(args[1]!, files)
+    })
+    serveBotLogin(paths.root, owner, lifecycle.reject)
+    return
+  }
+  if (['finish', 'abort', 'server-stopped'].includes(command!)) return bot.botLoginRequest(paths.root, command!, [authority()])
+  await check(command!)
   const proof: typeof import('./codex-bot-records.ts') = await import('./codex-bot-records.ts')
   let observedJournal: any[] | undefined
   try {
@@ -203,13 +303,13 @@ async function main() {
       }
       process.stdout.write(install.selected)
     } else if (command === 'watch-launch') {
-      lifecycle.beforeSpawn(); writeFileSync(join(dir, 'launch-armed'), '', { mode: 0o600 })
+      writeFileSync(join(dir, 'launch-armed'), '', { mode: 0o600 })
       const deadline = Date.now() + 300000
       while (Date.now() < deadline) {
         let value: any
         try { value = await row() } catch { /* bounded initial publication wait, no input */ }
         if (value?.agent === 'codex' && value.state === 'waiting' && value.labels?.tag_prompt === '1' && value.relay_mode === 'on') {
-          lifecycle.afterSpawn(instance); remember(value); save('initial-row.json', value); return
+          await check('launched'); remember(value); save('initial-row.json', value); return
         }
         await Bun.sleep(200)
       }
@@ -603,7 +703,9 @@ async function main() {
       console.log(`recorded: codex-bot ${result.leg} ${result.verdict}`)
     } else if (command === 'final') {
       proof.verifyLegs(lines(join(dir, 'legs.jsonl')))
-      const { result } = await observe()
+      const { result, value } = await observe()
+      proof.requireEvidence(value.agent === 'codex' && value.state === 'ended', 'stop-start-bots-not-stopped')
+      await check('terminal')
       checkRouting()
       const launches = lines(join(dir, 'launches.jsonl'))
       proof.requireEvidence(launches.some(r => r.resume) && launches.filter(r => !r.resume).length >= 2, 'spawn-and-resume-evidence-missing')
@@ -620,7 +722,7 @@ async function main() {
       }
       console.log(`tokens: ${JSON.stringify(totals)}`)
     } else if (command === 'guard') {
-      lifecycle.check('cleanup')
+      // The owner already observed this checkpoint before dispatch.
     } else throw new Error('unknown-bot-assertion')
     proof.recordBotAssertion(paths.root, process.env.BOT_DIAGNOSTIC_LEG, null, process.env.BOT_DIAGNOSTIC_POLL)
   } catch (error) {

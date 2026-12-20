@@ -151,6 +151,10 @@ async function capture(f: Fixture, action: string, options: { functions?: string
     console: { log: (s: string) => { stdout.push(s); const match = /^recorded: codex-(\S+) (.*)$/.exec(s); if (match) records.push({ label: match[1]!, value: JSON.parse(match[2]!) }); options.onLog?.(s) }, error: (s: string) => stderr.push(s) },
     Date: { now: () => clock }, Bun: { sleep: async (ms: number) => { clock += options.advanceSleep ? options.advanceSleep(ms) : ms } },
     ...options.deps }
+  deps.rawRecords = []
+  deps.pendingOutput = { push: deps.console.log }
+  deps.stopUncertain = false
+  deps.finishLogin = async () => {}
   // Record uses the production redactor, with an explicit empty environment;
   // private noncredential values must be excluded by projection, not masking.
   deps.observation = { redactRealObservation: (s: string, env: Record<string, string>) => {
@@ -790,10 +794,10 @@ describe('remaining explicit driver assertions', () => {
       expect(r.caught.message).toBe(message); mapped(r, reason)
     } finally { f.cleanup() }
   })
-  test.each(['authSymlink', 'authContract'])('%s unprepared lifecycle keeps a fixed cause', async name => {
+  test.each(['authContract'])('%s unprepared lifecycle keeps a fixed cause', async name => {
     const f = fixture()
     try {
-      const r = await capture(f, `${name}('prepare')`, { functions: [name], deps: { scratchLifecycle: undefined } })
+      const r = await capture(f, `await ${name}('prepare')`, { functions: [name], deps: { scratchLifecycle: undefined } })
       expect(r.caught.message).toBe('scratch Codex lifecycle is not prepared'); mapped(r, 'scratch-lifecycle-unprepared')
     } finally { f.cleanup() }
   })
@@ -1083,7 +1087,7 @@ describe('actual startup reporting (inert native boundaries)', () => {
     const program = `let failureContext = ${initialContext};
       ${installed ? installedContext : ''}
       let crashProgress = { stage: 'startup', errors: 0 }, scratchLifecycle;
-      ${['startupFailure', 'crashCheckpoint', 'entryExists', 'authSymlink', 'authContract'].map(declaration).join('\n')}
+      ${['startupFailure', 'crashCheckpoint', 'entryExists', 'authContract'].map(declaration).join('\n')}
       try { ${action} } catch (error) { if (error !== deps.exitSignal) throw error }
     `
     await new Function('deps', `with (deps) { return ${transpiler.transformSync(`(async () => { ${program} })()`)} }`)({ ...deps, exitSignal })
@@ -1118,10 +1122,10 @@ describe('actual startup reporting (inert native boundaries)', () => {
         refused(await startup(f, action, installed, overrides), reason)
       } finally { f.cleanup() }
     })
-    test.each(['authSymlink', 'authContract'])(`startup lifecycle ${phase}: %s`, async name => {
+    test.each(['authContract'])(`startup lifecycle ${phase}: %s`, async name => {
       const f = fixture()
       try {
-        const action = `async function prepare() { ${name}('prepare') }\n${prepareStart.getText(tree)}`
+        const action = `async function prepare() { await ${name}('prepare') }\n${prepareStart.getText(tree)}`
         refused(await startup(f, action, installed), 'scratch-lifecycle-unprepared')
       } finally { f.cleanup() }
     })

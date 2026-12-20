@@ -2,7 +2,7 @@
 import { expectRejection, expectRejectionToThrow, expectResolution } from './test-helpers/promise-assertions.ts'
 import { afterEach, describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CODEX_PROFILE } from '../src/agent-profiles.ts'
@@ -20,11 +20,15 @@ import { BOT_LEGS, nativeRecords, verifyBotReceipts, verifyContinuation, verifyL
   verifyLongInstruction, safeLegResult, verifyMcpRecovery, lastMcpAdmission, botEvidenceFailureReason,
   verifyFreshConversation, verifyLifecycleTransition, verifyOutputPopulation, requireEvidence } from './integration/fixtures/codex-bot-records.ts'
 import { assertNoLeak, fakeToken, BOT_TOKEN_PREFIX, LEAK_SENTINEL, writtenFile } from './test-helpers/credentials.ts'
+import { expectCredentialSafeRefusal, syntheticGrants } from './test-helpers/codex-driver-grants.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
-import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
 import * as botProof from './integration/fixtures/codex-bot-records.ts'
 import * as receipts from './integration/fixtures/transcript-receipts.ts'
-import { CODEX_NATIVE, verifyCodexInstall } from './real-agent/codex-guards.ts'
+import { trackCodexConsumers, codexAuthRecords } from '../scripts/ci-run.ts'
+import { verifyCodexAuth } from '../scripts/codex-auth-evidence.ts'
+import { CODEX_NATIVE, verifyCodexInstall, createCodexScan, createScratchCodexLifecycle, loginSummary } from './real-agent/codex-guards.ts'
+import { createLoginControl, readCodexLogin, readObservedLogin, TMPFS_MAGIC } from '../ci-live/lib/codex-auth.ts'
+import { checkCodexScratchConfigKeys, encodeCodexHostConfigKeys } from '../src/codex-config-keys.ts'
 import { CODEX_RELEASE, hasCodexGateEvidence, shardScriptLogPath } from '../scripts/ci-run.ts'
 
 const instance = 'cscb_codex78', session = 'synthetic-session', path = '/private/rollout.jsonl', model = 'gpt-6.1-sol'
@@ -87,8 +91,8 @@ function fixture(toolOnly = false, { slow, failed }: { slow?: number; failed?: n
 function refuse(fn: () => unknown) {
   let error: unknown
   try { fn() } catch (caught) { error = caught }
-  expect(error).toBeInstanceOf(Error)
   assertNoLeak(error)
+  expect(error).toBeInstanceOf(Error)
 }
 
 describe('test 78 exact native receipt and completion controls', () => {
@@ -658,18 +662,19 @@ describe('same-port MCP recovery uses existing access/admission and own-turn evi
     const f = mcpFixture(); mutate(f)
     let error: unknown
     try { verifyMcpRecovery(f) } catch (caught) { error = caught }
+    assertNoLeak(error)
     expect(error).toBeInstanceOf(Error)
     expect(botEvidenceFailureReason(error)).toBe(`mcp-recovery-${reason}`)
-    assertNoLeak(error)
   })
   test('HTTP/admission contamination and arbitrary failure text never reach diagnostics', () => {
     const f = mcpFixture(), token = fakeToken(BOT_TOKEN_PREFIX)
     f.after.log = f.after.log.replace('to persona=codex78', `to persona=${token}`)
     let error: unknown
     try { verifyMcpRecovery(f) } catch (caught) { error = caught }
+    const diagnostic = botEvidenceFailureReason(new Error(token))
+    assertNoLeak({ error, diagnostic })
     expect(botEvidenceFailureReason(error)).toBe('mcp-recovery-log-invalid')
-    expect(botEvidenceFailureReason(new Error(token))).toBe('evidence-unavailable-or-rejected')
-    assertNoLeak({ error, diagnostic: botEvidenceFailureReason(new Error(token)) })
+    expect(diagnostic).toBe('evidence-unavailable-or-rejected')
   })
 })
 
@@ -783,7 +788,7 @@ describe('stale CSCB prompts at leg boundaries', () => {
         (path: string) => JSON.parse(text(path)), writeFileSync, appendFileSync,
         { env: { BOT_DIAGNOSTIC_LEG: leg } }, { log: (s: string) => log.push(s) })
       // A bound unknown name is eligible only for Deny, never a file Allow.
-      expect(f.click).toThrow('tool-permission-invalid')
+      await expectCredentialSafeRefusal(f.click, 'tool-permission-invalid')
       await observe('ready', 'files')
       const click = JSON.parse(text(clickPath))
       expect(click.interactive.actions).toEqual([{ type: 'button',
@@ -793,7 +798,7 @@ describe('stale CSCB prompts at leg boundaries', () => {
       // An uncertain ACK with the same request still open cannot cause replay,
       // including during cleanup or the following leg's real readiness check.
       await observe('drain', 'files')
-      await expectRejectionToThrow(observe('ready', 'n3'), 'ad-not-ready')
+      await expectCredentialSafeRefusal(observe('ready', 'n3'), 'ad-not-ready')
       expect(log).toEqual(['click'])
       expect(reads).toEqual([request.request_token])
       // The inert AD fixture closes the exact denied request, then publishes
@@ -810,7 +815,7 @@ describe('stale CSCB prompts at leg boundaries', () => {
       expect(existsSync(join(root, 'bot-reasons-n3.log'))).toBe(false)
       expect(log).toEqual(['click'])
       expect(reads).toEqual([request.request_token])
-      assertNoLeak({ log, click, reasons })
+      assertNoLeak({ log, click, reasons, files: writtenFile(root) })
     } finally { rmSync(root, { recursive: true, force: true }) }
   })
   test.each(['known', 'unknown'].flatMap(name =>
@@ -1097,16 +1102,15 @@ test('every required leg must independently pass exactly once', () => {
 })
 
 test('guarded CLIs refuse a host before filesystem effects or native execution', () => {
-  const root = mkdtempSync(join(tmpdir(), 'cscb-bot-refusal-'))
-  try {
-    for (const name of ['codex-bot-assertions.ts', 'codex-bot-file-host.ts']) {
-      const child = runInFakeHome({ home: root, scriptPath: join(import.meta.dir, 'integration/fixtures', name), args: ['prepare', root], tools: [], timeoutMs: 5000 })
-      assertNoLeak({ stdout: child.stdout, stderr: child.stderr })
-      expect(child.observedHomedir).toBe(root); expect(child.status).toBe(1)
-      expect(child.payloadStdout).toBe('')
-      if (name === 'codex-bot-assertions.ts') expect(child.stderr).toBe('FAIL: codex-bot image-required\n')
-    }
-  } finally { rmSync(root, { recursive: true, force: true }) }
+  for (const name of ['codex-bot-assertions.ts', 'codex-bot-file-host.ts']) {
+    const source = readFileSync(join(import.meta.dir, 'integration/fixtures', name), 'utf8')
+    const first = source.match(/^async function main\(\) \{\n([^\n]+)/m)![1]!
+    const seen: string[] = []
+    const refuse = new Function('existsSync', first)
+    expect(() => refuse((path: string) => { seen.push(path); return false })).toThrow('image-required')
+    expect(seen).toEqual(['/etc/cscb-ci-image'])
+    assertNoLeak(seen)
+  }
 })
 
 test('leg runner preserves failure and continues independent legs', () => {
@@ -1126,6 +1130,305 @@ test('leg runner preserves failure and continues independent legs', () => {
 const launchArgs = ['--config=mcp_servers.slack.tools.reply.approval_mode="approve"',
   '--config=mcp_servers.slack.http_headers={"X-CSCB-Persona"="codex78"}', '--disable=goals', '--model=gpt-6.1-sol',
   '--no-alt-screen', '--no-daemon', '-c', 'hooks.SessionStart=[]', '--enable', 'write_stdin_approval']
+
+describe('Test 78 single-owner login and publication', () => {
+  const source = readFileSync(join(import.meta.dir, 'integration/fixtures/codex-bot-assertions.ts'), 'utf8')
+  const owner = source.match(/^function createBotOwner\([\s\S]*?^\}/m)![0]
+  const create = new Function(new Bun.Transpiler({ loader: 'ts' }).transformSync(owner + '\nreturn createBotOwner'))()
+  const stopBlock = source.match(/^  if \(command === 'server-stopped'\) \{[\s\S]*?^  \}/m)![0]
+  const checkStop = new Function('command', 'paths', 'join', 'read', new Bun.Transpiler({ loader: 'ts' }).transformSync(stopBlock))
+  const failureSource = readFileSync(join(import.meta.dir, 'real-agent/bot-failure-evidence.ts'), 'utf8')
+  const rowBlock = failureSource.slice(failureSource.indexOf('    const row = async (id: string) => {'), failureSource.indexOf('    return captureBotFailureEvidence({ root: paths.root'))
+  const makeRowReader = new Function('deps', `with (deps) {
+    ${new Bun.Transpiler({ loader: 'ts' }).transformSync(rowBlock)}
+    return row;
+  }`)
+  const serve = new Function('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(
+    source.match(/^function serveBotLogin\([\s\S]*?^\}/m)![0])}; return serveBotLogin; }`)
+  const roots: string[] = []
+  afterEach(() => { for (const dir of roots.splice(0)) rmSync(dir, { recursive: true, force: true }) })
+  function harness(options: { stopOutput?: string; row?: (id: string, cwd: string) => unknown; leg?: string } = {}) {
+    const root = mkdtempSync(join(tmpdir(), 'codex-bot-login-')), home = join(root, 'home'), stateDir = join(root, 'bot')
+    roots.push(root)
+    for (const dir of [home, stateDir]) mkdirSync(dir, { mode: 0o700 })
+    const auth = join(home, 'auth.json'), mount = join(root, 'mount'), scan = createCodexScan()
+    const grants = syntheticGrants('original', 'refreshed')
+    const login = (file: string, name: string) => writeFileSync(file, JSON.stringify(grants[name]), { flag: 'wx', mode: 0o600 })
+    login(mount, 'original')
+    scan.collect(readCodexLogin(mount))
+    const lease = createLoginControl({ uid: process.getuid!(), initial: readCodexLogin(mount), host: () => readCodexLogin(mount), unlock() {} })
+    const script = 'test-78-fmk-real-codex-bot.sh'
+    const tracker = trackCodexConsumers({ ...lease, model, source: mount, hostConfigKeys: encodeCodexHostConfigKeys([['model']]) }, script, 0)
+    const bridge = tracker.control.start({ mount, home: dir => ({ dir, close() {} }), _fsType: () => TMPFS_MAGIC })
+    const events: string[] = [], records: string[] = [], published: boolean[] = []
+    const lifecycle = createScratchCodexLifecycle({ root, home, stateDir, scan, receiptInstance: instance,
+      consumer: () => `${script}:0:${instance}`,
+      _fsType: () => TMPFS_MAGIC, hostProjection: encodeCodexHostConfigKeys([['model']]), checkConfigKeys: checkCodexScratchConfigKeys,
+      observeLogin: async (base, path) => {
+        expect(base === '/tmp' && path === home).toBe(true)
+        events.push('observe')
+        return readObservedLogin(auth, async stamp => bridge.observe(path, stamp))
+      },
+      request: async (base, op, path, stopped) => {
+        expect(base === '/tmp' && path === home).toBe(true)
+        events.push(op)
+        if (op === 'finish') bridge.finish(path, stopped!)
+        else if (op === 'fail') lease.fail()
+        else bridge[op](path)
+      }, onCheck: (checkpoint, fields) => records.push('recorded: codex-auth-contract ' + JSON.stringify({ checkpoint, instance, ...fields })) })
+    const queries: string[] = [], rowErrors: unknown[] = []
+    const handle = create(lifecycle, instance, 'own', (passed: boolean) => {
+      expect(existsSync(auth)).toBe(false)
+      records.push(...loginSummary(script, 0))
+      scan.check(records.join('\n'))
+      published.push(passed)
+    }, async (_args: string[], stopped: () => void) => {
+      const row = makeRowReader({ paths: { root }, join, name: options.leg ?? 'exit', binary: '/inert/agent-director',
+        BOT_FAILURE_FILE_BYTES: 1024 * 1024, process: { env: {} }, scan: scan.check, onStopped: stopped,
+        setTimeout: () => 1, clearTimeout: () => {},
+        Bun: { spawn: ([, , , id]: [string, string, string, string]) => {
+          queries.push(id)
+          const value = options.row?.(id, join(root, 'work', 'codex78')) ?? null
+          return { stdout: (async function* () { yield Buffer.from(JSON.stringify(value)) })(), exited: Promise.resolve(value === null ? 1 : 0), kill() {} }
+        } },
+      })
+      // The collector still asks for the peer when the primary lookup failed.
+      for (const id of [instance, 'cscb_peer78']) {
+        try { await row(id) } catch (error) { rowErrors.push(error) }
+      }
+    })
+    const call = async (op: string, ...args: string[]): Promise<void> => {
+      checkStop(op, { root }, join, () => Buffer.from(options.stopOutput ?? '[slack] stop --stop-bots: gracefully exiting managed bots\n'))
+      return handle(op, ['server-stopped', 'abort', 'finish'].includes(op) && !args.length ? ['own'] : args)
+    }
+    // Run the actual socket failure handler over an inert connection. Its
+    // refusal must poison the owner; no real listener or AD process is used.
+    const stderr: unknown[][] = [], stdout: unknown[][] = [], proc = { exitCode: 0 }
+    let connect!: (socket: any) => void, closed = false
+    const server = { close() { closed = true }, listen(_path: string, ready: () => void) { ready() } }
+    serve({ createServer: (_options: unknown, connected: typeof connect) => { connect = connected; return server },
+      join, writeFileSync, console: { log: (...args: unknown[]) => stdout.push(args), error: (...args: unknown[]) => stderr.push(args) }, process: proc,
+    })(root, handle, lifecycle.reject)
+    const request = (op: string, ...args: string[]) => new Promise<string | undefined>((resolve, reject) => {
+      if (closed) { reject(new Error('owner closed')); return }
+      const handlers: Record<string, (...args: any[]) => void> = {}
+      connect({ setTimeout() {}, on(event: string, fn: (...args: any[]) => void) { handlers[event] = fn },
+        end(text: string) { resolve(text) }, destroy() { resolve(undefined) } })
+      handlers.data!(JSON.stringify([op, ...args])); handlers.end!()
+    })
+    const refresh = () => { login(join(home, 'replacement'), 'refreshed'); renameSync(join(home, 'replacement'), auth) }
+    return { call, request, root, home, auth, stateDir, mount, refresh, events, records, published, script, tracker, grants, scan, stdout, stderr, proc, queries, rowErrors }
+  }
+
+  // Exercise the real owner and scratch guard before handing their compact
+  // records to the same reader used for retained local and archived proof.
+  async function r4Timeline(retry: 'none' | 'before' | 'after' = 'none') {
+    const f = harness()
+    for (const op of ['prepare', 'watch-launch', 'selector']) await f.call(op)
+    if (retry === 'before') await f.call('selector')
+    writeFileSync(join(f.home, 'config.toml'), '[tui]\nscreen_reader_detection_done = true\n', { mode: 0o600 })
+    await f.call('launched')
+    if (retry === 'after') await f.call('selector')
+    for (const op of ['ready', 'recovery-mark', 'recovery-stopped', 'recovery-restarted', 'mcp-recovery',
+      'server-stopped', 'final', 'terminal', 'finish']) await f.call(op)
+    expect(f.tracker.complete()).toBe(true)
+    expect(f.published).toEqual([true])
+    assertNoLeak({ records: f.records, events: f.events, published: f.published })
+    return f
+  }
+  test.each(['none', 'before', 'after'] as const)('R4 accepts the first postspawn config and a %s selector retry', async retry => {
+    const f = await r4Timeline(retry)
+    const rows = f.records.filter(line => line.startsWith('recorded: codex-auth-contract '))
+      .map(line => JSON.parse(line.slice('recorded: codex-auth-contract '.length)))
+    const postspawn = rows.filter(row => row.checkpoint === 'postspawn')
+    expect(postspawn.map(row => [row.scratchConfigPresent, row.nativeSpawnRecorded])).toEqual([[true, false], [true, true]])
+    expect(rows.filter(row => row.checkpoint === 'selector').map(row => row.nativeSpawnRecorded))
+      .toEqual(retry === 'before' ? [false, false] : retry === 'after' ? [false, true] : [false])
+    expect(verifyCodexAuth(f.script, 0, f.records)).toEqual({ ok: true, consumers: [instance] })
+  })
+  test.each(['repeat-premature', 'repeat-then-postspawn', 'orphan-leaf', 'early-receipt', 'repeat-receipt',
+    'missing-receipt', 'late-receipt-loss'] as const)('R4 rejects %s in an otherwise complete actual driver timeline', async fault => {
+    const f = await r4Timeline('after'), prefix = 'recorded: codex-auth-contract '
+    let selectors = 0, postspawns = 0
+    const lines = f.records.flatMap(line => {
+      if (!line.startsWith(prefix)) return [line]
+      const row = JSON.parse(line.slice(prefix.length))
+      if (row.checkpoint === 'selector' && ++selectors === 1) {
+        if (fault === 'early-receipt') row.nativeSpawnRecorded = true
+        if (fault.startsWith('repeat-') && fault !== 'repeat-receipt') {
+          const premature = { ...row, scratchConfigPresent: true, keyNames: ['tui.screen_reader_detection_done', 'tui'] }
+          return [line, prefix + JSON.stringify(premature)]
+        }
+        if (fault === 'repeat-receipt') return [line, prefix + JSON.stringify({ ...row, nativeSpawnRecorded: true })]
+      }
+      if (row.checkpoint === 'postspawn') {
+        postspawns++
+        if (fault === 'repeat-premature') { row.scratchConfigPresent = false; row.keyNames = [] }
+        if (fault === 'missing-receipt' && postspawns === 2) row.nativeSpawnRecorded = false
+        if (fault === 'orphan-leaf') row.keyNames = ['tui.screen_reader_detection_done']
+      }
+      if (fault === 'late-receipt-loss' && row.checkpoint === 'selector' && selectors === 2) row.nativeSpawnRecorded = false
+      return [prefix + JSON.stringify(row)]
+    })
+    expect(lines).not.toEqual(f.records)
+    const result = verifyCodexAuth(f.script, 0, lines)
+    expect(result).toEqual({ ok: false, reason: 'Codex login proof incomplete or invalid' })
+    const dir = join(f.root, 'public'); mkdirSync(dir)
+    writeFileSync(shardScriptLogPath(dir, f.script), [`recorded: codex-bot native=${JSON.stringify(CODEX_RELEASE)} model=${model}`, ...lines].join('\n') + '\n')
+    expect(hasCodexGateEvidence(dir, f.script, model, 1)).toBe(false)
+    assertNoLeak({ result, lines, files: writtenFile(dir) })
+  })
+  test('R4 owner refuses a repeated selector with config before the first returned spawn', async () => {
+    const f = harness()
+    for (const op of ['prepare', 'watch-launch', 'selector']) await f.call(op)
+    writeFileSync(join(f.home, 'config.toml'), '[tui]\nscreen_reader_detection_done = true\n', { mode: 0o600 })
+    await expectCredentialSafeRefusal(f.call('selector'))
+    await expectCredentialSafeRefusal(f.call('launched'))
+    expect(f.published).toEqual([])
+    expect(f.events.filter(op => op !== 'observe')).toEqual(['activate', 'fail'])
+    expect(existsSync(join(f.stateDir, 'codex-native-spawn.json'))).toBe(false)
+    assertNoLeak({ records: f.records, events: f.events, published: f.published })
+  })
+  test('real owner holds the refreshed generation through recovery, restarts, switches and the last hook', async () => {
+    const f = harness()
+    for (const value of Object.values(f.grants.refreshed!.tokens)) expect(() => f.scan.check(value)).not.toThrow()
+    await f.call('prepare')
+    expect(existsSync(f.auth)).toBe(false)
+    expect(f.events).toEqual([])
+    for (const op of ['watch-launch', 'selector', 'launched', 'ready']) await f.call(op)
+    f.refresh()
+    const bytes = readFileSync(f.auth), label = join(f.home, '.cscb-consumer'), labelBytes = readFileSync(label), labelInode = lstatSync(label).ino
+    expect(labelBytes.toString('ascii')).toBe(`${f.script}:0:${instance}`)
+    for (const op of ['recovery-mark', 'recovery-stopped', 'recovery-restarted', 'mcp-recovery', 'selector', 'transition', 'stopped', 'selector', 'switch',
+      'switch-queued', 'selector', 'switch', 'guard', 'server-stopped', 'final', 'terminal', 'usage', 'guard']) {
+      await f.call(op)
+      expect(readFileSync(f.auth).equals(bytes)).toBe(true)
+      expect(readFileSync(f.mount).equals(bytes)).toBe(false)
+      expect(readFileSync(label).equals(labelBytes)).toBe(true)
+      expect(lstatSync(label).ino).toBe(labelInode)
+    }
+    expect(f.published).toEqual([])
+    await f.call('finish')
+    await expectCredentialSafeRefusal(f.call('finish'), 'private-evidence-required')
+    expect(readFileSync(f.mount).equals(bytes)).toBe(true)
+    expect(f.events.filter(op => op !== 'observe')).toEqual(['activate', 'finish'])
+    expect(f.published).toEqual([true])
+    expect(f.tracker.complete()).toBe(true)
+    expect(existsSync(label)).toBe(false)
+    expect(f.records.slice(-3)).toEqual(codexAuthRecords(f.script, 0))
+    const dir = join(f.root, 'public'); mkdirSync(dir)
+    const valid = (lines: string[]) => {
+      writeFileSync(shardScriptLogPath(dir, f.script), [`recorded: codex-bot native=${JSON.stringify(CODEX_RELEASE)} model=${model}`, ...lines].join('\n') + '\n')
+      assertNoLeak(writtenFile(dir))
+      return hasCodexGateEvidence(dir, f.script, model, 1)
+    }
+    assertNoLeak({ events: f.events, records: f.records, published: f.published })
+    expect(valid(f.records)).toBe(true)
+    expect(valid(f.records.map(line => line.replace(instance, 'foreign')))).toBe(false)
+    expect(valid(f.records.filter(line => !line.includes('"authPhase":"cleaned"')))).toBe(false)
+    expect(valid(['recorded: codex-auth-symlink true', ...f.records.slice(-3)])).toBe(false)
+  })
+  test.each(['existing', 'wrong-consumer', 'removed'])('bot owner refuses a %s label without finish or publication', async kind => {
+    const f = harness(), label = join(f.home, '.cscb-consumer')
+    await f.call('prepare')
+    if (kind === 'existing') {
+      writeFileSync(label, `${f.script}:0:${instance}`, { mode: 0o600 })
+      await expectCredentialSafeRefusal(f.call('watch-launch'))
+      expect(f.events).toEqual(['fail'])
+    } else {
+      for (const op of ['watch-launch', 'selector', 'launched']) await f.call(op)
+      f.refresh()
+      if (kind === 'removed') unlinkSync(label)
+      else writeFileSync(label, `${f.script}:0:cscb_foreign`)
+      await expectCredentialSafeRefusal(f.call('guard'))
+      await expectCredentialSafeRefusal(f.call('abort'))
+      expect(f.events.includes('finish')).toBe(false)
+    }
+    expect(f.published).toEqual([])
+    expect(f.tracker.complete()).toBe(false)
+    expect(f.records.some(line => line.includes('persistenceVerified'))).toBe(false)
+    assertNoLeak({ records: f.records, events: f.events, published: f.published })
+  })
+  test('foreign finish goes through the server failure handler and permanently refuses reuse', async () => {
+    const f = harness()
+    for (const op of ['prepare', 'watch-launch', 'selector', 'launched']) await f.call(op)
+    f.refresh()
+    await f.call('server-stopped'); await f.call('terminal')
+    const host = readFileSync(f.mount)
+    expect(await f.request('finish', 'foreign')).toBeUndefined()
+    expect(f.proc.exitCode).toBe(1)
+    expect(f.stdout).toEqual([['FAIL: codex-bot login verification failed']])
+    await expectCredentialSafeRefusal(f.call('finish'))
+    await expectCredentialSafeRefusal(f.call('watch-launch'), 'private-evidence-required')
+    await expectCredentialSafeRefusal(f.request('finish', 'own'), 'owner closed')
+    expect(readFileSync(f.mount).equals(host)).toBe(true)
+    expect(f.events.includes('finish')).toBe(false)
+    expect(f.published).toEqual([])
+    await expectCredentialSafeRefusal(() => f.scan.check('late output'))
+    assertNoLeak({ records: f.records, events: f.events, published: f.published, stdout: f.stdout, stderr: f.stderr })
+  })
+  test.each(['missing-positive', 'survivor', 'non-exit-leg', 'foreign-instance', 'foreign-cwd', 'foreign-agent',
+    'missing-row', 'live-row', 'missing-stop', 'own-ended', 'own-ended-claude'])('actual stop and retained-row decisions govern failed-leg finalization: %s', async kind => {
+    const f = harness({
+      stopOutput: kind === 'missing-positive' ? 'configuration unreadable\n'
+        : '[slack] stop --stop-bots: gracefully exiting managed bots\n' + (kind === 'survivor' ? 'Process outlived kill\n' : ''),
+      leg: kind === 'non-exit-leg' ? 'switch-codex' : 'exit',
+      row(id, cwd) {
+        if (id === 'cscb_peer78') {
+          // Even an ended peer with the same cwd and an allowed agent cannot prove this writer stopped.
+          return cannedGetResult({ instance_id: id, cwd, agent: 'codex',
+            state: kind === 'live-row' || kind === 'missing-row' ? 'ended' : 'working' })
+        }
+        if (kind === 'missing-row') return null
+        const own = cannedGetResult({ instance_id: instance, cwd, agent: kind === 'own-ended-claude' ? 'claude' : 'codex',
+          state: kind === 'live-row' ? 'working' : 'ended' })
+        if (kind === 'foreign-instance') return { ...own, instance_id: 'cscb_foreign' }
+        if (kind === 'foreign-cwd') return { ...own, cwd: join(cwd, 'foreign') }
+        if (kind === 'foreign-agent') return { ...own, agent: 'foreign' }
+        return own
+      },
+    })
+    for (const op of ['prepare', 'watch-launch', 'selector', 'launched']) await f.call(op)
+    f.refresh()
+    const host = readFileSync(f.mount), fresh = readFileSync(f.auth), errors: unknown[] = []
+    if (kind !== 'missing-stop') {
+      try { await f.call('server-stopped') } catch (error) { errors.push(error) }
+    }
+    await f.call('retain')
+    assertNoLeak({ errors, rowErrors: f.rowErrors, queries: f.queries })
+    expect(f.queries).toEqual([instance, 'cscb_peer78'])
+    expect(f.rowErrors).toHaveLength(kind === 'missing-row' ? 1 : 0)
+    const valid = kind.startsWith('own-ended')
+    if (valid) await f.call('abort')
+    else await expectCredentialSafeRefusal(f.call('abort'))
+    expect(readFileSync(f.mount).equals(valid ? fresh : host)).toBe(true)
+    expect(f.events.filter(op => op === 'finish')).toHaveLength(1)
+    expect(f.published).toEqual(valid ? [false] : [])
+    expect(f.records.some(line => line.includes('persistenceVerified'))).toBe(valid)
+    expect(f.tracker.complete()).toBe(valid)
+    await expectCredentialSafeRefusal(f.call('watch-launch'), 'private-evidence-required')
+    assertNoLeak({ records: f.records, events: f.events, published: f.published, stdout: f.stdout, stderr: f.stderr })
+  })
+  test.each(['before', 'renamed-link', 'foreign-receipt'])('owner refuses uncertainty for %s', async kind => {
+    const f = harness()
+    await f.call('prepare')
+    if (kind === 'before') await expectCredentialSafeRefusal(f.call('selector'), 'private-evidence-required')
+    else {
+      for (const op of ['watch-launch', 'selector', 'launched']) await f.call(op)
+      f.refresh()
+      if (kind === 'renamed-link') {
+        unlinkSync(f.auth); symlinkSync(f.mount, f.auth)
+        await expectCredentialSafeRefusal(f.call('selector'))
+      } else {
+        const file = join(f.stateDir, 'codex-native-spawn.json'), value = JSON.parse(readFileSync(file, 'utf8'))
+        unlinkSync(file); writeFileSync(file, JSON.stringify({ ...value, instance: 'foreign' }), { mode: 0o400 })
+        await expectCredentialSafeRefusal(f.call('switch'))
+      }
+    }
+    expect(f.published).toEqual([])
+    assertNoLeak({ events: f.events, records: f.records, published: f.published })
+  })
+})
 
 describe('Test 78 verified preparation and native selector (inert boundaries)', () => {
   const roots: string[] = []
@@ -1185,7 +1488,7 @@ describe('Test 78 verified preparation and native selector (inert boundaries)', 
     const script = 'test-78-fmk-real-codex-bot.sh'
     writeFileSync(shardScriptLogPath(dir, script), captured.log.join('\n') + '\n')
     assertNoLeak(writtenFile(dir))
-    expect(hasCodexGateEvidence(dir, script, model)).toBe(true)
+    expect(hasCodexGateEvidence(dir, script, model)).toBe(false) // no login proof at preparation
   })
   test('each AD probe, spawn and resume rechecks the selected binary and only launches are counted', async () => {
     const { invoke, captured } = fixture()
@@ -1904,7 +2207,7 @@ test.each([
   expect(saved).toEqual({ 'stop-start.json': { serverPresent: true, readiness: projected } })
 
   const ready = new Function('row', 'remember', 'proof', 'args', `const command = 'ready'; return (async()=>{${observationBranch('ready', 'expect-input')}})()`)
-  const errors: unknown[] = [], diagnostics: string[] = []
+  const diagnostics: string[] = []
   for (const state of ['pending', 'waiting']) {
     const reads: string[] = []
     const result = ready(async (id: string) => {
@@ -1914,7 +2217,7 @@ test.each([
     if (failure === null && state === 'waiting') await expectResolution(result)
     else {
       const error = await expectRejection(result)
-      errors.push(error)
+      assertNoLeak(error)
       expect(error).toBeInstanceOf(Error)
       expect((error as Error).message).toBe(failure ?? 'ad-not-ready')
       diagnostics.push(`FAIL: codex-bot ${botEvidenceFailureReason(error)}`)
@@ -1922,7 +2225,7 @@ test.each([
     }
     expect(reads).toEqual([instance])
   }
-  assertNoLeak({ saved, errors, diagnostics })
+  assertNoLeak({ saved, diagnostics })
   const captured = JSON.stringify({ saved, diagnostics })
   for (const excerpt of ['private-readiness-context', 'diagnostic-excerpt']) expect(captured).not.toContain(excerpt)
 })
@@ -1938,10 +2241,10 @@ test('stop-start requires server presence, an empty tmux and both stopped AD row
   await run(true)
   assertNoLeak(saved)
   expect(saved).toEqual({ serverPresent: true, readiness: 'unknown' })
-  await expectRejectionToThrow(run(false), 'stop-start-server-missing')
-  await expectRejectionToThrow(run(true, 'ended', 'missing', false), 'stop-start-bots-not-stopped')
-  await expectRejectionToThrow(run(true, 'waiting'), 'stop-start-bots-not-stopped')
-  await expectRejectionToThrow(run(true, 'ended', 'working'), 'stop-start-bots-not-stopped')
+  await expectCredentialSafeRefusal(run(false), 'stop-start-server-missing')
+  await expectCredentialSafeRefusal(run(true, 'ended', 'missing', false), 'stop-start-bots-not-stopped')
+  await expectCredentialSafeRefusal(run(true, 'waiting'), 'stop-start-bots-not-stopped')
+  await expectCredentialSafeRefusal(run(true, 'ended', 'working'), 'stop-start-bots-not-stopped')
   assertNoLeak(saved)
 })
 

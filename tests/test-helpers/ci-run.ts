@@ -53,9 +53,11 @@ import {
   CI_LIVE_TEMP_DIR_VARIABLES,
   CI_REQUIRES_KEYWORD,
   CODEX_RELEASE,
+  CODEX_TMPFS,
   compareCanonical,
   CONTAINER_ID_PATTERN,
   CONTAINER_INSPECTION_FORMAT,
+  CODEX_INSPECTION_FORMAT,
   CONTAINER_STATE_FORMAT,
   containerCopyOutArgs,
   containerCreateArgs,
@@ -113,6 +115,7 @@ import {
   RUN_DIR_MODE,
   RUN_DIR_PREFIX,
   RUN_TAG_ROLES,
+  runDirectoryId,
   runDirPath,
   RUNNER_LOG_FILE_NAME,
   RUNNER_PATH_SUFFIX,
@@ -1223,6 +1226,8 @@ export interface FakeInspectionMount {
 /** The inspection form's fields beyond the container's name and labels. */
 export interface FakeInspection {
   readonly imageId: string
+  readonly tmpfs: unknown
+  readonly ulimits: unknown
   readonly mounts: readonly FakeInspectionMount[]
   readonly networkMode: string
   readonly pidMode: string
@@ -1487,7 +1492,7 @@ type DockerForm =
   | { readonly kind: 'version' }
   | { readonly kind: 'container-list'; readonly codexOnly?: boolean }
   | { readonly kind: 'container-state'; readonly refs: readonly string[] }
-  | { readonly kind: 'container-inspection'; readonly ref: string }
+  | { readonly kind: 'container-inspection'; readonly ref: string; readonly codex?: boolean }
   | { readonly kind: 'container-create'; readonly name: string; readonly labels: Record<string, string>; readonly image: string }
   | { readonly kind: 'container-copy'; readonly ref: string; readonly path: string }
   | { readonly kind: 'container-kill'; readonly ref: string; readonly signal: SentSignal }
@@ -1584,6 +1589,10 @@ function matchDockerForm(request: SpawnRequest): DockerForm | null {
   if (state !== null && state.length > 0 && exactly(() => containerStateInspectArgs(state))) return { kind: 'container-state', refs: state }
   const inspection = after(heads.inspection)
   if (inspection?.length === 1 && exactly(() => containerInspectionArgs(inspection[0]!))) return { kind: 'container-inspection', ref: inspection[0]! }
+  const codexInspection = after(containerInspectionArgs('c', true).slice(0, -1))
+  if (codexInspection?.length === 1 && exactly(() => containerInspectionArgs(codexInspection[0]!, true))) {
+    return { kind: 'container-inspection', ref: codexInspection[0]!, codex: true }
+  }
   const create = after(heads.create)
   if (create !== null && create.length >= 2) {
     const name = create[0]!
@@ -2021,7 +2030,7 @@ export function createFakeDocker(recorder: SpawnRecorder, options: FakeDockerOpt
     return answer
   }
 
-  function inspectionAnswer(container: ContainerModel): Record<string, unknown> {
+  function inspectionAnswer(container: ContainerModel, codex = false): Record<string, unknown> {
     const given = container.inspection
     const answer = {
       name: `/${container.name}`,
@@ -2037,8 +2046,9 @@ export function createFakeDocker(recorder: SpawnRecorder, options: FakeDockerOpt
       nanoCpus: given.nanoCpus ?? 0,
       labels: labelsOrNull(container.labels),
       autoRemove: given.autoRemove ?? false,
+      ...(codex ? { tmpfs: given.tmpfs ?? null, ulimits: given.ulimits ?? null } : {}),
     }
-    checkFormKeys(CONTAINER_INSPECTION_FORMAT, answer, INSPECTION_MOUNT_KEYS)
+    checkFormKeys(codex ? CODEX_INSPECTION_FORMAT : CONTAINER_INSPECTION_FORMAT, answer, INSPECTION_MOUNT_KEYS)
     return answer
   }
 
@@ -2203,7 +2213,7 @@ export function createFakeDocker(recorder: SpawnRecorder, options: FakeDockerOpt
           container.inspectionFailures -= 1
           return refused(1, [`Error response from daemon: fake inspection failure of ${form.ref}`])
         }
-        return answered(`${JSON.stringify(inspectionAnswer(container))}\n`)
+        return answered(`${JSON.stringify(inspectionAnswer(container, form.codex))}\n`)
       }
       case 'container-create': {
         const image = findImage(form.image)
@@ -3048,6 +3058,7 @@ export function makeFullPassResults(owner: Owner, timingSummary: readonly string
       failedReadings: 0, packageSha256, dependencyFingerprint: hexValue('dependencies', SHA256_HEX_LENGTH), imageId,
       inspection: {
         name: shardContainerName(owner, 1), imageId, mounts: [], networkMode: 'none', pidMode: '', ipcMode: 'private',
+        codexTmpfs: CODEX_TMPFS,
         privileged: false, memoryBytes: SHARD_MEMORY_CAP_BYTES, memorySwapBytes: SHARD_MEMORY_CAP_BYTES,
         pidsLimit: SHARD_PIDS_LIMIT, nanoCpus: CPUS_PER_SHARD * 1e9, labels: ciShardLabels(owner), autoRemove: false,
       },
@@ -3263,8 +3274,9 @@ export interface RunDirectorySpec {
 export function buildRunDirectory(tempDir: string, spec: RunDirectorySpec): string {
   const runDir = makeRunDir(tempDir, spec.runId)
   if (spec.status !== undefined) {
-    if ('change' in spec.status) writeStatus(runDir, spec.status.status, spec.status.change)
-    else writeStatus(runDir, spec.status)
+    // Bind a fresh status before applying damage. Preserve an explicitly supplied foreign identity.
+    const { status, change } = 'change' in spec.status ? spec.status : { status: spec.status, change: undefined }
+    writeStatus(runDir, { directoryId: runDirectoryId(runDir), ...status }, change)
   }
   if (spec.runnerLog !== undefined) writeRunnerLog(runDir, { ...spec.runnerLog, runId: spec.runId })
   for (const shard of spec.shards ?? []) writeShardDir(runDir, shard)
@@ -5259,28 +5271,125 @@ export function buildSampleSequence(root: string, fakes: SampleSequenceFakes, sp
 
 // only fake login/config bytes, always below a caller's scratch root.
 import { fakeToken } from './credentials.ts'
-import { codexLoginContainerListArgs, type CodexLoginDeps, type LoginRead } from '../../scripts/codex-login.ts'
-export function makeFakeCodexHome(root: string, model = 'test/model:1') {
+import { readCodexLogin, codexLoginContainerListArgs, type CodexLoginDeps, type LoginRead } from '../../scripts/codex-login.ts'
+import { renameSync, unlinkSync } from 'node:fs'
+import { TMPFS_MAGIC, type LoginControl, type LoginIO } from '../../ci-live/lib/codex-auth.ts'
+import { codexAuthRecords, codexConsumers } from '../../scripts/codex-auth-evidence.ts'
+
+function grantTokens(generation: string) {
+  // Length delimiters distinguish e.g. trial-1 from trial-10. Leave the ID's
+  // own leak sentinel outside the encoded claims so an ID alone is detectable.
+  if (!/^[a-z0-9-]+$/.test(generation)) throw new Error('Invalid fake grant generation')
+  const token = (field: string) => fakeToken('', `codex-${field}-${generation.length}-${generation}`)
+  const access_token = token('access')
+  const claims = Buffer.from(JSON.stringify({ sub: access_token })).toString('base64url')
+  return { access_token, refresh_token: token('refresh'), id_token: `h.${claims}.${token('id')}` }
+}
+
+export function fakeCodexGrant(generation = 'initial') {
+  const tokens = grantTokens(generation)
+  const values = Object.values(tokens)
+  if (generation !== 'initial') values.push(...Object.values(grantTokens('initial')))
+  if (values.some((value, i) => values.some((other, j) => i !== j && other.includes(value)))) {
+    throw new Error('Overlapping fake grant values')
+  }
+  const json = { auth_mode: 'chatgpt', OPENAI_API_KEY: null, tokens }
+  return { json, bytes: Buffer.from(JSON.stringify(json)) }
+}
+
+export function replacePrivateLogin(path: string, generation: string) {
+  const grant = fakeCodexGrant(generation)
+  writeFileSync(path + '.new', grant.bytes, { mode: 0o600, flag: 'wx' })
+  renameSync(path + '.new', path)
+  return grant
+}
+
+export function makeFakeCodexHome(root: string, model = 'test/model:1', generation = 'initial') {
   const home = join(root, 'codex-home')
   mkdirSync(home, { recursive: true, mode: 0o700 })
   const config = join(home, 'config.toml'), auth = join(home, 'auth.json')
-  const tokens = { access: fakeToken('', 'codex-access'), refresh: fakeToken('', 'codex-refresh') }
+  const grant = fakeCodexGrant(generation)
+  const tokens = { access: grant.json.tokens.access_token, refresh: grant.json.tokens.refresh_token, id: grant.json.tokens.id_token }
   writeFileSync(config, `model = ${JSON.stringify(model)}\nmodel_reasoning_effort = "high"\n`, { mode: 0o600 })
-  const writeLogin = (generation = 'initial') => writeFileSync(auth, JSON.stringify({ tokens: {
-    access_token: generation === 'initial' ? tokens.access : fakeToken('', `codex-access-${generation}`),
-    refresh_token: generation === 'initial' ? tokens.refresh : fakeToken('', `codex-refresh-${generation}`),
-  } }), { mode: 0o600 })
+  const writeLogin = (name = generation) => writeFileSync(auth, fakeCodexGrant(name).bytes, { mode: 0o600 })
   writeLogin()
   return { home, config, auth, model, tokens, env: { CODEX_HOME: home }, writeLogin }
 }
-export function makeFakeCodexLogin(clock: RunnerClock, uid = 1000) {
+
+// Substitute only the filesystem type. Use the real host and private files.
+export function fakeLoginVolume(mount: string) {
+  return { mount, home: (dir: string) => ({ dir, close() {} }), _fsType: () => TMPFS_MAGIC }
+}
+
+export function fakeLoginDriver(control: LoginControl, mount: string, root: string, io?: Partial<LoginIO>) {
+  const home = mkdtempSync(join(root, 'driver-'))
+  const label = join(home, '.cscb-consumer'), auth = join(home, 'auth.json')
+  const session = control.start(fakeLoginVolume(mount), io)
+  function activate(script: string, trial: number, instance: string) {
+    writeFileSync(label, `${script}:${trial}:${instance}`, { flag: 'wx', mode: 0o600 })
+    session.activate(home)
+    session.observe(home)
+  }
+  function finish(stopped: boolean) {
+    session.finish(home, () => stopped)
+    unlinkSync(label)
+  }
+  return { home, auth, session, activate, finish }
+}
+
+// Model the driver's checkpoints separately from the host's handoffs.
+// Tests can independently remove either side of the proof.
+export function fakeAuthRows(script: string, trial = 0) {
+  const instances = codexConsumers(script, trial)
+  const bot = script.endsWith('-codex-bot.sh')
+  let receipt = false
+  function row(instance: string, checkpoint: string) {
+    const authPhase = ['prepare', 'before-activation'].includes(checkpoint) ? 'absent'
+      : checkpoint === 'cleanup' ? 'cleaned' : 'active'
+    return { checkpoint, instance, privateHome: true, privateRegular: authPhase === 'active', authPhase,
+      scratchConfigPresent: receipt, allowed: true, unknownKeyCount: 0,
+      keyNames: receipt ? ['tui', 'tui.screen_reader_detection_done'] : [], nativeSpawnRecorded: receipt,
+      ...(authPhase === 'cleaned' ? { persistenceVerified: true } : {}) }
+  }
+  const rows = [row(bot ? 'cscb_codex78' : 'cscb_codex_delivery', 'prepare')]
+  for (const instance of instances) {
+    const add = (...steps: string[]) => rows.push(...steps.map(step => row(instance, step)))
+    add('before-activation', 'activation', 'prespawn')
+    if (bot) add('selector')
+    add('postspawn')
+    receipt = true
+    add('postspawn')
+    if (bot) add('ready', 'recovery-mark', 'recovery-stopped', 'recovery-restarted',
+      'mcp-recovery', 'server-stopped', 'final', 'terminal', 'usage', 'guard')
+    else {
+      add('postidle')
+      if (instance === 'cscb_codex_gate') add('recovery', 'final')
+      if (instance === 'cscb_codex_ai_15' || instance === 'cscb_codex_ai_106') add('final')
+    }
+    add('before-removal', 'cleanup')
+  }
+  return rows
+}
+
+export function fakeAuthLines(script: string, trial = 0, rows = fakeAuthRows(script, trial)) {
+  return [...rows.map(row => 'recorded: codex-auth-contract ' + JSON.stringify(row)), ...codexAuthRecords(script, trial)]
+}
+
+export function makeFakeCodexLogin(clock: RunnerClock, uid = 1000, mount?: string) {
   let held = false, releases = 0, reads = 0, busyUntil = 0
   const events: string[] = []
-  const tokens = { access_token: fakeToken('', 'codex-access'), refresh_token: fakeToken('', 'codex-refresh') }
-  let login: LoginRead = { identity: { dev: 1, ino: 10, uid, mode: 0o600 }, json: { tokens } }
+  const initial = fakeCodexGrant()
+  const tokens = initial.json.tokens
+  if (mount) {
+    mkdirSync(dirname(mount), { recursive: true, mode: 0o700 })
+    if (!existsSync(mount)) writeFileSync(mount, initial.bytes, { mode: 0o600, flag: 'wx' })
+  }
+  let override: LoginRead | undefined
+  const current = (): LoginRead => override ?? (mount ? readCodexLogin(mount)
+    : { identity: { dev: 1, ino: 10, uid, mode: 0o600 }, ...initial })
   const deps: CodexLoginDeps = {
     readConfig: () => { events.push('config'); return 'model = "test/model:1"\n' },
-    readLogin: () => { events.push('read'); reads++; return login },
+    readLogin: () => { events.push('read'); reads++; return current() },
     resolveLogin: path => path,
     openLock: () => ({ tryLock: () => {
       if (clock.now() < busyUntil) return { kind: 'held' }
@@ -5289,6 +5398,6 @@ export function makeFakeCodexLogin(clock: RunnerClock, uid = 1000) {
     now: () => clock.now(), sleep: ms => new Promise(resolve => clock.setTimeout(resolve, ms)),
   }
   return { deps, events, tokens, held: () => held, releases: () => releases, reads: () => reads,
-    setLogin: (value: LoginRead) => { login = value }, login: () => login,
+    setLogin: (value: LoginRead) => { override = value }, login: current,
     busyUntil: (value: number) => { busyUntil = value } }
 }

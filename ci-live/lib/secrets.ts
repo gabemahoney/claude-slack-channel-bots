@@ -30,21 +30,26 @@ import {
   chmodSync,
   closeSync,
   fsyncSync,
+  lstatSync,
   mkdirSync,
   openSync,
-  readFileSync,
-  readdirSync,
+  realpathSync,
   renameSync,
   statSync,
   unlinkSync,
   writeSync,
 } from 'node:fs'
+import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
+import { parseCredentialObject, refuseLoginInBuildInputs } from './codex-auth.ts'
+import { codexCredentialName, containsCredential } from './credential-text.ts'
+import { privateBytes } from './guided-files.ts'
 import { MailboxConfigError, parseMailboxFile, serializeMailboxFile, type MailboxConfig } from './mailbox.ts'
 import { hostCredentialsFile, PASSWORD_ENV, TEST_EMAIL_ENV, WORKSPACE_ENV, type LivePaths } from './paths.ts'
-import type { PersonaLetter } from './personas.ts'
-import type { Redactor } from './redact.ts'
+import { credentialsFileName, PERSONA_LETTERS, type PersonaLetter } from './personas.ts'
+import { countTokenShaped, type Redactor } from './redact.ts'
+import { readStrictNames } from './strict-names.ts'
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -59,6 +64,61 @@ export class NotRunnableError extends Error {
     super(message)
     this.name = 'NotRunnableError'
   }
+}
+
+export const LIVE_LOGIN_OVERLAP = 'Codex login home must be separate from live credentials, password files and other mount sources.'
+
+/** An override can leave a second login in the default home. Check both
+ * without opening either login, even when this selection takes no lease. */
+export function assertSeparateLiveInputs(loginHome: string, inputs: readonly string[], defaultHome = join(homedir(), '.codex')): void {
+  for (const home of new Set([defaultHome, loginHome])) {
+    if (!refuseLoginInBuildInputs(home, inputs).ok) throw new NotRunnableError(LIVE_LOGIN_OVERLAP)
+  }
+}
+
+export const UNSAFE_LIVE_CREDENTIALS = 'Live credentials must contain only private Slack persona files.'
+export const UNSAFE_PASSWORD = 'Use a dedicated Slack password source, never a login or another credential.'
+const PERSONA_FILES = PERSONA_LETTERS.map(credentialsFileName)
+const STAGED_FILE = credentialsFileName('d')
+
+const CREDENTIAL_ENV = /(?:^|_)(?:TOKEN|KEY|SECRET|AUTH|CREDENTIALS?|BEARER|PAT)(?:_|$)/i
+const PROVIDER_ENV = /(?:^|_)(?:OPENAI|CODEX|ANTHROPIC)(?:_|$)/i
+
+// Both accounts and both password sources use the same in-memory checks.
+function checkPassword(value: string, { env, redactor }: SecretStoreOptions): string {
+  const known = Object.keys(env).filter(name => CREDENTIAL_ENV.test(name) || codexCredentialName(name)).flatMap(name => env[name] || [])
+  if (containsCredential(value, { known, mode: 'password',
+    matchesSecret: text => redactor.containsNonPasswordSecret(text) || !!countTokenShaped(text) })) {
+    throw new NotRunnableError(UNSAFE_PASSWORD)
+  }
+  redactor.addSecret(value, 'slack-password')
+  return value
+}
+
+/** Check the entire bind, including files the selected checks never use.
+ * D starts outside the mount and can be present on a later restart. */
+export function assertLiveCredentials(dir: string, restart = false): void {
+  try {
+    const root = realpathSync.native(dir)
+    const st = lstatSync(root)
+    if (root !== realpathSync.native(resolve(dir)) || !st.isDirectory() || st.uid !== process.getuid?.()
+      || (st.mode & 0o077) !== 0) throw new Error()
+    const names = nodeSecureFs.readdir(root)
+    const expected = PERSONA_FILES.filter(name => name !== STAGED_FILE || (restart && names.includes(name)))
+    if (names.length !== expected.length || expected.some(name => !names.includes(name))) throw new Error()
+    for (const name of names) assertPersonaFile(join(root, name))
+  } catch { throw new NotRunnableError(UNSAFE_LIVE_CREDENTIALS) }
+}
+
+export function assertPersonaFile(path: string): void {
+  try {
+    if ((lstatSync(path).mode & 0o077) !== 0) throw new Error()
+    const bytes = readHostFile(path)
+    if (!bytes) throw new Error()
+    const creds = parseCredentialObject(bytes)
+    if (Object.keys(creds).length !== 2 || typeof creds.bot_token !== 'string' || typeof creds.app_token !== 'string'
+      || !/^xoxb-[A-Za-z0-9%._-]+$/.test(creds.bot_token) || !/^xapp-[A-Za-z0-9._-]+$/.test(creds.app_token)) throw new Error()
+  } catch { throw new NotRunnableError(UNSAFE_LIVE_CREDENTIALS) }
 }
 
 /**
@@ -134,6 +194,18 @@ function syncDir(dir: string): void {
   }
 }
 
+export const UNSAFE_HOST_FILE = 'Unsafe or unreadable host file'
+
+/** A run lock or host check may be read after the login is released.
+ * Legacy config directories can be aliases. Never follow the file itself. */
+export function readHostFile(path: string): Buffer | null {
+  try {
+    if (!lstatSync(path, { throwIfNoEntry: false })) return null
+    const dir = realpathSync.native(dirname(path))
+    return privateBytes(dir, join(dir, basename(path)))
+  } catch { throw new Error(UNSAFE_HOST_FILE) }
+}
+
 export const nodeSecureFs: SecureFs = {
   stat(path) {
     try {
@@ -144,7 +216,11 @@ export const nodeSecureFs: SecureFs = {
       throw err
     }
   },
-  readFile: (path) => readFileSync(path, 'utf-8'),
+  readFile(path) {
+    const bytes = readHostFile(path)
+    if (!bytes) throw new Error(UNSAFE_HOST_FILE)
+    return bytes.toString('utf8')
+  },
   writeFile: (path, data, mode) => {
     const fd = openSync(path, 'wx', mode)
     try {
@@ -161,7 +237,11 @@ export const nodeSecureFs: SecureFs = {
   },
   mkdir: (path, mode) => mkdirSync(path, { mode, recursive: true }),
   unlink: (path) => unlinkSync(path),
-  readdir: (path) => readdirSync(path),
+  readdir(path) {
+    const entries = readStrictNames(path)
+    if (!entries.ok) throw new NotRunnableError(UNSAFE_LIVE_CREDENTIALS)
+    return entries.names
+  },
 }
 
 // ---------------------------------------------------------------------------
@@ -372,6 +452,27 @@ export class SecretStore {
     this.accessed.push(path)
   }
 
+  private checkInputs(inputs: readonly string[]): void {
+    const { CODEX_HOME, HOME } = this.o.env
+    const fallback = join(HOME || homedir(), '.codex')
+    assertSeparateLiveInputs(CODEX_HOME || fallback, inputs, fallback)
+  }
+
+  private passwordFromFile(path: string, what: string): string {
+    this.checkInputs([path])
+    if (basename(path).toLowerCase() === 'auth.json') throw new NotRunnableError(LIVE_LOGIN_OVERLAP)
+    return this.readSecret(path, what, 'slack-password')
+  }
+
+  private passwordFromEnv(name: string): string | undefined {
+    if (CREDENTIAL_ENV.test(name) || PROVIDER_ENV.test(name) || codexCredentialName(name)) {
+      throw new NotRunnableError(UNSAFE_PASSWORD)
+    }
+    const value = this.o.env[name]
+    if (!value) return undefined
+    return checkPassword(value, this.o)
+  }
+
   /**
    * The store's file system with the dry-run guard and the access record on
    * every path, for the other writers of the config dir (apps.json).
@@ -397,11 +498,12 @@ export class SecretStore {
     ensurePrivateDir(this.o.fs, this.paths.configDir)
   }
 
-  private readSecret(path: string, what: string): string {
+  private readSecret(path: string, what: string, kind: 'slack-password' | 'token' = 'token'): string {
     this.touch(path)
     if (!this.o.fs.stat(path)) throw new MissingSecretError(`${what} is missing: write it to ${path} (mode 600)`)
     const value = readPrivateFile(this.o.fs, path).trim()
     if (value === '') throw new MissingSecretError(`${what} in ${path} is empty`)
+    if (kind === 'slack-password') return checkPassword(value, this.o)
     this.o.redactor.addSecret(value)
     return value
   }
@@ -435,12 +537,8 @@ export class SecretStore {
 
   /** The test human's password: `CSCB_LIVE_TEST_PASSWORD`, else the `test_password` file. */
   readPassword(): string {
-    const fromEnv = this.o.env[PASSWORD_ENV]
-    if (fromEnv !== undefined && fromEnv !== '') {
-      this.o.redactor.addSecret(fromEnv)
-      return fromEnv
-    }
-    return this.readSecret(this.paths.passwordFile, `the test human's password (or env ${PASSWORD_ENV})`)
+    return this.passwordFromEnv(PASSWORD_ENV)
+      ?? this.passwordFromFile(this.paths.passwordFile, `the test human's password (or env ${PASSWORD_ENV})`)
   }
 
   /** Whether a password is available, by stat only (no read). */
@@ -551,14 +649,11 @@ export class SecretStore {
   readSecondPassword(second: SecondUserConfig): string | null {
     if (!second.password_env && !second.password_file) return null
     if (second.password_env) {
-      const value = this.o.env[second.password_env]
-      if (value !== undefined && value !== '') {
-        this.o.redactor.addSecret(value)
-        return value
-      }
+      const value = this.passwordFromEnv(second.password_env)
+      if (value) return value
     }
     if (!second.password_file) throw new NotRunnableError(`the second user's password is missing: set env ${second.password_env ?? '(none)'} or live.json second_user.password_file`)
-    return this.readSecret(second.password_file, "the second user's password")
+    return this.passwordFromFile(second.password_file, "the second user's password")
   }
 
   /**
@@ -620,6 +715,7 @@ export class SecretStore {
       return st
     }
     const credentialDirs = [this.paths.credentialsDir, this.paths.stagedCredentialsDir]
+    this.checkInputs([...credentialDirs, this.paths.passwordFile])
     check(this.paths.configDir, 'dir')
     const present = credentialDirs.filter((dir) => check(dir, 'dir')?.isDirectory === true)
     for (const file of [
@@ -636,6 +732,10 @@ export class SecretStore {
     // The personas' credentials files (read later, one at a time).
     for (const dir of present) {
       for (const name of this.o.fs.readdir(dir).sort()) {
+        // A crashed run can leave D in the mounted directory until restoreD.
+        if (!PERSONA_FILES.includes(name) || (dir === this.paths.stagedCredentialsDir && name !== STAGED_FILE)) {
+          throw new NotRunnableError(UNSAFE_LIVE_CREDENTIALS)
+        }
         const path = join(dir, name)
         this.touch(path)
         const st = this.o.fs.stat(path)

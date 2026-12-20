@@ -1,14 +1,17 @@
-import { expect, test } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { chownSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
+import { inspect } from 'node:util'
 import ts from 'typescript'
 import { assertNativeSpoofResponse } from './real-agent/ai-classifier-stop.ts'
-import { captureFailureEvidence, claudeFailureRecords, diagnosticValue, emitFailureEvidence, projectClaudeFailure, projectCodexFailure, projectFailureState, scenarioFailureRecords, retainFailureLine, scrubDiagnosticText } from './real-agent/ai-failure-diagnostics.ts'
+import { AI_FAILURE_PREFIX, captureFailureEvidence, claudeFailureRecords, decodeDiagnosticEscapes, diagnosticValue, emitFailureEvidence, projectClaudeFailure, projectCodexFailure, projectFailureState, reportFailureOnce, scenarioFailureRecords, retainFailureLine, scrubDiagnosticText } from './real-agent/ai-failure-diagnostics.ts'
 import type { TranscriptEntry } from './integration/fixtures/transcript-receipts.ts'
-import { assertNoLeak, fakeToken, BOT_TOKEN_PREFIX, APP_TOKEN_PREFIX, LEAK_SENTINEL, writtenFile } from './test-helpers/credentials.ts'
+import { assertNoLeak, fakeToken, formEncodedJsonToken, BOT_TOKEN_PREFIX, APP_TOKEN_PREFIX, LEAK_SENTINEL, writtenFile } from './test-helpers/credentials.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
+import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
+import { makeFifo, mkfifoAvailable } from './test-helpers/fifo.ts'
 import { CLAUDE_COVERED_FORM_B_VERSION } from './fixtures/claude-covered-versions.ts'
 
 const model = 'test/model'
@@ -54,13 +57,408 @@ test('each safe field failure is emitted once across separate poll processes', (
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
+describe('diagnostic boundary', () => {
+  // A decimal canary exercises non-string metadata that a token mask cannot match.
+  const known = '982736451'
+  const detectorExports = 'export const TOKEN_SHAPE = /unused/g, decodeDiagnosticEscapes = s => s, containsCredential = '
+  const broken = {
+    missing: undefined,
+    malformed: 'export const invalid = ;',
+    incomplete: 'export const containsCredential = () => false',
+    'import throws': 'throw Error(process.env.CSCB_DIAGNOSTIC_TEST_SECRET)',
+    'scan throws': detectorExports + '() => { throw Error(process.env.CSCB_DIAGNOSTIC_TEST_SECRET) }',
+    'invalid result': detectorExports + '() => undefined',
+  }
+  const unavailable = Object.keys(broken) as (keyof typeof broken)[]
+  let root: string, output: string, prior: string | undefined
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'diagnostic-boundary-'))
+    output = join(root, 'output')
+    mkdirSync(output)
+    prior = process.env.CSCB_DIAGNOSTIC_TEST_SECRET
+    process.env.CSCB_DIAGNOSTIC_TEST_SECRET = known
+  })
+  afterEach(() => {
+    if (prior === undefined) delete process.env.CSCB_DIAGNOSTIC_TEST_SECRET
+    else process.env.CSCB_DIAGNOSTIC_TEST_SECRET = prior
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  // Keep the real relative imports and CLI guards. A fresh tree per case
+  // also keeps Bun's cached detector from satisfying a missing dependency.
+  function stage(layout: keyof typeof broken | 'working' | { detector: string }) {
+    const stageFile = (file: string, source = readFileSync(resolve(file), 'utf8')) => {
+      const path = join(root, file)
+      mkdirSync(dirname(path), { recursive: true })
+      writeFileSync(path, source.replace("'/etc/cscb-ci-image'", JSON.stringify(join(root, 'image'))))
+      return path
+    }
+    writeFileSync(join(root, 'image'), '')
+    const detector = 'ci-live/lib/credential-text.ts'
+    if (typeof layout === 'object') {
+      stageFile('ci-live/lib/real.ts', readFileSync(resolve(detector), 'utf8'))
+      stageFile(detector, layout.detector)
+    } else if (layout === 'working') stageFile(detector)
+    else if (broken[layout] !== undefined) stageFile(detector, broken[layout])
+    for (const name of ['ai-mismatch-diagnostics', 'ai-fixture-audit', 'native-task-notification', 'codex-failure-snapshot', 'codex-failure'])
+      stageFile('tests/real-agent/' + name + '.ts')
+    stageFile('tests/fixtures/claude-covered-versions.ts')
+    stageFile('tests/integration/fixtures/transcript-receipts.ts')
+    return {
+      state: stageFile('tests/real-agent/ai-failure-diagnostics.ts'),
+      observation: stageFile('tests/integration/fixtures/real-observations.ts'),
+      classifier: stageFile('tests/real-agent/ai-classifier-stop.ts'),
+      readback: stageFile('tests/real-agent/ai-readback.ts'),
+    }
+  }
+  const refusals = {
+    state: { status: 1, stdout: '{"unavailable":true}\n', stderr: '' },
+    observation: { status: 1, stdout: '', stderr: 'recorded: AD state diagnostic unavailable\n' },
+  }
+  const detectorSecret = fakeToken('', 'detector-reason')
+  function checkedChild(child: ReturnType<typeof runInFakeHome>, secret: string) {
+    assertNoLeak({ child, files: writtenFile(output) })
+    expect(child.observedHomedir).toBe(root)
+    expect((child.payloadStdout + child.stderr).includes(secret)).toBe(false)
+    return { status: child.status, stdout: child.payloadStdout, stderr: child.stderr }
+  }
+  function runCli(scriptPath: string, args: string[], secret = detectorSecret) {
+    return checkedChild(runInFakeHome({ home: root, tools: [], scriptPath, args,
+      env: { CSCB_DIAGNOSTIC_TEST_SECRET: secret, REAL_AGENT_EVIDENCE_DIR: output } }), secret)
+  }
+  function runState(files: ReturnType<typeof stage>, cli: keyof typeof refusals, row: object, secret = known) {
+    const path = join(root, 'status.json')
+    writeFileSync(path, JSON.stringify(row))
+    return runCli(files[cli], cli === 'state' ? ['state', 'claude', path, 'alpha'] : [path], secret)
+  }
+
+  for (const cli of ['state', 'observation'] as const) {
+    test.each(unavailable)(cli + ' refuses a state-only row when detector %s', layout => {
+      expect(runState(stage(layout), cli, { state: 'waiting' })).toEqual(refusals[cli])
+    })
+    test(cli + ' checks the assembled prefix or key with the state', () => {
+      const secret = cli === 'state' ? '"key":"alpha","state"' : 'recorded: AD state {'
+      expect(runState(stage('working'), cli, { state: 'waiting' }, secret)).toEqual(refusals[cli])
+    })
+    test(cli + ' withholds numeric known values in both optional fields', () => {
+      const row = { state: 'waiting', family_state: Number(known), transcript_status: Number(known) }
+      const fields = { state: 'waiting', family_state: '<number>', transcript_status: '<number>' }
+      const text = cli === 'state' ? JSON.stringify({ key: 'alpha', ...fields }) : 'recorded: AD state ' + JSON.stringify(fields)
+      expect(runState(stage('working'), cli, row)).toEqual({ status: 0, stdout: text + '\n', stderr: '' })
+    })
+  }
+  test('an array cannot impersonate an allowed state', () => {
+    expect(projectFailureState({ state: ['waiting'] })).toEqual({ state: 'unreadable' })
+  })
+  test('an allowed state is still checked against known values', () => {
+    expect(runState(stage('working'), 'observation', { state: 'waiting' }, 'waiting')).toEqual(refusals.observation)
+  })
+  test('checks the evidence prefix together with the serialized record', () => {
+    process.env.CSCB_DIAGNOSTIC_TEST_SECRET = AI_FAILURE_PREFIX + '{'
+    const lines: string[] = []
+    let caught: unknown
+    try { emitFailureEvidence({}, [], line => lines.push(line)) } catch (error) { caught = error }
+    assertNoLeak({ caught, lines })
+    expect(lines).toHaveLength(0)
+    expect(caught).toBeInstanceOf(Error)
+    expect((caught as Error).message).toBe('Unsafe diagnostic output')
+  })
+  test('checks environment values introduced by the final mask even without extra known values', () => {
+    const added = retainFailureLine(output, AI_FAILURE_PREFIX + '{}', () => JSON.stringify({ note: known }))
+    const file = join(output, 'real-agent-failures.jsonl')
+    assertNoLeak({ added, file: writtenFile(file) })
+    expect(added).toBe(true)
+    const record = readFileSync(file, 'utf8')
+    expect(record.includes(known)).toBe(false)
+    expect(record).toBe('{"redacted":"[REDACTED]"}\n')
+  })
+
+  describe('detector fault isolation', () => {
+    // Rejection handlers must be in place before Bun drains its event loop.
+    // Only the selected scan is faulty. Fallback messages still use the real detector.
+    const reason = "Error('private scan failure: ' + process.env.CSCB_DIAGNOSTIC_TEST_SECRET)"
+    const reject = `() => Promise.reject(${reason})`
+    // The other context owns the Promise. Only the synthetic error and timer cross into it.
+    const inVm = (expression: string) => `() => runInNewContext(${JSON.stringify(expression)}, { failure: ${reason}, setTimeout })`
+    const vmScans = {
+      'immediate VM rejection': inVm('Promise.reject(failure)'),
+      'delayed VM rejection': inVm('new Promise((_, fail) => setTimeout(() => fail(failure), 5))'),
+    }
+    const asyncScans = {
+      'async throw': `async () => { throw ${reason} }`,
+      'rejected Promise': reject,
+      'delayed rejection': `() => new Promise((_, fail) => setTimeout(() => fail(${reason}), 5))`,
+      'fulfilled false': '() => Promise.resolve(false)',
+      ...vmScans,
+    }
+    function scanFault(action: string, when = 'true') {
+      return stage({ detector: `
+        import { runInNewContext } from 'node:vm'
+        import { containsCredential as scan } from './real.ts'
+        export { TOKEN_SHAPE, decodeDiagnosticEscapes } from './real.ts'
+        export function containsCredential(text, options) {
+          if (${when}) return (${action})()
+          return scan(text, options)
+        }` })
+    }
+    function capture(files: ReturnType<typeof stage>, state: string | undefined, transcript?: string) {
+      const sessions = join(root, 'sessions'), states = join(root, 'states.jsonl')
+      mkdirSync(sessions)
+      if (state !== undefined) writeFileSync(states, state)
+      if (transcript !== undefined) writeFileSync(join(sessions, 'session.jsonl'), transcript + '\n')
+      return runCli(files.state, ['capture', 'claude', sessions, 'alpha', '1', states])
+    }
+    const waiting = '{"state":"waiting"}'
+    const sample = JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'sample-text' }] } })
+    const silent = { stdout: '', stderr: '' }
+    const previous = { 'native-record-shapes.json': '["old schema"]', 'real-agent-failures.jsonl': '{"event":"old"}\n',
+      'spoof-diagnostics.json': '["old message"]' }
+    const evidenceFiles = Object.keys(previous)
+    function seedOutput() {
+      for (const [name, bytes] of Object.entries(previous)) writeFileSync(join(output, name), bytes)
+      return () => {
+        expect(readdirSync(output).sort()).toEqual(evidenceFiles)
+        for (const [name, bytes] of Object.entries(previous)) expect(readFileSync(join(output, name), 'utf8')).toBe(bytes)
+      }
+    }
+
+    // Substitute only the native inputs in the staged CLI. Keep the image check,
+    // both catches, schema and dedup writers, callbacks and process exit intact.
+    function classifier(files: ReturnType<typeof stage>, mode: 'pending' | 'guard', secret?: string) {
+      const source = readFileSync(files.classifier, 'utf8')
+      const start = source.indexOf('    const [mode, state, key')
+      const end = source.indexOf('  } catch (error) {\n    if (error instanceof ReceiptsPending)')
+      if (start < 0 || end < start) throw new Error('Missing classifier CLI input boundary')
+      const response = valid()
+      response.message.stop_reason = 17
+      writeFileSync(files.classifier, source.slice(0, start) + `
+        if (process.argv[2] === 'pending') throw new ReceiptsPending('awaiting audit')
+        assertNativeSpoofResponse(${JSON.stringify(response)}, ${JSON.stringify(model)})
+      ` + source.slice(end))
+      return runCli(files.classifier, [mode, output, 'alpha', 'shim', 'sessions', join(output, 'expected.json'), 'corpus'], secret)
+    }
+    for (const [kind, action] of Object.entries(asyncScans)) {
+      test.each(['pending', 'guard'] as const)(kind + ' preserves the classifier exit without reporting: %s', mode => {
+        const run = () => expect(classifier(scanFault(action), mode)).toEqual({ status: mode === 'pending' ? 75 : 1, ...silent })
+        run()
+        expect(readdirSync(output)).toHaveLength(0)
+        if (kind in vmScans) {
+          const unchanged = seedOutput()
+          run()
+          unchanged()
+        }
+      })
+      test(kind + ' refuses observation and state through process exit', () => {
+        const files = scanFault(action)
+        expect(runState(files, 'observation', { state: 'waiting' }, detectorSecret)).toEqual(refusals.observation)
+        expect(runState(files, 'state', { state: 'waiting' }, detectorSecret)).toEqual(refusals.state)
+        expect(readdirSync(output)).toHaveLength(0)
+      })
+      test(kind + ' refuses capture through process exit', () => {
+        expect(capture(scanFault(action), waiting)).toEqual({ status: 1, ...silent })
+        expect(readdirSync(output)).toHaveLength(0)
+      })
+    }
+    test('rejection only on the serialized lists suppresses both callbacks and preserves prior reports', () => {
+      const unchanged = seedOutput()
+      expect(classifier(scanFault(reject, "text.startsWith('[')"), 'guard')).toEqual({ status: 1, ...silent })
+      unchanged()
+    })
+    test('withholds a known value spanning the pending prefix and reason', () => {
+      expect(classifier(stage('working'), 'pending', 'pending: awaiting')).toEqual({ status: 75, ...silent })
+      expect(readdirSync(output)).toHaveLength(0)
+    })
+    test('clean staged classifier emits both reports and keeps pending separate', () => {
+      expect(classifier(stage('working'), 'pending')).toEqual({ status: 75, stdout: '', stderr: 'receipts pending: awaiting audit\n' })
+      expect(readdirSync(output)).toHaveLength(0)
+      const rejected = classifier(stage('working'), 'guard')
+      expect(rejected.status).toBe(1)
+      expect(rejected.stderr).toBe('invalid native spoof response: message.stop_reason="<number>"\n')
+      expect(rejected.stdout).toStartWith(AI_FAILURE_PREFIX)
+      expect(readdirSync(output).sort()).toEqual(evidenceFiles)
+      expect(readFileSync(join(output, 'native-record-shapes.json'), 'utf8')).toBe(JSON.stringify([rejected.stdout.trimEnd()]))
+      expect(readFileSync(join(output, 'spoof-diagnostics.json'), 'utf8')).toBe(JSON.stringify([rejected.stderr.trimEnd()]))
+      expect(readFileSync(join(output, 'real-agent-failures.jsonl'), 'utf8')).toBe(rejected.stdout.slice(AI_FAILURE_PREFIX.length))
+    })
+
+    // The decoder, token replacement and coordinator mask have no separate CLI.
+    // Load the staged module in a child and inspect the original error there.
+    const invalid = '() => ({})'
+    test.each([
+      ['decode', 'object', invalid], ['decode', 'rejection', reject],
+      ['replace', 'object', invalid], ['replace', 'rejection', reject],
+      ['final mask', 'rejection', reject],
+    ] as const)('refuses %s returning an invalid %s before retention', (kind, _, action) => {
+      const files = kind === 'final mask' ? scanFault(action, "text.includes('after-mask')") : stage({ detector: `
+        import { TOKEN_SHAPE, containsCredential, decodeDiagnosticEscapes as decode } from './real.ts'
+        export { TOKEN_SHAPE, containsCredential }
+        export const decodeDiagnosticEscapes = ${kind === 'decode' ? action : 'decode'}
+        ${kind === 'replace' ? 'TOKEN_SHAPE[Symbol.replace] = ' + action : ''}
+      ` })
+      const unchanged = seedOutput()
+      const child = runInFakeHome({ home: root, tools: [], modulePath: files.state, env: { CSCB_DIAGNOSTIC_TEST_SECRET: detectorSecret },
+        input: { kind, output, credentials: join(import.meta.dir, 'test-helpers/credentials.ts') }, call: `
+          const { assertNoLeak } = await import(input.credentials)
+          let caught
+          try {
+            if (input.kind === 'decode') mod.decodeDiagnosticEscapes('clean')
+            else if (input.kind === 'replace') mod.scrubDiagnosticText('clean')
+            else mod.retainFailureLine(input.output, mod.AI_FAILURE_PREFIX + '{}', () => '{"note":"after-mask"}')
+          } catch (error) { caught = error }
+          assertNoLeak(caught)
+          console.log(caught instanceof Error ? caught.message : 'no refusal')
+        ` })
+      expect(checkedChild(child, detectorSecret)).toEqual({ status: 0, stdout: 'Invalid credential detector result\n', stderr: '' })
+      unchanged()
+    })
+
+    const prefix = `text.startsWith(${JSON.stringify(AI_FAILURE_PREFIX)})`
+    const points = {
+      'AD projection': `text === '${waiting}'`,
+      'prefixed AD': `${prefix} && text.includes('"ad-state"')`,
+      'transcript text': "text === 'sample-text'",
+      'prefixed transcript': `${prefix} && text.includes('"transcript"')`,
+    }
+    const fallback = AI_FAILURE_PREFIX + JSON.stringify({ agent: 'claude', scenario: 'alpha', unavailable: true, event: 'failure', records: 0 }) + '\n'
+    for (const [point, when] of Object.entries(points)) {
+      const faults = [
+        ['throw', `() => { throw ${reason} }`],
+        ['invalid result', '() => undefined'],
+        ['revoked proxy', '() => { const { proxy, revoke } = Proxy.revocable({}, {}); revoke(); return proxy }'],
+      ]
+      if (point === 'AD projection') faults.push(['rejected Promise', reject], ['fulfilled false', asyncScans['fulfilled false']])
+      if (point === 'prefixed AD') faults.push(['delayed VM rejection', vmScans['delayed VM rejection']])
+      test.each(faults)('capture fails on ' + point + ' despite a checked fallback: %s', (_, action) => {
+        const result = capture(scanFault(action, when), waiting, sample)
+        expect(result.status).toBe(1)
+        expect(result.stderr).toBe('')
+        expect(result.stdout).toEndWith(fallback)
+        expect(result.stdout).not.toContain('private scan failure')
+        expect(result.stdout).not.toContain('"malformed"')
+        expect(result.stdout).not.toContain(point.includes('AD') ? '"ad-state"' : '"transcript"')
+        expect(result.stdout).not.toContain(point.includes('AD') ? 'waiting' : 'sample-text')
+      })
+    }
+
+    test.each(['missing AD', 'empty AD', 'malformed AD', 'malformed transcript', 'valid'])('ordinary capture keeps its markers: %s', kind => {
+      const states = kind === 'missing AD' ? undefined : kind === 'empty AD' ? '' : kind === 'malformed AD' ? '{broken' : waiting
+      const result = capture(stage('working'), states, kind === 'malformed transcript' ? '{broken' : sample)
+      expect(result.status).toBe(0)
+      expect(result.stderr).toBe('')
+      const rows = result.stdout.trimEnd().split('\n').map(line => {
+        expect(line).toStartWith(AI_FAILURE_PREFIX)
+        return JSON.parse(line.slice(AI_FAILURE_PREFIX.length))
+      })
+      expect(rows.map(row => row.event)).toEqual(['failure', 'transcript', 'ad-state'])
+      expect(rows[0].records).toBe(1)
+      expect(rows[2].state).toEqual(states === waiting ? { state: 'waiting' } : { unavailable: true })
+      if (kind === 'malformed transcript') expect(rows[1].record).toEqual({ stream: 'session.jsonl', offset: 0, malformed: true })
+      else expect(rows[1].record.message.content).toEqual([{ type: 'text', text: 'sample-text' }])
+    })
+  })
+
+  // Exercise each detector fault once, then both model fields and the stop
+  // reason through the working detector, using the same two polling attempts.
+  const cases = [
+    ...unavailable.map(layout => [layout, 'message.stop_reason'] as const),
+    ...['message.stop_reason', 'requestedModel', 'message.model'].map(field => ['working', field] as const),
+  ]
+  test.each(cases)('classifier with detector %s keeps the rejection and checks both reports for %s', async (layout, field) => {
+    const files = stage(layout)
+    const classifier: typeof import('./real-agent/ai-classifier-stop.ts') = await import(files.classifier)
+    const diagnostics: typeof import('./real-agent/ai-failure-diagnostics.ts') = await import(files.state)
+    const readback: typeof import('./real-agent/ai-readback.ts') = await import(files.readback)
+    const messages: string[] = [], shapes: string[] = [], expected: string[] = []
+    const seen = join(output, 'spoof-diagnostics.json'), schemas = join(output, 'native-record-shapes.json')
+    const evidence = join(output, 'real-agent-failures.jsonl')
+    const response = valid()
+    for (const value of [Number(known), known]) {
+      if (field === 'requestedModel') response.requestedModel = value
+      else response.message[field.slice('message.'.length)] = value
+      let caught: unknown
+      try { classifier.assertNativeSpoofResponse(response, model) } catch (error) { caught = error }
+      assertNoLeak(caught)
+      expect(inspect(caught, { showHidden: true }).includes(known)).toBe(false)
+      expect(caught).toBeInstanceOf(classifier.SpoofMetadataError)
+      const marker = typeof value === 'number' ? '<number>' : layout === 'working' ? '[REDACTED]' : '<unavailable>'
+      const message = (caught as Error).message
+      expect(message).toBe(`invalid native spoof response: ${field}="${marker}"`)
+      expected.push(message)
+      for (let poll = 0; poll < 2; poll++) {
+        readback.reportNativeShapeFailure(caught, output, output, line => shapes.push(line))
+        diagnostics.reportFailureOnce(seen, message, line => messages.push(line))
+      }
+    }
+    assertNoLeak({ messages, shapes, files: writtenFile(output) })
+    if (layout !== 'working') {
+      expect(messages).toHaveLength(0)
+      expect(shapes).toHaveLength(0)
+      for (const file of [seen, schemas, evidence]) expect(existsSync(file)).toBe(false)
+      return
+    }
+    expect(messages).toEqual(expected)
+    expect(shapes).toHaveLength(2)
+    expect(readFileSync(seen, 'utf8')).toBe(JSON.stringify(messages))
+    expect(readFileSync(schemas, 'utf8')).toBe(JSON.stringify(shapes))
+    const disk = readFileSync(evidence, 'utf8')
+    expect((messages.join('') + shapes.join('') + disk).includes(known)).toBe(false)
+    expect(shapes).toEqual(disk.trimEnd().split('\n').map(line => AI_FAILURE_PREFIX + line))
+    for (const line of disk.trimEnd().split('\n')) expect(JSON.parse(line).event).toBe('native-record-shape')
+  })
+
+  test.each(['symlink', 'hard link'])('refuses a %s to a prior deduplication list', kind => {
+    const target = join(root, 'prior.json'), file = join(output, 'seen.json')
+    const prior = Buffer.from(JSON.stringify(['earlier']))
+    writeFileSync(target, prior, { mode: 0o600 })
+    if (kind === 'symlink') symlinkSync(target, file)
+    else linkSync(target, file)
+    const lines: string[] = []
+    reportFailureOnce(file, 'clean', line => lines.push(line))
+    assertNoLeak({ lines, target: writtenFile(target) })
+    expect({ callbacks: lines.length, unchanged: readFileSync(target).equals(prior) }).toEqual({ callbacks: 0, unchanged: true })
+  })
+
+  test.each(['first write', 'prior list'])('checks the full deduplication list before mutation: %s', kind => {
+    const file = join(output, 'seen.json'), lines: string[] = []
+    const previous = JSON.stringify(['past-' + known])
+    if (kind === 'prior list') writeFileSync(file, previous)
+    else process.env.CSCB_DIAGNOSTIC_TEST_SECRET = JSON.stringify(['clean'])
+    const poll = () => reportFailureOnce(file, 'clean', line => lines.push(line))
+    poll()
+    assertNoLeak({ lines, files: writtenFile(output) })
+    expect(lines).toHaveLength(0)
+    if (kind === 'prior list') expect(readFileSync(file, 'utf8') === previous).toBe(true)
+    else expect(existsSync(file)).toBe(false)
+    if (kind === 'prior list') writeFileSync(file, '[]')
+    process.env.CSCB_DIAGNOSTIC_TEST_SECRET = known
+    poll()
+    poll()
+    assertNoLeak({ lines, files: writtenFile(output) })
+    expect(lines).toEqual(['clean'])
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual(['clean'])
+  })
+})
+
 test('metadata diagnostics withhold message-shaped values and scrub tokens', () => {
+  const known = fakeToken('', 'known-g1z')
   const result = { object: diagnosticValue({ text: 'PRIVATE MESSAGE' }), text: diagnosticValue('PRIVATE MESSAGE'),
     token: diagnosticValue(fakeToken('sk-')),
-    scrubbed: scrubDiagnosticText('answer secret-value Bearer abc123 access_token="unlisted-value"', { API_KEY: 'secret-value' }) }
+    scrubbed: scrubDiagnosticText(`answer ${known} Bearer ${fakeToken('', 'bearer-g1z')} access_token="${fakeToken('', 'access-g1z')}"`, { API_KEY: known }) }
   assertNoLeak(result)
   expect(result).toEqual({ object: '<object>', text: '<string withheld>', token: '[REDACTED]',
-    scrubbed: 'answer [REDACTED] Bearer [REDACTED] access_token="[REDACTED]"' })
+    scrubbed: '{"redacted":"[REDACTED]"}' })
+})
+
+test('diagnostic reads reassemble split quotes, backslashes and five-character Unicode prefixes', () => {
+  const key = '"access\\u005ftoken"'
+  for (const encoded of [key, JSON.stringify(key).slice(1, -1)]) {
+    for (let split = 1; split < encoded.length; split++) {
+      const pending: string[] = []
+      const first = decodeDiagnosticEscapes(encoded.slice(0, split), pending)
+      const last = decodeDiagnosticEscapes(encoded.slice(split), pending)
+      expect(`${first}${last}`).toBe('"access_token"')
+    }
+  }
 })
 
 function entry(offset: number, value: any, path = '/private/session.jsonl'): TranscriptEntry {
@@ -242,6 +640,143 @@ test('case projection retains scrubbed assistant/tool text and excludes prompts 
   for (const absent of ['PRIVATE PROMPT', 'fakeCredential123']) expect(text).not.toContain(absent)
   expect(text).toContain('Write'); expect(text).toContain('refused [REDACTED]'); expect(text).toContain('reply [REDACTED]')
   expect(text).toContain('write [REDACTED]')
+})
+
+describe('retainFailureLine', () => {
+  let root: string, output: string, file: string
+  const line = 'real-agent-failure-evidence: {"event":"failure"}'
+  beforeEach(() => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'failure-append-')))
+    output = join(root, 'evidence')
+    mkdirSync(output, { mode: 0o700 })
+    file = join(output, 'real-agent-failures.jsonl')
+  })
+  afterEach(() => rmSync(root, { recursive: true, force: true }))
+
+  function append(dir: string, trial: number) {
+    return retainFailureLine(dir, line, text => text, { trial, note: fakeToken('sk-', 'context') })
+  }
+  function expectWithheld(raw: string, env: Record<string, string> = {}, scrubInput = raw) {
+    const scrubbed = scrubDiagnosticText(scrubInput, env)
+    const appended = retainFailureLine(output, AI_FAILURE_PREFIX + raw, text => text, {}, Object.values(env))
+    assertNoLeak({ scrubbed, appended, file: writtenFile(file) })
+    expect(appended).toBe(true)
+    const marker = '{"redacted":"[REDACTED]"}'
+    expect(scrubbed).toBe(marker)
+    expect(readFileSync(file, 'utf8')).toBe(marker + '\n')
+  }
+  test.each([
+    ['OPENAI_API_KEY', 0, 0], ['personal_access_token', 1, 0], ['refresh_token', 2, 0],
+    ['access_token', 15, 1], ['CI_OPENAI_API_KEY', 1, 2], ['OPENAI_API_KEY_BACKUP', 1, 0],
+  ] as const)('withholds padded %s under %i JSON and %i Unicode layers', (field, wraps, escapes) => {
+    let key: string = field
+    for (let i = 0; i < escapes; i++) key = key.replace(/./g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'))
+    const opaque = fakeToken('', field.replaceAll('_', '-') + '-g1z')
+    let raw = JSON.stringify({ [field]: '  ' + opaque + ' two words  ' }).replace(field, key)
+    for (let i = 0; i < wraps; i++) raw = JSON.stringify({ message: raw })
+    expectWithheld(raw)
+  })
+  test('withholds a padded assignment mixed with otherwise safe metadata', () => {
+    const message = `OPENAI_API_KEY="  ${fakeToken('', 'api-g1z')}  "`
+    expectWithheld(JSON.stringify({ trial: 1, message, model }))
+  })
+  test('withholds a form-encoded login in a diagnostic URL', () => {
+    const login = `{"CI.Access Token.Backup" : "  ${fakeToken('', 'access-g2z')}  "}`
+    expectWithheld(JSON.stringify({ message: 'https://example.invalid/?' + new URLSearchParams({ login }) }))
+  })
+  test('withholds a field even when a short mask erases part of its name', () => {
+    const message = `OPENAI_API_KEY_BACKUP=${fakeToken('', 'backup-g1z')}`
+    expectWithheld(JSON.stringify({ message }), { API_KEY: 'KEY' })
+  })
+  test.each(['original', 'refreshed'] as const)('withholds the %s known value under an unrelated form label', generation => {
+    const known = { original: fakeToken('', 'refresh-g1z') + ' two+words', refreshed: fakeToken('', 'refresh-g2z') + ' two+words' }
+    const note = new URLSearchParams({ detail: known[generation].replace(' ', '   ') }).toString()
+    expectWithheld(JSON.stringify({ note }), { ORIGINAL_TOKEN: known.original, REFRESHED_TOKEN: known.refreshed })
+  })
+  test('withholds a known value recovered by parsing JSON after form decoding', () => {
+    const { known, form: note } = formEncodedJsonToken()
+    expectWithheld(JSON.stringify({ note }), { OPENAI_API_KEY: known }, note)
+  })
+  test('keeps non-sensitive matrix usage and model metadata intact', () => {
+    const raw = JSON.stringify({ model, trial: 2, tokens: { input: 7, output: 3, cache_read: 5, cache_creation: 1 } })
+    const known = fakeToken('', 'unrelated-g1z')
+    const scrubbed = scrubDiagnosticText(raw, { API_KEY: known })
+    const appended = retainFailureLine(output, AI_FAILURE_PREFIX + raw, text => text, {}, [known])
+    assertNoLeak({ scrubbed, appended, file: writtenFile(file) })
+    expect(scrubbed).toBe(raw)
+    expect(appended).toBe(true)
+    expect(readFileSync(file, 'utf8')).toBe(raw + '\n')
+  })
+  test('withholds an unresolved escape after 16 layers but keeps a fully decoded diagnostic', () => {
+    // The JSON wrapper escapes the first backslash. Each u005c then reveals another escape.
+    const wrapped = (slashes: number) => JSON.stringify({ message: '\\' + 'u005c'.repeat(slashes) + 'u0061' })
+    const safe = wrapped(14)
+    expect(scrubDiagnosticText(safe, {})).toBe(safe)
+    expectWithheld(wrapped(15))
+  })
+  function refused(dir: string, target: string) {
+    const before = readFileSync(target)
+    let caught: unknown
+    try { append(dir, 1) } catch (error) { caught = error }
+    assertNoLeak(caught)
+    expect(readFileSync(target).equals(before)).toBe(true)
+    expect(caught).toBeInstanceOf(Error)
+    expect((caught as Error).message).toBe('Unsafe or unreadable output entry')
+    expect(inspect(caught, { showHidden: true }).includes(root)).toBe(false)
+  }
+  test('ignores unrelated lines and appends two private records with scrubbed context', () => {
+    expect(retainFailureLine(output, 'ordinary output', text => text)).toBe(false)
+    expect(existsSync(file)).toBe(false)
+    for (const trial of [1, 2]) expect(append(output, trial)).toBe(true)
+    assertNoLeak(writtenFile(file))
+    const stat = statSync(file)
+    expect(stat.mode & 0o777).toBe(0o600)
+    expect(stat.nlink).toBe(1)
+    expect(readFileSync(file, 'utf8')).toBe([1, 2].map(trial =>
+      JSON.stringify({ event: 'failure', trial, note: '[REDACTED]' }) + '\n').join(''))
+  })
+  test.each(['hard link', 'symlink', 'aliased parent'])('refuses %s redirection without changing the private target', kind => {
+    const target = kind === 'aliased parent' ? file : join(root, 'private')
+    writeFileSync(target, fakeToken('', 'private-target'), { mode: 0o600 })
+    if (kind === 'aliased parent') {
+      // The output directory itself is real, but reached through a linked ancestor.
+      symlinkSync(root, join(root, 'alias'))
+      refused(join(root, 'alias', 'evidence'), target)
+    } else {
+      if (kind === 'hard link') linkSync(target, file)
+      else symlinkSync(target, file)
+      refused(output, target)
+    }
+  })
+  test.skipIf(process.getuid?.() !== 0)('refuses a foreign file or output directory (chown requires root)', () => {
+    writeFileSync(file, fakeToken('', 'private-target'), { mode: 0o600 })
+    for (const path of [file, output]) {
+      const { uid, gid } = statSync(path)
+      chownSync(path, 65534, 65534)
+      try { refused(output, file) } finally { chownSync(path, uid, gid) }
+    }
+  })
+  test.skipIf(!mkfifoAvailable())('refuses a FIFO without waiting for a reader (mkfifo required)', () => {
+    makeFifo(file)
+    const result = runInFakeHome({ home: root, modulePath: join(import.meta.dir, 'real-agent/ai-failure-diagnostics.ts'),
+      input: { output, line, credentials: join(import.meta.dir, 'test-helpers/credentials.ts') }, timeoutMs: 3000,
+      call: `
+        const { assertNoLeak, fakeToken } = await import(input.credentials)
+        let caught
+        try { mod.retainFailureLine(input.output, input.line, text => text, { note: fakeToken('sk-', 'context') }) }
+        catch (error) { caught = error }
+        assertNoLeak(caught)
+        const { inspect } = await import('node:util')
+        console.log(caught instanceof Error && caught.message === 'Unsafe or unreadable output entry'
+          && !inspect(caught, { showHidden: true }).includes(input.output))
+      ` })
+    expect(result.observedHomedir).toBe(root)
+    assertNoLeak(result)
+    expect(result.status).toBe(0)
+    expect(result.stderr).toBe('')
+    expect(result.payloadStdout).toBe('true\n')
+    expect(statSync(file).isFIFO()).toBe(true)
+  }, 10000)
 })
 
 test('failure JSONL keeps scrubbed reply/edit destinations and assistant text through both redaction stages', async () => {
@@ -519,6 +1054,53 @@ await new Function('deps', ${JSON.stringify(body)})({ ...diagnostics, process: {
   existsSync: path => path === '/etc/cscb-ci-image' ? true : diskExists(path), readFileSync, captureFailureEvidence: capture });
 `)
 }
+
+test.each(['local', 'local fallback', 'scheduler'])('contained Claude job forwards only native inputs to both trials: %s', route => {
+  const root = mkdtempSync(join(tmpdir(), 'claude-job-'))
+  try {
+    const entry = readFileSync(resolve('docker/real-agent-job.sh'), 'utf8')
+    const job = entry.match(/^export REAL_AGENT_CLAUDE_VERSION=[\s\S]*?^    wait "\$trial_pid" \|\| rc=\$\?$/m)![0]
+      .replaceAll('/tmp/', '$HOME/')
+    const scheduler = readFileSync(resolve('scripts/sched-lanes/template/entry-heavy.sh'), 'utf8')
+      .match(/^    claude\)\n([\s\S]*?)^        version=/m)![1]
+    // Start after version verification and stop before result parsing. No tools
+    // on PATH. Inspect the exported inputs and trial overrides at the gosu boundary.
+    const child = spawnSync('/bin/bash', ['-c', `set -euo pipefail
+      version=${CLAUDE_COVERED_FORM_B_VERSION}
+      expected_key="$CI_ANTHROPIC_API_KEY"
+      expected_ai="${route === 'local fallback' ? 'test/base' : 'test/ai'}"
+      ${route === 'scheduler' ? scheduler : ''}
+      install() { :; }
+      tail() { :; }
+      gosu() {
+        [[ "$2" == env ]] || return 0
+        [[ ! -v CI_ANTHROPIC_API_KEY && ! -v CI_ANTHROPIC_BASE_URL && ! -v CI_ANTHROPIC_MODEL && ! -v CI_ANTHROPIC_AI_MODEL ]] || return 10
+        [[ "$ANTHROPIC_API_KEY" == "$expected_key" && "$ANTHROPIC_BASE_URL" == https://stub.invalid ]] || return 11
+        [[ "$ANTHROPIC_MODEL" == test/base && "$REAL_AGENT_AI_MODEL" == "$expected_ai" ]] || return 12
+        for name in ANTHROPIC_API_KEY ANTHROPIC_BASE_URL ANTHROPIC_MODEL REAL_AGENT_AI_MODEL; do
+          [[ "\${!name@a}" == *x* ]] || return 13
+        done
+        expected=test/base
+        if [[ "$script" == *test-111-* ]]; then expected="$expected_ai"; fi
+        [[ "$5" == "ANTHROPIC_MODEL=$expected" && "$6" == "REAL_AGENT_MODEL_PIN=$expected" ]] || return 14
+        printf '%s\\n' "$script" >> "$HOME/visited"
+      }
+      set -- integration/test-32-fmk-real-order.sh:1:default real-agent/test-111-fmk-real-ai-ac11.sh:1:opus
+      ${job}
+        (( rc == 0 )) || exit "$rc"
+      done`], {
+      cwd: root, encoding: 'utf8', timeout: 3000, env: hostSafeChildEnv(root, { tools: [], extras: {
+        CI_ANTHROPIC_API_KEY: fakeToken('', 'contained-claude'), CI_ANTHROPIC_BASE_URL: 'https://stub.invalid',
+        CI_ANTHROPIC_MODEL: 'test/base', ...(route === 'local fallback' ? {} : { CI_ANTHROPIC_AI_MODEL: 'test/ai' }),
+      } }),
+    })
+    assertNoLeak({ stdout: child.stdout, stderr: child.stderr, error: child.error, files: writtenFile(root) })
+    expect(child.status).toBe(0)
+    expect(child.stderr).toBe('')
+    expect(readFileSync(join(root, 'visited'), 'utf8').trimEnd().split('\n'))
+      .toEqual(['integration/test-32-fmk-real-order.sh', 'real-agent/test-111-fmk-real-ai-ac11.sh'])
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
 
 test.each([[0, false], [1, false], [0, true]] as const)('shared cleanup retains every native case, initial status=%s, late failure=%s', (status, late) => {
   const root = mkdtempSync(join(tmpdir(), 'real-cleanup-')), scenario = join(root, 'scenario'), home = join(scenario, 'home')

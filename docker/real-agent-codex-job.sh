@@ -1,5 +1,6 @@
 #!/bin/bash
-# local-only Codex trials. The login is a single mounted file.
+# Local-only trials. The host owner checks the login bind, restores private
+# tmpfs files and acknowledges each trial on a log-driver=none attachment.
 set -euo pipefail
 [[ -e /etc/cscb-ci-image && -f /run/codex-login/auth.json ]] || exit 2
 [[ "${CODEX_TEST_MODEL:-}" =~ ^[A-Za-z0-9._:/-]+$ ]] || exit 64
@@ -12,7 +13,10 @@ actual="$(gosu testuser bash /opt/cscb-ci/install-real-codex.sh --verify /opt/co
 shift 2
 printf 'recorded: native Codex %s\nrecorded: codex-model %s\n' "$actual" "$CODEX_TEST_MODEL"
 [[ "$#" == 15 ]] || exit 64
-gosu testuser bun install /tmp/package.tgz > /tmp/real-agent-install.log 2>&1
+gosu testuser bun /ci-live/lib/codex-login-bridge.ts wait /tmp
+# On both success and failure, an active or uncertain writer prevents sealing.
+trap 'gosu testuser bun /ci-live/lib/codex-login-bridge.ts seal /tmp || exit 2' EXIT
+gosu testuser bun install /opt/cscb-ci/package.tgz > /tmp/real-agent-install.log 2>&1
 gosu testuser bun -e 'try { const { decodeCodexHostConfigKeys } = await import("/test-repo/node_modules/claude-slack-channel-bots/src/codex-config-keys.ts"); decodeCodexHostConfigKeys(process.env.CODEX_HOST_CONFIG_KEYS) } catch { console.error("FAIL: Codex host config key projection is missing or invalid"); process.exit(64) }'
 gosu testuser /opt/agent-director/check/ad-client-check.sh --package /test-repo/node_modules/claude-slack-channel-bots
 declare -A seen
@@ -26,44 +30,69 @@ for spec in "$@"; do
     esac
     [[ -z "${seen[$spec]:-}" ]] || exit 64
     seen[$spec]=1
-    log="$(mktemp /tmp/cscb-codex-trial.XXXXXX)"
-    rc=0
-    # The guarded scenario owns its private HOME, CODEX_HOME and auth symlink.
-    gosu testuser env REAL_AGENT_TRIAL="$trial" bash "/tests/$script" > "$log" 2>&1 || rc=$?
-    cat "$log"
     status=0
-    python3 - "$script" "$trial" "$CODEX_TEST_MODEL" "$rc" "$log" "$image_id" "$actual" <<'PY' || status=$?
-import json,sys
-script,trial,model,rc,path,image_id,actual=sys.argv[1:]
+    # Capture both streams privately. Neither a per-trial log nor the output
+    # of an unverified driver goes to Docker's logging service.
+    python3 - "$script" "$trial" "$CODEX_TEST_MODEL" "$image_id" "$actual" <<'PY' || status=$?
+import json,subprocess,sys
+script,trial,model,image_id,actual=sys.argv[1:]
 install=json.loads(actual)
-lines=open(path).read().splitlines()
+child=subprocess.Popen(['gosu','testuser','env','REAL_AGENT_TRIAL='+trial,'bash','/tests/'+script],
+    stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+limit=8*1024**2
+data=child.stdout.read(limit+1)
+if len(data)>limit:
+    child.kill()
+    child.wait()
+    sys.exit(2)
+rc=child.wait()
+text=data.decode('utf-8')
+lines=text.split('\n')
+# Refuse a forged boundary and require the same ordered proof as the host.
+if any(line.startswith('real-agent-result') for line in lines): sys.exit(2)
+auth=[line for line in lines if line.startswith('recorded: codex-auth')]
+proof=subprocess.run(['gosu','testuser','bun','/opt/cscb-ci/codex-auth-evidence.ts',script,trial],
+    input='\n'.join(auth).encode(),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
+if proof.returncode!=0: sys.exit(2)
 def unique(prefix):
     values=[line[len(prefix):].strip() for line in lines if line.startswith(prefix)]
     if len(values)!=1: raise ValueError()
     return values[0]
+def unique_members(pairs):
+    obj=dict(pairs)
+    if len(obj)!=len(pairs): raise ValueError()
+    return obj
 duplicate=None
 usage=None
 valid=False
 try:
     duplicate=int(unique('duplicates:'))
     if duplicate<0: raise ValueError()
-    usage=json.loads(unique('tokens:'))
+    usage=json.loads(unique('tokens:'),object_pairs_hook=unique_members)
     if not isinstance(usage,dict) or set(usage)!={'input','output','cache_read','cache_creation'}: raise ValueError()
     if any(type(n) is not int or n<0 for n in usage.values()) or usage['input']+usage['output']<=0: raise ValueError()
     if [line for line in lines if line.startswith('recorded: codex-native')]!=['recorded: codex-native '+actual]: raise ValueError()
     if unique('recorded: codex-model ')!=model: raise ValueError()
     if unique('recorded: codex-completed ')!='true': raise ValueError()
-    if unique('recorded: codex-auth-symlink ')!='true': raise ValueError()
+
     valid=True
 except (ValueError,TypeError):
     pass
 result={'agent':'codex','completed':valid,'script':script,'trial':int(trial),'version':install['version'],
         'codexNative':{'imageId':image_id,'install':install},'model':model,'exit':int(rc),
         'reported':valid,'duplicates':duplicate,'tokens':usage}
+print(text,end='' if text.endswith('\n') else '\n')
 print('real-agent-result: '+json.dumps(result,separators=(',',':')))
-if int(rc)!=0 or not valid: sys.exit(1)
+
+if rc!=0 or not valid: sys.exit(1)
 PY
-    rm -f "$log"
-    if [[ "$status" != 0 ]]; then failed=1; fi
+    # No next consumer until the host scanned this trial with every secret
+    # observed so far and verified its finished writer. Never pass stdin on.
+    if (( status > 1 )); then exit 2; fi
+    # Only the wrapper writes this fence. On each pipe every byte from
+    # this trial precedes its end record, regardless of delivery order.
+    printf 'cscb-trial-end %s\n' "$spec" >&2
+    IFS= read -r ack && [[ $ack == next ]] || exit 2
+    if (( status )); then failed=1; fi
 done
 exit "$failed"

@@ -28,6 +28,10 @@ exception is `hgx`, which takes a value only as an argument (see
     forwarded mail (see [The test mailbox](#the-test-mailbox)). It was
     created on the current VM through mail.tm's API, and its address is also
     in `/tmp/cscb-test-mailbox-address.txt`.
+- Keep [Slack inputs](../docker/README.md#secrets) outside `$HOME/.codex`,
+  any `CODEX_HOME` override and their aliases. For password sign-in, give
+  each account a dedicated source. Fix any [refusal](../docker/README.md#refusals-and-recovery)
+  before retrying.
 - On the VM, install Docker, Google Chrome (`google-chrome --version`) and
   Bun >=1.4.1 (tested on 1.4.4). Set `CSCB_AD_SRC_DIR` to an agent-director
   checkout holding the base's release tag (`ARG AD_VERSION` in
@@ -162,7 +166,8 @@ To replace `live.json` (the workspace and the test human's email):
   && printf '{"workspace_domain": "cscb-ci-test", "test_email": "%s"}\n' "$e" > ~/.config/cscb-test/live.json )
 ```
 
-To replace the test human's password:
+A nonempty `CSCB_LIVE_TEST_PASSWORD` takes precedence over the file.
+To replace the test human's password file, run
 
 ```sh
 ( umask 077; IFS= read -rs -p 'Test human password (not shown): ' v \
@@ -295,26 +300,37 @@ address, confirm it with `mailbox --forwarding`, and point the filter's
 
 ### Stage the release binary
 
-The dry run and step 6 both need it. From the repo root, download the
-release's binary into a fresh scratch directory outside the checkout, and
-check it against the pin. The release's
-repository is read from its own `install.sh` at the release tag, in
-`CSCB_AD_SRC_DIR`:
+Before the dry run or step 6, run this in Bash from the repo root with a
+temporary root outside the checkout, login homes and `PATH`. The
+[pin reader](../scripts/lib/ad-latest.ts) checks the base recipe, package
+manifest and lockfile. Git reads the repository name from the local release tag.
 
-```sh
-AD_VERSION="$(sed -n 's/^ARG AD_VERSION=//p' docker/Dockerfile.test.base)"
-AD_SHA256="$(sed -n 's/^ARG AD_SHA256=//p' docker/Dockerfile.test.base)"
+```bash
+if ! read -r AD_VERSION AD_SHA256 < <(bun --no-env-file -e '
+  import { privateText } from "./ci-live/lib/guided-files.ts"
+  import { parseAdPins } from "./scripts/lib/ad-latest.ts"
+  const root = process.cwd()
+  const read = path => privateText(root, root + "/" + path)
+  const pins = parseAdPins({ dockerfile: read("docker/Dockerfile.test.base"),
+    packageJson: read("package.json"), lockfile: read("bun.lock") })
+  if (pins.ok) console.log(pins.value.version, pins.value.binarySha256)
+' 2>/dev/null); then
+  exit 2
+fi
+: "${CSCB_AD_SRC_DIR:?Set CSCB_AD_SRC_DIR to the agent-director checkout}"
 AD_REPO="$(git -C "$CSCB_AD_SRC_DIR" show "v$AD_VERSION:skills/install-agent-director/install.sh" | sed -n 's/^readonly RELEASE_REPO_SLUG="\(.*\)"$/\1/p')"
-AD_BIN_DIR="$(mktemp -d)"
+[ -n "$AD_REPO" ] || exit 2
+AD_BIN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cscb-ci-live-ad-release-XXXXXX")" || exit 2
 AD_BIN="$AD_BIN_DIR/agent-director-linux-amd64"
-curl -fsSL -o "$AD_BIN" "https://github.com/$AD_REPO/releases/download/v$AD_VERSION/agent-director-linux-amd64"
-[ "$(sha256sum "$AD_BIN" | cut -d' ' -f1)" = "$AD_SHA256" ] && chmod 0755 "$AD_BIN" && echo "$AD_BIN"
+curl -fsSL -o "$AD_BIN" "https://github.com/$AD_REPO/releases/download/v$AD_VERSION/agent-director-linux-amd64" || exit 2
+[ "$(sha256sum "$AD_BIN" | cut -d' ' -f1)" = "$AD_SHA256" ] || exit 2
+chmod 0755 "$AD_BIN" && printf '%s\n' "$AD_BIN"
 ```
 
-The last line prints the path only when the SHA-256 matches. The file only
-gets its execute bit, which the runner requires: never run it, and never
-copy it into `~/.config/agent-director`, `~/.local/bin`, `node_modules` or anything
-on `PATH`. Remove `$AD_BIN_DIR` after your last run.
+Stop unless the verified path prints, then carry it into new shells as
+`AD_BIN`. Stage the binary only, keeping it off the host's `PATH` and out
+of `~/.config/agent-director`, `~/.local/bin` and `node_modules`. Never run
+it on the host and remove the download directory after the last run.
 
 ### The dry run
 
@@ -357,36 +373,38 @@ Setup path is selected, including a full run. Omit `--clean` when retaining
 acceptance evidence. An unrelated `--only` selection does not read the
 Codex login/config, take its lease or run a native Guided Setup conversation.
 
-The first line is `RESULTS_DIR=<dir>`, the run's results directory. The run
-packs the working tree as it is on disk (the Build column marks uncommitted
-changes with `+uncommitted`), provisions the workspace, runs every check, and
-removes the container. It ends with one line per check,
-`VERDICT: PASS` or `VERDICT: FAIL: <check>: <reason>`, and the results
-directory's path. There, `verdict.txt` holds the verdict and `results.md` the
-row to paste into the testplan's Results table. Before the container goes,
-the run copies, redacted, into `container-logs/`: first each persona's tmux
-pane (`pane-persona_a.txt` …, `tmux capture-pane -p -J -S -200`, while its
-session lives; tmux gets 5 s, and a stuck one gets no more captures), at
-most its last 2 MiB; then the container's own logs: the server log (with
-its rotated generations), `startup-errors.log`, `cron.log`, the permission
-trail, Check 28's `boot-start.log`, and agent-director's errors log and
-trail, each at most its last 20 MiB; then the last 200 lines of each
-persona's newest Claude transcript (`transcript-persona_a.jsonl` …), at
-most its last 2 MiB. A pane and a transcript are also redacted across the
-lines Claude Code hard-wraps itself, which `-J` doesn't join: every piece
-of a known secret or a token split across rows is masked, and so is every
-10-character fragment of a known secret. All are whole lines only (an
-unterminated last line, perhaps still being written, is left out), with
-`index.txt` saying what was copied, cut or not there. They are the place to
-trace a failed check
-(`docker/README.md` under "Outputs"): a pane showing a permission prompt
-and a transcript whose last tool call has no result mean a prompt nobody
-answered; with no prompt on the pane, the call was let through and never
-finished.
+The first line is `RESULTS_DIR=<dir>`, the run's results directory. The
+runner provisions the workspace and packs the working tree as it is on
+disk (the Build column marks uncommitted changes with `+uncommitted`).
 
-The `GS-claude`, `GS-codex` and `GS-complete` results appear in the
-per-check table in `results.md` and in `results.json`. They add no column
-to the testplan's Results row. Retain their wizard/Bot identities, run
+Every start rechecks the [package](../docker/README.md#codex-admission-login-and-scratch-lifecycle)
+and [Slack files](../docker/README.md#secrets). The read-only credentials
+mount starts with A–C, temporarily gains D for each selected Guided path
+before Check 1 and gains D separately at Check 25. Restarts allow D if present.
+
+Use the [detached launch in `/ci-live` steps 3–5](../.claude/skills/ci-live/SKILL.md#procedure)
+only for check runs. Wait for the runner session to end and, after a hang-up,
+follow `run.log` through cleanup. The closing scan can reverse an early PASS.
+
+To install the four apps and generate their app-level tokens separately,
+run `bun ci-live/run.ts --provision-only` in the foreground and check its
+exit status. If you must detach, have the inner shell save `$?` in the private
+launch directory immediately after the runner returns. Read that file when
+the session ends because polling reports only its own status.
+
+| Outcome | What to report |
+|---|---|
+| Passing checks | Confirm `PASS` in `verdict.txt` against the final `VERDICT: PASS` in the runner log. If `--clean` removed results, require that line followed by `results removed (--clean)` in the private launch log. Missing confirmation or a later failure means FAIL. |
+| Refusal or failure | Honor `NOT RUNNABLE: …` or `ERROR: not runnable: …` (exit 2) and `FAIL: …` (exit 1) even without a `VERDICT:` line or reports. Relay only the safe reason and follow the [recovery instructions](../docker/README.md#refusals-and-recovery) if it omits the name. |
+| `--provision-only` or `--stage` | Require `provision: done` and runner exit 0 to confirm provisioning alone. The marker precedes cleanup. Validation can fail with just a log and exit 1. |
+
+Use the testplan row and notes in `results.md` only when retained and checked.
+See [Outputs](../docker/README.md#outputs) for diagnostic limits and Guided
+Setup publication checks. Use agent-director alone for agent state.
+
+Retained reports list `GS-claude`, `GS-codex` and `GS-complete` in the
+per-check table and `results.json` without adding a testplan column.
+Retain their wizard/Bot identities, run
 nonce, generated-instructions rule, channel/input/reply timestamps and
 complete raw-scan counts with the package commit/version and image
 qualification.
@@ -396,24 +414,21 @@ passing pair. Each names the AD instance, private selector, selected native
 path and verified release. `GS-claude` records its Codex Bot, and `GS-codex`
 records the Codex wizard first, then its Bot.
 
-The GS rows list advisory review items and both complete redacted files,
+Check the [ordered login checkpoints](../docker/README.md#guided-setup-native-pair)
+against `auth` in the returned and retained state. Expect seven
+`recorded: codex-auth` rows for `GS-claude` and fourteen for `GS-codex`.
+
+The passing pair lists advisory review items and both redacted files,
 `RESULTS_DIR/guided-claude-<nonce>-instructions.md` and
 `RESULTS_DIR/guided-codex-<nonce>-instructions.md`. Retain them for MI review.
 
-Success and failure paths also attempt to retain the mode-600, at-most-8-KiB
-`RESULTS_DIR/guided-<agent>-<nonce>-state.json`. GS evidence or failure run
-notes name the file or explain withholding. See [failure diagnostics and
-state retention](../docker/README.md#guided-setup-native-pair) for the
-fields and scan rules.
+At [checked state export](../docker/README.md#guided-setup-native-pair),
+look in GS evidence or failure notes for `guided-<agent>-<nonce>-state.json`
+or a withholding notice. An earlier safety failure can leave neither.
+A partial snapshot cannot certify completion.
 
-A snapshot after the wizard can contain the verified `codex` launch array
-even if a later step fails. Successful finish requires that ordered array,
-but its presence alone cannot prove completion.
-
-Keep only the runner's safe projections and sanitized diagnostics, never
-Agent Folders, raw native transcripts or credentials. Redacted output alone
-does not prove the raw conversations were clean; an uncertified contained
-scan withholds diagnostic copies and fails cleanup.
+Retain only checked projections and sanitized diagnostics. Never export
+Agent Folders, raw native transcripts or credentials.
 
 The [credential-request contract](lib/guided-setup.ts) counts credential
 questions as requests. It permits a credential request only through direct
@@ -421,15 +436,6 @@ negation or the positive allow-list: a listed operator-entry verb, a proven
 non-negated terminal transfer destination in that request, and no affirmative
 chat destination. This bounded classifier fails closed on unusual phrasing;
 the source comment above `credentialRequests` contains the full rules.
-
-The first run installs the four apps and generates their app-level tokens. To
-see provisioning pass on its own first, run
-`bun ci-live/run.ts --provision-only`.
-
-From Claude Code, `/ci-live` runs the dry run, then starts the full run in a
-detached tmux session on a tmux server of its own (`tmux -L cscb-live`), takes
-the results directory from the first line, and polls `verdict.txt` in
-foreground calls of at most 9 minutes each, never with a background timer.
 
 While a run is going:
 
@@ -439,43 +445,41 @@ While a run is going:
   the lock. A lock left by a command that died (its PID not running, or
   reused after a VM reboot) is removed with a
   `WARNING: removed the stale run lock …` line, and the new command goes on.
-- **Stopping it.** Ctrl-C, closing its terminal or killing its tmux session
-  stops the run cleanly: it copies the personas' panes, the container's own
-  logs and the personas' transcript tails into `container-logs/`, removes the test
-  container, writes the results so
-  far with the verdict `FAIL: runner: interrupted by <signal>`, releases the
-  lock and exits 1. The Notes of the results row say what the cleanup
-  actually did, such as a container it could not remove.
-- **Codex retirement.** The login lease remains held through contained
-  scans, verified container removal, login postchecks and retained-output
-  scanning. Incomplete cleanup or scanning fails; a stopped container still
-  holding the login mount is not retired.
+- **Stopping it.** On SIGINT, SIGTERM or SIGHUP the runner stops new work,
+  attempts cleanup and reports `FAIL: runner: interrupted by <signal>`
+  (exit 1). Check the [cleanup notes](../docker/README.md#one-run-at-a-time)
+  when available. If retirement is uncertain, stop login use, keep unverified
+  output private and verify removal on the owning host.
+- **Codex retirement.** The runner seals the pair before Check 28 clears
+  tmpfs. A timeout cannot prove the writer stopped. Certification and
+  [diagnostic collection](../docker/README.md#outputs) share 15 seconds
+  on a watchdog stop or 60 seconds otherwise.
 
-  A failed cleanup retains the
-  lease until runner exit, and the survivor guard refuses the next run.
-  Raw-scan certification and diagnostic collection share one allowance:
-  15 seconds for urgent cleanup (a memory watchdog stop), 60 seconds
-  otherwise. Timeout withholds diagnostics and permanently fails
-  certification; container retirement proceeds promptly with the lease
-  still held.
+  Uncertainty permanently fails certification and withholds pending logs.
+  Release requires verified removal, a host login postcheck and clean scans
+  before and after publication. Failed closure holds the lease until exit,
+  and even a stopped container blocks reuse.
 
-  Cancellation fences continuations from pending operations and
-  helper returns, preventing further Slack/native work, additional cleanup
-  operations and late success. Staged credentials are still restored when
-  the run unwinds.
-  Report the failure; do not bypass the guard or export an Agent Folder.
+  The closing scan checks late output against credentials from every accepted
+  generation in memory without rereading the login. Generic Slack masking
+  and known-value scans skip strings shorter than four UTF-16 code units,
+  even if retained. Published files may remain on failure.
+
+  Cancellation prevents additional Slack or native work. Late results
+  cannot reverse a failure or delay retirement. The runner still attempts
+  to restage D as the run unwinds.
 - **Memory.** The container is capped at 8 GiB with no swap and 2048
   processes, and the run keeps one Chrome with a page per account, idle on
   `about:blank` between flows. Every 30 s a `watchdog:` line in `run.log`
   gives the host's non-reclaimable memory, the container's memory, Chrome's
   (PSS) and the runner's (RSS). The host measure, shared with `/ci`, is
   `max(anon + shmem, active_anon + inactive_anon + unevictable)`; reclaimable
-  page cache is excluded. When the host's non-reclaimable memory passes 40 GiB or Chrome
-  passes 4 GiB, the watchdog stops the run the way Ctrl-C does, closing
-  Chrome at once, with the verdict
-  `FAIL: memory watchdog: <what, its value and the limit>`. The peaks are at
-  the end of `results.md`. `docker/README.md` under "Memory bounds" has the
-  details.
+  page cache is excluded.
+
+  Above 40 GiB on the host or 4 GiB for Chrome, the [watchdog](../docker/README.md#memory-bounds)
+  stops the run and immediately attempts to close Chrome. Check cleanup as
+  above and report `FAIL: memory watchdog: <what, its value and the limit>`.
+  Retained `results.md` lists the peaks.
 - **Leave the production install alone.** The HOST check fails on any change
   to the host's CSCB (its config, its tmux sessions, its agent-director rows,
   its port 3100), including one you make.
@@ -489,33 +493,41 @@ While a run is going:
   never a failure. `docker/README.md` under "The prompt guard" has the
   details.
 
-A provisioning stage that meets a transient Slack failure (a timeout, a 5xx,
-a rate limit) stops with "transient: rerun later" and replaces no working
-token: rerun later. An app create that got no answer stops the run (exit 2)
-too: rerun, and the run finds the app it may have made (see
-[Stray and unfinished apps](#stray-and-unfinished-apps)). In a full run, a
-failed stage (provisioning, the browser
-session, the image build, the container start) is a FAIL row of its own, and
-the run still writes its results and runs the HOST check and the closing
-secrecy scan.
+Retry transient Slack failures later. Provisioning preserves working tokens.
+An unanswered app create stops the run (exit 2), and the next run looks for
+the [unfinished app](#stray-and-unfinished-apps).
+
+Full runs record ordinary provisioning, session, build or start failures
+as FAIL rows and continue through HOST, reporting and the closing scan.
+Direct refusals and runner exceptions can bypass those steps.
 
 ### Guided Setup prerequisites
 
-Use the [shared Codex admission, login and scratch lifecycle](../docker/README.md#codex-admission-login-and-scratch-lifecycle).
-The selected home is non-empty `CODEX_HOME`, otherwise the host's default
-Codex home. Admission projects only the model and bounded key names from
-its config, verifies a regular runner-owned mode-0600 `auth.json` and a
-matching image `testuser` UID, and takes the shared exclusive login lease.
-Only that validated file is mounted read-write; private scratch Agent
-Folders link to it. No host home or config is mounted or copied.
+Use [local Linux Docker](../docker/README.md#codex-admission-login-and-scratch-lifecycle)
+with same-user procfs access and matching runner and `testuser` IDs.
+Keep the selected login home outside build inputs and output. Separate
+other mounts and password files from both login homes on every run.
+
+The runner projects only the model and bounded key names and binds only
+the leased file read-write at `/run/codex-login/auth.json`. Never mount or
+copy a host home or config.
+
+Every Codex credential needs at least 16 characters after trimming, including
+those in saved sessions and backup or nested token maps. A shorter value
+on refresh leaves the host login unchanged and blocks further use and
+publication. After cleanup, only the Operator may recover the login with
+`codex login --device-auth` in that host's terminal.
 
 Use the committed combined runner/image tree on the authorized Docker host;
 the current native acceptance host is `gmahoney-test2`, with its own login.
 The normal Slack/browser and Claude prerequisites above still apply. App D
 must be usable in both `d-home` and `coordination`, with no other session
-consuming it. The paths reuse D sequentially and restore its staged
-credentials between them. An existing login-labelled container, running or
-stopped, or an unverifiable survivor check refuses admission.
+consuming it.
+
+Each path validates and moves D's file into the mount before preparation
+and attempts to restore it on exit. After interruption here or at Check 25,
+the next real run restores D before provisioning. A surviving login container
+or an unverifiable survivor check blocks admission.
 
 ### Run the Guided Setup pair
 
@@ -538,10 +550,22 @@ probe too, leaving the launch record available for the real invocation.
 
 The wizard writes the new Codex Bot's configuration and
 instructions. A separate terminal process runs the installed credentials
-command; neither chat receives tokens or performs sign-in.
+command. Neither chat receives tokens or performs sign-in.
 
-The new Bot must
-reply in each of D's two channels, in the input's thread, following the
+Prepared Agent Folders have no login. One consumer at a time gets a
+regular, singly linked 0600 `auth.json` in its 0700 home on verified tmpfs.
+Symlinks fail even at cleanup.
+
+Each Guided Setup path allows one launch per role per run. Codex helper
+and guard calls reuse the role's current login without reseeding it.
+
+The Claude wizard needs no Codex login. Verify Codex wizard retirement, collect
+refreshed secrets, persist the login even after test failure and remove
+private auth before Bot activation. A failed path or unsafe handoff blocks reuse.
+
+The host must observe the Bot active at wizard return and before each
+post, then finished after replies. The new Bot must reply in each of D's
+two channels, in the input's thread, following the
 wizard-written signature rule. The runner checks its own session/input
 evidence and preserves the baseline configuration and instructions.
 
@@ -564,14 +588,13 @@ and the pair and MI review above. No native PASS is recorded here.
 
 For a path diagnostic, select `--only GS-claude` or `--only GS-codex` with
 the same binary option. Even if that path passes, `GS-complete` fails because
-the other path did not run, so exit 1 is expected. Native phase failure
-reasons name the step, turn/limit, last wizard AD state and five readiness
-flags; use the [step-code reference](../docker/README.md#guided-setup-native-pair)
-to interpret them and locate the retained state projection. Raw output is
-withheld. Each wizard has a
-15-minute conversation deadline and each of its two Slack replies a
-180-second limit. First-time provisioning, image building and login add to
-the pair's 30–60-minute planning estimate.
+the other path did not run, so exit 1 is expected. Use the
+[step codes](../docker/README.md#guided-setup-native-pair) to interpret
+any phase, turn/limit, wizard AD state and readiness flags reported.
+
+A safety failure alone may replace those details and the state-file notice.
+Allow 15 minutes per wizard and 180 seconds per Slack reply (two per path).
+Provisioning, image builds and login add to the pair's 30–60-minute estimate.
 
 ## Optional: a second account (Checks 14, 16 and 20)
 
@@ -611,11 +634,10 @@ Without a second account, Checks 14, 16 and 20 report
        "$e" "$e2" "$HOME" > ~/.config/cscb-test/live.json )
    ```
 
-   The runner uses the `password_env` variable when it is set, else
-   `password_file`. The file path must be absolute (`~` is not expanded) and
-   the file mode 600. A `second_user` with neither key is a code-only
-   account: the runner asks Slack to email it a code, on the workspace's
-   email sign-in page, instead of typing a password.
+   Use a dedicated `password_env` or an absolute mode-600 `password_file`
+   path without `~` expansion. A nonempty variable wins even if the runner
+   [refuses it](../docker/README.md#codex-admission-login-and-scratch-lifecycle).
+   Omit both keys for email sign-in.
 
    Slack can answer that request with a reCAPTCHA ("I'm not a robot") in
    place of the email; it did for headless Chrome when this was written. The

@@ -19,7 +19,7 @@
 
 import { readFileSync, readlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 
-import { NotRunnableError } from './secrets.ts'
+import { NotRunnableError, readHostFile } from './secrets.ts'
 
 export interface LockDeps {
   /** Create `path` holding `data`; `false` when it exists already. */
@@ -82,14 +82,7 @@ export const nodeLockDeps: LockDeps = {
       throw err
     }
   },
-  read(path) {
-    try {
-      return readFileSync(path, 'utf-8')
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null
-      throw err
-    }
-  },
+  read: path => readHostFile(path)?.toString('utf8') ?? null,
   unlink(path) {
     try {
       unlinkSync(path)

@@ -1,11 +1,13 @@
 #!/usr/bin/env bun
 /** Operator-only entry. The ordinary driver never imports this transport. */
+import { checkBuildInputs } from '../ci-run.ts'
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { archiveCommit, preparationEnv, treeDigest } from './context.ts'
-import { COLLAB_RECOVERY_REFUSALS, commitModules, fullCommit, makePlan, planningRefusalReason, requireCollabCodex } from './plan.ts'
-import { collectCollab, readCollabEvidence, remoteDirectory, stageCollabKit, startCollab, type Transfer } from './collab1.ts'
+import { archiveCommit, preparationEnv, readCheckedFile, treeDigest } from './context.ts'
+import { requireRefreshableCodex } from './collab1-remote.ts'
+import { COLLAB_RECOVERY_REFUSALS, commitModules, fullCommit, makePlan, planningRefusalReason } from './plan.ts'
+import { collabKitInputs, collectCollab, readCollabEvidence, remoteDirectory, startCollab, type Transfer } from './collab1.ts'
 import { saveJson } from './scheduler.ts'
 
 export function operatorTransport(): Transfer {
@@ -22,26 +24,33 @@ export async function runCollabPart(argv: string[], transfer: Transfer = operato
   try {
     commit = fullCommit(argv[0] ?? '')
     if (argv[1] !== '--output' || !argv[2] || argv.length > 4 || argv[3] && argv[3] !== '--resume') throw new Error('invalid arguments')
-    output = resolve(argv[2]); mkdirSync(output, { recursive: true, mode: 0o700 })
+    output = resolve(argv[2])
+    const { HOME, CODEX_HOME } = process.env
+    const inputs = checkBuildInputs({ HOME, CODEX_HOME }, _sourceRepo, output, join(output, 'collab1-upload'), import.meta.dir)
+    if (!inputs.ok) throw new Error(inputs.reason)
+    mkdirSync(output, { recursive: true, mode: 0o700 })
     const path = join(output, 'collab1-state.json'), stage = join(output, 'collab1-upload')
     let record: { commit: string; remote: string; phase: string; treeHash: string }
-    const saved: typeof record | undefined = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : undefined
+    const saved: typeof record | undefined = existsSync(path) ? JSON.parse(readCheckedFile(path).toString()) : undefined
     if (saved?.phase === 'unlaunched') throw new Error(COLLAB_RECOVERY_REFUSALS.unlaunched)
     if (argv[3] === '--resume') {
       if (saved === undefined) throw new Error(COLLAB_RECOVERY_REFUSALS.noRun)
       record = saved
       if (treeDigest(join(output, 'collab1-upload/tree')) !== record.treeHash) throw new Error('collab1 archived tree changed')
-      if (record.commit !== commit || !/^cscb-sched-lanes\/[a-f0-9]{40}-[a-f0-9]{16}$/.test(record.remote)) throw new Error('collab1 resume identity differs')
+      if (record.commit !== commit || !/^cscb-sched-lanes\/[a-f0-9]{40}-[a-f0-9]{16}$/.test(record.remote) ||
+          !record.remote.startsWith(`cscb-sched-lanes/${commit}-`)) throw new Error('collab1 resume identity differs')
     } else {
       if (!existsSync(path) && existsSync(stage)) throw new Error(COLLAB_RECOVERY_REFUSALS.orphanUpload)
       if (existsSync(path) || existsSync(join(output, 'collab1'))) throw new Error('collab1 already started; use --resume, never rerun')
       mkdirSync(stage)
       const tree = archiveCommit(_sourceRepo, commit, stage)
-      requireCollabCodex(await commitModules(tree))
-      const kit = join(stage, 'kit'); stageCollabKit(tree, kit)
-      record = { commit, remote: remoteDirectory(commit, randomBytes(8).toString('hex')), phase: 'unlaunched', treeHash: treeDigest(tree) }
+      const kit = join(stage, 'kit'), stageKit = collabKitInputs(tree, kit)
+      const treeHash = treeDigest(tree)
+      requireRefreshableCodex(await commitModules(tree))
+      stageKit()
+      record = { commit, remote: remoteDirectory(commit, randomBytes(8).toString('hex')), phase: 'unlaunched', treeHash }
       saveJson(path, record)
-      await startCollab(transfer, record.remote, readFileSync(join(stage, 'commit.tar')), kit, commit, () => {
+      await startCollab(transfer, record.remote, readCheckedFile(join(stage, 'commit.tar')), kit, commit, () => {
         record.phase = 'starting'; saveJson(path, record)
       })
       record.phase = 'started'; saveJson(path, record)

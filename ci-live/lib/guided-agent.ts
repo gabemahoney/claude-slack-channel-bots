@@ -1,28 +1,79 @@
 /** Contained agent control with injected AD and clock. Transcript content is
  * never readiness evidence. A refused or uncertain submission is attempted once. */
+import { createHash } from 'node:crypto'
+import { GUIDED_AD_STATES } from './guided-diagnostics.ts'
 import type { GuidedSpec } from './guided-setup.ts'
 export interface GuidedRow {
   instance_id: string
   agent: string
   state: string
+  cwd?: string
+  started_at?: string
+  tmux_session_name?: string
   session_id?: string
   jsonl_path?: string
-  launch_started_at?: string
+  launch_started_at?: string | null
+  liveness_note?: string | null
   state_changed_at?: string
   process_liveness?: string
   last_turn_errored?: boolean | null
   labels?: Record<string, string>
+}
+export interface GuidedBotLaunch {
+  spec: GuidedSpec
+  requestedAt: number
+  row?: GuidedRow
 }
 export interface GuidedAgentIO {
   ad(args: string[]): Promise<any>
   now(): number
   sleep(ms: number): Promise<void>
   observe?(row: GuidedRow): void
+  bot?: GuidedBotLaunch
 }
 export class GuidedWaitingDeadline extends Error {
   constructor() { super('Guided Setup agent-director waiting deadline exceeded') }
 }
 const refusal = () => new Error('Guided Setup agent-director operation refused or unverified')
+
+function rowTime(stamp: string | null | undefined): number {
+  if (typeof stamp !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/.test(stamp)) throw refusal()
+  const ms = Date.parse(stamp)
+  if (!Number.isFinite(ms) || new Date(ms).toISOString().slice(0, 19) !== stamp.slice(0, 19)) throw refusal()
+  return ms
+}
+
+// A fresh scenario has unique, canonical paths. Match the identity labels
+// from buildSpawnParams without loading the server into the live runner.
+function verifyBot(launch: GuidedBotLaunch, prior: GuidedRow | undefined, row: GuidedRow, now: number) {
+  const { spec, requestedAt } = launch
+  const digest = (value: string) => createHash('sha256').update(value).digest('hex')
+  const labels = row.labels
+  if (row.instance_id !== `cscb_${spec.name}` || row.agent !== 'codex' || row.cwd !== spec.directory
+    || (row.tmux_session_name !== undefined && row.tmux_session_name !== `slack_bot_${spec.name}`)
+    || row.liveness_note === 'provenance_conflict' || !GUIDED_AD_STATES.some(state => state === row.state)
+    || labels?.service !== 'cscb' || labels.persona !== spec.name
+    || labels.cscb_server !== digest(spec.state).slice(0, 12) || labels.config_dir !== digest(spec.folder).slice(0, 12)
+    || labels.model !== digest(spec.model)) throw refusal()
+
+  // started_at identifies the inserted row, sometimes at whole-second
+  // precision. Only launch_started_at identifies a pending launch. Codex
+  // can reach waiting with an empty session before its first input.
+  const stamp = row.started_at
+  const inserted = rowTime(stamp)
+  const earliest = stamp?.includes('.') ? requestedAt : Math.floor(requestedAt / 1000) * 1000
+  if (inserted < earliest || inserted > now || (prior && prior.started_at !== stamp)
+    || typeof row.session_id !== 'string'
+    || (prior?.session_id && prior.session_id !== row.session_id)) throw refusal()
+  // A first read after pending can disprove ownership even within the
+  // insertion second. A recent state change alone cannot prove a launch.
+  if (!prior && row.state !== 'pending' && rowTime(row.state_changed_at) < requestedAt) throw refusal()
+  if (row.state === 'pending' || row.launch_started_at != null) {
+    const start = rowTime(row.launch_started_at)
+    if (start < requestedAt || start > now
+      || (prior && prior.launch_started_at !== row.launch_started_at)) throw refusal()
+  }
+}
 
 /** The native driver uses this same launch contract. No initial input is
  * passed in argv; both agents receive it through structured AD submission. */
@@ -38,8 +89,15 @@ export async function spawnGuidedWizard(io: Pick<GuidedAgentIO, 'ad'>, s: Guided
 
 export function guidedAgent(io: GuidedAgentIO) {
   async function get(id: string): Promise<GuidedRow> {
+    // A failed later read must revoke the earlier teardown authority.
+    const prior = io.bot?.row
+    if (io.bot) io.bot.row = undefined
     const r = await io.ad(['get', '--instance-id', id])
     if (r?.instance_id !== id) throw refusal()
+    if (io.bot) {
+      verifyBot(io.bot, prior, r, io.now())
+      io.bot.row = r
+    }
     io.observe?.(r)
     return r
   }

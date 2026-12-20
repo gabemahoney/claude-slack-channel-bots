@@ -49,7 +49,9 @@ export { SECRET_MIN_LENGTH } from './lib/ad-latest.ts'
  * SPDX-License-Identifier: MIT
  */
 
-import { CODEX_VERSION, acquireCodexLogin, realCodexLoginDeps, isCodexScript, assertNoCodexLoginContainers, codexLoginContainerListArgs, CODEX_LOGIN_CONTAINER_LABEL, CODEX_LOGIN_LOCK_WAIT_MS, CODEX_LOGIN_TARGET, CODEX_EXTRA_MEMORY_BYTES, CODEX_HOST_CONFIG_KEYS_ENV, decodeCodexHostConfigKeys, type CodexLoginDeps, type CodexLoginLease } from './codex-login.ts'
+import { codexAuthEvidence, codexConsumers, unsafeCodexEvidencePath } from './codex-auth-evidence.ts'
+export { codexAuthEvidence, codexAuthRecords, verifyCodexAuth } from './codex-auth-evidence.ts'
+import { readStrictNames, UNSAFE_ENTRY_REASON, refuseLoginInBuildInputs, CODEX_LOGIN_RECOVERY, codexLoginPids, serveCodexLogin, type LoginBridge, CODEX_VERSION, acquireCodexLogin, realCodexLoginDeps, isCodexScript, assertNoCodexLoginContainers, codexLoginContainerListArgs, CODEX_LOGIN_CONTAINER_LABEL, CODEX_LOGIN_LOCK_WAIT_MS, CODEX_LOGIN_TARGET, CODEX_EXTRA_MEMORY_BYTES, CODEX_HOST_CONFIG_KEYS_ENV, decodeCodexHostConfigKeys, type CodexLoginDeps, type CodexLoginLease } from './codex-login.ts'
 export { CODEX_LOGIN_SCRIPTS, CODEX_LOGIN_LOCK_WAIT_MS } from './codex-login.ts'
 import { isDockerInspectCommand, safeDockerInspect } from './safe-docker-inspect.ts'
 import { nonReclaimableMemoryBytes, type NonReclaimableMemoryReading } from './non-reclaimable-memory.ts'
@@ -57,11 +59,11 @@ export { nonReclaimableMemoryBytes } from './non-reclaimable-memory.ts'
 import { randomBytes as cryptoRandomBytes } from 'node:crypto'
 import { readFileSync, readlinkSync, realpathSync, statfsSync, writeSync } from 'node:fs'
 import { constants as osConstants } from 'node:os'
-import { join, resolve } from 'node:path'
+import { basename, dirname, join, relative, resolve } from 'node:path'
 // file writes: whole-file replacement and the runner log.
-import { appendFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { renameSync, rmSync, writeFileSync } from 'node:fs'
 // step 1: the run directory, created exclusively, mode 0700.
-import { chmodSync, mkdirSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync } from 'node:fs'
 // secret-scan: a walk that never follows a link, and each file read
 // in chunks through a descriptor opened without following a link. Aliased so
 // another lane's own `node:fs` import of the same names cannot collide.
@@ -71,12 +73,10 @@ import {
   fstatSync as statScannedFile,
   openSync as openScannedFile,
   readSync as readScannedFile,
-  readdirSync as listScannedDir,
-  type Dirent as ScannedDirEntry,
 } from 'node:fs'
 // evidence reader: listings and entry types that never follow a
 // link. Aliased so another lane's own `node:fs` import cannot collide.
-import { lstatSync as lstatEvidenceEntry, readdirSync as listEvidenceDir } from 'node:fs'
+import { lstatSync as lstatEvidenceEntry } from 'node:fs'
 // admission lock: the account's home, the lock file's descriptor and its holder record.
 import { closeSync, constants as fsConstants, fchmodSync, ftruncateSync, openSync, readSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
@@ -98,10 +98,11 @@ import { lstatSync as lstatResultsEntry, readdirSync as listResultsDir } from 'n
 // package: the tarball's SHA-256, and its directory entry read without
 // following a link. Aliased so another lane's own imports cannot collide.
 import { createHash as createPackageHash } from 'node:crypto'
-import { lstatSync as lstatPackageEntry } from 'node:fs'
+import { packDirectory, packedTarballName, withPackedTarball } from './codex-login.ts'
+export { packedTarballName }
 // run-directory modes for `results.json`: entries read without
 // following a link. Aliased so another lane's own imports cannot collide.
-import { lstatSync as lstatRunDirEntry, readdirSync as listRunDirEntries } from 'node:fs'
+import { lstatSync as lstatRunDirEntry } from 'node:fs'
 
 // ---------------------------------------------------------------------------
 // 1. Entry and dependencies
@@ -232,6 +233,11 @@ export interface RunnerDeps {
   readonly fetchAd: AdFetch
   readonly readAdBaseRecord: (imageId: string) => Promise<AdBaseRecordRead>
   readonly codexLogin?: CodexLoginDeps
+  readonly serveCodexLogin?: typeof serveCodexLogin
+  /** Same-process collab1 export guard. Never include these inputs in evidence. */
+  readonly retainCodexSecrets?: (values: readonly string[]) => void
+  /** Only a script failed, and the login close and final scans succeeded. */
+  readonly onCodexTestFailure?: () => void
   /** Starts a child process (docker, git, npm, gh, the base-build step) with its own environment and process group. */
   readonly spawn: SpawnFn
   /** The runner's own environment; children get it through the child-environment rule. */
@@ -340,7 +346,7 @@ export function safeRunnerSpawn(request: SpawnRequest): SpawnedChild {
   if (!isDockerInspectCommand(request.argv)) return spawnChild(request)
   const index = request.argv.indexOf('--format')
   const format = index < 0 ? undefined : request.argv[index + 1]
-  if (![CONTAINER_STATE_FORMAT, CONTAINER_INSPECTION_FORMAT, IMAGE_INSPECT_FORMAT].includes(format ?? '')) {
+  if (![CONTAINER_STATE_FORMAT, CONTAINER_INSPECTION_FORMAT, CODEX_INSPECTION_FORMAT, IMAGE_INSPECT_FORMAT].includes(format ?? '')) {
     return dockerNotStarted('Unsupported safe Docker inspection projection')
   }
   const argv = request.argv.filter((_, n) => n !== index && n !== index + 1)
@@ -352,7 +358,7 @@ export function safeRunnerSpawn(request: SpawnRequest): SpawnedChild {
         Id: string; Name: string; Image: string; RepoTags: string[] | null;
         Config?: { Labels?: DockerLabels | null };
         State?: { Status: string; Running: boolean; Pid: number; OOMKilled: boolean; ExitCode: number };
-        HostConfig?: { Memory: number; MemorySwap: number; PidsLimit: number | null; NanoCpus: number;
+        HostConfig?: { Tmpfs?: unknown; Ulimits?: unknown; Memory: number; MemorySwap: number; PidsLimit: number | null; NanoCpus: number;
           NetworkMode: string; PidMode: string; IpcMode: string; Privileged: boolean; AutoRemove: boolean };
         Mounts?: { Source: string; Destination: string; RW: boolean }[];
       }[]
@@ -362,6 +368,7 @@ export function safeRunnerSpawn(request: SpawnRequest): SpawnedChild {
         if (format === CONTAINER_STATE_FORMAT) return { id: row.Id, name: row.Name, status: state?.Status, running: state?.Running,
           pid: state?.Pid, oomKilled: state?.OOMKilled, exitCode: state?.ExitCode, memoryBytes: host?.Memory, labels: config.Labels }
         return { name: row.Name, imageId: row.Image, mounts: (row.Mounts ?? []).map((mount) => ({ source: mount.Source, target: mount.Destination, rw: mount.RW })),
+          ...(format === CODEX_INSPECTION_FORMAT ? { tmpfs: host?.Tmpfs, ulimits: host?.Ulimits } : {}),
           networkMode: host?.NetworkMode, pidMode: host?.PidMode, ipcMode: host?.IpcMode, privileged: host?.Privileged,
           memoryBytes: host?.Memory, memorySwapBytes: host?.MemorySwap, pidsLimit: host?.PidsLimit, nanoCpus: host?.NanoCpus,
           labels: config.Labels, autoRemove: host?.AutoRemove }
@@ -1136,6 +1143,8 @@ export interface StatusCommon {
   readonly version: typeof STATUS_FORMAT_VERSION
   readonly runId: string
   readonly pid: number
+  /** Older statuses are readable but cannot authorize automatic removal. */
+  readonly directoryId?: string
   /** The runner's start, a UTC time. */
   readonly startedAt: string
   readonly deadline: StatusDeadline
@@ -1314,7 +1323,19 @@ export interface ShardStartFailed extends ShardStartCommon {
 export type ShardStart = ShardStarted | ShardStartFailed
 
 /** A shard container's inspection data: fields only, never an environment. */
+export const CODEX_TMPFS_OPTIONS = 'rw,exec,nosuid,nodev,mode=1777,size=2147483648'
+export const CODEX_TMPFS = `/tmp:${CODEX_TMPFS_OPTIONS}`
+/** Docker reports --tmpfs separately from the bind mounts. Verify the
+ * exact mount and core limit, then retain only the safe structural proof. */
+export function verifiedCodexStorage(tmpfs: unknown, ulimits: unknown): boolean {
+  if (!isDockerJsonObject(tmpfs) || Object.keys(tmpfs).length !== 1 || tmpfs['/tmp'] !== CODEX_TMPFS_OPTIONS) return false
+  if (!Array.isArray(ulimits)) return false
+  const core = ulimits.filter(limit => limit?.Name === 'core')
+  return core.length === 1 && core[0].Soft === 0 && core[0].Hard === 0
+}
+
 export interface InspectionData {
+  readonly codexTmpfs?: string
   readonly name: string
   readonly imageId: string
   readonly mounts: readonly ShardMount[]
@@ -1474,6 +1495,8 @@ export interface RunState {
   packingStartedAtMs: number | null
   /** The tarball's path in `package/` (); null when nothing was packed. */
   tarballPath: string | null
+  /** Before each bind, require the very file and directory admitted at pack. */
+  checkTarball?: (path: string) => void
   /** The tarball's SHA-256 in 64 lowercase hex (); null when nothing was packed. */
   packageSha256: string | null
   /** The base-build step while it runs (); null otherwise. the run lifecycle's stop path ends it through `end()` (SIGKILL to its process group) after recording the stop. */
@@ -2425,15 +2448,31 @@ export function systemTempDir(env: Readonly<Record<string, string | undefined>>)
   return trimmed === '' ? '/' : trimmed
 }
 
-/**
- * The run directory, `cscb-ci-<RUN_ID>` in the system temp directory, joined with one `/` and never normalized (`TMPDIR=/a/../b` keeps
- * its `..`), so the skill, the runner and the reader derive the same text.
- * Throws for a `runId` that is no RUN_ID, so no other name can reach the path.
- */
+/** Resolve the existing parent before joining anything. Normalizing a
+ * link followed by ".." first can select another directory. */
+function physicalDirectory(path: string): string {
+  try {
+    const raw = realpathSync.native(path, { encoding: 'buffer' })
+    const dir = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(raw)
+    if (!lstatSync(dir).isDirectory()) throw new Error()
+    return dir
+  } catch { throw new Error(UNSAFE_ENTRY_REASON) }
+}
+
+/** Never resolve a pre-existing run leaf through a link. */
 export function runDirPath(env: Readonly<Record<string, string | undefined>>, runId: string): string {
   if (!isRunId(runId)) throw new Error(`runDirPath: not a RUN_ID: ${JSON.stringify(runId)}`)
-  const dir = systemTempDir(env)
-  return `${dir === '/' ? '' : dir}/${RUN_DIR_PREFIX}${runId}`
+  return join(physicalDirectory(systemTempDir(env)), RUN_DIR_PREFIX + runId)
+}
+
+/** Bind the status to the original private directory and its parent.
+ * A copied status or a reused pathname cannot authorize deletion. */
+export function runDirectoryId(path: string): string {
+  const parent = lstatSync(dirname(path), { bigint: true })
+  const root = lstatSync(path, { bigint: true })
+  if (!parent.isDirectory() || !root.isDirectory() || Number(root.uid) !== process.getuid?.() ||
+      (root.mode & 0o777n) !== BigInt(RUN_DIR_MODE) || realpathSync.native(path) !== path) throw new Error(UNSAFE_ENTRY_REASON)
+  return [parent.dev, parent.ino, root.dev, root.ino, root.birthtimeNs].join(':')
 }
 
 /** Minutes rounded to the nearest whole minute, halves up: 138.4 gives 138, 84.5 gives 85. */
@@ -2717,6 +2756,7 @@ function checkedShape<T>(value: unknown, shape: JsonShape): ParseResult<T> {
 export interface StatusBasis {
   readonly runId: string
   readonly pid: number
+  readonly directoryId?: string
   /** The runner's start, epoch milliseconds. */
   readonly startMs: number
   readonly deadline: StatusDeadline
@@ -2738,6 +2778,7 @@ export function buildStatus(basis: StatusBasis, phase: ActiveStatus['phase']): A
     version: STATUS_FORMAT_VERSION,
     runId: basis.runId,
     pid: basis.pid,
+    ...(basis.directoryId === undefined ? {} : { directoryId: basis.directoryId }),
     startedAt: formatUtcTime(basis.startMs),
     phase,
     deadline: basis.deadline,
@@ -2746,15 +2787,7 @@ export function buildStatus(basis: StatusBasis, phase: ActiveStatus['phase']): A
 
 /** The status of a refused run, phase `refused` with its refusal. */
 export function buildRefusedStatus(basis: StatusBasis, refusal: Refusal): RefusedStatus {
-  return {
-    version: STATUS_FORMAT_VERSION,
-    runId: basis.runId,
-    pid: basis.pid,
-    startedAt: formatUtcTime(basis.startMs),
-    phase: 'refused',
-    deadline: basis.deadline,
-    refusal,
-  }
+  return { ...buildStatus(basis, 'build'), phase: 'refused', refusal }
 }
 
 /**
@@ -2780,7 +2813,7 @@ export function refusalLine(refusal: Refusal): string {
 }
 
 /** The status file's shape for one phase group: exactly keys, in its order. */
-function statusShape(refused: boolean): JsonShape {
+function statusShape(refused: boolean, identified: boolean): JsonShape {
   const activePhases: readonly ActiveStatus['phase'][] = ['build', 'shards', 'merge']
   const refusalKinds: readonly RefusalKind[] = ['memory', 'disk', 'cpu', null]
   const refusedPhase: RefusedStatus['phase'] = 'refused'
@@ -2793,6 +2826,7 @@ function statusShape(refused: boolean): JsonShape {
     version: literalShape(STATUS_FORMAT_VERSION),
     runId: runIdShape(),
     pid: wholeShape(1),
+    ...(identified ? { directoryId: stringShape('a run directory identity', text => /^\d+(?::\d+){4}$/.test(text)) } : {}),
     startedAt: utcTimeShape(),
   }
   if (!refused) return objectShape({ ...common, phase: literalsShape(activePhases), deadline })
@@ -2811,7 +2845,7 @@ function statusShape(refused: boolean): JsonShape {
 /** Why a status object departs from the contract, or null when it does not. */
 function statusMismatch(value: unknown): string | null {
   const refused = isJsonObject(value) && value.phase === 'refused'
-  const mismatch = shapeMismatch(value, statusShape(refused), '')
+  const mismatch = shapeMismatch(value, statusShape(refused, isJsonObject(value) && Object.hasOwn(value, 'directoryId')), '')
   if (mismatch !== null) return mismatch
   const deadline = (value as RunStatus).deadline
   if (parseUtcTimeMs(deadline.utc) !== deadline.epochSeconds * MS_PER_SECOND) return 'deadline.utc and deadline.epochSeconds name different moments'
@@ -2822,7 +2856,7 @@ function statusMismatch(value: unknown): string | null {
 export function serializeStatus(status: RunStatus): string {
   const mismatch = statusMismatch(status)
   if (mismatch !== null) throw new Error(`serializeStatus: ${mismatch}`)
-  return `${JSON.stringify(orderedByShape(status, statusShape(status.phase === 'refused')), null, 2)}\n`
+  return `${JSON.stringify(orderedByShape(status, statusShape(status.phase === 'refused', status.directoryId !== undefined)), null, 2)}\n`
 }
 
 /** A status file's text, parsed strictly: exact keys, `version` 1, the types and the phase values. Anything else counts as no status file. */
@@ -2988,13 +3022,51 @@ export type FileTextRead =
       readonly error: string
     }
 
+/** A path check alone cannot authorize I/O on an already open file. */
+function checkedRunnerFile(fd: number, path: string) {
+  const file = statScannedFile(fd)
+  const entry = lstatSync(path)
+  if (!file.isFile() || file.nlink !== 1 || file.uid !== process.getuid?.() ||
+      !entry.isFile() || entry.nlink !== 1 || entry.uid !== file.uid ||
+      entry.dev !== file.dev || entry.ino !== file.ino) throw new Error(UNSAFE_ENTRY_REASON)
+  return file
+}
+
+/** Reject aliases before opening, then verify the actual descriptor before
+ * any I/O. In particular, late results must never read a successor's login.
+ * A log may be created only on the first append, then keeps its identity. */
+function openRunnerFile(path: string, append?: { dev: number; ino: number } | null): number {
+  const parent = dirname(path)
+  if (realpathSync.native(parent) !== resolve(parent)) throw new Error(UNSAFE_ENTRY_REASON)
+  const entry = lstatEvidenceEntry(path, { throwIfNoEntry: false })
+  if (entry && (!entry.isFile() || entry.nlink !== 1 || entry.uid !== process.getuid!())) throw new Error(UNSAFE_ENTRY_REASON)
+  const flags = append === undefined ? fsConstants.O_RDONLY :
+    fsConstants.O_WRONLY | fsConstants.O_APPEND | (append === null && !entry ? fsConstants.O_CREAT | fsConstants.O_EXCL : 0)
+  const fd = openScannedFile(path, flags | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK, WRITTEN_FILE_MODE)
+  try {
+    const file = checkedRunnerFile(fd, path)
+    if ((entry && (file.dev !== entry.dev || file.ino !== entry.ino)) ||
+        (append !== undefined && (file.mode & 0o7777) !== WRITTEN_FILE_MODE) ||
+        (append && (file.dev !== append.dev || file.ino !== append.ino))) throw new Error(UNSAFE_ENTRY_REASON)
+    return fd
+  } catch (error) {
+    closeScannedFile(fd)
+    throw error
+  }
+}
+
+function readRunnerBytes(path: string): Buffer {
+  const fd = openRunnerFile(path)
+  try { return readFileSync(fd) } finally { closeScannedFile(fd) }
+}
+
 /** A file's text, read-only. Missing only when the path does not exist; any other failure is unreadable. */
 export function readFileText(path: string): FileTextRead {
   try {
-    return { kind: 'text', text: readFileSync(path, 'utf-8') }
+    return { kind: 'text', text: readRunnerBytes(path).toString('utf8') }
   } catch (err) {
     if (errnoCode(err) === 'ENOENT') return { kind: 'missing' }
-    return { kind: 'unreadable', error: dependencyErrorText(err) }
+    return { kind: 'unreadable', error: UNSAFE_ENTRY_REASON }
   }
 }
 
@@ -3092,7 +3164,7 @@ function hexShape(length: number): JsonShape {
 }
 
 function inspectionShape(): JsonShape {
-  return objectShape({
+  const fields = {
     name: stringShape(),
     imageId: stringShape(),
     mounts: arrayShape(
@@ -3112,7 +3184,8 @@ function inspectionShape(): JsonShape {
     nanoCpus: integerShape(),
     labels: recordShape(stringShape()),
     autoRemove: booleanShape(),
-  })
+  }
+  return oneOfShape(objectShape(fields), objectShape({ ...fields, codexTmpfs: literalShape(CODEX_TMPFS) }))
 }
 
 function workingSetReadingShape(): JsonShape {
@@ -3275,7 +3348,7 @@ function codexEvidenceError(evidence: CodexGateEvidence, fullPass: boolean): str
     if (row.result !== 'pass' || !isCodexScript(row.script)) continue
     const shard = shards.find(s => s.shard === row.shard)
     if (!codexNative || !shard?.assigned.includes(row.script) || shard.imageId !== codexNative.imageId ||
-        shard.inspection?.imageId !== codexNative.imageId) return 'Codex pass lacks matching image verification'
+        shard.inspection?.imageId !== codexNative.imageId || shard.inspection.codexTmpfs !== CODEX_TMPFS) return 'Codex pass lacks matching image verification'
   }
   if (!fullPass) return null
   if (scripts.some(row => row.result !== 'pass' || row.failLine !== null || row.notrunReason !== undefined)) {
@@ -3635,13 +3708,21 @@ function redactionPattern(values: readonly string[]): RegExp | null {
 export function createRunnerLog(path: string, options: RunnerLogOptions = {}): RunnerLogWriter {
   const redacted: string[] = []
   let pattern: RegExp | null = null
+  let identity: { dev: number; ino: number } | null = null
+  let failed = false
   const append = (lines: readonly string[]): void => {
     if (lines.length === 0) return
+    if (failed) return options.onAppendError?.(UNSAFE_ENTRY_REASON)
     const text = lines.map((line) => `${pattern === null ? line : line.replace(pattern, REDACTION_PLACEHOLDER)}\n`).join('')
     try {
-      appendFileSync(path, text, { mode: WRITTEN_FILE_MODE })
-    } catch (err) {
-      options.onAppendError?.(dependencyErrorText(err))
+      const fd = openRunnerFile(path, identity)
+      try {
+        identity ??= statScannedFile(fd)
+        writeFileSync(fd, text)
+      } finally { closeScannedFile(fd) }
+    } catch {
+      failed = true
+      options.onAppendError?.(UNSAFE_ENTRY_REASON)
     }
   }
   const write = (line: string): void => append(runnerLogLines(line, true))
@@ -3723,13 +3804,13 @@ export const CONTAINER_STATE_FORMAT =
  * modes, privileged flag, memory, memory-swap, PID and CPU limits, labels and
  * the self-removal setting), one JSON object. It selects no environment field.
  */
-export const CONTAINER_INSPECTION_FORMAT =
-  '{"name":{{json .Name}},"imageId":{{json .Image}},' +
-  '"mounts":[{{range $i, $m := .Mounts}}{{if $i}},{{end}}{"source":{{json $m.Source}},"target":{{json $m.Destination}},"rw":{{json $m.RW}}}{{end}}],' +
-  '"networkMode":{{json .HostConfig.NetworkMode}},"pidMode":{{json .HostConfig.PidMode}},"ipcMode":{{json .HostConfig.IpcMode}},' +
-  '"privileged":{{json .HostConfig.Privileged}},"memoryBytes":{{json .HostConfig.Memory}},"memorySwapBytes":{{json .HostConfig.MemorySwap}},' +
-  '"pidsLimit":{{json .HostConfig.PidsLimit}},"nanoCpus":{{json .HostConfig.NanoCpus}},"labels":{{json .Config.Labels}},' +
-  '"autoRemove":{{json .HostConfig.AutoRemove}}}'
+const CONTAINER_INSPECTION_FORMAT_PREFIX =
+  `{"name":{{json .Name}},"imageId":{{json .Image}},"mounts":[{{range $i, $m := .Mounts}}{{if $i}},{{end}}{"source":{{json $m.Source}},"target":{{json $m.Destination}},"rw":{{json $m.RW}}}{{end}}],"networkMode":{{json .HostConfig.NetworkMode}},"pidMode":{{json .HostConfig.PidMode}},"ipcMode":{{json .HostConfig.IpcMode}},"privileged":{{json .HostConfig.Privileged}},"memoryBytes":{{json .HostConfig.Memory}},"memorySwapBytes":{{json .HostConfig.MemorySwap}},"pidsLimit":{{json .HostConfig.PidsLimit}},"nanoCpus":{{json .HostConfig.NanoCpus}},"labels":{{json .Config.Labels}},"autoRemove":{{json .HostConfig.AutoRemove}}`
+
+export const CONTAINER_INSPECTION_FORMAT = CONTAINER_INSPECTION_FORMAT_PREFIX + '}'
+
+export const CODEX_INSPECTION_FORMAT = CONTAINER_INSPECTION_FORMAT_PREFIX +
+  ',"tmpfs":{{json .HostConfig.Tmpfs}},"ulimits":{{json .HostConfig.Ulimits}}}'
 
 /** The image inspect form's Go template: one JSON object per image, with its ID, its tags and its labels (null when it has no config). */
 export const IMAGE_INSPECT_FORMAT =
@@ -4157,6 +4238,7 @@ function parseInspectionData(value: unknown): InspectionData | null {
   return {
     name: dockerContainerName(name),
     imageId,
+    ...(verifiedCodexStorage(value.tmpfs, value.ulimits) ? { codexTmpfs: CODEX_TMPFS } : {}),
     mounts,
     networkMode,
     pidMode,
@@ -4280,13 +4362,13 @@ export async function inspectContainerState(docker: DockerContext, container: st
 }
 
 /** `docker container inspect --format <CONTAINER_INSPECTION_FORMAT> <container>`: the inspection form. */
-export function containerInspectionArgs(container: string): string[] {
-  return [DOCKER_PROGRAM, 'container', 'inspect', '--format', CONTAINER_INSPECTION_FORMAT, dockerOperand(container, 'container')]
+export function containerInspectionArgs(container: string, codex = false): string[] {
+  return [DOCKER_PROGRAM, 'container', 'inspect', '--format', codex ? CODEX_INSPECTION_FORMAT : CONTAINER_INSPECTION_FORMAT, dockerOperand(container, 'container')]
 }
 
 /** A shard container's inspection data: fields only, never its environment. A container that does not exist is a failure. */
-export async function readContainerInspection(docker: DockerContext, container: string): Promise<DockerAnswer<InspectionData>> {
-  const argv = dockerArguments(() => containerInspectionArgs(container))
+export async function readContainerInspection(docker: DockerContext, container: string, codex = false): Promise<DockerAnswer<InspectionData>> {
+  const argv = dockerArguments(() => containerInspectionArgs(container, codex))
   if (!argv.ok) return argv
   const result = await runDocker(docker, argv.value)
   if (result.exitCode !== 0) return dockerExitFailure(argv.value, result)
@@ -4668,7 +4750,14 @@ function startImageBuild(
 
 /** Starts the test-image build from a Dockerfile with the worktree as context, its output lines to the runner log. */
 export function startTestImageBuild(docker: DockerContext, sendSignal: DockerSignalSender, spec: TestImageBuildSpec, log: RunnerLogSink): ImageBuild {
-  return startImageBuild(docker, sendSignal, () => ({ argv: testImageBuildArgs(spec) }), log)
+  return startImageBuild(docker, sendSignal, () => {
+    // Resolve all three operands from the builder's cwd, retaining link/.. for the guard.
+    const fromCwd = (path: string) => isAbsolute(path) ? path : `${docker.cwd}/${path}`
+    const inputs = checkBuildInputs(docker.env, fromCwd(spec.contextDir), fromCwd(spec.dockerfilePath),
+      spec.adCandidateDist && fromCwd(spec.adCandidateDist))
+    if (!inputs.ok) throw new Error(inputs.reason)
+    return { argv: testImageBuildArgs(spec) }
+  }, log)
 }
 
 /** Starts a derived-image build (drift or retag): its Dockerfile on standard input, no build context, its output lines to the runner log. */
@@ -6688,20 +6777,25 @@ export interface LockFile {
 
 /** Opens a lock file read-write and close-on-exec, creating it 0600 when missing; throws on failure. */
 function openLockDescriptor(path: string): { fd: number; created: boolean } {
-  const flags = fsConstants.O_RDWR | fsConstants.O_NOFOLLOW | OPEN_CLOSE_ON_EXEC
+  const flags = fsConstants.O_RDWR | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK | OPEN_CLOSE_ON_EXEC
+  let fd: number
+  let created = true
   try {
-    const fd = openSync(path, flags | fsConstants.O_CREAT | fsConstants.O_EXCL, WRITTEN_FILE_MODE)
-    try {
-      fchmodSync(fd, WRITTEN_FILE_MODE)
-    } catch (err) {
-      closeSync(fd)
-      throw err
-    }
-    return { fd, created: true }
+    fd = openSync(path, flags | fsConstants.O_CREAT | fsConstants.O_EXCL, WRITTEN_FILE_MODE)
   } catch (err) {
     if (errnoCode(err) !== 'EEXIST') throw err
+    if (!lstatSync(path).isFile()) throw new Error(UNSAFE_ENTRY_REASON)
+    fd = openSync(path, flags)
+    created = false
   }
-  return { fd: openSync(path, flags), created: false }
+  try {
+    checkedRunnerFile(fd, path)
+    if (created) fchmodSync(fd, WRITTEN_FILE_MODE)
+    return { fd, created }
+  } catch (err) {
+    closeSync(fd)
+    throw err
+  }
 }
 
 /**
@@ -6727,6 +6821,8 @@ export function openLockFile(path: string, mode: 'shared' | 'exclusive' = 'exclu
       tryLock() {
         if (fd === null) return { kind: 'error', error: releasedError }
         let libc: LibcFlock
+        try { checkedRunnerFile(fd, path) }
+        catch { return { kind: 'error', error: UNSAFE_ENTRY_REASON } }
         try {
           libc = libcFlock()
         } catch (err) {
@@ -6744,6 +6840,7 @@ export function openLockFile(path: string, mode: 'shared' | 'exclusive' = 'exclu
       readText() {
         if (fd === null) return { ok: false, error: releasedError }
         try {
+          checkedRunnerFile(fd, path)
           const bytes = new Uint8Array(LOCK_RECORD_MAX_BYTES)
           const count = readSync(fd, bytes, 0, bytes.length, 0)
           return { ok: true, value: new TextDecoder().decode(bytes.subarray(0, count)) }
@@ -6757,10 +6854,12 @@ export function openLockFile(path: string, mode: 'shared' | 'exclusive' = 'exclu
           const bytes = new TextEncoder().encode(text)
           let written = 0
           while (written < bytes.length) {
+            checkedRunnerFile(fd, path)
             const count = writeSync(fd, bytes, written, bytes.length - written, written)
             if (count <= 0) throw new Error(`no bytes written to ${path}`)
             written += count
           }
+          checkedRunnerFile(fd, path)
           ftruncateSync(fd, bytes.length)
           return { ok: true, value: null }
         } catch (err) {
@@ -8920,8 +9019,8 @@ function compareResultsDirectories(a: ResultsDirectory, b: ResultsDirectory): nu
  * named `cscb-ci-<RUN_ID>` or `cscb-ci-<digits>-<six letters or digits>` that
  * `lstat` finds to be a directory, so a link or a file of such a name is left
  * out, each with its size (`sizeDirectoryTree`). Each entry's path is the temp
- * directory and its name joined with one `/`, never normalized, as
- * `runDirPath` joins them (`TMPDIR=/a/link/../b` keeps its `..`). An entry
+ * directory and its name joined with one `/`, preserving the spelling
+ * for this read-only space listing. An entry
  * that vanishes before its `lstat` is left out; one whose `lstat` fails
  * otherwise is kept, 0 bytes with `unreadable` set, so the listing never says
  * there are none when there may be. A temp directory that cannot be read is a
@@ -10345,6 +10444,9 @@ async function checkBaseBuildPrerequisites(deps: BaseImageDeps, state: BaseImage
   const sourceDir = deps.env[AD_SOURCE_DIR_VARIABLE]
   if (sourceDir === undefined || sourceDir === '') return { ok: false, reason: adSourceDirUnsetReason(image, adTag) }
 
+  // Step 4 reads the release checkout even when step 12 will stage a kit.
+  const inputs = checkBuildInputs(deps.env, deps.worktreeRoot, sourceDir)
+  if (!inputs.ok) return inputs
   const tag = await runReadOnlyGit(deps, adTagCheckArgs(sourceDir, adTag))
   if (tag.exitCode !== 0) return { ok: false, reason: adTagMissingReason(image, sourceDir, adTag, lastTextLine(tag.stderr)) }
 
@@ -10362,7 +10464,7 @@ export function adLatestRefusalReason(error: AdCheckError): string {
   return `pinned agent-director release: ${formatAdCheckError(error)}; ${recovery}`
 }
 function readAdPins(root: string) {
-  try { return parseAdPins({ dockerfile: readFileSync(join(root, 'docker/Dockerfile.test.base'), 'utf8'), packageJson: readFileSync(join(root, 'package.json'), 'utf8'), lockfile: readFileSync(join(root, 'bun.lock'), 'utf8') }) }
+  try { return parseAdPins({ dockerfile: readRunnerBytes(join(root, 'docker/Dockerfile.test.base')).toString(), packageJson: readRunnerBytes(join(root, 'package.json')).toString(), lockfile: readRunnerBytes(join(root, 'bun.lock')).toString() }) }
   catch { return { ok: false as const, error: { code: 'PINS_UNREADABLE' as const, source: 'pins' as const } } }
 }
 async function validateAdBase(deps: BaseImageDeps, imageId: string, pins: AdPins, image: string): Promise<AdCheckError | undefined> {
@@ -10426,13 +10528,6 @@ export function packageDirPath(runDir: string): string {
   return join(runDir, PACKAGE_DIR_NAME)
 }
 
-/** The tarball's file name from `npm pack`'s standard output: its last non-empty line, trimmed, when it is a plain file name ending `.tgz`; else null. */
-export function packedTarballName(stdout: string): string | null {
-  const name = lastTextLine(stdout)
-  if (name === null || !name.endsWith(PACKAGE_TARBALL_SUFFIX) || name.includes('/') || name.includes('\0')) return null
-  return name
-}
-
 /** The reason of a `package/` that could not be made. */
 export function packageDirFailedReason(path: string, error: string): string {
   return `packing failed: creating ${shownArgument(path)} failed: ${error}`
@@ -10477,7 +10572,7 @@ export type PackageStage =
 export type PackageDeps = Pick<RunnerDeps, 'spawn' | 'env' | 'worktreeRoot' | 'clock'>
 
 /** The run-state fields step 5 records. */
-export type PackageRunState = Pick<RunState, 'packingStartedAtMs' | 'tarballPath' | 'packageSha256'>
+export type PackageRunState = Pick<RunState, 'packingStartedAtMs' | 'tarballPath' | 'packageSha256' | 'checkTarball'>
 
 /**
  * Step 5 of the run sequence: records the clock moment
@@ -10491,11 +10586,14 @@ export type PackageRunState = Pick<RunState, 'packingStartedAtMs' | 'tarballPath
  */
 export async function packPackage(deps: PackageDeps, runDir: string, state: PackageRunState): Promise<PackageStage> {
   const refused = (reason: string): PackageStage => ({ ok: false, refusal: buildRefusal(null, reason) })
-  state.packingStartedAtMs = deps.clock.now()
   const packageDir = packageDirPath(runDir)
+  const inputs = checkBuildInputs(deps.env, deps.worktreeRoot, runDir, packageDir)
+  if (!inputs.ok) return refused(inputs.reason)
+  state.packingStartedAtMs = deps.clock.now()
+  let parent
   try {
     mkdirSync(packageDir, { mode: PACKAGE_DIR_MODE })
-    chmodSync(packageDir, PACKAGE_DIR_MODE)
+    parent = packDirectory(packageDir)
   } catch (err) {
     return refused(packageDirFailedReason(packageDir, dependencyErrorText(err)))
   }
@@ -10507,22 +10605,23 @@ export async function packPackage(deps: PackageDeps, runDir: string, state: Pack
     packed = { exitCode: SPAWN_FAILED_EXIT_STATUS, stdout: new Uint8Array(0), stderr: `could not start ${NPM_PROGRAM}: ${dependencyErrorText(err)}` }
   }
   if (packed.exitCode !== 0) return refused(npmPackFailedReason(packed.exitCode, lastTextLine(packed.stderr)))
-  const name = packedTarballName(new TextDecoder().decode(packed.stdout))
+  const name = packedTarballName(new TextDecoder('utf-8', { ignoreBOM: true }).decode(packed.stdout))
   if (name === null) return refused(npmPackNoTarballReason(packageDir))
   const tarballPath = join(packageDir, name)
-  try {
-    if (!lstatPackageEntry(tarballPath).isFile()) return refused(npmPackNoTarballReason(packageDir))
-  } catch {
-    return refused(npmPackNoTarballReason(packageDir))
-  }
-
   let packageSha256: string
+  const packedInputs = checkBuildInputs(deps.env, deps.worktreeRoot, tarballPath)
+  if (!packedInputs.ok) return refused(packedInputs.reason)
   try {
-    chmodSync(tarballPath, PACKAGE_TARBALL_MODE)
-    packageSha256 = createPackageHash('sha256').update(readFileSync(tarballPath)).digest('hex')
-  } catch (err) {
-    return refused(packageTarballFailedReason(tarballPath, dependencyErrorText(err)))
-  }
+    const original = withPackedTarball(packageDir, parent, name, fd => {
+      fchmodSync(fd, PACKAGE_TARBALL_MODE)
+      return { digest: createPackageHash('sha256').update(readFileSync(fd)).digest('hex'), stat: statScannedFile(fd) }
+    })
+    packageSha256 = original.digest
+    state.checkTarball = path => withPackedTarball(packageDir, parent, name, (_, st) => {
+      if (path !== tarballPath || st.dev !== original.stat.dev || st.ino !== original.stat.ino ||
+          st.ctimeMs !== original.stat.ctimeMs || st.size !== original.stat.size) throw new Error(UNSAFE_ENTRY_REASON)
+    })
+  } catch { return refused(npmPackNoTarballReason(packageDir)) }
   state.tarballPath = tarballPath
   state.packageSha256 = packageSha256
   return { ok: true, packed: { tarballPath, packageSha256 } }
@@ -10640,6 +10739,8 @@ export function startBaseBuildStep(deps: BaseBuildDeps, log: RunnerLogSink): Bas
     logBaseBuildLine(log, baseBuildStepNotStartedLine(why))
     return { pid: null, processGroup: null, end: () => 'no-such-process', result: Promise.resolve({ exitCode: SPAWN_FAILED_EXIT_STATUS, endedByHandle: false }) }
   }
+  const inputs = checkBuildInputs(deps.env, deps.worktreeRoot)
+  if (!inputs.ok) return notStarted(inputs.reason)
   let child: SpawnedChild
   try {
     child = deps.spawn({
@@ -10886,6 +10987,8 @@ export interface TestImageBuildReport {
 export async function buildTestImage(context: RunImagesContext, state: RunState): Promise<TestImageBuildReport> {
   if (state.firstStop !== null) return { outcome: NOT_BUILT, failure: null }
   const { docker, sendSignal, owner, clock, log } = context
+  const inputs = checkBuildInputs(docker.env, docker.cwd, context.adCandidateDist)
+  if (!inputs.ok) return { outcome: NOT_BUILT, failure: imageBuildFailure(`FAIL: image build: ${inputs.reason}`) }
   const build = startTestImageBuild(
     docker,
     sendSignal,
@@ -12165,7 +12268,7 @@ export function shardRunPlan(input: ShardRunPlanInput): ShardRunPlan {
     '--cpus',
     String(shardCpus(input.assigned)),
     ...(driver ? ['--init', '--cgroupns', DRIVER_SHARD_CGROUPNS, '--security-opt', DRIVER_SHARD_SECURITY_OPT] : []),
-    ...(codex ? ['--ulimit', 'core=0'] : []),
+    ...(codex ? ['--ulimit', 'core=0', '--tmpfs', CODEX_TMPFS] : []),
     ...mounts.flatMap((mount) => ['--mount', bindMountValue(mount)]),
     ...SHARD_ENV_NAMES.filter((envName) => env[envName] !== undefined).flatMap((envName) => ['--env', envName]),
     imageId,
@@ -12217,6 +12320,7 @@ export type ShardStartDeps = Pick<RunnerDeps, 'spawn' | 'env' | 'worktreeRoot' |
 export interface ShardStartInput {
   readonly keepGoing?: boolean
   readonly performanceLockSource?: string
+  readonly performanceLockFd?: number
   readonly codexLoginSource?: string
   readonly codexModel?: string
   readonly codexNative?: CodexImageProof | null
@@ -12343,6 +12447,15 @@ export async function startShard(deps: ShardStartDeps, input: ShardStartInput): 
       return failed(canary.value, plannedMounts, 'Codex shard image has no matching install verification')
     }
   }
+  // The shared build flock has already been released. A replacement at
+  // the same name would bypass the measurement guard, even if regular.
+  if (input.performanceLockSource) {
+    try {
+      const parent = dirname(input.performanceLockSource)
+      if (input.performanceLockFd === undefined || physicalDirectory(parent) !== parent) throw new Error()
+      checkedRunnerFile(input.performanceLockFd, input.performanceLockSource)
+    } catch { return failed(canary.value, plan.mounts, UNSAFE_ENTRY_REASON) }
+  }
   const outcome = await runContainer(docker, plan.runArguments, shardRunListCheck(input.secretValues), input.log)
   if (outcome.kind === 'started') {
     return {
@@ -12350,7 +12463,7 @@ export async function startShard(deps: ShardStartDeps, input: ShardStartInput): 
       containerCreated: true,
       containerName,
       containerId: outcome.containerId,
-      ...(await captureShardInspection(deps.clock, docker, outcome.containerId)),
+      ...(await captureShardInspection(deps.clock, docker, outcome.containerId, input.assignment.assigned.some(isCodexScript))),
     }
   }
   if (outcome.kind === 'refused') return failed(canary.value, plan.mounts, outcome.reason)
@@ -12381,9 +12494,9 @@ export type ShardInspectionCapture = Pick<ShardStartResult, 'inspection' | 'insp
  * through `readContainerInspection`, by its ID or name: the parsed data, or
  * the failure on one line. Never throws, and never reads the environment.
  */
-export async function readShardInspection(docker: DockerContext, container: string): Promise<DepRead<InspectionData>> {
+export async function readShardInspection(docker: DockerContext, container: string, codex = false): Promise<DepRead<InspectionData>> {
   try {
-    const answer = await readContainerInspection(docker, container)
+    const answer = await readContainerInspection(docker, container, codex)
     if (answer.ok) return { ok: true, value: answer.value }
     const error = dependencyErrorText(answer.error)
     return { ok: false, error: error !== '' ? error : `the inspection read of ${shownArgument(container)} failed with no error text` }
@@ -12406,7 +12519,7 @@ export function shardInspectionNeverStarted(): ShardInspectionCapture {
  * line. A wait the clock cannot schedule ends the capture with the first
  * error and why. Never throws.
  */
-export async function captureShardInspection(clock: RunnerClock, docker: DockerContext, container: string): Promise<ShardInspectionCapture> {
+export async function captureShardInspection(clock: RunnerClock, docker: DockerContext, container: string, codex = false): Promise<ShardInspectionCapture> {
   let lastError = ''
   for (let attempt = 1; attempt <= INSPECTION_READ_ATTEMPTS; attempt++) {
     if (attempt > 1) {
@@ -12416,7 +12529,7 @@ export async function captureShardInspection(clock: RunnerClock, docker: DockerC
         return { inspection: null, inspectionError: `${lastError}; the re-read could not wait: ${dependencyErrorText(err)}`, imageId: null }
       }
     }
-    const read = await readShardInspection(docker, container)
+    const read = await readShardInspection(docker, container, codex)
     if (read.ok) return { inspection: read.value, inspectionError: null, imageId: read.value.imageId }
     lastError = read.error
   }
@@ -12569,6 +12682,7 @@ export interface ShardRetirementContext {
   readonly log: RunnerLogSink
   /** The run's state: a failed removal's line is pushed to its `cleanupFailures`. */
   readonly state: Pick<RunState, 'cleanupFailures'>
+  readonly allowLogs?: (shard: number, text: string) => boolean
 }
 
 /** A run's one retirer, keyed by shard number: the run lifecycle builds one per run. */
@@ -12700,9 +12814,15 @@ async function retirementKill(docker: DockerContext, log: RunnerLogSink, target:
 }
 
 /** The `docker.log` step: the container's Docker logs written whole into its subdirectory; Docker knowing no such container is absent (logged, no file). */
-async function retirementLogSave(docker: DockerContext, runDir: string, log: RunnerLogSink, target: RetiredShard): Promise<RetirementLogSave> {
+async function retirementLogSave(docker: DockerContext, context: ShardRetirementContext, target: RetiredShard): Promise<RetirementLogSave> {
+  const { log, runDir } = context
   const shard = target.start.shard
   const logs = await settledDockerAnswer(() => readContainerLogs(docker, retiredShardContainer(target)))
+  // Never put uncertified stdout, stderr or a failed docker-logs diagnostic
+  // on disk. A refusal still lets the caller remove the container.
+  if (context.allowLogs && !context.allowLogs(shard, logs.ok ? logs.value : logs.error)) {
+    return { kind: 'failed', error: CODEX_LOGIN_RECOVERY }
+  }
   if (!logs.ok && isNoSuchContainer(logs)) {
     writeRetirementLog(log, `${SHARD_DIR_PREFIX}${shard}: no ${DOCKER_LOG_FILE_NAME} saved: Docker knows no container ${target.containerName}`)
     return { kind: 'absent' }
@@ -12786,7 +12906,7 @@ export function createShardRetirer(context: ShardRetirementContext): ShardRetire
     const reading = await readingOf(target)
     if (reading === null) return { kind: 'no-container', shard, requested, reason }
     const kill = await retirementKill(docker, context.log, target, reading, reason)
-    const logSave = await retirementLogSave(docker, context.runDir, context.log, target)
+    const logSave = await retirementLogSave(docker, context, target)
     const removal = await retirementRemoval(docker, context, target)
     return { kind: 'retired', shard, requested, reason, reading, kill, logSave, removal }
   }
@@ -13595,6 +13715,7 @@ function resultsInspectionOf(inspection: InspectionData): InspectionData {
   return {
     name: inspection.name,
     imageId: inspection.imageId,
+    ...(inspection.codexTmpfs ? { codexTmpfs: inspection.codexTmpfs } : {}),
     mounts: inspection.mounts.map((mount) => ({ source: mount.source, target: mount.target, readOnly: mount.readOnly })),
     networkMode: inspection.networkMode,
     pidMode: inspection.pidMode,
@@ -14118,12 +14239,11 @@ type FileSearchOutcome =
 function searchFileBytes(path: string, needles: readonly Buffer[], firstOnly: boolean): FileSearchOutcome {
   let fd: number
   try {
-    fd = openScannedFile(path, scanFsConstants.O_RDONLY | scanFsConstants.O_NOFOLLOW | scanFsConstants.O_NONBLOCK)
-  } catch (err) {
-    return { kind: 'unreadable', error: dependencyErrorText(err) }
+    fd = openRunnerFile(path)
+  } catch {
+    return { kind: 'unreadable', error: UNSAFE_ENTRY_REASON }
   }
   try {
-    if (!statScannedFile(fd).isFile()) return { kind: 'unreadable', error: 'not a regular file' }
     const overlap = Math.max(0, ...needles.map((needle) => needle.length - 1))
     const window = Buffer.alloc(overlap + FILE_SEARCH_CHUNK_BYTES)
     const found = new Set<number>()
@@ -14139,8 +14259,8 @@ function searchFileBytes(path: string, needles: readonly Buffer[], firstOnly: bo
       kept = Math.min(overlap, filled.length)
       window.copy(window, 0, filled.length - kept, filled.length)
     }
-  } catch (err) {
-    return { kind: 'unreadable', error: dependencyErrorText(err) }
+  } catch {
+    return { kind: 'unreadable', error: UNSAFE_ENTRY_REASON }
   } finally {
     try {
       closeScannedFile(fd)
@@ -14153,8 +14273,8 @@ function searchFileBytes(path: string, needles: readonly Buffer[], firstOnly: bo
 // The evidence reader. It reads only under
 // the run directory it is given: listings and entry types by `lstat`, so a
 // link is never followed. In a shard subdirectory it searches every regular
-// file's bytes for the run's canaries with the chunked search, holding no
-// file whole, and keeps text only for the four small in-shard records at the
+// file's bytes for the run's canaries. Large artifacts use the chunked
+// search. It keeps text only for the four small in-shard records at the
 // subdirectory's top (`canary.txt`, `package.sha256`,
 // `dependency-fingerprint.txt`, `result.txt`), read with `readFileText`
 // and parsed by rules (`parseHexRecord`, `parseResultFileText`). In the
@@ -14242,11 +14362,8 @@ function evidenceEntryType(path: string): { readonly type: EvidenceEntryType; re
 
 /** A directory's entry names, sorted; or why it could not be listed. */
 function evidenceDirNames(path: string): { readonly ok: true; readonly names: string[] } | { readonly ok: false; readonly error: string } {
-  try {
-    return { ok: true, names: listEvidenceDir(path).sort() }
-  } catch (err) {
-    return { ok: false, error: dependencyErrorText(err) }
-  }
+  const listed = readStrictNames(path)
+  return listed.ok ? { ok: true, names: listed.names.sort() } : { ok: false, error: listed.reason }
 }
 
 /** The canaries a shard subdirectory's files are searched for, with their bytes, index for index. */
@@ -14258,18 +14375,17 @@ interface EvidenceSearch {
 /** The in-shard records whose text the reader keeps: each small, and only at a shard subdirectory's top. */
 const EVIDENCE_RECORD_FILE_NAMES: readonly string[] = [CANARY_FILE_NAME, PACKAGE_SHA256_FILE_NAME, DEPENDENCY_FINGERPRINT_FILE_NAME, RESULT_FILE_NAME]
 
-/** A shard subdirectory's regular file read: its bytes searched in chunks for the canaries, and its text kept when it is a record at the top. */
+/** Read each small record once for both parsing and canaries. All other
+ * files use the bounded chunk search and never become record text. */
 function readEvidenceFile(path: string, relative: string, search: EvidenceSearch): EvidenceEntry {
-  const searched = searchFileBytes(path, search.needles, false)
-  const heldCanaries = searched.kind === 'searched' ? search.canaries.filter((_, index) => searched.found.has(index)) : null
-  let error = searched.kind === 'unreadable' ? searched.error : null
-  let text: string | null = null
   if (EVIDENCE_RECORD_FILE_NAMES.includes(relative)) {
     const read = readFileText(path)
-    if (read.kind === 'text') text = read.text
-    else error ??= read.kind === 'missing' ? 'it vanished while being read' : read.error
+    if (read.kind !== 'text') return { path: relative, type: 'file', text: null, heldCanaries: null, error: UNSAFE_ENTRY_REASON }
+    return { path: relative, type: 'file', text: read.text, heldCanaries: search.canaries.filter(value => read.text.includes(value)), error: null }
   }
-  return { path: relative, type: 'file', text, heldCanaries, error }
+  const searched = searchFileBytes(path, search.needles, false)
+  const heldCanaries = searched.kind === 'searched' ? search.canaries.filter((_, index) => searched.found.has(index)) : null
+  return { path: relative, type: 'file', text: null, heldCanaries, error: searched.kind === 'unreadable' ? searched.error : null }
 }
 
 /** One entry read: with `search`, a regular file searched (`readEvidenceFile`) and a directory with its tree; without, its type only. */
@@ -14334,31 +14450,26 @@ function evidenceResultFile(dir: EvidenceListing): ResultFileRead {
   return parseResultFileText(entry.text)
 }
 
-/** Read only complete, unique driver records. Discard unrelated log lines,
- * including arbitrarily long ones, without following a link or echoing text. */
-export function hasCodexGateEvidence(dir: string, script: string, model: string): boolean {
-  if (!isScriptFileName(script) || !isCodexScript(script) || !CODEX_MODEL_PATTERN.test(model)) return false
-  const install = JSON.stringify(CODEX_RELEASE)
-  const expected = new Set(script.endsWith('-codex-bot.sh')
-    ? [`recorded: codex-bot native=${install} model=${model}`]
-    : [`recorded: codex-native ${install}`, `recorded: codex-model ${model}`])
-  const limit = Math.max(...[...expected].map(line => line.length)) + 1
-  const record = /^recorded: (?:codex-bot native|codex-native|codex-model)/
+
+
+/** Bounded read of protected records. An overlong or partial matching
+ * line is uncertain. Ignore unrelated output, including long lines. */
+function checkShardLog(dir: string, script: string, record: RegExp, accept: (line: string) => boolean): boolean {
+  const limit = 64 * 1024
   let fd: number | undefined
   try {
     if (!lstatEvidenceEntry(dir).isDirectory()) return false
-    fd = openScannedFile(shardScriptLogPath(dir, script), scanFsConstants.O_RDONLY | scanFsConstants.O_NOFOLLOW | scanFsConstants.O_NONBLOCK)
-    if (!statScannedFile(fd).isFile()) return false
+    fd = openRunnerFile(shardScriptLogPath(dir, script))
     const chunk = Buffer.alloc(FILE_SEARCH_CHUNK_BYTES)
     let line = ''
     for (;;) {
       const count = readScannedFile(fd, chunk, 0, chunk.length, null)
-      if (!count) return !record.test(line) && expected.size === 0
+      if (!count) return !record.test(line)
       const pieces = chunk.toString('latin1', 0, count).split('\n')
       for (const [index, piece] of pieces.entries()) {
         line = (line + piece).slice(0, limit)
         if (index === pieces.length - 1) break
-        if (record.test(line) && !expected.delete(line)) return false
+        if (record.test(line) && (line.length === limit || !accept(line))) return false
         line = ''
       }
     }
@@ -14369,6 +14480,63 @@ export function hasCodexGateEvidence(dir: string, script: string, model: string)
       try { closeScannedFile(fd) } catch { /* the read outcome is already decided */ }
     }
   }
+}
+
+/** Preserve the install/model checks independently of the login proof. */
+export function hasCodexGateEvidence(dir: string, script: string, model: string, finishes?: number): boolean {
+  if (!isScriptFileName(script) || !isCodexScript(script) || !CODEX_MODEL_PATTERN.test(model)) return false
+  const install = JSON.stringify(CODEX_RELEASE)
+  const expected = new Set(script.endsWith('-codex-bot.sh')
+    ? [`recorded: codex-bot native=${install} model=${model}`]
+    : [`recorded: codex-native ${install}`, `recorded: codex-model ${model}`])
+  const auth = codexAuthEvidence(script, 0)
+  const records = /^recorded: (?:codex-bot native|codex-native|codex-model|codex-auth)/
+  return checkShardLog(dir, script, records, line => expected.delete(line) || auth.accept(line)) &&
+    expected.size === 0 && auth.complete() && (finishes === undefined || finishes === auth.count())
+}
+
+/** Check all packaging and build roots before staging or invoking Docker.
+ * No lease or credential read. Check individual source trees too, since a
+ * redirected subtree may resolve outside the checkout. */
+export function checkBuildInputs(env: ChildEnvironmentSource, repo: string, ...inputs: (string | undefined)[]) {
+  const home = env.CODEX_HOME || (env.HOME && join(env.HOME, '.codex'))
+  if (!home) return { ok: true as const }
+  const roots = ['tests', 'testplans', 'docker', 'ci-live/lib', 'scripts', 'src', 'docs', 'skills'].map(dir => join(repo, dir))
+  const baseSource = env.CSCB_AD_KIT_DIR || env.CSCB_AD_SRC_DIR
+  return refuseLoginInBuildInputs(home, [repo, ...roots, ...inputs, baseSource].filter((root): root is string => !!root))
+}
+
+/** Cleanup safety is independent of the first FAIL line shown to the user.
+ * A retry cannot erase an earlier failure, including on the last script.
+ * Retain only assigned names, closed statuses and validated skip reasons. */
+export function protectedShardStatus(dir: string, assigned: readonly string[], result = readResultFile(dir)) {
+  const parsed = shardScriptsOf(result, assigned, () => ({ kind: 'missing' }))
+  let safe = parsed.kind === 'readable' && parsed.endMarker && !parsed.inProgress
+  // The presentation projection takes the first result per script. No
+  // duplicate or foreign result may conceal an unsafe skip behind it.
+  if (result.kind === 'events') {
+    const pending = new Set(assigned)
+    for (const event of result.events) {
+      if ((event.kind === 'end' || event.kind === 'notrun') && !pending.delete(event.fileName)) safe = false
+    }
+  }
+  const scripts = parsed.kind !== 'readable' ? [] : parsed.scripts.map(row => {
+    const { fileName, result, notrunReason: reason } = row
+    const skipped = reason === 'fail-fast' || reason === 'unsafe-cleanup' ||
+      assigned.some(name => reason === 'dependency:' + name)
+    let unsafe = reason === 'unsafe-cleanup'
+    if (result === 'fail' || result === 'pass') {
+      const readable = checkShardLog(dir, fileName, /^FAIL:/, line => {
+        unsafe ||= line === `FAIL: ${fileName}: unsafe-cleanup` || line === 'FAIL: runner.sh: unsafe-cleanup'
+        return true
+      })
+      if (!readable) safe = false
+    }
+    if (!result || unsafe || (reason && !skipped)) safe = false
+    return { fileName, result, seconds: null, failLine: unsafe && result === 'fail' ? `FAIL: ${fileName}: unsafe-cleanup` : null,
+      ...(skipped ? { notrunReason: reason } : {}) }
+  })
+  return { safe, scripts }
 }
 
 /** One shard's files read. */
@@ -14579,7 +14747,12 @@ export function checkIsolationMounts(inputs: IntegrityInputs): Failure[] {
   const failures: Failure[] = []
   for (const { shard, inspection } of startedShards(inputs)) {
     if (inspection === null) failures.push(notInspectedFailure('isolation-mounts', shard))
-    else failures.push(...shardMountFailures(inputs, shard, inspection.mounts))
+    else {
+      if (integrityAssigned(inputs, shard).some(isCodexScript) && inspection.codexTmpfs !== CODEX_TMPFS) {
+        failures.push(integrityFailure('isolation-mounts', `${integrityShardName(shard)} lacks verified private Codex storage`, shard))
+      }
+      failures.push(...shardMountFailures(inputs, shard, inspection.mounts))
+    }
   }
   return failures
 }
@@ -14698,18 +14871,56 @@ export function checkResultsCanary(inputs: IntegrityInputs, evidence: IntegrityE
 }
 
 /** The regular files a shard subdirectory may hold: its records, `docker.log` and its assigned scripts' logs (check 6). */
-function ownedShardFileNames(inputs: IntegrityInputs, shard: number): Set<string> {
+function ownedShardFileNames(assigned: readonly string[]): Set<string> {
   return new Set([
     CANARY_FILE_NAME,
     RESULT_FILE_NAME,
     PACKAGE_SHA256_FILE_NAME,
     DEPENDENCY_FINGERPRINT_FILE_NAME,
     DOCKER_LOG_FILE_NAME,
-    ...integrityAssigned(inputs, shard).map((fileName) => `${fileName}${SCRIPT_LOG_SUFFIX}`),
+    ...assigned.map((fileName) => `${fileName}${SCRIPT_LOG_SUFFIX}`),
     // Failure-only SR-8 recorder copies, bounded by the retention fixture.
-    ...integrityAssigned(inputs, shard).filter(isBurstDriverScript).flatMap(fileName =>
+    ...assigned.filter(isBurstDriverScript).flatMap(fileName =>
       Array.from({ length: 64 }, (_, index) => ['measurements', 'failure'].map(kind => `${fileName}.sr8-${kind}-${index + 1}.jsonl`)).flat()),
   ])
+}
+
+/** Inventory every entry before the first unlink. A refusal may have
+ * packed a package. Only a pass can have flat output for assigned shards.
+ * An unknown name or tree (including failure evidence) keeps the run. */
+export function disposableRunEntries(env: ChildEnvironmentSource, path: string, status: RunStatus, results: Results | null) {
+  if (!env.HOME || path !== runDirPath(env, status.runId)) throw new Error(UNSAFE_ENTRY_REASON)
+  for (const home of [`${env.HOME}/.codex`, env.CODEX_HOME]) {
+    if (home && !refuseLoginInBuildInputs(home, [path]).ok) throw new Error(UNSAFE_ENTRY_REASON)
+  }
+
+  const root = packDirectory(path)
+  const files: string[] = []
+  const directories = [path]
+  const top = new Set([STATUS_FILE_NAME, RUNNER_LOG_FILE_NAME])
+  if (results) for (const name of [RESULTS_FILE_NAME, SUMMARY_FILE_NAME, VERDICT_FILE_NAME]) top.add(name)
+  const shards = new Map(results?.shards.map(shard => [integrityShardName(shard.shard), ownedShardFileNames(shard.assigned)]))
+  for (const dir of directories) {
+    const listed = readStrictNames(dir)
+    if (!listed.ok) throw new Error(UNSAFE_ENTRY_REASON)
+    const pack = dir === packageDirPath(path)
+    const allowed = dir === path ? top : shards.get(basename(dir))
+    for (const name of listed.names) {
+      const child = join(dir, name)
+      const entry = lstatSync(child)
+      if (entry.uid !== root.uid || entry.dev !== root.dev) throw new Error(UNSAFE_ENTRY_REASON)
+      if (dir === path && entry.isDirectory() && (name === PACKAGE_DIR_NAME || shards.has(name))) {
+        packDirectory(child)
+        directories.push(child)
+      } else {
+        const known = pack ? listed.names.length === 1 && packedTarballName(name) === name : allowed?.has(name)
+        if (!known || !entry.isFile() || entry.nlink !== 1) throw new Error(UNSAFE_ENTRY_REASON)
+        files.push(child)
+      }
+    }
+  }
+  if (runDirectoryId(path) !== status.directoryId) throw new Error(UNSAFE_ENTRY_REASON)
+  return { files, directories: directories.reverse() }
 }
 
 /** The run directory's `results-ownership` failures, each shard null. */
@@ -14749,7 +14960,7 @@ export function checkResultsOwnership(inputs: IntegrityInputs, evidence: Integri
     const name = integrityShardName(files.shard)
     if (files.dir.kind === 'unreadable') failures.push(integrityFailure('results-ownership', `${name}'s results subdirectory could not be listed`, files.shard))
     if (files.dir.kind !== 'listed') continue
-    const owned = ownedShardFileNames(inputs, files.shard)
+    const owned = ownedShardFileNames(integrityAssigned(inputs, files.shard))
     const botEvidence = 'test-78-fmk-real-codex-bot.sh.evidence'
     const hasBot = integrityAssigned(inputs, files.shard).includes('test-78-fmk-real-codex-bot.sh')
     for (const entry of files.dir.entries) {
@@ -15040,6 +15251,10 @@ type ScannedEntryOutcome =
 
 /** What the walk found: paths relative to the run directory. */
 interface SecretScanFindings {
+  readonly protectedOutput: boolean
+  readonly unsafePath: (name: string, path: string) => boolean
+  incomplete: boolean
+  readonly unsafeNames: string[]
   readonly matches: string[]
   readonly unreadable: string[]
 }
@@ -15076,25 +15291,38 @@ function walkScannedDir(
   findings: SecretScanFindings,
   noteUnreadable: (relPath: string, error: string) => void,
 ): void {
-  const listed = ((): ScannedDirEntry[] | { readonly error: string } => {
-    try {
-      return listScannedDir(dir, { withFileTypes: true })
-    } catch (err) {
-      return { error: dependencyErrorText(err) }
-    }
-  })()
-  if (!Array.isArray(listed)) {
-    noteUnreadable(relDir === '' ? '.' : relDir, listed.error)
+  try {
+    if (!lstatEvidenceEntry(dir).isDirectory()) throw new Error()
+  } catch {
+    noteUnreadable(relDir || '.', UNSAFE_ENTRY_REASON)
     return
   }
-  for (const entry of listed) {
-    const path = join(dir, entry.name)
-    const relPath = relDir === '' ? entry.name : `${relDir}/${entry.name}`
+  const listed = readStrictNames(dir)
+  if (!listed.ok) {
+    findings.incomplete = true
+    return
+  }
+  for (const name of listed.names) {
+    const path = join(dir, name)
+    // A retained value may span several path components. Check it before
+    // any diagnostic or descent, including on a failed removal.
+    const relPath = relDir === '' ? name : `${relDir}/${name}`
+    if (findings.unsafePath(name, relPath)) {
+      findings.unsafeNames.push(path)
+      continue
+    }
+    let entry
+    try { entry = lstatEvidenceEntry(path) }
+    catch { noteUnreadable(relPath, UNSAFE_ENTRY_REASON); continue }
     if (entry.isDirectory()) {
       walkScannedDir(path, relPath, skip, needles, findings, noteUnreadable)
       continue
     }
-    if (path === skip) continue
+    if (entry.isSymbolicLink() && findings.protectedOutput) {
+      noteUnreadable(relPath, UNSAFE_ENTRY_REASON)
+      continue
+    }
+    if (path === skip && entry.isFile() && entry.nlink === 1 && entry.uid === process.getuid!()) continue
     const outcome = entry.isSymbolicLink() ? scanLinkForValues(path, needles) : scanFileForValues(path, needles)
     if (outcome.kind === 'match') findings.matches.push(relPath)
     if (outcome.kind === 'unreadable') noteUnreadable(relPath, outcome.error)
@@ -15111,6 +15339,21 @@ function shownScanPaths(paths: readonly string[]): string {
   return [...paths].sort(compareUtf8Bytes).map(shownArgument).join(', ')
 }
 
+/** Only for a private batch owned by this run, after its writers stop.
+ * Move it outside the retained run before attempting recursive deletion.
+ * An unreadable subtree can then survive only in a private quarantine. */
+export function withholdBatch(dir: string, runDir = dir): void {
+  try {
+    const root = resolve(dir), outside = dirname(resolve(runDir))
+    if (realpathSync.native(dir) !== root || realpathSync.native(outside) !== outside ||
+        lstatSync(root).uid !== process.getuid!() || !lstatSync(root).isDirectory()) throw new Error()
+    const privateDir = mkdtempSync(join(outside, '.cscb-withheld-'))
+    renameSync(root, join(privateDir, 'rejected'))
+    mkdirSync(root, { mode: RUN_DIR_MODE })
+    try { rmSync(privateDir, { recursive: true, force: true }) } catch { /* Already isolated. */ }
+  } catch { throw new Error(UNSAFE_ENTRY_REASON) }
+}
+
 /**
  * `secret-scan`, integrity check 12.
  *
@@ -15118,34 +15361,68 @@ function shownScanPaths(paths: readonly string[]): string {
  * It then reads every file under `runDir` but the tarball at `tarballPath`
  * (absolute, or relative to `runDir`; null when none was packed), each as it
  * stands when read, and searches each whole file's bytes for each value. It
- * never follows a symbolic link; a link's own target text is searched.
+ * never follows a symbolic link. Protected login scans refuse links outright.
+ * Other scans search only the link's own target text.
  *
- * It returns at most two failures, each with shard null (a path is shown as
+ * A matching entry name yields only a fixed failure. For file contents
+ * and unreadable paths it returns at most two failures, each with shard null (a path is shown as
  * it is; `runIntegrity` masks every value in every line it returns): first
  * `FAIL: integrity: secret-scan: <file(s)>`, naming every file
  * holding a value; then `FAIL: integrity: secret-scan: <path(s)> not
  * readable`, naming every file or directory it could not read, so nothing is
  * passed as clean unread. Paths are relative to `runDir`, in bytewise order,
- * joined with `, `. It writes nothing but one runner-log line for each path
- * it could not read, through the now-masking writer; a log that throws loses
- * only its line.
+ * joined with `, `. A log that throws loses only its unreadable-path line.
+ * Only the owner of a retired, private run may discard a matching entry.
+ * Keep the scan failure even after successfully removing it.
  */
-export function secretScan(runDir: string, values: Iterable<string>, tarballPath: string | null, log: RunnerLogWriter): Failure[] {
+export function secretScan(runDir: string, values: Iterable<string>, tarballPath: string | null, log: RunnerLogWriter | null, discardMatches = false, batchRoot = runDir): Failure[] {
+  return scanBatch(runDir, values, tarballPath, log, discardMatches, batchRoot) ??
+    [integrityFailure('secret-scan', UNSAFE_ENTRY_REASON, null)]
+}
+
+/** Null means no part of this batch can be used to derive public records. */
+function scanBatch(runDir: string, values: Iterable<string>, tarballPath: string | null, log: RunnerLogWriter | null, discardMatches: boolean, batchRoot = runDir): Failure[] | null {
   const distinct = distinctScannedValues(values)
-  switchOnRunnerLogRedaction(log, distinct)
+  if (log) switchOnRunnerLogRedaction(log, distinct)
   const root = resolve(runDir)
   const skip = tarballPath === null ? null : resolve(root, tarballPath)
   const needles = distinct.map((value) => Buffer.from(value, 'utf8'))
-  const findings: SecretScanFindings = { matches: [], unreadable: [] }
+  const prefix = relative(batchRoot, root)
+  const findings: SecretScanFindings = {
+    protectedOutput: discardMatches, incomplete: false, matches: [], unreadable: [], unsafeNames: [],
+    unsafePath(name, path) {
+      const full = prefix ? `${prefix}/${path}` : path
+      const bytes = Buffer.from(full)
+      return needles.some(needle => bytes.includes(needle)) ||
+        (discardMatches && unsafeCodexEvidencePath(name, full, distinct))
+    },
+  }
   walkScannedDir(root, '', skip, needles, findings, (relPath, error) => {
-    findings.unreadable.push(relPath)
+    if (findings.protectedOutput) findings.incomplete = true
+    else findings.unreadable.push(relPath)
     try {
-      log(`secret-scan: could not read ${shownArgument(relPath)}: ${error}`)
+      log?.(findings.protectedOutput ? UNSAFE_ENTRY_REASON : `secret-scan: could not read ${shownArgument(relPath)}: ${error}`)
     } catch {
       // The log's own failure loses this line only; the failure still names the path.
     }
   })
   const failures: Failure[] = []
+  if (discardMatches && !findings.incomplete) {
+    try {
+      for (const path of findings.unsafeNames) rmSync(path, { recursive: true, force: true })
+      for (const path of findings.matches) unlinkSync(join(root, path))
+    } catch { findings.incomplete = true }
+  }
+  if (findings.incomplete) {
+    if (discardMatches) {
+      if (log && resolve(dirname(log.path)) === root) sealRunnerLog(log)
+      withholdBatch(runDir, batchRoot)
+    }
+    return null
+  }
+  if (findings.unsafeNames.length) {
+    failures.push(integrityFailure('secret-scan', 'credential in evidence name', null))
+  }
   if (findings.matches.length > 0) failures.push(integrityFailure('secret-scan', shownScanPaths(findings.matches), null))
   if (findings.unreadable.length > 0) failures.push(integrityFailure('secret-scan', `${shownScanPaths(findings.unreadable)} not readable`, null))
   return failures
@@ -15785,6 +16062,7 @@ export function beginRun(deps: RunnerDeps, runId: string, runDir: string, args: 
   const basis: StatusBasis = {
     runId,
     pid: deps.pid,
+    directoryId: runDirectoryId(runDir),
     startMs,
     deadline: statusDeadline(startMs, BUILD_ALLOWANCE_MINUTES),
   }
@@ -15917,6 +16195,10 @@ export type RunStopTiming = 'before-scheduling' | 'after-scheduling' | 'during-e
 export interface ShardRun {
   /** Its assignment entry (scheduling): k, its scripts, its expected total and its limit in exact minutes. */
   readonly assignment: ShardAssignment
+  /** Await a racing bootstrap even when a stop wins the first sample. */
+  bridge?: Promise<LoginBridge>
+  consumers?: ReturnType<typeof trackCodexConsumers>
+  withheld?: ShardScriptsRead
   /** Its limit in whole milliseconds, what its limit timer is armed with (scheduling's `Schedule.limitsMs`). */
   readonly limitMs: number
   /** Its start result (shard management), a failed start included; null while its start has not been attempted. */
@@ -15963,10 +16245,12 @@ export interface RunSequence {
   codexLogin: CodexLoginLease | null
   codexNative: CodexImageProof | null
   codexLoginReleased: boolean
+  codexClosing?: boolean
+  codexFailed?: boolean
   readonly codexSecrets: Set<string>
   codexRetired: boolean
   codexLoginWaitMs: number
-  performanceLockSource: string | null
+  performanceLock: { path: string; fd: number } | null
   performanceBuildLock: LockFile | null
   readonly deps: RunnerDeps
   readonly run: RunContext
@@ -16187,7 +16471,7 @@ function createRunSequence(deps: RunnerDeps, run: RunContext, validated: Validat
     }
   }
   const state = createInitialRunState()
-  return {
+  const seq: RunSequence = {
     deps,
     run,
     validated,
@@ -16197,13 +16481,14 @@ function createRunSequence(deps: RunnerDeps, run: RunContext, validated: Validat
     hooks,
     say,
     canaries: createShardCanaryDrawer(deps.randomBytes),
-    retirer: createShardRetirer({ deps, runDir: run.runDir, log: say, state }),
+    retirer: createShardRetirer({ deps, runDir: run.runDir, log: say, state,
+      allowLogs: (shard, text) => certifyDockerLogs(seq, shard, text) }),
     codexLogin: null,
     codexNative: null,
     codexLoginReleased: false,
     codexSecrets: new Set(),
     codexRetired: true,
-    performanceLockSource: null,
+    performanceLock: null,
     performanceBuildLock: null,
     codexLoginWaitMs: validated.runScripts.some(script => isCodexScript(script.fileName)) ? CODEX_LOGIN_LOCK_WAIT_MS : 0,
     step: 'docker-check',
@@ -16230,6 +16515,7 @@ function createRunSequence(deps: RunnerDeps, run: RunContext, validated: Validat
     verdictRenamed: false,
     waiters: [],
   }
+  return seq
 }
 
 /** Wakes whoever waits on the follow loop (a shard's end, a stop). */
@@ -16344,7 +16630,7 @@ export async function recordRunRefusal(seq: RunSequence, refusal: Refusal): Prom
   postcheckCodex(seq)
   let finalRefusal = refusal
   if (seq.codexLogin) {
-    const leaks = secretScan(seq.run.runDir, seq.codexLogin.secretValues(), seq.state.tarballPath, seq.run.log)
+    const leaks = secretScan(seq.run.runDir, seq.codexSecrets, seq.state.tarballPath, seq.run.log, true)
     if (seq.internalErrorLine || leaks.length) finalRefusal = buildRefusal(null, seq.internalErrorLine ?? 'Codex login secret scan failed')
   }
   return recordRefusal(seq.run, scanLatestCheckRefusal(seq, finalRefusal, latestValues))
@@ -16406,12 +16692,33 @@ async function refuseUnlessStopped(seq: RunSequence, refusal: Refusal): Promise<
   return { kind: 'refused', exitStatus: await recordRunRefusal(seq, refusal) }
 }
 
-/** Always refresh the in-memory token set after retirement, including retries. */
+function failCodex(seq: RunSequence): void {
+  if (seq.codexFailed) return
+  seq.codexFailed = true
+  if (!seq.codexLoginReleased) {
+    try { seq.codexLogin?.fail() } catch { /* terminal, including for later bridge requests */ }
+  }
+  seq.internalErrorLine = internalErrorFailureLine(CODEX_LOGIN_RECOVERY)
+  seq.say(seq.internalErrorLine)
+}
+
+function certifyDockerLogs(seq: RunSequence, shard: number, text: string): boolean {
+  if (!seq.codexLogin) return true
+  const dedicated = shardRunOf(seq, shard)?.assignment.assigned.some(isCodexScript)
+  try {
+    if (seq.codexFailed && dedicated) return false
+    if (!seq.codexClosing && !seq.codexLoginReleased && !seq.codexFailed) seq.codexLogin.collect()
+    for (const token of seq.codexSecrets) if (text.includes(token)) throw new Error()
+    return true
+  } catch {
+    failCodex(seq)
+    return false
+  }
+}
+
 function postcheckCodex(seq: RunSequence): void {
-  if (!seq.codexLogin || seq.codexLoginReleased) return
-  try { seq.codexLogin.postcheck() }
-  catch (error) { seq.internalErrorLine = internalErrorFailureLine(dependencyErrorText(error)); seq.say(seq.internalErrorLine) }
-  finally { for (const value of seq.codexLogin.secretValues()) seq.codexSecrets.add(value) }
+  if (!seq.codexLogin || seq.codexLoginReleased || seq.codexFailed) return
+  try { seq.codexLogin.postcheck() } catch { failCodex(seq) }
 }
 
 /** A login postcheck is not evidence of container removal. Verify separately,
@@ -16419,7 +16726,7 @@ function postcheckCodex(seq: RunSequence): void {
 async function verifyCodexRetirement(seq: RunSequence): Promise<void> {
   if (!seq.codexLogin || seq.codexRetired || seq.codexLoginReleased) return
   try {
-    for (const shard of seq.shards.filter(shard => shard.assignment.assigned.some(isCodexScript))) {
+    for (const shard of seq.shards.filter(shard => shard.start?.containerCreated && shard.assignment.assigned.some(isCodexScript))) {
       const name = shardContainerName(seq.owner, shard.assignment.shard)
       const state = await inspectContainerState(seq.docker, name)
       if (!state.ok) throw new Error('Codex container retirement could not be verified')
@@ -16435,8 +16742,8 @@ async function verifyCodexRetirement(seq: RunSequence): Promise<void> {
     assertNoCodexLoginContainers(survivors.exitCode, dockerText(survivors.stdout))
     seq.codexRetired = true
   } catch {
-    seq.internalErrorLine = internalErrorFailureLine('Codex container retirement unresolved; login lease held until runner exit; subsequent admission refuses surviving login containers')
-    seq.say(seq.internalErrorLine)
+    seq.say('Codex container retirement unresolved; login lease held until runner exit; subsequent admission refuses surviving login containers')
+    failCodex(seq)
   }
 }
 
@@ -16466,6 +16773,8 @@ function admissionRequestOf(validated: ValidatedRun): AdmissionRequest {
  */
 async function admitRun(seq: RunSequence): Promise<SequencePartOutcome> {
   const { deps, run, validated } = seq
+  const checked = checkBuildInputs(deps.env, deps.worktreeRoot, run.runDir, validated.invocation.adCandidateDist)
+  if (!checked.ok) return refuseUnlessStopped(seq, buildRefusal(null, checked.reason))
   // Step 3: docker answers.
   if (enterStep(seq, 'docker-check')) return TO_END_OF_RUN
   const answer = await checkDockerAnswers(seq.docker)
@@ -16565,11 +16874,13 @@ async function takePerformanceBuildLock(seq: RunSequence): Promise<void> {
   const dir = seq.deps.lockDir ?? admissionLockDir(home && home.ok ? home.home : '')
   const prepared = ensureLockDir(dir)
   if (!prepared.ok) throw new Error(prepared.error)
-  const path = join(dir, PERFORMANCE_LOCK_FILE)
+  const path = join(physicalDirectory(dir), PERFORMANCE_LOCK_FILE)
   const opened = openLockFile(path, 'shared')
   if (!opened.ok) throw new Error(opened.error)
-  seq.performanceLockSource = path
   seq.performanceBuildLock = opened.value
+  // Pin the inode across build-lock release and every mount. This separate
+  // read-only open file description never takes or prolongs a flock.
+  seq.performanceLock = { path, fd: openRunnerFile(path) }
   for (;;) {
     if (runStopRecorded(seq)) return
     const attempt = opened.value.tryLock()
@@ -16584,42 +16895,64 @@ function releasePerformanceBuildLock(seq: RunSequence): void {
   seq.performanceBuildLock = null
 }
 
-/** Retire and postcheck under the lease before another run may use it.
- * Retain redaction values in memory after the lease clears its own set. */
-async function finishCodexTrack(seq: RunSequence): Promise<void> {
-  if (!seq.codexLogin || seq.codexLoginReleased) return
-  const loginShards = seq.shards.filter(shard => shard.assignment.assigned.some(isCodexScript))
-  for (const shard of loginShards) {
-    if (shard.start !== null) await endShard(seq, shard, { kind: 'kill' }, seq.state.firstStop ? stoppedCauseOf(seq.state.firstStop) : null)
-  }
-  await verifyCodexRetirement(seq)
-  postcheckCodex(seq)
-  for (const shard of loginShards) {
+/** Check each handoff and repeat the complete protected scan at close.
+ * Ordinary evidence can still be changing, so its final scan uses memory. */
+function cleanCodexEvidence(seq: RunSequence): boolean {
+  for (const shard of seq.shards) {
+    if (!shard.start) continue
+    const { assigned, shard: k } = shard.assignment
+    const dir = shardSubdirectoryPath(seq.run.runDir, k)
     const retired = shard.retirement
-    if (shard.start && (retired?.kind !== 'retired' || retired.removal.kind === 'failed' || retired.logSave.kind !== 'saved' || retired.kill.kind === 'failed')) {
-      seq.internalErrorLine = internalErrorFailureLine('Codex shard retirement failed')
+    if (!assigned.some(isCodexScript)) {
+      if (retired?.kind === 'retired' && retired.removal.kind === 'removed' &&
+          secretScan(dir, seq.codexSecrets, null, seq.run.log, true, seq.run.runDir).length) {
+        shard.resultFileAtFinalReading = { kind: 'missing' }
+        shard.withheld = { kind: 'readable', endMarker: false, inProgress: null, scripts: [] }
+        return false
+      }
+      continue
+    }
+    if (retired?.kind !== 'retired' || retired.removal.kind !== 'removed' ||
+        retired.logSave.kind !== 'saved' || retired.kill.kind === 'failed' ||
+        secretScan(dir, seq.codexSecrets, null, seq.run.log, true, seq.run.runDir).length) return false
+    const result = protectedShardStatus(dir, assigned)
+    if (!result.safe || result.scripts.some(row =>
+      isCodexScript(row.fileName) && row.result === 'pass' &&
+      !hasCodexGateEvidence(dir, row.fileName, seq.codexLogin!.model, shard.consumers?.completed()))) return false
+  }
+  return scanFileForValues(seq.run.log.path, [...seq.codexSecrets].map(value => Buffer.from(value))).kind === 'clean'
+}
+
+async function finishCodexTrack(seq: RunSequence): Promise<void> {
+  const login = seq.codexLogin
+  if (!login || seq.codexLoginReleased) return
+  // close() forbids further storage operations. Finish every active bridge first.
+  for (const shard of seq.shards) {
+    if (shard.start && shard.assignment.assigned.some(isCodexScript)) {
+      await endShard(seq, shard, { kind: 'kill' }, seq.state.firstStop ? stoppedCauseOf(seq.state.firstStop) : null)
     }
   }
-  // Ordinary evidence can still be changing. Scan the retired login shard
-  // and the runner log now; the final whole-run scan uses this same token set.
-  switchOnRunnerLogRedaction(seq.run.log, seq.codexSecrets)
-  const leaks = loginShards.filter(shard => shard.start !== null).flatMap(shard =>
-    secretScan(shardSubdirectoryPath(seq.run.runDir, shard.assignment.shard), seq.codexSecrets, null, seq.run.log))
-  const logScan = scanFileForValues(join(seq.run.runDir, RUNNER_LOG_FILE_NAME), [...seq.codexSecrets].map(value => Buffer.from(value, 'utf8')))
-  if (logScan.kind !== 'clean') leaks.push(integrityFailure('secret-scan', 'Codex runner log scan failed', null))
-  if (leaks.length) seq.internalErrorLine = internalErrorFailureLine('Codex login secret scan failed')
-  if (seq.codexRetired) {
-    seq.codexLogin.release()
+  try {
+    seq.codexClosing = true
+    await login.close({
+      async retire() {
+        await verifyCodexRetirement(seq)
+        return seq.codexRetired && !seq.codexFailed
+      },
+      async scan() { return cleanCodexEvidence(seq) },
+    })
     seq.codexLoginReleased = true
-  }
+  } catch { failCodex(seq) }
 }
 
 /** Verify this checkout's checker before running it, with no network or login.
  * The probe and the later credentialed run must name the same immutable image. */
-export function codexProbeArgs(root: string, imageId: string): string[] {
+export function codexProbeArgs(root: string, imageId: string, env: ChildEnvironmentSource = process.env): string[] {
+  const inputs = checkBuildInputs(env, root)
+  if (!inputs.ok) throw new Error(inputs.reason)
   const source = join(root, 'docker/install-real-codex.sh')
   if (!lstatEvidenceEntry(source).isFile()) throw new Error('Codex installer is not a regular file')
-  const digest = createPackageHash('sha256').update(readFileSync(source)).digest('hex')
+  const digest = createPackageHash('sha256').update(readRunnerBytes(source)).digest('hex')
   return ['--network=none', '--pull=never', '--read-only', '--user', 'testuser', '--entrypoint', '/bin/bash',
     imageIdOperand(imageId), '-euc', [
       'checker=/opt/cscb-ci/install-real-codex.sh',
@@ -16644,15 +16977,25 @@ async function runCodexTrack(seq: RunSequence, pinnedId: string, tarballPath: st
   const waitingAt = deps.clock.now()
   try {
     if (!deps.codexLogin) throw new Error('Codex login dependencies unavailable')
-    seq.codexLogin = await acquireCodexLogin({ env: deps.env, uid: deps.uid, deps: deps.codexLogin, cancelled: () => runStopRecorded(seq) })
-    for (const value of seq.codexLogin.secretValues()) seq.codexSecrets.add(value)
-    switchOnRunnerLogRedaction(seq.run.log, seq.codexSecrets)
+    seq.codexLogin = await acquireCodexLogin({
+      env: deps.env, uid: deps.uid, deps: deps.codexLogin, cancelled: () => runStopRecorded(seq),
+      retainSecrets(values) {
+        for (const value of values) {
+          seq.codexSecrets.add(value)
+          seq.codexSecrets.add(JSON.stringify(value).slice(1, -1))
+        }
+        switchOnRunnerLogRedaction(seq.run.log, seq.codexSecrets)
+        deps.retainCodexSecrets?.([...seq.codexSecrets])
+      },
+    })
     seq.say(`recorded: codex-model ${seq.codexLogin.model}`)
+    seq.codexRetired = false
     const survivors = await runDocker(seq.docker, codexLoginContainerListArgs())
     assertNoCodexLoginContainers(survivors.exitCode, dockerText(survivors.stdout))
+    seq.codexRetired = true
     if (runStopRecorded(seq)) return
     const probe = `${shardContainerName(seq.owner, 1)}-uid`
-    const probeArgs = codexProbeArgs(deps.worktreeRoot, pinnedId)
+    const probeArgs = codexProbeArgs(deps.worktreeRoot, pinnedId, deps.env)
     try {
       const uid = await runDocker(seq.docker, ['docker', 'run', '--name', probe, ...dockerLabelArguments(shardContainerLabels(seq.owner)), '--memory', String(SHARD_MEMORY_CAP_BYTES), '--memory-swap', String(SHARD_MEMORY_CAP_BYTES), '--cpus', String(CPUS_PER_SHARD), '--pids-limit', String(SHARD_PIDS_LIMIT), ...probeArgs])
       seq.codexNative = parseCodexProbe(pinnedId, deps.uid, uid.exitCode, dockerText(uid.stdout))
@@ -16665,11 +17008,13 @@ async function runCodexTrack(seq: RunSequence, pinnedId: string, tarballPath: st
     for (const shard of shards) {
       if (runStopRecorded(seq)) break
       await startOneShard(seq, shard, pinnedId, tarballPath, secrets)
-      if (shard.start?.start.kind !== 'started') continue
+      if (shard.start?.start.kind !== 'started') { failCodex(seq); break }
       while (!shard.ended && !runStopRecorded(seq)) await new Promise<void>(resolve => seq.waiters.push(resolve))
+      if (seq.codexFailed) break
     }
   } catch (error) {
-    if (!runStopRecorded(seq)) {
+    if (seq.codexLogin && !seq.codexRetired) failCodex(seq)
+    else if (!runStopRecorded(seq)) {
       seq.internalErrorLine = internalErrorFailureLine(dependencyErrorText(error))
       seq.say(seq.internalErrorLine)
     }
@@ -16794,8 +17139,147 @@ async function buildAndStartShards(seq: RunSequence): Promise<SequencePartOutcom
   return runStopRecorded(seq) ? TO_END_OF_RUN : GO_ON
 }
 
+/** Bind a real activation to the driver identity before it receives a login.
+ * The driver creates this one nonsecret label in its private home and keeps
+ * it through finish. Reusing the same directory never reuses the grant. */
+function hasConsumerLabel(dir: string, expected: string): boolean {
+  const fd = openScannedFile(join(dir, '.cscb-consumer'), scanFsConstants.O_RDONLY | scanFsConstants.O_NOFOLLOW | scanFsConstants.O_NONBLOCK)
+  try {
+    const st = statScannedFile(fd)
+    if (!st.isFile() || st.nlink !== 1 || st.uid !== process.getuid!() || (st.mode & 0o777) !== 0o600 || st.size !== expected.length) return false
+    const bytes = Buffer.alloc(expected.length + 1)
+    return readScannedFile(fd, bytes, 0, bytes.length, null) === expected.length &&
+      bytes.subarray(0, expected.length).equals(Buffer.from(expected))
+  } finally { closeScannedFile(fd) }
+}
+
+export function trackCodexConsumers(login: CodexLoginLease, script: string, trial = 0) {
+  let active: string | undefined, expected = codexConsumers(script, trial)
+  const acknowledged: string[] = []
+  const control: CodexLoginLease = {
+    ...login,
+    start(volume, io) {
+      const session = login.start(volume, io)
+      function requireLabel(home: string) {
+        const instance = expected[acknowledged.length]
+        if (!instance) return login.fail()
+        try {
+          const pin = volume.home(home)
+          try {
+            if (hasConsumerLabel(pin.dir, `${script}:${trial}:${instance}`)) return instance
+          } finally { pin.close() }
+        } catch { /* only the fixed refusal crosses the boundary */ }
+        return login.fail()
+      }
+      return {
+        ...session,
+        activate(home) {
+          if (active) return login.fail()
+          requireLabel(home)
+          session.activate(home)
+          active = home
+        },
+        finish(home, stopped) {
+          if (active !== home) return login.fail()
+          const instance = requireLabel(home)
+          session.finish(home, stopped)
+          active = undefined
+          acknowledged.push(instance)
+        },
+      }
+    },
+  }
+  return {
+    control,
+    complete: () => !active && expected.length > 0 && expected.length === acknowledged.length,
+    completed: () => active ? -1 : acknowledged.length,
+    next(nextScript?: string, nextTrial = 0) {
+      if (active || !expected.length || expected.length !== acknowledged.length) return login.fail()
+      script = nextScript ?? ''
+      trial = nextTrial
+      expected = codexConsumers(script, trial)
+      acknowledged.length = 0
+    },
+  }
+}
+
+async function codexControl(seq: RunSequence, argv: string[]): Promise<string> {
+  const result = await seq.deps.spawn({
+    argv, env: seq.docker.env, cwd: seq.deps.worktreeRoot, ownProcessGroup: true,
+    maxOutputBytes: 256 * 1024, timeoutMs: 5000,
+  }).result
+  if (result.exitCode !== 0 || result.stderr) throw new Error(CODEX_LOGIN_RECOVERY)
+  return dockerText(result.stdout)
+}
+
+async function connectCodexShard(seq: RunSequence, shard: ShardRun, target: ShardStartResult): Promise<LoginBridge> {
+  const { inspection: inspected, start, containerId: id } = target
+  const cap = SHARD_MEMORY_CAP_BYTES + CODEX_EXTRA_MEMORY_BYTES
+  const login = seq.codexLogin!
+  const expected = start.mounts
+  if (!id || !inspected || inspected.name !== target.containerName || inspected.imageId !== seq.codexNative?.imageId ||
+      inspected.labels[OWNER_LABEL] !== formatOwner(seq.owner) || inspected.labels['cscb.codex-login'] !== 'true' ||
+      inspected.codexTmpfs !== CODEX_TMPFS || inspected.autoRemove || inspected.privileged ||
+      sharedNamespace(inspected.networkMode) || sharedNamespace(inspected.pidMode) || sharedNamespace(inspected.ipcMode) ||
+      inspected.memoryBytes !== cap || inspected.memorySwapBytes !== cap || inspected.pidsLimit !== SHARD_PIDS_LIMIT ||
+      inspected.nanoCpus !== CPUS_PER_SHARD * 1e9 || expected.length !== 4 || inspected.mounts.length !== 4 ||
+      expected.some(m => !inspected.mounts.some(actual => m.target === actual.target && m.source === actual.source && m.readOnly === actual.readOnly))) {
+    return login.fail()
+  }
+  const state = await inspectContainerState(seq.docker, id)
+  if (!state.ok || !state.value?.running || state.value.id !== id || state.value.labels[OWNER_LABEL] !== formatOwner(seq.owner)) return login.fail()
+  const scripts = shard.assignment.assigned.filter(isCodexScript)
+  if (scripts.length !== 1) return login.fail()
+  shard.consumers = trackCodexConsumers(login, scripts[0]!)
+  return (seq.deps.serveCodexLogin ?? serveCodexLogin)(shard.consumers.control, '/tmp', {
+    pids: async () => codexLoginPids(await codexControl(seq, ['docker', 'top', id, '-eo', 'pid,uid,comm'])),
+    cancelled: () => runStopRecorded(seq) || shard.ending !== null,
+    now: () => seq.deps.clock.now(), sleep: ms => clockDelay(seq.deps.clock, ms),
+  })
+}
+
+/** The normal end marker is written only after the runner's final process
+ * cleanup. Ask the still-live container to seal before SIGKILL. Never assert
+ * a stopped writer on the strength of a timeout, signal or absent process. */
+async function sealCodexShard(seq: RunSequence, shard: ShardRun, target: ShardStartResult): Promise<void> {
+  let bridge: LoginBridge | undefined
+  try {
+    bridge = await shard.bridge
+    if (!bridge || !target.containerId) throw new Error()
+    seq.codexLogin!.collect()
+    const result = shard.resultFileAtFinalReading
+    if (!result || !resultFileHoldsEndMarker(result) || shard.finalReading?.running !== true) throw new Error()
+    await codexControl(seq, ['docker', 'exec', '--user', 'testuser', target.containerId,
+      'bun', '/ci-live/lib/codex-login-bridge.ts', 'seal', '/tmp'])
+    if (result.kind === 'events' && result.events.some(row => row.kind === 'end' && row.result === 'pass' &&
+        isCodexScript(row.fileName)) && !shard.consumers!.complete()) throw new Error()
+  } catch { failCodex(seq) }
+  finally {
+    try { await bridge?.close() } catch { failCodex(seq) }
+  }
+}
+
+async function checkCodexHandoff(seq: RunSequence, shard: ShardRun): Promise<void> {
+  await verifyCodexRetirement(seq)
+  postcheckCodex(seq)
+  const dir = shardSubdirectoryPath(seq.run.runDir, shard.assignment.shard)
+  // Keep only the closed projection before even a matching log can be
+  // discarded by the private scan. No untrusted failure line is retained.
+  const summary = protectedShardStatus(dir, shard.assignment.assigned, shard.resultFileAtFinalReading ?? { kind: 'missing' })
+  try {
+    if (!summary.safe || !seq.codexRetired || seq.codexFailed || !cleanCodexEvidence(seq)) throw new Error()
+  } catch {
+    failCodex(seq)
+    shard.withheld = { kind: 'readable', endMarker: false, inProgress: null, scripts: summary.scripts }
+    shard.resultFileAtFinalReading = { kind: 'missing' }
+    withholdBatch(dir, seq.run.runDir)
+  }
+}
+
 /** Starts one shard (shard management), tells the controller (fault injection), and arms its limit timer (scheduling) at its container's start. */
 async function startOneShard(seq: RunSequence, shard: ShardRun, pinnedId: string, tarballPath: string, secretValues: ReadonlySet<string>): Promise<void> {
+  if (!seq.state.checkTarball) throw new Error(UNSAFE_ENTRY_REASON)
+  seq.state.checkTarball(tarballPath)
   const k = shard.assignment.shard
   const controller = seq.controller
   if (shard.assignment.assigned.some(isCodexScript)) {
@@ -16805,7 +17289,8 @@ async function startOneShard(seq: RunSequence, shard: ShardRun, pinnedId: string
   }
   const result = await startShard(seq.deps, {
     keepGoing: seq.validated.invocation.keepGoing,
-    performanceLockSource: seq.performanceLockSource ?? undefined,
+    performanceLockSource: seq.performanceLock?.path,
+    performanceLockFd: seq.performanceLock?.fd,
     owner: seq.owner,
     runDir: seq.run.runDir,
     assignment: shard.assignment,
@@ -16824,6 +17309,9 @@ async function startOneShard(seq: RunSequence, shard: ShardRun, pinnedId: string
     log: seq.run.log,
   })
   shard.start = result
+  if (shard.assignment.assigned.some(isCodexScript) && result.start.kind === 'started') {
+    shard.bridge = connectCodexShard(seq, shard, result)
+  }
   controller?.noteShardStart(result.start)
   if (result.start.kind === 'started' && !runStopRecorded(seq) && !seq.endOfRunStarted) {
     shard.limitTimer = armShardLimitTimer({
@@ -16836,6 +17324,7 @@ async function startOneShard(seq: RunSequence, shard: ShardRun, pinnedId: string
     })
   }
   wakeRunSequence(seq)
+  if (shard.bridge) await shard.bridge
 }
 
 /** The shard record of shard k; undefined for none. */
@@ -16886,10 +17375,16 @@ function endShard(seq: RunSequence, shard: ShardRun, requested: RetirementReason
         shard.fixedByStop = by
       }
     }
+    const codex = shard.assignment.assigned.some(isCodexScript)
+    if (codex) await sealCodexShard(seq, shard, target)
     shard.retirement = await seq.retirer.retire(target, reason)
+    if (codex) await checkCodexHandoff(seq, shard)
     seq.say(`${SHARD_DIR_PREFIX}${k}: retired (${shard.retirement.reason.kind})`)
   })()
-    .catch((err: unknown) => sayError(seq, err, `ending ${SHARD_DIR_PREFIX}${k}`))
+    .catch((err: unknown) => {
+      if (shard.assignment.assigned.some(isCodexScript)) failCodex(seq)
+      else sayError(seq, err, `ending ${SHARD_DIR_PREFIX}${k}`)
+    })
     .finally(() => {
       shard.ended = true
       wakeRunSequence(seq)
@@ -17036,6 +17531,10 @@ export async function runAfterValidation(deps: RunnerDeps, run: RunContext, vali
   } finally {
     releaseAdmissionLock(seq)
     releasePerformanceBuildLock(seq)
+    if (seq.performanceLock) {
+      try { closeScannedFile(seq.performanceLock.fd) } catch { /* read-only, never locked */ }
+      seq.performanceLock = null
+    }
     // Preserve the last-resort retirement even when an end-file dependency
     // throws. Ordinary work may now exist before the login lease is acquired.
     for (const shard of seq.shards) {
@@ -17142,7 +17641,7 @@ function shardEndOf(seq: RunSequence, shard: ShardRun, samples: readonly Sample[
     exitCode: reading?.exitCode ?? null,
     oomLine: oomLineOf(k, oom),
   }
-  const outcome = readShardOutcome(base, dir)
+  const outcome = shard.withheld ? decideShardOutcome(base, shard.withheld, false) : readShardOutcome(base, dir)
   return { evidence: { ...base, endedNormally: outcome.endedNormally, end: outcome.end }, outcome, oom }
 }
 
@@ -17158,7 +17657,9 @@ function readRunModes(runDir: string, tarballPath: string | null): RunModes {
     }
   }
   const shardDirs: Record<string, number> = {}
-  const names = listRunDirEntries(runDir)
+  const listed = readStrictNames(runDir)
+  if (!listed.ok) throw new Error(listed.reason)
+  const names = listed.names
     .filter((name) => INTEGRITY_SHARD_DIR_PATTERN.test(name))
     .sort((a, b) => Number(a.slice(SHARD_DIR_PREFIX.length)) - Number(b.slice(SHARD_DIR_PREFIX.length)))
   for (const name of names) {
@@ -17198,6 +17699,7 @@ function capReportOf(seq: RunSequence, passed: boolean, shards: readonly CapShar
 interface EndFiles {
   readonly verdict: string
   readonly results: Results | null
+  readonly scriptFailureOnly?: boolean
 }
 
 /**
@@ -17253,6 +17755,7 @@ function composeEndFiles(seq: RunSequence, integrity: IntegrityChecksResult, rep
 
   let ranked: readonly Failure[]
   let verdict: string
+  let scriptFailureOnly = false
   try {
     ranked = rankFailures(sources)
     verdict = buildVerdictLine({
@@ -17265,6 +17768,9 @@ function composeEndFiles(seq: RunSequence, integrity: IntegrityChecksResult, rep
         shards: ends.map(end => end.evidence),
       },
     })
+    // The public results omit failure classes. Never infer safety from a FAIL line.
+    scriptFailureOnly = ranked.length > 0 && ranked.every(f => f.failureClass.kind === 'script') &&
+      outcomes.every(outcome => outcome.endedNormally)
   } catch (err) {
     sayError(seq, err, 'the verdict line')
     ranked = [...otherFailuresOf(sources), ...outcomes.flatMap((outcome) => outcome.failures)]
@@ -17311,7 +17817,7 @@ function composeEndFiles(seq: RunSequence, integrity: IntegrityChecksResult, rep
       },
     })
   try {
-    return { verdict, results: assemble(verdict) }
+    return { verdict, results: assemble(verdict), scriptFailureOnly }
   } catch (err) {
     sayError(seq, err, `assembling ${RESULTS_FILE_NAME}`)
     const fallback = fallbackVerdictLine(seq, err)
@@ -17407,9 +17913,22 @@ async function endOfRun(seq: RunSequence): Promise<number> {
   enterEndOfRunStep(seq, 'integrity')
   await verifyCodexRetirement(seq)
   postcheckCodex(seq)
-  if (seq.codexLogin && seq.shards.some(shard => shard.assignment.assigned.some(isCodexScript) && shard.retirement?.kind === 'retired' && (shard.retirement.removal.kind === 'failed' || shard.retirement.logSave.kind !== 'saved' || shard.retirement.kill.kind === 'failed'))) seq.internalErrorLine = internalErrorFailureLine('Codex shard retirement failed')
+  if (seq.codexFailed) seq.internalErrorLine = internalErrorFailureLine(CODEX_LOGIN_RECOVERY)
   const values = [...scannedSecretValues(deps.env, { baseBuildToken: state.baseBuildToken, latestCheckCredential: state.latestCheckCredential }), ...seq.codexSecrets, ...(seq.codexLoginReleased ? [] : seq.codexLogin?.secretValues() ?? [])]
-  const integrity = runEndOfRunIntegrity(seq, firingRecords, values)
+  // Late ordinary output can outlive Track B. Remove any raw login value
+  // before reading failure lines or composing the public report.
+  // No failure line, cached result or path from a rejected batch may be
+  // promoted by the ordinary integrity or results readers.
+  let protectedFailures: Failure[] | null = []
+  if (seq.codexSecrets.size) {
+    try { protectedFailures = scanBatch(run.runDir, seq.codexSecrets, state.tarballPath, run.log, true) }
+    catch { protectedFailures = null }
+    if (!protectedFailures || protectedFailures.length) failCodex(seq)
+  }
+  const withheld = protectedFailures === null
+  const checked = withheld ? { failures: [], skippedChecks: [] } : runEndOfRunIntegrity(seq, firingRecords, values)
+  const integrity = protectedFailures?.length
+    ? { ...checked, failures: [...checked.failures, integrityFailure('secret-scan', CODEX_LOGIN_RECOVERY, null)] } : checked
 
   // Step 3: the reservation, then the run's images.
   enterEndOfRunStep(seq, 'cleanup')
@@ -17430,19 +17949,24 @@ async function endOfRun(seq: RunSequence): Promise<number> {
   // Step 5: results.json and summary.txt. No wait from here to the verdict's
   // rename, so a stop can arrive only before step 5 or through a hook.
   enterEndOfRunStep(seq, 'results')
-  let files = composeEndFilesGuarded(seq, integrity, report)
-  writeEndFilesGuarded(seq, files, values)
+  const refusal = () => internalErrorVerdictLine(seq.validated.invocation, seq.runScripts.map(s => s.fileName), CODEX_LOGIN_RECOVERY)
+  let files = withheld ? { verdict: refusal(), results: null } : composeEndFilesGuarded(seq, integrity, report)
+  if (!withheld) writeEndFilesGuarded(seq, files, values)
   const stopWritten = state.firstStop
 
   // Step 6: verdict.txt, last; the two files again first when a stop came since step 5.
   enterEndOfRunStep(seq, 'verdict')
-  if (state.firstStop !== stopWritten) {
+  if (!withheld && state.firstStop !== stopWritten) {
     files = composeEndFilesGuarded(seq, integrity, report)
     writeEndFilesGuarded(seq, files, values)
   }
-  const lateLeaks = secretScan(run.runDir, values, state.tarballPath, run.log)
-  if (lateLeaks.length) {
-    files = composeEndFilesGuarded(seq, { ...integrity, failures: [...integrity.failures, ...lateLeaks] }, report)
+  const lateLeaks = scanBatch(run.runDir, values, state.tarballPath, run.log, seq.codexSecrets.size > 0)
+  if (withheld || (!lateLeaks && seq.codexSecrets.size)) {
+    failCodex(seq)
+    files = { verdict: refusal(), results: null }
+  } else if (!lateLeaks || lateLeaks.length) {
+    const failures = lateLeaks ?? [integrityFailure('secret-scan', UNSAFE_ENTRY_REASON, null)]
+    files = composeEndFilesGuarded(seq, { ...integrity, failures: [...integrity.failures, ...failures] }, report)
     writeEndFilesGuarded(seq, files, values)
   }
   const written = writeRedactedVerdictFile(run.runDir, files.verdict, values)
@@ -17452,6 +17976,10 @@ async function endOfRun(seq: RunSequence): Promise<number> {
   }
   seq.verdictRenamed = true
   sealRunnerLog(run.log)
+  if (files.scriptFailureOnly && seq.codexLoginReleased && !seq.codexFailed &&
+      !state.cleanupFailures.length && !integrity.skippedChecks.length && lateLeaks?.length === 0) {
+    deps.onCodexTestFailure?.()
+  }
   return VERDICT_WRITTEN_EXIT_STATUS
 }
 
@@ -17484,7 +18012,7 @@ function runEndOfRunIntegrity(seq: RunSequence, firingRecords: readonly FiringRe
       codexLoginSource: seq.codexLogin?.source,
       codexNative: seq.codexNative,
       codexModel: seq.codexLogin?.model,
-      performanceLockSource: seq.performanceLockSource,
+      performanceLockSource: seq.performanceLock?.path,
       shards,
       pinnedImageId: state.images.pinnedId,
       packageSha256: state.packageSha256,

@@ -27,27 +27,34 @@
  *   file that is there but is no JSON object is not runnable, never read as
  *   empty (only a missing one loads empty).
  *
- * Every file operation goes through the in-memory `memSecureFs`, except one
- * round trip on the real file system in a mkdtempSync directory. Tokens are
- * sentinel-bearing fakes; captured errors and files are leak-checked.
+ * Round trips, login overlap and inventory checks use private temporary
+ * directories. Other cases use memSecureFs. Tokens are sentinel-bearing
+ * fakes and captured errors and files are leak-checked.
  *
  * SPDX-License-Identifier: MIT
  */
 
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, readdirSync, rmSync, statSync, chmodSync, mkdirSync } from 'node:fs'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
+import * as nodeFs from 'node:fs'
+import { linkSync, renameSync, mkdtempSync, readdirSync, rmSync, statSync, chmodSync, mkdirSync, realpathSync,
+  symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { AppsStateFile, emptyAppsState, MalformedAppsStateError, parseAppsState, recordedAppIds, serializeAppsState } from '../ci-live/lib/apps-state.ts'
+import { readCodexLogin } from '../ci-live/lib/codex-login.ts'
 import { parseMailboxFile, type MailboxConfig } from '../ci-live/lib/mailbox.ts'
-import { dryRunLockFile, hostCredentialsFile, livePathsIn, mountedCredentialsFile, realRunLockFile, resolveConfigDir } from '../ci-live/lib/paths.ts'
+import { dryRunLockFile, hostCredentialsFile, livePathsIn, mountedCredentialsFile, PASSWORD_ENV, realRunLockFile, resolveConfigDir } from '../ci-live/lib/paths.ts'
+import { credentialsFileName } from '../ci-live/lib/personas.ts'
 import { Redactor, REDACTED_SECRET } from '../ci-live/lib/redact.ts'
 import {
+  assertLiveCredentials,
+  assertPersonaFile,
   assertPrivate,
   DryRunSecretAccessError,
   ensurePrivateDir,
   isInside,
+  LIVE_LOGIN_OVERLAP,
   LOOSE_MODES_NOTE,
   MissingSecretError,
   nodeSecureFs,
@@ -56,11 +63,17 @@ import {
   readPrivateFile,
   SecretStore,
   SignInCodeNeededError,
+  UNSAFE_LIVE_CREDENTIALS,
+  UNSAFE_PASSWORD,
   writePrivateFile,
   type SecureFs,
 } from '../ci-live/lib/secrets.ts'
+import { withLoginReadSpies } from './test-helpers/login-read-spies.ts'
 import { memSecureFs, type MemSecureFs } from './test-helpers/ci-live.ts'
-import { APP_TOKEN_PREFIX, assertNoLeak, BOT_TOKEN_PREFIX, fakeToken, LEAK_SENTINEL } from './test-helpers/credentials.ts'
+import { APP_TOKEN_PREFIX, assertNoLeak, BOT_TOKEN_PREFIX, fakeToken, formEncodedJsonToken, LEAK_SENTINEL, writeCredentialsFile } from './test-helpers/credentials.ts'
+import { liveCodexGrant } from './test-helpers/ci-live-grant.ts'
+import { makeFifo, mkfifoAvailable } from './test-helpers/fifo.ts'
+import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -111,12 +124,11 @@ function looseRule(mode: string, chmod: string): string {
 
 /** Run `fn` and return what it threw (failing when it returns). */
 function thrown(fn: () => unknown): Error {
-  try {
-    fn()
-  } catch (err) {
-    return err as Error
-  }
-  throw new Error('expected a throw')
+  let error: unknown
+  try { fn() } catch (e) { error = e }
+  assertNoLeak(error)
+  expect(error).toBeInstanceOf(Error)
+  return error as Error
 }
 
 // ---------------------------------------------------------------------------
@@ -196,7 +208,7 @@ describe('writePrivateFile', () => {
     const mem = memSecureFs()
     mem.seed('/cfg/secret', 'previous')
     mem.failNext(op)
-    expect(() => writePrivateFile(mem.fs, '/cfg/secret', PASSWORD)).toThrow('EIO')
+    expect(thrown(() => writePrivateFile(mem.fs, '/cfg/secret', PASSWORD)).message).toContain('EIO')
     expect(mem.files.get('/cfg/secret')).toEqual({ data: 'previous', mode: 0o600 })
     expect([...mem.files.keys()]).toEqual(['/cfg/secret'])
   })
@@ -204,7 +216,7 @@ describe('writePrivateFile', () => {
   test('refuses to write into a directory that is not private', () => {
     const mem = memSecureFs()
     mem.seed('/cfg/x', 'x', 0o600, 0o755)
-    expect(() => writePrivateFile(mem.fs, '/cfg/secret', PASSWORD)).toThrow(NotRunnableError)
+    expect(thrown(() => writePrivateFile(mem.fs, '/cfg/secret', PASSWORD))).toBeInstanceOf(NotRunnableError)
     expect(mem.files.has('/cfg/secret')).toBe(false)
   })
 
@@ -226,7 +238,7 @@ describe('writePrivateFile', () => {
       expect(readdirSync(join(dir, 'config', 'credentials'))).toEqual(['persona_a-credentials.json'])
       mkdirSync(join(dir, 'shared'))
       chmodSync(join(dir, 'shared'), 0o755)
-      expect(() => writePrivateFile(nodeSecureFs, join(dir, 'shared', 'x'), PASSWORD)).toThrow(NotRunnableError)
+      expect(thrown(() => writePrivateFile(nodeSecureFs, join(dir, 'shared', 'x'), PASSWORD))).toBeInstanceOf(NotRunnableError)
       expect(readdirSync(join(dir, 'shared'))).toEqual([])
     })
   })
@@ -263,6 +275,323 @@ describe('config dir layout', () => {
 // SecretStore: reads
 // ---------------------------------------------------------------------------
 
+describe('SecretStore login separation', () => {
+  let home: string
+  beforeEach(() => { home = realpathSync(mkdtempSync(join(tmpdir(), 'live-secrets-'))) })
+  afterEach(() => { rmSync(home, { recursive: true, force: true }) })
+
+  test.each(['credentials', 'staged', 'ancestor', 'descendant', 'login alias', 'credentials alias',
+    'human password alias', 'second password', 'second parent alias', 'default home', 'env wins', 'separate alias'] as const)(
+    'checks %s before reading passwords', kind => {
+      const paths = livePathsIn(join(home, 'live')), alias = join(home, 'alias')
+      let login = join(home, 'login')
+      if (kind === 'credentials' || kind === 'login alias') login = paths.credentialsDir
+      if (kind === 'staged') login = paths.stagedCredentialsDir
+      if (kind === 'ancestor') login = paths.configDir
+      if (kind === 'descendant') login = join(paths.credentialsDir, 'login')
+      if (kind === 'default home') login = join(home, '.codex')
+      for (const dir of [paths.configDir, login, paths.stagedCredentialsDir]) mkdirSync(dir, { recursive: true, mode: 0o700 })
+      if (kind === 'credentials alias') symlinkSync(login, paths.credentialsDir)
+      else mkdirSync(paths.credentialsDir, { recursive: true, mode: 0o700 })
+      const auth = join(login, 'auth.json')
+      writeFileSync(auth, fakeToken('', 'private-login'), { mode: 0o600 })
+      if (kind === 'human password alias') symlinkSync(auth, paths.passwordFile)
+      symlinkSync(kind === 'separate alias' ? paths.configDir : login, alias)
+      const env = { HOME: home, CODEX_HOME: kind === 'default home' ? '' : kind === 'login alias' ? alias : login,
+        SECOND_PW: kind === 'env wins' ? PASSWORD : '' }
+      const reads: string[] = []
+      const store = new SecretStore({ paths, env, redactor: new Redactor(), dryRun: false, realConfigDir: paths.configDir,
+        fs: { ...nodeSecureFs, readFile(path) { reads.push(path); return nodeSecureFs.readFile(path) } } })
+      const second = { email: EMAIL, password_env: 'SECOND_PW', password_file: kind === 'second parent alias' ? join(alias, 'auth.json') : auth }
+      if (kind === 'env wins' || kind === 'separate alias') {
+        store.assertLayoutPrivate()
+        if (kind === 'separate alias') {
+          second.password_file = join(alias, 'second')
+          writeFileSync(second.password_file, PASSWORD, { mode: 0o600 })
+        }
+        expect(store.readSecondPassword(second) === PASSWORD).toBe(true)
+        expect(reads).toEqual(kind === 'env wins' ? [] : [second.password_file])
+        assertNoLeak(reads)
+        return
+      }
+      const password = kind === 'second password' || kind === 'second parent alias' || kind === 'default home'
+      if (password) store.assertLayoutPrivate()
+      let error: unknown
+      try {
+        if (password) store.readSecondPassword(second)
+        else store.assertLayoutPrivate()
+      } catch (e) { error = e }
+      assertNoLeak({ error, reads })
+      expect(reads).toEqual([])
+      expect(error instanceof NotRunnableError).toBe(true)
+      expect(String(error)).toBe('NotRunnableError: ' + LIVE_LOGIN_OVERLAP)
+      expect(String(error)).not.toContain(home)
+      if (!password) expect(store.accessed).toEqual([])
+    })
+
+  function denied(call: () => unknown, message: string) {
+    const error = thrown(call)
+    expect(error).toBeInstanceOf(NotRunnableError)
+    expect(error.message).toBe(message)
+    expect(error.cause).toBeUndefined()
+    expect(error).not.toHaveProperty('value')
+  }
+
+  // Use an ordinary leaf too. A basename-only auth.json refusal must not
+  // stand in for protecting both entire homes when an override is present.
+  test.each(['default', 'selected'] as const)('both login homes stay private with an override (%s)', async which => {
+    const env = { HOME: home, CODEX_HOME: join(home, 'selected') }
+    const login = which === 'default' ? join(home, '.codex') : env.CODEX_HOME
+    const paths = livePathsIn(join(home, 'live')), alias = join(home, 'alias')
+    for (const dir of [paths.configDir, login]) mkdirSync(dir, { mode: 0o700 })
+    symlinkSync(login, alias)
+    const store = new SecretStore({ paths, env, fs: nodeSecureFs, redactor: new Redactor(), dryRun: false, realConfigDir: paths.configDir })
+    const auth = join(login, 'auth.json')
+    writeFileSync(auth, fakeToken('', 'private-login'), { mode: 0o600 })
+    writeFileSync(join(login, 'private'), PASSWORD, { mode: 0o600 })
+    const outside = join(home, 'auth.json'), clean = join(home, 'clean')
+    writeFileSync(outside, PASSWORD, { mode: 0o600 })
+    writeFileSync(clean, 'harmless calibration')
+    await withLoginReadSpies(clean, reads => {
+      for (const dir of [login, alias]) {
+        paths.credentialsDir = dir
+        denied(() => store.assertLayoutPrivate(), LIVE_LOGIN_OVERLAP)
+        paths.credentialsDir = join(paths.configDir, 'credentials')
+        for (const file of ['private', 'auth.json']) {
+          paths.passwordFile = join(dir, file)
+          denied(() => store.readPassword(), LIVE_LOGIN_OVERLAP)
+          denied(() => store.readSecondPassword({ email: EMAIL, password_file: paths.passwordFile }), LIVE_LOGIN_OVERLAP)
+        }
+        paths.passwordFile = join(paths.configDir, 'test_password')
+      }
+      denied(() => store.readSecondPassword({ email: EMAIL, password_file: outside }), LIVE_LOGIN_OVERLAP)
+      expect(store.accessed).toEqual([])
+      expect(reads()).toBe(0)
+    })
+  })
+
+  test.each(['OPENAI', 'CODEX', 'ANTHROPIC', 'TOKEN', 'KEY', 'SECRET', 'AUTH', 'CREDENTIAL', 'CREDENTIALS', 'BEARER', 'PAT',
+    'OPENAIKEYBACKUP', 'TOKENCODEXBACKUP', 'REFRESHTOKENBACKUP'])(
+    'rejects %s password selectors before lookup', family => {
+      const name = 'TEST_' + family + '_' + LEAK_SENTINEL
+      let lookups = 0
+      const h = makeStore({ env: { HOME: home, get [name]() { lookups++; return PASSWORD } } })
+      h.mem.seed(h.paths.passwordFile, PASSWORD)
+      denied(() => h.store.readSecondPassword({ email: EMAIL, password_env: name, password_file: h.paths.passwordFile }),
+        'Use a dedicated Slack password source, never a login or another credential.')
+      expect(lookups).toBe(0)
+      expect(h.mem.ops).toEqual([])
+    })
+
+  function form(input: string) {
+    const url = 'https://example.invalid/login?' + new URLSearchParams({ data: input })
+    expect(new URL(url).searchParams.get('data') === input).toBe(true)
+    return url
+  }
+
+  // The first percent escape decodes to another escape until the last layer yields "A".
+  function encodedLetter(layers: number) {
+    return '%' + '25'.repeat(layers - 1) + '41'
+  }
+
+  test('the store returns a clean password at the 16-layer limit byte for byte', () => {
+    const value = PASSWORD + '+' + encodedLetter(16)
+    const h = makeStore({ env: { HOME: home, [PASSWORD_ENV]: value } })
+    expect(h.store.readPassword() === value).toBe(true)
+    assertNoLeak(h.redactor.redact(value))
+  })
+
+  test('a credential name split between password file reads is still refused', () => {
+    const paths = livePathsIn(join(home, 'live'))
+    mkdirSync(paths.configDir, { mode: 0o700 })
+    writeFileSync(paths.passwordFile, 'OPENAI_API_KEY=' + fakeToken('', 'split'), { mode: 0o600 })
+    const store = new SecretStore({ paths, env: { HOME: home }, fs: nodeSecureFs,
+      redactor: new Redactor(), dryRun: false, realConfigDir: paths.configDir })
+    const read = nodeFs.readSync
+    const partial = spyOn(nodeFs, 'readSync').mockImplementationOnce((fd, bytes) => read(fd, bytes, 0, 'OPENAI_AP'.length, 0))
+    try {
+      denied(() => store.readPassword(), UNSAFE_PASSWORD)
+      expect(partial.mock.calls.length).toBeGreaterThan(1)
+      expect(store.accessed).toEqual([paths.passwordFile])
+    } finally { partial.mockRestore() }
+  })
+
+  for (const route of ['human env', 'second env', 'human file', 'second file']) {
+    test.each(['Slack token', 'login', 'escaped grant', 'escaped token', 'padded API key', 'stringified grant',
+      'stringified Unicode grant', 'OPENAI_API_KEY', 'CODEX_API_KEY', 'CI_OPENAI_API_KEY', 'OPENAI_API_KEY_BACKUP',
+      'simple assignment', 'padded assignment', 'suffixed field', 'wrapped suffixed field', 'mixed separators',
+      'login with separator whitespace', 'form login with separator whitespace', 'form compact login', 'component login',
+      'form known value', 'component known value', 'form registered value', 'TEAMCODEXTOKENBACKUP', '17 layers',
+      'form-encoded JSON ambient value', 'form-encoded JSON registered value',
+      'registered refresh', 'later credential', 'later credential with punctuation'] as const)(`rejects %s in password values (${route})`, async kind => {
+      const selected = join(home, 'selected'), clean = join(home, 'clean')
+      const env: Record<string, string> = { HOME: home, CODEX_HOME: selected }
+      for (const dir of [join(home, '.codex'), selected]) {
+        mkdirSync(dir, { mode: 0o700 })
+        writeFileSync(join(dir, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: fakeToken('', 'private-login') }), { mode: 0o600 })
+      }
+      writeFileSync(clean, 'harmless calibration')
+      const { store, redactor, mem, paths } = makeStore({ env, configDir: join(home, 'live') })
+      const opaque = fakeToken('', 'opaque-password')
+      const { known: punctuated, form: mixedForm } = formEncodedJsonToken()
+      const grant = JSON.stringify({ OPENAI_API_KEY: opaque })
+      const spaced = grant.replace('":', '" :')
+      let value: string
+      switch (kind) {
+        case 'Slack token': value = creds().bot_token; break
+        case 'login': value = JSON.stringify(liveCodexGrant(fakeToken('', 'access-password-g1z'))); break
+        case 'escaped grant': value = JSON.stringify({ access_token: opaque }).replace('_', '\\u005f'); break
+        case 'escaped token': value = JSON.stringify({ value: creds().app_token }).replace('x', '\\u0078'); break
+        case 'simple assignment': value = 'OPENAI_API_KEY=' + opaque; break
+        case 'padded assignment': value = 'OPENAI_API_KEY=' + JSON.stringify('  ' + opaque + '  '); break
+        case 'suffixed field': value = JSON.stringify({ OPENAI_API_KEY_BACKUP: opaque }); break
+        case 'wrapped suffixed field': value = JSON.stringify({ message: grant.replace('KEY', 'KE\\u0059_BACKUP') }); break
+        case 'mixed separators': value = 'backup-aCcEsS. _tOkEn-copy=' + opaque; break
+        case 'padded API key':
+        case 'login with separator whitespace': {
+          value = kind === 'padded API key' ? JSON.stringify({ OPENAI_API_KEY: `  ${opaque}  ` }) : spaced
+          const sample = join(home, 'sample')
+          writeFileSync(sample, value, { mode: 0o600 })
+          expect(readCodexLogin(sample).bytes?.equals(Buffer.from(value))).toBe(true)
+          break
+        }
+        case 'stringified grant': value = JSON.stringify({ message: grant }); break
+        case 'stringified Unicode grant': value = JSON.stringify({ message: grant.replaceAll('_', '\\u005f') }); break
+        case 'form login with separator whitespace': value = form(spaced); break
+        case 'form compact login': value = form(grant); break
+        case 'component login': value = encodeURIComponent(grant); break
+        case 'form known value':
+        case 'component known value':
+          env.OPENAI_API_KEY = opaque + ' internal space'
+          value = kind === 'form known value' ? form(env.OPENAI_API_KEY) : encodeURIComponent(env.OPENAI_API_KEY)
+          break
+        case 'form registered value':
+          // Raw + represents a space while %2B must survive this layer as a literal plus.
+          redactor.addSecret(opaque + '\t  + word')
+          value = form(opaque + ' + word')
+          break
+        case 'form-encoded JSON ambient value':
+        case 'form-encoded JSON registered value':
+          // After form decoding, unescape the quote without turning the restored plus into a space.
+          if (kind === 'form-encoded JSON ambient value') env.OPENAI_API_KEY = punctuated
+          else redactor.addSecret(punctuated)
+          value = mixedForm
+          expect(JSON.parse(new URLSearchParams(value).get('note')!) === punctuated).toBe(true)
+          break
+        case '17 layers': value = opaque + encodedLetter(17); break
+        case 'registered refresh':
+          value = liveCodexGrant(fakeToken('', 'access-password-g2z')).tokens.refresh_token
+          redactor.addSecret(value)
+          break
+        case 'later credential': value = opaque; break
+        case 'later credential with punctuation': value = punctuated; break
+        default: env[kind] = `  ${opaque}  `; value = opaque
+      }
+
+      const human = route.startsWith('human'), fromEnv = route.endsWith('env')
+      const file = human ? paths.passwordFile : join(paths.configDir, 'second')
+      if (fromEnv) env[human ? PASSWORD_ENV : 'SECOND_PW'] = value
+      mem.seed(file, fromEnv ? PASSWORD : value)
+      const read = human ? () => store.readPassword()
+        : () => store.readSecondPassword({ email: EMAIL, password_env: fromEnv ? 'SECOND_PW' : undefined, password_file: file })
+      await withLoginReadSpies(clean, reads => {
+        const retry = kind === 'later credential' || kind === 'later credential with punctuation'
+        if (retry) {
+          // A password mask permits retries until another credential registers the same bytes.
+          expect(read() === value).toBe(true)
+          expect(read() === value).toBe(true)
+          const masked = redactor.redact(value)
+          assertNoLeak(masked)
+          expect(masked).toBe(REDACTED_SECRET)
+          redactor.addSecret(value)
+        }
+        denied(read, UNSAFE_PASSWORD)
+        const expected = fromEnv ? [] : retry ? [file, file, file] : [file]
+        expect(mem.reads).toEqual(expected)
+        expect(store.accessed).toEqual(expected)
+        expect(reads()).toBe(0)
+      })
+    })
+  }
+
+  function personas() {
+    const paths = livePathsIn(join(home, 'live'))
+    mkdirSync(paths.credentialsDir, { recursive: true, mode: 0o700 })
+    for (const letter of ['a', 'b', 'c'] as const) writeCredentialsFile(paths.credentialsDir, credentialsFileName(letter), creds(letter))
+    return { paths, dir: paths.credentialsDir, file: hostCredentialsFile(paths, 'b') }
+  }
+
+  test.each(['missing', 'extra name', 'invalid UTF-8', 'directory owner', 'file owner', 'directory mode', 'file mode',
+    'hard link', 'symlink', 'duplicate key', 'extra key', 'bot shape', 'app shape'] as const)(
+    'the live persona inventory refuses %s', fault => {
+      const { paths, dir, file } = personas()
+      const ordinary = join(home, 'ordinary')
+      if (fault === 'missing') rmSync(file)
+      if (fault === 'extra name') writeFileSync(join(dir, fakeToken('', 'stale')), PASSWORD, { mode: 0o600 })
+      if (fault === 'invalid UTF-8') {
+        const raw = Buffer.concat([Buffer.from(dir + '/'), Buffer.of(0x70, 0xff)])
+        writeFileSync(raw, PASSWORD, { mode: 0o600 })
+        expect(readdirSync(dir, { encoding: 'buffer' }).some(n => n.equals(Buffer.of(0x70, 0xff)))).toBe(true)
+        denied(() => nodeSecureFs.readdir(dir), UNSAFE_LIVE_CREDENTIALS)
+      }
+      if (fault === 'directory mode' || fault === 'file mode') chmodSync(fault === 'file mode' ? file : dir, 0o750)
+      if (fault === 'hard link') linkSync(file, ordinary)
+      if (fault === 'symlink') { renameSync(file, ordinary); symlinkSync(ordinary, file) }
+      if (fault === 'duplicate key') writeFileSync(file, JSON.stringify(creds()).replace('{', '{"bot_token":"' + creds('other').bot_token + '",'))
+      if (fault === 'extra key') writeFileSync(file, JSON.stringify({ ...creds(), private: PASSWORD }))
+      if (fault === 'bot shape' || fault === 'app shape') {
+        const key = fault === 'bot shape' ? 'bot_token' : 'app_token'
+        writeFileSync(file, JSON.stringify({ ...creds(), [key]: creds()[key] + '!' }))
+      }
+      if (fault === 'extra name' || fault === 'invalid UTF-8') {
+        const store = new SecretStore({ paths, env: { HOME: home }, fs: nodeSecureFs, redactor: new Redactor(), dryRun: false, realConfigDir: paths.configDir })
+        denied(() => store.assertLayoutPrivate(), UNSAFE_LIVE_CREDENTIALS)
+      }
+      if (fault === 'directory owner' || fault === 'file owner') {
+        // Change the reported owner of just this entry. The remaining files
+        // must still be acceptable if its own owner check is removed.
+        const stat = nodeFs.lstatSync(dir)
+        stat.uid++
+        const owner = fault === 'directory owner' ? spyOn(nodeFs, 'lstatSync').mockReturnValueOnce(stat)
+          : spyOn(process, 'getuid').mockReturnValue(stat.uid)
+        try {
+          denied(() => fault === 'directory owner' ? assertLiveCredentials(dir) : assertPersonaFile(file), UNSAFE_LIVE_CREDENTIALS)
+        } finally { owner.mockRestore() }
+      } else denied(() => assertLiveCredentials(dir), UNSAFE_LIVE_CREDENTIALS)
+    })
+
+  test('only D can wait in staging before provisioning', () => {
+    const { paths } = personas()
+    mkdirSync(paths.stagedCredentialsDir, { mode: 0o700 })
+    const store = new SecretStore({ paths, env: { HOME: home }, fs: nodeSecureFs, redactor: new Redactor(), dryRun: false, realConfigDir: paths.configDir })
+    writeCredentialsFile(paths.stagedCredentialsDir, credentialsFileName('d'))
+    store.assertLayoutPrivate()
+    assertPersonaFile(hostCredentialsFile(paths, 'd'))
+    writeCredentialsFile(paths.stagedCredentialsDir, credentialsFileName('a'))
+    denied(() => store.assertLayoutPrivate(), UNSAFE_LIVE_CREDENTIALS)
+  })
+
+  test.skipIf(!mkfifoAvailable())('the live persona inventory refuses a FIFO (requires mkfifo)', () => {
+    const { dir, file } = personas()
+    rmSync(file)
+    makeFifo(file)
+    chmodSync(file, 0o600)
+    const child = runInFakeHome({
+      home, input: dir, timeoutMs: 5000, tools: [], modulePath: join(import.meta.dir, '../ci-live/lib/secrets.ts'),
+      call: `
+        import { assertNoLeak } from ${JSON.stringify(join(import.meta.dir, 'test-helpers/credentials.ts'))}
+        let error
+        try { mod.assertLiveCredentials(input) } catch (e) { error = e }
+        assertNoLeak(error)
+        if (!(error instanceof mod.NotRunnableError) || error.message !== mod.UNSAFE_LIVE_CREDENTIALS) process.exit(1)
+      `,
+    })
+    assertNoLeak(child)
+    expect(child.observedHomedir).toBe(home)
+    expect(child.status).toBe(0)
+  }, 10_000)
+})
+
 describe('SecretStore reads', () => {
   test('readConfigTokens reads both tokens trimmed and registers them with the redactor', () => {
     const h = makeStore()
@@ -290,7 +619,6 @@ describe('SecretStore reads', () => {
     const err = thrown(() => h.store.readConfigTokens())
     expect([err instanceof NotRunnableError, err instanceof MissingSecretError]).toEqual([true, missing])
     expect(err.message).toBe(message)
-    assertNoLeak(err)
   })
 
   test('readPassword prefers CSCB_LIVE_TEST_PASSWORD and then never touches the file', () => {
@@ -343,7 +671,6 @@ describe('SecretStore reads', () => {
       expect(err).toBeInstanceOf(NotRunnableError)
       expect(err.message).toBe(message)
       expect(h.mem.reads).toEqual([])
-      assertNoLeak(err)
     })
 
     test('a code-only account (no password_env, no password_file) has no password: null, nothing read or touched', () => {
@@ -422,7 +749,6 @@ describe('SecretStore reads', () => {
       expect(err).toBeInstanceOf(NotRunnableError)
       expect(err.message).toContain(fragment)
       expect(err.message).not.toContain('Bad Domain!')
-      assertNoLeak(err)
     })
   })
 
@@ -452,7 +778,6 @@ describe('SecretStore reads', () => {
       h.mem.seed(hostCredentialsFile(h.paths, 'a'), JSON.stringify(creds()), 0o644)
       const err = thrown(() => h.store.readCredentials('a'))
       expect(err).toBeInstanceOf(NotRunnableError)
-      assertNoLeak(err)
     })
   })
 
@@ -493,7 +818,6 @@ describe('SecretStore reads', () => {
         `(${LOOSE_MODES_NOTE}); /cfg/test_password is not a regular file`,
     )
     expect([h.mem.reads, h.mem.ops.filter((op) => op.startsWith('chmod'))]).toEqual([[], []])
-    assertNoLeak(err)
   })
 
   describe('readMailbox (the test mailbox, mailbox.json)', () => {
@@ -531,7 +855,6 @@ describe('SecretStore reads', () => {
       expect(err.message).toBe(`${h.paths.mailboxJson} ${rule}`)
       expect(h.mem.reads).toEqual(read ? [h.paths.mailboxJson] : [])
       expect(h.redactor.secretCount).toBe(0)
-      assertNoLeak(err)
     })
 
     test('refuses a mailbox.json in a wide config dir before reading it', () => {
@@ -623,7 +946,7 @@ describe('SecretStore writes', () => {
     expect(h.mem.files.get(h.paths.storageState)?.mode).toBe(0o600)
     expect(state.load()).toBe('{"cookies":[]}')
     h.mem.files.get(h.paths.storageState)!.mode = 0o644
-    expect(() => state.load()).toThrow(NotRunnableError)
+    expect(thrown(() => state.load())).toBeInstanceOf(NotRunnableError)
   })
 })
 
@@ -650,7 +973,7 @@ describe('dry run: no real secret is touched', () => {
 
   test.each([REAL_DIR, `${REAL_DIR}/nested`])('a dry-run store pointed at %s refuses to be built', (configDir) => {
     const mem = memSecureFs()
-    expect(() => makeStore({ dryRun: true, configDir, mem })).toThrow(DryRunSecretAccessError)
+    expect(thrown(() => makeStore({ dryRun: true, configDir, mem }))).toBeInstanceOf(DryRunSecretAccessError)
     expect(mem.ops).toEqual([])
   })
 
@@ -676,6 +999,7 @@ describe('dry run: no real secret is touched', () => {
 
   test("a dry run's seed and reads stay in the temporary dir, ignoring the environment the store was not given", () => {
     const h = makeStore({ dryRun: true, configDir: '/tmp/dry/config' })
+    h.redactor.addSecret(PASSWORD, 'slack-password')
     h.store.seedDryRun({ configToken: CONFIG_TOKEN, refreshToken: REFRESH_TOKEN, password: PASSWORD, workspaceDomain: 'cscb-dry-run', testEmail: EMAIL })
     for (const path of [h.paths.configTokenFile, h.paths.refreshTokenFile, h.paths.passwordFile, h.paths.liveJson]) expect(h.mem.files.get(path)?.mode).toBe(0o600)
     expect(h.store.readLiveConfig().workspaceDomain).toBe('cscb-dry-run')
@@ -707,7 +1031,7 @@ describe('dry run: no real secret is touched', () => {
 
   test('seedDryRun refuses a real store', () => {
     const h = makeStore()
-    expect(() => h.store.seedDryRun({ configToken: CONFIG_TOKEN, password: PASSWORD, workspaceDomain: 'x', testEmail: EMAIL })).toThrow('dry run only')
+    expect(thrown(() => h.store.seedDryRun({ configToken: CONFIG_TOKEN, password: PASSWORD, workspaceDomain: 'x', testEmail: EMAIL })).message).toContain('dry run only')
     expect(h.mem.files.size).toBe(0)
   })
 })
