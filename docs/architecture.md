@@ -6850,6 +6850,17 @@ host postcheck and scans of retired evidence and logs before early release.
 A failed close retains the lease until exit. All observed generations stay
 in memory for late ordinary output without rereading a released login.
 
+The login bridge reports its first abort synchronously to the runner before
+failing the login. The runner logs that fixed site independently of its
+later recovery verdict. After verified retirement, it reads a failed Codex
+script's own log through the bounded `checkShardLog` reader before a scan
+can discard the log. [The host evidence reader](../scripts/codex-auth-evidence.ts)
+checks the event scope and reuses the driver's closed snapshot schema.
+
+Only a failed handoff releases the [snapshot summary](../docker/README.md#codex-admission-login-and-scratch-lifecycle)
+after withholding the batch. The host never reads the driver's private
+snapshot directory or retains the source event.
+
 If a protected scan cannot complete, `withholdBatch` isolates the rejected
 output outside the retained run before deletion. A late failure can leave
 only the recovery verdict. Reservation capacity stays held until whole-run

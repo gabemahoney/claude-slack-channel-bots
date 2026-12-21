@@ -49,7 +49,8 @@ export { SECRET_MIN_LENGTH } from './lib/ad-latest.ts'
  * SPDX-License-Identifier: MIT
  */
 
-import { codexAuthEvidence, codexConsumers, unsafeCodexEvidencePath } from './codex-auth-evidence.ts'
+import { codexAuthEvidence, codexConsumers, codexFailureSnapshotLine, unsafeCodexEvidencePath } from './codex-auth-evidence.ts'
+import type { CodexBridgeFailureSite } from './codex-login.ts'
 export { codexAuthEvidence, codexAuthRecords, verifyCodexAuth } from './codex-auth-evidence.ts'
 import { readStrictNames, UNSAFE_ENTRY_REASON, refuseLoginInBuildInputs, CODEX_LOGIN_RECOVERY, codexLoginPids, serveCodexLogin, type LoginBridge, CODEX_VERSION, acquireCodexLogin, realCodexLoginDeps, isCodexScript, assertNoCodexLoginContainers, codexLoginContainerListArgs, CODEX_LOGIN_CONTAINER_LABEL, CODEX_LOGIN_LOCK_WAIT_MS, CODEX_LOGIN_TARGET, CODEX_EXTRA_MEMORY_BYTES, CODEX_HOST_CONFIG_KEYS_ENV, decodeCodexHostConfigKeys, type CodexLoginDeps, type CodexLoginLease } from './codex-login.ts'
 export { CODEX_LOGIN_SCRIPTS, CODEX_LOGIN_LOCK_WAIT_MS } from './codex-login.ts'
@@ -16693,7 +16694,8 @@ async function refuseUnlessStopped(seq: RunSequence, refusal: Refusal): Promise<
 }
 
 export type CodexFailureSite =
-  | 'collect' | 'log-certify' | 'postcheck' | 'retirement' | 'track-close' | 'track' | 'shard-start'
+  | CodexBridgeFailureSite
+  | 'seal-collect' | 'log-collect' | 'log-certify' | 'postcheck' | 'retirement' | 'track-close' | 'track' | 'shard-start'
   | 'bridge-connect' | 'seal-precondition' | 'seal-exec' | 'seal-unfinished-consumers' | 'bridge-close'
   | 'handoff-summary' | 'handoff-evidence' | 'end-shard' | 'final-evidence' | 'final-scan'
 
@@ -16721,7 +16723,7 @@ function certifyDockerLogs(seq: RunSequence, shard: number, text: string): boole
   try {
     if (!seq.codexClosing && !seq.codexLoginReleased && !seq.codexFailed) seq.codexLogin.collect()
   } catch {
-    failCodex(seq, 'collect')
+    failCodex(seq, 'log-collect')
     return false
   }
   try {
@@ -17249,6 +17251,9 @@ async function connectCodexShard(seq: RunSequence, shard: ShardRun, target: Shar
   if (scripts.length !== 1) return login.fail()
   shard.consumers = trackCodexConsumers(login, scripts[0]!)
   return (seq.deps.serveCodexLogin ?? serveCodexLogin)(shard.consumers.control, '/tmp', {
+    // Record the bridge cause synchronously. The runner still fails at its
+    // original boundary, with its own site and the fixed recovery line.
+    onAbort: site => seq.say(codexFailureSiteLine(site)),
     pids: async () => codexLoginPids(await codexControl(seq, ['docker', 'top', id, '-eo', 'pid,uid,comm'])),
     cancelled: () => runStopRecorded(seq) || shard.ending !== null,
     now: () => seq.deps.clock.now(), sleep: ms => clockDelay(seq.deps.clock, ms),
@@ -17263,7 +17268,7 @@ async function sealCodexShard(seq: RunSequence, shard: ShardRun, target: ShardSt
   try {
     try { bridge = await shard.bridge } catch { return failCodex(seq, 'bridge-connect') }
     if (!bridge || !target.containerId) return failCodex(seq, 'seal-precondition')
-    try { seq.codexLogin!.collect() } catch { return failCodex(seq, 'collect') }
+    try { seq.codexLogin!.collect() } catch { return failCodex(seq, 'seal-collect') }
     const result = shard.resultFileAtFinalReading
     if (!result || !resultFileHoldsEndMarker(result) || shard.finalReading?.running !== true) return failCodex(seq, 'seal-precondition')
     try {
@@ -17285,6 +17290,12 @@ async function checkCodexHandoff(seq: RunSequence, shard: ShardRun): Promise<voi
   // Keep only the closed projection before even a matching log can be
   // discarded by the private scan. No untrusted failure line is retained.
   const summary = protectedShardStatus(dir, shard.assignment.assigned, shard.resultFileAtFinalReading ?? { kind: 'missing' })
+  // The protected scan can remove the log. Project only after verified
+  // retirement and keep the lines private unless this handoff fails.
+  const snapshots = seq.codexRetired ? summary.scripts
+    .filter(row => row.result === 'fail' && isCodexScript(row.fileName))
+    .map(row => codexFailureSnapshotLine(row.fileName, seq.codexSecrets,
+      (pattern, accept) => checkShardLog(dir, row.fileName, pattern, accept))) : []
   try {
     if (!summary.safe || !seq.codexRetired || seq.codexFailed) failCodex(seq, 'handoff-summary')
     else if (!cleanCodexEvidence(seq)) failCodex(seq, 'handoff-evidence')
@@ -17293,6 +17304,7 @@ async function checkCodexHandoff(seq: RunSequence, shard: ShardRun): Promise<voi
     shard.withheld = { kind: 'readable', endMarker: false, inProgress: null, scripts: summary.scripts }
     shard.resultFileAtFinalReading = { kind: 'missing' }
     withholdBatch(dir, seq.run.runDir)
+    for (const line of snapshots) seq.say(line)
   }
 }
 

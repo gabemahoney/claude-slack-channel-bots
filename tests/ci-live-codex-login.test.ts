@@ -963,14 +963,17 @@ describe('live Codex login containment', () => {
 
   async function connectedBridge(fault?: string) {
     const f = files(), { login, lease } = await f.acquire(), clock = virtualClock(), bridgeRoot = '/tmp/inert-login'
-    const volume = { ...f.volume, socket: 'inert-socket', dispose() { f.events.push('dispose') },
+    const volume = { ...f.volume, socket: 'inert-socket', dispose() {
+        f.events.push('dispose')
+        if (fault === 'dispose') throw new Error(f.original)
+      },
       home(home: string) {
         if (fault === 'failed activation') throw new Error(f.original)
         return f.volume.home(home)
       },
     }
     const transport = inertBridge(() => volume)
-    const control = { ...login, start(v: Parameters<typeof login.start>[0]) {
+    const control = { ...login, fail() { f.events.push('login.fail'); return login.fail() }, start(v: Parameters<typeof login.start>[0]) {
       return login.start(v, { ...f.io, sync(fd) {
         if (fault === 'failed finish') throw new Error(f.refreshed)
         f.io.sync(fd)
@@ -979,12 +982,80 @@ describe('live Codex login containment', () => {
     const bridge = await transport.serveCodexLogin(control, bridgeRoot, {
       pids: async () => [41], cancelled: () => false, now: clock.now, sleep: clock.sleep,
       allowActivation: home => fault !== 'forbidden activation' && [f.wizard, f.bot].includes(home),
+      onAbort(site) {
+        f.events.push(site)
+        if (fault === 'throwing reporter') throw new Error(f.original)
+      },
     })
     const request = transport.createLoginRequester()
     const tick = () => clock.fake.flush()
     const traffic = () => transport.pairs.flatMap(p => [p.client.output, p.server.output])
     return { ...f, ...transport, bridgeRoot, login, lease, bridge, request, tick, traffic }
   }
+
+  function expectBridgeAbort(events: string[], site: string) {
+    expect(events.filter(event => event.startsWith('bridge-'))).toEqual([site])
+    expect(events.indexOf('login.fail')).toBeGreaterThan(events.indexOf(site))
+    assertNoLeak(events)
+  }
+
+  test.each(['discovery-cancelled', 'discovery-timeout', 'discovery-error', 'start-refused', 'server-error'] as const)(
+    'Codex bridge reports %s before rejecting startup', async fault => {
+      const f = files(), { login, lease } = await f.acquire(), clock = virtualClock()
+      const transport = inertBridge(() => ({ ...f.volume, socket: 'inert', dispose() {} }))
+      if (fault === 'server-error') transport.server.listen = () => { transport.server.emit('error', new Error(f.original)) }
+      const error = await expectRejection(transport.serveCodexLogin({
+        ...login,
+        start(volume) {
+          if (fault === 'start-refused') throw new Error(f.original)
+          return login.start(volume, f.io)
+        },
+        fail() { f.events.push('login.fail'); return login.fail() },
+      }, '/tmp/inert-login', {
+        async pids() {
+          if (fault === 'discovery-error') throw new Error(f.original)
+          return fault === 'discovery-timeout' ? [] : [41]
+        },
+        cancelled: () => fault === 'discovery-cancelled', now: clock.now, sleep: clock.sleep,
+        onAbort: site => f.events.push(site),
+      }))
+      checkRefusal(error, CODEX_LOGIN_RECOVERY)
+      checkRefusal(await expectRejection(lease.finish(f.close)), CODEX_LOGIN_RECOVERY)
+      expectBridgeAbort(f.events, 'bridge-' + fault)
+    })
+
+  test.each([
+    ['invalid request', 'request-invalid'], ['throwing reporter', 'request-invalid'], ['oversize', 'request-oversize'],
+    ['late request', 'request-closed'], ['client fail', 'client-fail'], ['missing finish', 'finish-missing'],
+    ['seal while active', 'seal-refused'], ['socket error', 'socket-error'], ['timeout', 'socket-timeout'],
+    ['server error', 'server-error'], ['close error', 'server-close'], ['repeat close', 'close-repeat'],
+    ['dispose', 'volume-dispose'],
+  ] as const)('Codex bridge reports %s once despite cascading closes', async (fault, reason) => {
+    const f = await connectedBridge(fault)
+    if (fault === 'missing finish' || fault === 'seal while active') {
+      await f.request(f.bridgeRoot, 'activate', f.wizard)
+      if (fault === 'missing finish') f.pairs[0]!.client.end()
+      else checkRefusal(await expectRejection(f.request(f.bridgeRoot, 'seal', f.bridgeRoot)), CODEX_LOGIN_RECOVERY)
+    } else if (fault === 'server error') f.server.emit('error', new Error(f.original))
+    else if (['late request', 'close error', 'repeat close', 'dispose'].includes(fault)) {
+      await f.request(f.bridgeRoot, 'seal', f.bridgeRoot)
+      if (fault === 'late request') f.connect('inert').end('seal\n' + f.bridgeRoot)
+      if (fault === 'close error') f.server.close = done => done(new Error(f.original))
+      if (fault === 'repeat close') await f.bridge.close()
+    } else {
+      const client = f.connect('inert')
+      if (fault === 'socket error') client.peer.emit('error', new Error(f.original))
+      else if (fault === 'timeout') client.peer.emit('timeout')
+      else if (fault === 'client fail') client.end('fail\n' + f.wizard)
+      else client.end(fault === 'oversize' ? 'x'.repeat(4097) : 'activate\n' + f.original + '\n')
+    }
+    await f.tick()
+    checkRefusal(await expectRejection(f.bridge.close()), CODEX_LOGIN_RECOVERY)
+    await f.tick()
+    checkRefusal(await expectRejection(f.lease.finish(f.close)), CODEX_LOGIN_RECOVERY)
+    expect(f.events).not.toContain('release')
+    expectBridgeAbort(f.events, 'bridge-' + reason)
+  })
 
   test('a completed seal does not remain open traffic while its socket close event is pending', async () => {
     const f = await connectedBridge()
@@ -1022,6 +1093,7 @@ describe('live Codex login containment', () => {
     checkRefusal(await expectRejection(f.lease.finish(f.close)), CODEX_LOGIN_RECOVERY)
     expect(f.events).not.toContain('release')
     expect(f.pairs.every(pair => pair.server.closed || pair.server.destroyed)).toBe(true)
+    expectBridgeAbort(f.events, kind === 'mid-request' ? 'bridge-close-incomplete' : 'bridge-close-unsealed')
     assertNoLeak({ events: f.events, traffic: f.traffic() })
   })
 
@@ -1131,6 +1203,13 @@ describe('live Codex login containment', () => {
       expect(readFileSync(f.host).equals(f.bytes(f.original))).toBe(true)
     }
     expect(errors.every(e => String(e) === 'Error: ' + CODEX_LOGIN_RECOVERY)).toBe(true)
+    const reason = {
+      'failed activation': 'activate-refused', 'forbidden activation': 'activate-denied', 'failed finish': 'finish-refused',
+      'dropped connection': 'unclean-close', 'mismatched stamp': 'observe-refused', 'foreign finish': 'finish-refused',
+      'replayed finish': 'finish-refused', 'wrong activation': 'finish-refused', 'wrong home': 'unclean-close',
+      'missing stop': 'finish-not-stopped', 'unconfirmed stop': 'unclean-close', 'unfinished close': 'close-unsealed',
+    }[fault]
+    expectBridgeAbort(f.events, 'bridge-' + reason)
     assertNoLeak({ errors, events: f.events, traffic: f.traffic() })
   })
 

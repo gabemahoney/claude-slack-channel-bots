@@ -21,6 +21,7 @@
 
 import { afterEach, describe, expect, spyOn, test } from 'bun:test'
 import { CODEX_LOGIN_RECOVERY, UNSAFE_ENTRY_REASON } from '../scripts/codex-login.ts'
+import type { CodexBridgeFailureSite } from '../ci-live/lib/codex-login-bridge.ts'
 import { makeFifo, mkfifoAvailable } from './test-helpers/fifo.ts'
 import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
 import {
@@ -5995,6 +5996,7 @@ describe('the run lifecycle: the composed run (to)', () => {
     readonly failsToStart?: boolean
     readonly storage?: Partial<lifecycleHelper.FakeInspection>
     readonly writer?: 'missing' | 'unstopped' | 'invalid' | 'cleanup' | 'exited' | 'unsealed'
+    readonly abortSite?: CodexBridgeFailureSite
     readonly refresh?: string
     readonly observe?: (step: string, auth: string) => void
   }
@@ -6445,7 +6447,7 @@ describe('the run lifecycle: the composed run (to)', () => {
       codexLogin,
       onCodexTestFailure: options.deps?.onCodexTestFailure,
       retainCodexSecrets: values => { for (const value of values) host.codexLoginValues.add(value) },
-      async serveCodexLogin(control) {
+      async serveCodexLogin(control, _root, io) {
         if (!protectedRun) return control.fail()
         const { script, plan } = protectedRun
         const mount = lifecyclePath.join(host.home, '.codex/auth.json')
@@ -6467,6 +6469,10 @@ describe('the run lifecycle: the composed run (to)', () => {
             active.finish(true)
             note('persisted')
           }
+        }
+        if (plan.abortSite) {
+          io.onAbort?.(plan.abortSite)
+          try { control.fail() } catch { /* the bridge reports this through close */ }
         }
         return { async close() { note('close'); if (!sealed) control.fail() } }
       },
@@ -7274,6 +7280,7 @@ describe('the run lifecycle: the composed run (to)', () => {
       expect(seen).toEqual([true, true, true])
       expect(login.releases()).toBe(1)
       expect(run.results()?.scripts.find(s => s.script === bothGates[1])?.result).toBe('pass')
+      expect(run.logLines().some(line => line.startsWith('codex-failure-snapshot:'))).toBe(false)
       lifecycleCredentials.assertNoLeak({ calls: host.recorder.spawns(), output: lifecycleOutputs(host, run) })
     })
 
@@ -7284,11 +7291,11 @@ describe('the run lifecycle: the composed run (to)', () => {
     })
 
     test.each(['track', 'shard-start', 'bridge-connect', 'seal-precondition', 'seal-exec', 'seal-unfinished-consumers',
-      'bridge-close', 'collect', 'log-certify', 'retirement', 'postcheck', 'handoff-summary', 'handoff-evidence', 'track-close'] as const)(
+      'bridge-close', 'seal-collect', 'log-collect', 'log-certify', 'retirement', 'postcheck', 'handoff-summary', 'handoff-evidence', 'track-close'] as const)(
       'Codex failure site %s precedes the unchanged failure without private details', async site => {
         const host = lifecycleHost()
         const privateError = lifecycleCredentials.fakeToken('', 'failure-site')
-        let retiredReads = 0
+        let retiredReads = 0, persisted = 0
         const { run, login } = codexRun(host, {
           shard: k => k !== 2 ? {} : {
             failsToStart: site === 'shard-start',
@@ -7300,7 +7307,10 @@ describe('the run lifecycle: the composed run (to)', () => {
               if ((site === 'bridge-connect' && step === 'prepare') || (site === 'bridge-close' && step === 'close')) {
                 throw new Error(privateError)
               }
-              if (site === 'collect' && step === 'seal') login.deps.readLogin = () => { throw new Error(privateError) }
+              if ((site === 'log-collect' && step === 'seal') ||
+                  (site === 'seal-collect' && step === 'persisted' && ++persisted === codexConsumers(codexScript, 0).length)) {
+                login.deps.readLogin = () => { throw new Error(privateError) }
+              }
             },
           },
           onEvent(event) {
@@ -7336,6 +7346,100 @@ describe('the run lifecycle: the composed run (to)', () => {
         expect(login.held()).toBe(true)
         expect(login.releases()).toBe(0)
         lifecycleCredentials.assertNoLeak({ output: lifecycleOutputs(host, run), argv: host.recorder.spawns().map(call => call.argv) })
+      })
+
+    test.each([
+      'bridge-discovery-cancelled', 'bridge-discovery-timeout', 'bridge-discovery-error', 'bridge-start-refused',
+      'bridge-activate-denied', 'bridge-activate-refused', 'bridge-finish-missing', 'bridge-finish-refused',
+      'bridge-finish-not-stopped', 'bridge-observe-refused', 'bridge-seal-refused', 'bridge-client-fail',
+      'bridge-request-invalid', 'bridge-request-oversize', 'bridge-request-closed', 'bridge-socket-error',
+      'bridge-socket-timeout', 'bridge-unclean-close', 'bridge-server-error', 'bridge-server-close',
+      'bridge-close-unsealed', 'bridge-close-incomplete', 'bridge-close-repeat', 'bridge-volume-dispose',
+    ] as const)('Codex %s precedes the runner symptom and unchanged FAIL', async abortSite => {
+      const host = lifecycleHost(), { run, login } = codexRun(host, { shard: () => ({ abortSite }) })
+      await lifecycleRunToEnd(host, run)
+      const failure = e13.internalErrorFailureLine(CODEX_LOGIN_RECOVERY)
+      const lines = run.logLines().filter(line => line.startsWith(e13.CODEX_FAILURE_SITE_PREFIX) || line === failure)
+      expect(lines).toEqual([e13.codexFailureSiteLine(abortSite), e13.codexFailureSiteLine('seal-collect'), failure])
+      expect(run.verdict()).toBe(failure)
+      expect(login.held()).toBe(true)
+      expect(run.logLines().some(line => line.startsWith('codex-failure-snapshot:'))).toBe(false)
+      lifecycleCredentials.assertNoLeak(lifecycleOutputs(host, run))
+    })
+
+    const snapshot = {
+      version: 1, mode: 'gate', failure: { errorClass: 'other', reason: 'rollout-record-damaged', detail: { offset: 15 } },
+      rollout: { size: 341, incomplete: false, recordCount: 7, lastRecordKind: 'task_complete', lastRecordOffset: 222 },
+      row: { state: 'working', matched: { instance_id: true, agent: true, 'labels.tag_prompt': true, relay_mode: true, cwd: true },
+        jsonlPathPresent: true, sessionIdPresent: true },
+    }
+    function snapshotRecord(fields: object) {
+      return 'real-agent-failure-evidence: ' + JSON.stringify({ scenario: codexScript.slice(0, -3), trial: '', agent: 'codex',
+        event: 'codex-failure-snapshot', ...fields }) + '\n'
+    }
+    const cause = 'mode=gate reason=rollout-record-damaged errorClass=other'
+    const snapshotProjection = cause + ' state=working lastRecordKind=task_complete recordCount=7'
+    test.each(['valid', 'absent', 'missing', 'invalid', 'oversize', 'partial', 'malformed', 'extra field', 'secret',
+      'foreign', 'duplicate key', 'duplicate snapshot', 'unknown kind', 'unknown state', 'unknown mode', 'unbounded',
+      'no observations', 'gate and worker', 'known token', 'too many', 'secret in another file', 'retirement unresolved', 'bot missing'] as const)(
+      'Codex withheld failure projection: %s', async shape => {
+        const host = lifecycleHost(), secret = fakeCodexGrant().json.tokens.access_token
+        const script = shape === 'bot missing' ? bothGates[1]! : codexScript
+        const valid = snapshotRecord({ snapshot }), missing = snapshotRecord({ status: 'missing' })
+        const records = () => {
+          switch (shape) {
+            case 'bot missing': case 'absent': return ''
+            case 'missing': return missing
+            case 'no observations': return snapshotRecord({ snapshot: { ...snapshot, row: null, rollout: null } })
+            case 'gate and worker': return snapshotRecord({ snapshot: { ...snapshot, mode: 'crash-worker' } }) + valid
+            case 'too many': return missing.repeat(9)
+            case 'invalid': return valid + snapshotRecord({ status: 'invalid' })
+            case 'oversize': return snapshotRecord({ snapshot: { ...snapshot, mode: 'x'.repeat(65536) } })
+            case 'partial': return valid.trimEnd()
+            case 'malformed': return 'real-agent-failure-evidence: {\n'
+            case 'extra field': return snapshotRecord({ snapshot: { ...snapshot, path: '/private-canary' } })
+            case 'secret': return snapshotRecord({ snapshot: { ...snapshot, failure: { ...snapshot.failure, detail: { offset: secret } } } })
+            case 'foreign': return snapshotRecord({ snapshot, scenario: 'test-78-fmk-real-codex-bot' })
+            case 'duplicate key': return valid.replace('"gate"', JSON.stringify(secret) + ',"mode":"gate"')
+            case 'duplicate snapshot': return valid + valid
+            case 'unknown kind': return snapshotRecord({ snapshot: { ...snapshot, rollout: { ...snapshot.rollout, lastRecordKind: 'private-canary' } } })
+            case 'unknown state': return snapshotRecord({ snapshot: { ...snapshot, row: { ...snapshot.row, state: 'private-canary' } } })
+            case 'unknown mode': return snapshotRecord({ snapshot: { ...snapshot, mode: 'private-canary' } })
+            case 'unbounded': return snapshotRecord({ snapshot: { ...snapshot, rollout: { ...snapshot.rollout, recordCount: 33554433 } } })
+            default: return missing + valid + missing
+          }
+        }
+        const { run, login } = codexRun(host, {
+          worktree: { scripts: [lifecycleHelper.realScriptFileName(1), lifecycleHelper.realScriptFileName(2), script] },
+          args: ['--shards', '2', lifecycleHelper.realScriptFileName(2), script],
+          shard: k => k !== 2 ? {} : {
+            abortSite: shape === 'secret in another file' || shape === 'retirement unresolved' ? undefined : 'bridge-finish-missing',
+            finished: assigned => lifecyclePassEvents(assigned).map(e => e.kind === 'end' && e.fileName === script ? { ...e, result: 'fail' } : e),
+            scriptLog(file) {
+              if (file !== script) return shape === 'secret in another file' ? secret : valid
+              return 'FAIL: private-canary\nreal-agent-failure-evidence: {"event":"transcript","record":"private-canary"}\n' + records()
+            },
+          },
+        })
+        if (shape === 'retirement unresolved') host.docker.fail('container-remove', {
+          times: 'always', when: argv => argv.some(arg => host.docker.container(arg)?.name === e13.shardContainerName(run.owner, 2)),
+        })
+        // Even a legitimate enum must be withheld if it matches a known login value.
+        if (shape === 'known token') {
+          await lifecycleSettle(host, [run], [run.sequence({ onSequenceStart(seq) { seq.codexSecrets.add('task_complete') } })])
+        } else await lifecycleRunToEnd(host, run)
+        const result = shape === 'no observations' ? cause :
+          shape === 'valid' || shape === 'secret in another file' || shape === 'gate and worker' ? snapshotProjection :
+          shape === 'missing' || shape === 'absent' || shape === 'bot missing' ? 'missing' : 'invalid'
+        const lines = run.logLines().filter(line => line.startsWith('codex-failure-snapshot:'))
+        const label = shape === 'bot missing' ? 'test-78' : 'test-41'
+        expect(lines).toEqual(shape === 'retirement unresolved' ? [] : [`codex-failure-snapshot: ${label} ${result}`])
+        expect(run.verdict()).toEndWith(e13.internalErrorFailureLine(CODEX_LOGIN_RECOVERY))
+        expect(login.held()).toBe(true)
+        expect(readdirSync(e13.shardSubdirectoryPath(run.runDir, 2))).toEqual([])
+        expect(run.logLines().join('\n')).not.toContain('private-canary')
+        expect(JSON.stringify(run.results())).not.toContain('private-canary')
+        lifecycleCredentials.assertNoLeak(lifecycleOutputs(host, run))
       })
 
     test.each(['end-shard', 'final-evidence', 'final-scan'] as const)(

@@ -17,6 +17,15 @@ const fdPath = (fd: number) => `/proc/self/fd/${fd}`
 const validRoot = (path: string) => /^\/(?:tmp(?:\/[A-Za-z0-9_-]+)*|home\/testuser\/cscb-live\/guided)$/.test(path)
 type Operation = 'activate' | 'observe' | 'finish' | 'seal' | 'fail'
 
+export type CodexBridgeFailureSite =
+  | 'bridge-discovery-cancelled' | 'bridge-discovery-timeout' | 'bridge-discovery-error' | 'bridge-start-refused'
+  | 'bridge-activate-denied' | 'bridge-activate-refused' | 'bridge-finish-missing' | 'bridge-finish-refused'
+  | 'bridge-finish-not-stopped' | 'bridge-observe-refused' | 'bridge-seal-refused' | 'bridge-client-fail'
+  | 'bridge-request-invalid' | 'bridge-request-oversize' | 'bridge-request-closed' | 'bridge-socket-error'
+  | 'bridge-socket-timeout' | 'bridge-unclean-close' | 'bridge-server-error' | 'bridge-server-close'
+  | 'bridge-close-unsealed' | 'bridge-close-incomplete' | 'bridge-close-repeat' | 'bridge-volume-dispose'
+type ReportAbort = (site: CodexBridgeFailureSite) => void
+
 /** Only the paths the runner already admitted in its mount inspection.
  * Never let an absolute link in another namespace redirect a host open. */
 function openBelow(root: number, suffix: string) {
@@ -106,44 +115,56 @@ function validHome(home: string) {
 // Only an activating connection may finish its own home. An observer
 // (including a borrowed crash worker) never receives that authority.
 function handleClient(socket: Socket, session: LoginSession, root: string, open: () => boolean,
-    seal: () => void, abort: () => void, allowActivation?: (home: string) => boolean) {
+    seal: () => void, abort: ReportAbort, allowActivation?: (home: string) => boolean) {
   let request = '', activation: { home: string; id: string } | undefined
-  const reject = () => { abort(); socket.destroy() }
+  const reject: ReportAbort = site => { abort(site); socket.destroy() }
   socket.setEncoding('utf8')
-  socket.on('error', reject)
-  socket.setTimeout(TIMEOUT_MS, reject)
+  socket.on('error', () => reject('bridge-socket-error'))
+  socket.setTimeout(TIMEOUT_MS, () => reject('bridge-socket-timeout'))
   socket.on('data', part => {
     request += part
-    if (request.length > 4096 || !open()) return reject()
+    if (request.length > 4096) return reject('bridge-request-oversize')
+    if (!open()) return reject('bridge-request-closed')
     if (!activation && request.startsWith('activate\n') && request.includes('\n', 'activate\n'.length)) {
       const [, home, tail, ...extra] = request.split('\n')
-      if (extra.length || tail || !validHome(home)) return reject()
+      if (extra.length || tail || !validHome(home)) return reject('bridge-request-invalid')
+      let site: CodexBridgeFailureSite = 'bridge-activate-denied'
       try {
         if (allowActivation && !allowActivation(home)) throw refusal()
+        site = 'bridge-activate-refused'
         session.activate(home)
         activation = { home, id: randomUUID() }
         request = ''
+        site = 'bridge-socket-error'
         socket.setTimeout(0) // native work has its own deadline, never a stop verdict
         socket.write(activation.id + '\n')
-      } catch { reject() }
+      } catch { reject(site) }
     }
   })
   socket.on('end', () => {
+    if (!open()) return reject('bridge-request-closed')
+    if (activation && !request) return reject('bridge-finish-missing')
+    const [op, home, detail, id, ...extra] = request.split('\n')
+    if (extra.length || !validHome(home)) return reject('bridge-request-invalid')
+    let site: CodexBridgeFailureSite = 'bridge-request-invalid'
     try {
-      if (!open()) throw refusal()
-      const [op, home, detail, id, ...extra] = request.split('\n')
-      if (extra.length || !validHome(home)) throw refusal()
       if (activation) {
-        if (op !== 'finish' || home !== activation.home || id !== activation.id || detail !== 'stopped') throw refusal()
+        site = 'bridge-finish-refused'
+        if (op !== 'finish' || home !== activation.home || id !== activation.id) throw refusal()
+        if (detail !== 'stopped') return reject('bridge-finish-not-stopped')
         session.finish(home, () => detail === 'stopped')
       } else if (op === 'observe' && id === undefined && /^\d+:\d+:\d+:\d+:\d+$/.test(detail)) {
+        site = 'bridge-observe-refused'
         session.observe(home, detail)
       } else if (op === 'seal' && home === root && detail === undefined) {
+        site = 'bridge-seal-refused'
         session.seal()
         seal()
-      } else throw refusal()
+      } else if (op === 'fail') return reject('bridge-client-fail')
+      else return reject(op === 'finish' ? 'bridge-finish-refused' : 'bridge-request-invalid')
+      site = 'bridge-socket-error'
       socket.end('ok')
-    } catch { reject() }
+    } catch { reject(site) }
   })
 }
 
@@ -161,30 +182,50 @@ export async function serveCodexLogin(login: LoginControl, root: string, io: {
    * the testuser bootstrap, never a Docker error or a failed handoff. */
   pids(): Promise<readonly number[]>
   allowActivation?(home: string): boolean
+  onAbort?: ReportAbort
   cancelled(): boolean
   now(): number
   sleep(ms: number): Promise<void>
 }): Promise<LoginBridge> {
-  const until = io.now() + TIMEOUT_MS
+  // A refusal can also destroy the socket and leave the bridge unsealed.
+  // Preserve the first cause even when cleanup itself fails.
+  let reported = false
+  const report: ReportAbort = site => {
+    if (reported) return
+    reported = true
+    try { io.onAbort?.(site) } catch { /* diagnostics cannot prevent login.fail() */ }
+  }
   try {
-    while (!io.cancelled() && io.now() < until) {
+    const until = io.now() + TIMEOUT_MS
+    function expired() {
+      if (io.cancelled()) report('bridge-discovery-cancelled')
+      else if (io.now() < until) return false
+      else report('bridge-discovery-timeout')
+      return true
+    }
+    while (!expired()) {
       const pids = await io.pids()
-      if (io.cancelled() || io.now() >= until) break
+      if (expired()) break
       for (const pid of pids) {
         let volume: ReturnType<typeof pin>
         try { volume = pin(pid, root) } catch { continue }
-        try { return await listen(login, volume, root, io.allowActivation) }
-        catch { volume.dispose(); throw refusal() }
+        try { return await listen(login, volume, root, report, io.allowActivation) }
+        catch {
+          report('bridge-server-error')
+          volume.dispose()
+          throw refusal()
+        }
       }
       await io.sleep(100)
     }
-  } catch { /* fail closed below */ }
+  } catch { report('bridge-discovery-error') }
   return login.fail()
 }
 
-async function listen(login: LoginControl, volume: ReturnType<typeof pin>, root: string,
+async function listen(login: LoginControl, volume: ReturnType<typeof pin>, root: string, report: ReportAbort,
     allowActivation?: (home: string) => boolean): Promise<LoginBridge> {
-  const owner = login.start(volume)
+  let owner: LoginSession
+  try { owner = login.start(volume) } catch { report('bridge-start-refused'); throw refusal() }
   // Authorization alone proves nothing. Record only completed operations,
   // including persistence and checked removal on the activating connection.
   const finished: string[] = []
@@ -202,8 +243,9 @@ async function listen(login: LoginControl, volume: ReturnType<typeof pin>, root:
     },
   }
   let sealed = false, failed = false, closed = false
-  const abort = () => {
+  const abort: ReportAbort = site => {
     failed = true
+    report(site)
     try { login.fail() } catch { /* the owner observes the failure on close */ }
   }
   const clients = new Set<Socket>()
@@ -211,12 +253,12 @@ async function listen(login: LoginControl, volume: ReturnType<typeof pin>, root:
     clients.add(socket)
     handleClient(socket, session, root, () => !closed && !failed && !sealed, () => { sealed = true }, abort, allowActivation)
     socket.on('close', () => {
-      if (!socket.readableEnded || !socket.writableFinished) abort()
+      if (!socket.readableEnded || !socket.writableFinished) abort('bridge-unclean-close')
       clients.delete(socket)
     })
   })
   await new Promise<void>((resolve, reject) => {
-    server.on('error', () => { abort(); reject(refusal()) })
+    server.on('error', () => { abort('bridge-server-error'); reject(refusal()) })
     server.listen(volume.socket, resolve)
   })
   return {
@@ -225,15 +267,16 @@ async function listen(login: LoginControl, volume: ReturnType<typeof pin>, root:
       return { active, finished: [...finished] }
     },
     async close() {
-      if (closed) return login.fail()
+      if (closed) { report('bridge-close-repeat'); return login.fail() }
       closed = true
       try {
         // A finished reply can precede the socket's close callback.
-        if (!sealed || [...clients].some(socket => !socket.readableEnded || !socket.writableFinished)) abort()
+        if (!sealed) abort('bridge-close-unsealed')
+        else if ([...clients].some(socket => !socket.readableEnded || !socket.writableFinished)) abort('bridge-close-incomplete')
         for (const socket of clients) socket.destroy()
         await new Promise<void>((resolve, reject) => server.close(err => err ? reject(refusal()) : resolve()))
-      } catch { abort() }
-      finally { try { volume.dispose() } catch { abort() } }
+      } catch { abort('bridge-server-close') }
+      finally { try { volume.dispose() } catch { abort('bridge-volume-dispose') } }
       if (failed) login.fail()
     },
   }

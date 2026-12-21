@@ -1213,6 +1213,29 @@ A failed or uncertain handoff, cleanup, retirement, postcheck or scan fails
 the run, withholds unverified output and stops further login use even with
 `--keep-going`. A failed close retains the lease until runner exit.
 
+In `/ci`, read the first `codex-failure-site:` line in `runner.log`. A
+bridge abort records its cause before the runner reports the operation
+that encountered the failed login. `seal-collect` checks the login before
+sealing a shard. `log-collect` checks it before certifying Docker logs.
+
+| Bridge sites | What failed |
+|---|---|
+| `bridge-discovery-cancelled`, `bridge-discovery-timeout`, `bridge-discovery-error`, `bridge-start-refused` | Finding the bootstrap process and its mounts or starting the login session |
+| `bridge-activate-denied`, `bridge-activate-refused`, `bridge-observe-refused` | Activation policy, activation itself or a login observation |
+| `bridge-finish-missing`, `bridge-finish-not-stopped`, `bridge-finish-refused` | The activation ended without a finish request, lacked stop confirmation or failed ownership or persistence checks |
+| `bridge-client-fail`, `bridge-seal-refused` | The client reported failure or the host refused to seal |
+| `bridge-request-invalid`, `bridge-request-oversize`, `bridge-request-closed` | Request shape, size or timing |
+| `bridge-socket-error`, `bridge-socket-timeout`, `bridge-unclean-close` | Socket transport, deadline or incomplete exchange |
+| `bridge-server-error`, `bridge-server-close`, `bridge-close-repeat`, `bridge-close-unsealed`, `bridge-close-incomplete`, `bridge-volume-dispose` | Listener, shutdown, seal, outstanding traffic or mount cleanup |
+
+After verified retirement, a withheld handoff can also leave one
+`codex-failure-snapshot:` line per failed Codex script. It gives the test
+number and validated mode, reason and error class. It includes the AD
+state, last record kind and record count when available.
+`missing` means the script published no snapshot, as with Test 78.
+`invalid` means the host could not verify the record. Neither status
+identifies the underlying test failure.
+
 In `/ci` and the local matrix, a completed protected scan can remove
 matches and keep checked diagnostics. The run still fails.
 

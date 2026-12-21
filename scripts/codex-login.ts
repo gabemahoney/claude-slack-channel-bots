@@ -7,7 +7,7 @@ import { countKnownSecrets, countTokenShaped } from '../ci-live/lib/redact.ts'
 export { CODEX_LOGIN_RECOVERY, CODEX_LOGIN_TARGET, CODEX_LOGIN_LOCK_WAIT_MS, CODEX_EXTRA_MEMORY_BYTES,
   CODEX_LOGIN_CONTAINER_LABEL, codexLoginContainerListArgs, assertNoCodexLoginContainers, CODEX_LOGIN_SCRIPTS, isCodexScript,
   readCodexLogin, refuseLoginInBuildInputs, type LoginIdentity, type LoginRead, type CodexLock, type CodexLoginDeps, type CodexLoginLease } from '../ci-live/lib/codex-auth.ts'
-export { codexLoginPids, serveCodexLogin, type LoginBridge } from '../ci-live/lib/codex-login-bridge.ts'
+export { codexLoginPids, serveCodexLogin, type CodexBridgeFailureSite, type LoginBridge } from '../ci-live/lib/codex-login-bridge.ts'
 export { CODEX_HOST_CONFIG_KEYS_ENV, decodeCodexHostConfigKeys } from '../src/codex-config-keys.ts'
 export { readStrictNames, UNSAFE_ENTRY_REASON, packDirectory, packedTarballName, withPackedTarball } from '../ci-live/lib/strict-names.ts'
 export const CODEX_VERSION = '0.179.0'

@@ -15,6 +15,51 @@ export function unsafeCodexEvidencePath(name: string, path: string, known: reado
     (path !== name && detector.containsCredential(path, options) !== false)
 }
 
+const FAILURE_PREFIX = 'real-agent-failure-evidence: '
+const MAX_FAILURE_EVENT_BYTES = 4096
+const CODEX_FAILURE_SNAPSHOT_PREFIX = 'codex-failure-snapshot: '
+
+/** Only the host reads the retired script log. The contained proof reader
+ * lacks the host modules, and the driver's private snapshot files never
+ * leave its tmpfs. Revalidate the published event including its scope. */
+export function codexFailureSnapshotLine(script: string, known: ReadonlySet<string>,
+    read: (pattern: RegExp, accept: (line: string) => boolean) => boolean): string {
+  const label = script === GATE ? 'test-41' : script === BOT ? 'test-78' : 'unknown'
+  const prefix = CODEX_FAILURE_SNAPSHOT_PREFIX + label + ' '
+  const invalid = prefix + 'invalid'
+  if (label === 'unknown') return invalid
+  try {
+    const schema: typeof import('../tests/real-agent/codex-failure-snapshot.ts') = require('../tests/real-agent/codex-failure-snapshot.ts')
+    const detector: typeof import('../ci-live/lib/credential-text.ts') = require('../ci-live/lib/credential-text.ts')
+    const modes = new Set<string>()
+    let projection: string | undefined, count = 0
+    const valid = read(/^real-agent-failure-evidence:/, line => {
+      if (!line.startsWith(FAILURE_PREFIX)) return false
+      const text = line.slice(FAILURE_PREFIX.length)
+      const row = JSON.parse(text)
+      if (row?.event !== 'codex-failure-snapshot') return ['failure', 'transcript', 'ad-state'].includes(row?.event)
+      // Compact producer JSON also rules out duplicate or escaped keys.
+      if (++count > schema.CODEX_FAILURE_MODES.length || text.length > MAX_FAILURE_EVENT_BYTES || JSON.stringify(row) !== text ||
+          Object.keys(row).length !== 5 || row.scenario !== script.slice(0, -3) || row.trial !== '' || row.agent !== 'codex' ||
+          detector.containsCredential(text, { known }) !== false) return false
+      if (Object.hasOwn(row, 'status')) return row.status === 'missing'
+      const { mode, failure, row: state, rollout } = schema.projectCodexFailureSnapshot(row.snapshot)
+      if (modes.has(mode)) return false
+      modes.add(mode)
+      // A failed crash worker can accompany the gate's own failure.
+      if (!projection || mode === 'gate') {
+        projection = `mode=${mode} reason=${failure.reason} errorClass=${failure.errorClass}`
+        if (state) projection += ` state=${state.state}`
+        if (rollout?.lastRecordKind) projection += ` lastRecordKind=${rollout.lastRecordKind}`
+        if (rollout) projection += ` recordCount=${rollout.recordCount}`
+      }
+      return true
+    })
+    const result = prefix + (projection ?? 'missing')
+    return valid && detector.containsCredential(result, { known }) === false ? result : invalid
+  } catch { return invalid }
+}
+
 /** Counts come from the audited corpus in tests/real-agent/codex-ai.ts. */
 export function codexConsumers(script: string, trial: number): string[] {
   if (trial === 0 && script === GATE) return [DELIVERY, 'cscb_codex_gate']
