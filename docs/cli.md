@@ -86,7 +86,7 @@ An ordinary named restart reports each stopped bot's relaunch or missed deadline
 
 The persona keeps its Slack identity, configuration and AD identity (the **Original**). It continues the Successor's Conversation using the Original's stored prompt, without importing the Successor's settings or prompt arguments. Supplying the persona's own ID (`cscb_<key>`) gives an ordinary named restart.
 
-The Successor must be a Claude Code agent outside CSCB in the Original's AD store, with the same working directory and account folder, and a current session whose transcript exists and isn't empty. AD checks the agent type, folders and transcript only at relaunch; if one fails, the persona resumes its own Conversation instead.
+The Successor must be a Claude Code agent outside CSCB in the Original's AD store, with the same working directory and account folder, and a current session whose transcript exists and isn't empty. Typed and Busy Send personas qualify alike, including one without `claude_config_dir`, which uses the default [account folder](agent-director.md#handoff-restart). AD checks these only at relaunch and refuses an account folder that differs or that it can't establish; the persona then resumes its own Conversation instead.
 
 1. After [confirming changes](reload.md#when-next-launch-and-server-wide-changes-take-effect), apply any waiting model, effort or account-folder change with an ordinary `clean_restart <bot>`. Keep `resume_enabled` on.
 2. Quiet both agents. Finish any turns, resolve open permission prompts and stop typing into either session.

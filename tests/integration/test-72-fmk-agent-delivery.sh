@@ -9,7 +9,11 @@ source "$(dirname "$0")/lib/scenario.sh"
 PRINTER="${SCENARIO_FIXTURES}/fmk-texts.ts"
 LAUNCHES="${SCENARIO_BIN}/stub-claude-launches.jsonl"
 mkdir -p "${HOME}/.claude" "${SCENARIO_ROOT}/slack-stub"
+# The Busy Send Persona names its account folder; the Typed Persona sets no
+# claude_config_dir, so it uses the default account under HOME. Both resolve
+# to the same folder, which the handoff Source names explicitly.
 printf '{}\n' | write_file "${HOME}/.claude/.claude.json" 600
+printf '{}\n' | write_file "${HOME}/.claude.json" 600
 declare -A NAME KEY ID WORK SID TEMPLATE COVERAGE COUNT CONNECTIONS COLLISIONS ORDINARY_SERVER_READS
 for choice in typed busy_send; do
     label="${choice//_/}"
@@ -25,14 +29,18 @@ for choice in typed busy_send; do
     jq -nc --arg name "${NAME[${choice}]}" --arg delivery "${choice}" --arg work "${WORK[${choice}]}" \
         --arg cfg "${HOME}/.claude" --arg creds "${SCENARIO_ROOT}/${choice}.credentials.json" \
         --arg channel "C0T72${label^^}" \
-        '{name:$name,agent_delivery:$delivery,credentials_file:$creds,working_directory:$work,claude_config_dir:$cfg,
+        '{name:$name,agent_delivery:$delivery,credentials_file:$creds,working_directory:$work,
           channels:[{id:$channel,delivery:"all"}],permission_prompts:$channel}
-          + (if $delivery=="busy_send" then {busy_send_timing:"after_turn"} else {} end)' >> "${SCENARIO_ROOT}/personas.jsonl"
+          + (if $delivery=="busy_send" then {busy_send_timing:"after_turn",claude_config_dir:$cfg} else {} end)' >> "${SCENARIO_ROOT}/personas.jsonl"
 done
 COVERAGE[typed]=not_covered; COVERAGE[busy_send]=covered
 jq -s --argjson port "${SCENARIO_PORT}" '{personas:.,bind:"127.0.0.1",port:$port,
     health_check_interval:0,session_restart_delay:1,exit_timeout:5,stop_timeout:15,
     test_mcp_drop_endpoint:true}' "${SCENARIO_ROOT}/personas.jsonl" | write_config
+jq -e '(has("claude_config_dir")|not) and
+    ([.personas[]|select(.agent_delivery=="typed")|has("claude_config_dir")]==[false]) and
+    ([.personas[]|select(.agent_delivery=="busy_send")|has("claude_config_dir")]==[true])' \
+    "${SLACK_STATE_DIR}/config.json" >/dev/null || fail 'Typed Persona must use the default account, Busy Send an explicit one'
 jq -nc '{tokens:[{suffix:"typed",label:"typed",user_id:"U0T72TYPED",bot_id:"B0T72TYPED",auth:"ok",connections:"ok"},
     {suffix:"busysend",label:"busysend",user_id:"U0T72BUSY",bot_id:"B0T72BUSY",auth:"ok",connections:"ok"}],
     default:{auth:"invalid_auth",connections:"invalid_auth"}}' > "${SCENARIO_ROOT}/slack-stub/control.json"
@@ -434,6 +442,27 @@ t72_source_life() {
       } catch { console.error("FAIL: handoff Source process/session barrier unavailable"); process.exit(1); }
     ' "${SCENARIO_FIXTURES}/ended-life.ts" "$1" "$2" "${3:-${HANDOFF_ROOT}/source.life}"
 }
+# AD compares the account folders it resolves from each row's saved extra env,
+# so prove what the rows saved, not only what config.json asked for. A direct
+# read-only store read (as Test 25's expect_config_dir_env), outside the AD
+# shim, so no call budget changes. Values are compared, never printed.
+t72_saved_selectors() {
+    local choice row
+    for choice in typed busy_send; do
+        row="$(ad_store_row "${ID[${choice}]}")" || fail "saved selector: could not read the ${choice} row"
+        row="$(jq -ce '.[0] | .extra_env |= (if type == "string" then fromjson else . end)
+            | select((.extra_env | type) == "object")' <<< "${row}")" \
+            || fail "saved selector: the ${choice} row has no valid saved env object"
+        if [[ "${choice}" == typed ]]; then
+            jq -e '.extra_env | has("CLAUDE_CONFIG_DIR") | not' <<< "${row}" > /dev/null \
+                || fail 'saved selector: the Typed row saved CLAUDE_CONFIG_DIR'
+        else
+            jq -e --arg dir "${HOME}/.claude" '.extra_env.CLAUDE_CONFIG_DIR == $dir' <<< "${row}" > /dev/null \
+                || fail 'saved selector: the Busy Send row lost its explicit CLAUDE_CONFIG_DIR'
+        fi
+    done
+    printf 'recorded: Handoff saved selectors typed=absent busy_send=explicit\n'
+}
 t72_source_spawn() {
     local leg="$1"
     SOURCE_ID="${SCENARIO_TAG}_source_${leg}"
@@ -754,6 +783,7 @@ if [[ "${HANDOFF_SUPPORTED}" == true ]]; then
         || fail 'handoff runtime lacks a validated client identity'
     jq -c '{version,commit,client_version,client_tarball_sha256,candidate_overlay}' "${SCENARIO_INSTALLED_AD_RECORD}" \
         | sed 's/^/recorded: Handoff runtime /'
+    t72_saved_selectors
     t72_source_spawn adopted
     t72_source_life capture "${HANDOFF_ROOT}/adopted.source-row"
     t72_source_cleanup

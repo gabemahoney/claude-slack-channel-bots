@@ -907,9 +907,10 @@ Compile, Unit Tests and commit checks on an uncommitted client overlay recorded
 on Epic 3 Progress. The branch now Compiles against its committed lockfile.
 
 `test-72-fmk-agent-delivery.sh` (test-1 prerequisite, Scheduler Lane 1, no
-model calls) runs one Typed and one
-Busy Send Bot on one server through fresh start, actual resume, CSCB reconnect,
-each Bot's named `clean_restart`, `clean_restart --server` and server restart.
+model calls) runs one Typed Bot with no `claude_config_dir` (the default
+account) and one Busy Send Bot with an explicit one on one server through
+fresh start, actual resume, CSCB reconnect, each Bot's named `clean_restart`,
+`clean_restart --server` and server restart.
 Own-Bot production shim calls require explicit delivery and each spawn's matching
 Template; authoritative `get` requires `not_covered`/`covered`, identity
 and a nonempty native transcript/session. Ordinary retention legs require the
@@ -961,10 +962,17 @@ extra/out-of-order probes.
 
 The added Handoff Restart legs use the installed production
 `clean_restart <key> --from-agent <Source>` through real AD and registered-hook
-stub workers. The distinct harness-owned Source has no `service=cscb` label
-and shares the Typed Original's exact cwd and explicit account folder.
-AD supplies its native hooks; it omits the Bot Template so it cannot attach
-to the Bot's MCP stream. Before adoption, a checked kill, finished row and
+stub workers. Before the first leg, a read-only store read of each Bot's AD
+row requires the saved selector: no `CLAUDE_CONFIG_DIR` for the Typed Bot and
+`$HOME/.claude` for the Busy Send Bot.
+
+The distinct harness-owned Source has no `service=cscb` label and shares the
+Typed Original's exact cwd. It names that Bot's default account folder,
+`$HOME/.claude`, explicitly, so adoption compares an explicit Source folder
+with a Target that has no selector. AD supplies the Source's native hooks; it
+omits the Bot Template so the Source cannot attach to the Bot's MCP stream.
+
+Before adoption, a checked kill, finished row and
 the existing `ended-life.ts` process/session exit barrier prove the earlier
 Source launch is gone; `ended`/`missing` alone is insufficient.
 

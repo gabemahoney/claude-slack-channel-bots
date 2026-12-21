@@ -9110,9 +9110,24 @@ details. CSCB tries the persona's own session once. A missing source
 transcript alone never starts the persona fresh.
 
 Check the fallback in `server.log` and review the [source checks](#handoff-restart-refusals).
-For `ErrResumeFromMismatch`, compare agent type, working directory and
-account folder. For `ErrSessionInUse`, wait for the holder's owner to finish
-or switch conversations because stopping the source can interrupt live work.
+For `ErrResumeFromMismatch`, compare agent type and working directory. For
+`ErrSessionInUse`, wait for the holder's owner to finish or switch
+conversations because stopping the source can interrupt live work.
+
+An `account_folder` mismatch means both account folders are known and
+differ, or agent-director can't establish one; its message says which row.
+A Typed or Busy Send persona is eligible with or without
+`claude_config_dir`; if the folders differ, choose a Source in the persona's
+account folder, or hand off to a persona whose folder matches the Source's.
+In a shared store, a persona without `claude_config_dir` can keep the default
+folder under the home that last launched it rather than the current one, so
+relaunch it from the current home with an ordinary `clean_restart <bot>`, or
+set its `claude_config_dir`, before the handoff.
+
+If a folder can't be established, the Source saved a `CLAUDE_CONFIG_DIR`
+that is not absolute or an environment that sets `HOME`; CSCB saves neither
+for a persona. Relaunch the Source with an absolute `CLAUDE_CONFIG_DIR`, or
+none, and no `HOME` override, then retry.
 
 For **other definite failures**, CSCB makes no substitute resume. Follow
 the persona's refusal, hold or launch-failure entry in `server.log`.
