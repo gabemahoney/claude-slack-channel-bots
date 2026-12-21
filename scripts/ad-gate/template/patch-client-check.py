@@ -18,7 +18,9 @@ which is the plain-release pattern unless the release record sets
 candidate_overlay (/ci --ad-candidate-dist), which widens it to pre-releases
 and skips the --package pin check. The gate accepts only plain X.Y.Z
 candidates, so the job pins CANDIDATE=false: plain releases only, the pin
-check always on, as in v0.18.2-v0.18.7.
+check always on, as in v0.18.2-v0.18.7. The current check also permits
+published X.Y.Z-rc.N pins; retain that strict published-version policy while
+turning off the separate local-candidate overlay.
 """
 import sys
 
@@ -39,20 +41,25 @@ native = [
 ]
 overlay_native = [
     'AD_CLIENT_VERSION=$(record_field client_version)\n',
-    'VERSION_RE="${PLAIN_RELEASE_RE}"\n',
     '[[ "${AD_VERSION}" =~ ${VERSION_RE} ]]',
     '[[ "${AD_CLIENT_VERSION}" =~ ${VERSION_RE} ]]',
     '[ "${CLIENT_VERSION}" = "${AD_CLIENT_VERSION}" ]',
 ]
+published_version_assignments = [
+    'VERSION_RE="${PLAIN_RELEASE_RE}"\n',
+    "VERSION_RE='^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-rc\\.(0|[1-9][0-9]*))?$'\n",
+]
 overlay_edit = ("CANDIDATE=$(jq -r '.candidate_overlay // false' \"${RELEASE_RECORD}\")\n",
                 'CANDIDATE=false\n')
 if text.count('candidate_overlay') > 0:
-    if not (all(text.count(s) == 1 for s in overlay_native) and text.count(edits[2][0]) == 0
+    if not (all(text.count(s) == 1 for s in overlay_native)
+            and sum(text.count(s) for s in published_version_assignments) == 1
+            and text.count(edits[2][0]) == 0
             and text.count(overlay_edit[0]) == 1 and text.count('candidate_overlay') == 1
             and text.count('VERSION_RE=') == 2):
         sys.exit("ERROR: patch-client-check: ad-client-check.sh reads candidate_overlay, but not in v0.19.0's form")
     open(path, 'w').write(text.replace(*overlay_edit))
-    print("patch-client-check: ad-client-check.sh pairs the record's client_version with the client; candidate overlay off (plain releases only)")
+    print("patch-client-check: ad-client-check.sh pairs the record's client_version with the client; candidate overlay off (published version checks retained)")
     sys.exit(0)
 if all(text.count(s) == 1 for s in native) and text.count(edits[2][0]) == 0:
     print("patch-client-check: ad-client-check.sh already pairs the record's client_version with the client; unchanged")

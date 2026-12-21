@@ -1660,6 +1660,15 @@ describe('patch-client-check.py', () => {
     expect(result.text).toBe(current.replace(overlayLine, 'CANDIDATE=false\n'))
   })
 
+  test('the preceding overlay form retains its plain-release policy', () => {
+    const previous = current.replace(/^VERSION_RE=.*$/m, 'VERSION_RE="${PLAIN_RELEASE_RE}"')
+    expect(previous).not.toBe(current)
+    const result = patch(previous)
+    expect(result.code).toBe(0)
+    expect(result.stderr).toBe('')
+    expect(result.text).toBe(previous.replace(overlayLine, 'CANDIDATE=false\n'))
+  })
+
   test('the v0.18.1 check receives exactly the three original client-version edits', () => {
     const edits = [
       ['AD_TGZ_SHA256=$(record_field client_tarball_sha256)\n', 'AD_TGZ_SHA256=$(record_field client_tarball_sha256)\nAD_CLIENT_VERSION=$(record_field client_version)\n'],
@@ -1680,6 +1689,7 @@ describe('patch-client-check.py', () => {
 
   test.each([
     ['changed overlay assignment', current.replace(overlayLine, overlayLine.replace('// false', '// true'))],
+    ['unrecognized published version pattern', current.replace(/^VERSION_RE=.*$/m, "VERSION_RE='^.*$'")],
     ['duplicate overlay mention', `${current}\n# candidate_overlay\n`],
     ['native check with an overlay mention', `${native}\n# candidate_overlay\n`],
   ])('refuses an unknown candidate_overlay form: %s', (_name, original) => {

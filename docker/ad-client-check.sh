@@ -24,8 +24,8 @@
 # the npm client tarball the build fetched and that tarball's pinned SHA-256.
 # The check, in order, stopping at the first failure:
 #   1 tarball        the client tarball has the record's pinned SHA-256;
-#   2 version        the client's package version is the record's client_version, a
-#                    plain major.minor.patch (no pre-release); with
+#   2 version        the client's package version is the record's client_version, an
+#                    exact major.minor.patch or major.minor.patch-rc.N; with
 #                    --package, the package's dependency on agent-director
 #                    is exactly that version; the independent package
 #                    PHASE1_FLOOR_VERSION is checked at step 6;
@@ -152,14 +152,14 @@ TGZ_SHA256=$(sha256sum "${AD_TGZ}" | cut -d' ' -f1)
 
 # --- 2 version -----------------------------------------------------------
 CANDIDATE=${CANDIDATE:-false}
-VERSION_RE="${PLAIN_RELEASE_RE}"
+VERSION_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$'
 if [[ "${CANDIDATE}" == true ]]; then
     VERSION_RE='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
 fi
 [[ "${AD_VERSION}" =~ ${VERSION_RE} ]] \
-    || fail '2 (version)' "the release record's version ${AD_VERSION} is not a plain major.minor.patch release"
+    || fail '2 (version)' "the release record's version ${AD_VERSION} is not an exact major.minor.patch or major.minor.patch-rc.N release"
 [[ "${AD_CLIENT_VERSION}" =~ ${VERSION_RE} ]] \
-    || fail '2 (version)' "the release record's client_version ${AD_CLIENT_VERSION} is not a plain major.minor.patch release"
+    || fail '2 (version)' "the release record's client_version ${AD_CLIENT_VERSION} is not an exact major.minor.patch or major.minor.patch-rc.N release"
 CLIENT_VERSION=$(jq -er '.version | strings' "${CLIENT_DIR}/package.json" 2>/dev/null) \
     || fail '2 (version)' "${CLIENT_DIR}/package.json has no string version"
 [ "${CLIENT_VERSION}" = "${AD_CLIENT_VERSION}" ] \

@@ -391,8 +391,8 @@ release record in [What the base holds](#what-the-base-holds)):
 
 1. **tarball**: the npm client tarball has `release.json`'s pinned SHA-256;
 2. **version**: the client's package version is `release.json`'s
-   `client_version`; both it and the runtime `version` must be plain
-   `major.minor.patch` releases (no pre-release). With `--package`, the
+   `client_version`; both it and the runtime `version` must be exact
+   `X.Y.Z` or strict `X.Y.Z-rc.N` releases. With `--package`, the
    package's `agent-director` dependency is exactly that version. Its
    `PHASE1_FLOOR_VERSION` (`src/ad-version-gate.ts`) remains a separate runtime
    minimum, currently `0.12.0`;

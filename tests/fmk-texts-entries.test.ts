@@ -131,7 +131,7 @@ import { assertNoLeak, writtenFile, fakeToken, BOT_TOKEN_PREFIX } from './test-h
 import { makePersona, makePersonaConfigInput } from './test-helpers/persona-config.ts'
 import { initialSharedState } from './test-helpers/shared-channels.ts'
 import { handoffBindingFor, writeRetiredKeysRecord } from './test-helpers/retired-keys.ts'
-import { CI_AD_RUNTIME_VERSION, DEV_UNPARSEABLE_VERSION } from './test-helpers/agent-director-versions.ts'
+import { ROLLBACK_INSTALL_PAIR_AD_VERSION, DEV_UNPARSEABLE_VERSION } from './test-helpers/agent-director-versions.ts'
 
 const REPO_ROOT = join(import.meta.dir, '..')
 const SRC_DIR = join(REPO_ROOT, 'src')
@@ -998,7 +998,8 @@ test('Test 72 HTTP facts use the installed route, feature comparator and refusal
   }
   const floor = coveredDelivery.RESUME_FROM_MIN_VERSION
   expect(await print('RESUME_FROM_MIN_VERSION', [])).toBe(floor)
-  const below = CI_AD_RUNTIME_VERSION
+  const below = ROLLBACK_INSTALL_PAIR_AD_VERSION
+  expect(adVersionGate.meetsAdFeatureVersion(below, floor)).toBe(false)
   for (const version of [below, floor, `${floor}-rc.1`, DEV_UNPARSEABLE_VERSION]) {
     expect(await print('resumeFromSupported', [version])).toBe(String(adVersionGate.meetsAdFeatureVersion(version, floor)))
   }
