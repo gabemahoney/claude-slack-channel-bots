@@ -357,7 +357,7 @@ describe('Agent Delivery floor comparison and messages', () => {
     expect(pinned).not.toBeNull()
     expect(pinned!.version).toBe(dependency)
     expect(pinned!.build).toEqual([])
-    expect(pinned!.prerelease).toEqual(['rc', 2])
+    expect(pinned!.prerelease).toEqual(['rc', 3])
     const core = `${pinned!.major}.${pinned!.minor}.${pinned!.patch}`
     expect(RESUME_FROM_MIN_VERSION).toBe(core)
     expect(adVersionGate.meetsAdFeatureVersion(dependency, RESUME_FROM_MIN_VERSION)).toBe(true)

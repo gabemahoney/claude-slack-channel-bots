@@ -91,14 +91,14 @@ export const HISTORICAL_AGENT_DELIVERY_AD_RELEASE = Object.freeze({
 export const PRE_AGENT_DELIVERY_AD_CLIENT_INTEGRITY = 'sha512-2oby1UXq3EXPIGVnjhBESFXuHFM4gLpiKbLQR/Q2k+vg3Wd7b60gh7MZaQQId6JLasrpR2l9+oFHKEt3tybs4A=='
 
 /** The approved published Resume From Release runtime, independent of CSCB's client/floor. */
-export const CI_AD_RUNTIME_VERSION = '0.22.0-rc.2'
+export const CI_AD_RUNTIME_VERSION = '0.22.0-rc.3'
 /** Conditional covered pause and busy-send client fixture. */
 export const COVERED_AD_VERSION = '0.19.0'
 export const COVERED_AD_RC_VERSION = `${COVERED_AD_VERSION}-rc.1`
 /** Peeled release tag; a checkout's HEAD is not runtime provenance. */
-export const CI_AD_RUNTIME_COMMIT = '3a81c780b1fa0324d9acc52b660b9dffa5167496'
+export const CI_AD_RUNTIME_COMMIT = 'e420dd8ecb0ec605f7347c6febb22245048a4345'
 /** Published client identity, independent of the host compatibility floor. */
-export const CI_AD_CLIENT_VERSION = '0.22.0-rc.2'
+export const CI_AD_CLIENT_VERSION = '0.22.0-rc.3'
 /** The agent-director release the install guides install with this CSCB release:
  * the bundled client's own published release. The guides keep the Agent
  * Delivery floor (`AGENT_DELIVERY_FLOOR_VERSION`) as the minimum, and the
@@ -111,11 +111,11 @@ export const AD_FIXTURE_OTHER_VERSION = '0.18.7'
 export const AD_FIXTURE_NEWER_VERSION = '0.22.1'
 /** Inert CLI probe identity for the busy-send candidate decoder controls. */
 export const BUSY_SEND_AD_CANDIDATE_VERSION = '0.19.0-rc.kii.e2'
-export const CI_AD_BINARY_SHA256 = '6bf1290d7cda9b0875940f80730a6d79ab80f93fc0a3d4cb706e974e8f950086'
-export const CI_AD_ADMIN_SHA256 = 'ab2737714e9ded29e994a0c4deb69715bb9679c5e5b698f2f6a7187bc5b8eb8d'
+export const CI_AD_BINARY_SHA256 = 'bc837ded62f093cfcf21a9f70e047def43760004a478af876d1bf177df782cac'
+export const CI_AD_ADMIN_SHA256 = '9ca81342698d51253977682b6d8fda124025f37a3307d3c0129eace6cd4d84db'
 export const CI_AD_INSTALLER_SHA256 = '1c07ff25ffaaf78c5196cc7e79dfe8543ed382e51d4b1d4d5db915f19bcf2423'
-export const CI_AD_CLIENT_SHA256 = '8955c99fafb49b4640fd6c29fca6e0286188fb3bcada34a0ac4201c96adddfc0'
-export const CI_AD_CLIENT_INTEGRITY = 'sha512-+w1GwrZsOMgknczU+cds1aPR378fQnaZ3qSOkWizwcMrOeFyIrX6R/3D+tZKbw1RuNX/4nGyQmdRGqY4hy1YnQ=='
+export const CI_AD_CLIENT_SHA256 = '9e56a35a6f610697899e53d697616510ce32e36ddaaa74d743a2ad5345d36b3b'
+export const CI_AD_CLIENT_INTEGRITY = 'sha512-H+C3k91mhGca15VyFOUlobZKGFp90GbCLAO7uzNTUzF04/AY72ewzRW/t81EbYispR6YDnFG6/2FIMh981Oivg=='
 
 /** Last release with displayed values in state and aged permission prompts. */
 export const LEGACY_DISPLAYED_STATE_AD_VERSION = '0.17.0'

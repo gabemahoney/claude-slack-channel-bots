@@ -14,10 +14,10 @@ to run each kind safely and how the integration suite is laid out.
 
 ## Pinned AD release and uncertain-input coverage
 
-The base `cscb-ci-base:v19` pins Bun `1.4.4` and AD runtime and client `0.22.0-rc.2` independently
+The base `cscb-ci-base:v19` pins Bun `1.4.4` and AD runtime and client `0.22.0-rc.3` independently
 of the retained Phase 1 floor `0.12.0` and additional Agent Delivery serving
 floor (see [the floor reference](../docs/agent-director.md#delivery-and-reconnect-compatibility)). Runtime provenance is release commit
-`3a81c780b1fa0324d9acc52b660b9dffa5167496`, verified binary/admin/installer
+`e420dd8ecb0ec605f7347c6febb22245048a4345`, verified binary/admin/installer
 hashes and the npm client's separate tarball hash/integrity. The legacy
 `0.17.0` fixture fetches and verifies its own installer. See [the base records](../docker/README.md#what-the-base-holds)
 and [pinned-release failure codes/recovery](../docker/README.md#pinned-agent-director-release-check).
@@ -3545,7 +3545,7 @@ continues to mean every integration script.
 ### Version-specific displayed-state coverage (b.iy3)
 
 Tests 42 and 43 depend on test-1 and use fresh fmk HOME, store and tmux socket.
-Test 42 selects the image’s current runtime (committed base 0.22.0-rc.2; a candidate
+Test 42 selects the image’s current runtime (committed base 0.22.0-rc.3; a candidate
 overlay when one is given). Test 43 selects separately verified off-PATH
 0.17.0 through `SCENARIO_AD_START=0.17.0`, without downgrading the current store
 or changing the installed candidate client. Both check the default image and
@@ -4009,10 +4009,10 @@ fmk mode. Sourcing also:
   `install_ad_legacy_displayed`, which installs the separately verified
   legacy displayed-state fixture only into a fresh agent-director directory,
   using this scenario's isolated HOME, store and tmux socket. The default
-  `release` selects the image's recorded runtime (committed base 0.22.0-rc.2;
+  `release` selects the image's recorded runtime (committed base 0.22.0-rc.3;
   candidate overlay when one is given); a shared-mode script that sets
   `SCENARIO_AD_START` fails. Current-package candidate legs use the matching candidate
-  client; package/lock pins are 0.22.0-rc.2. Test 20 separately installs verified
+  client; package/lock pins are 0.22.0-rc.3. Test 20 separately installs verified
   real 0.18.8 in a fresh HOME/store for its floor refusal without changing that client;
 - writes no agent-director `config.toml`, so agent-director runs on its
   default settings. Scenarios 10, 20 (Test 23) and 24 (Test 26) are the exceptions: they
@@ -4116,7 +4116,7 @@ Each change to the install goes through one helper:
   runbook step that runs its own install command calls `reshim_ad` after it.
   A dangling admin link is checked and refused too. Test 0's
   `versioned_reshim` leg builds a private versioned runtime/admin fixture
-  from the image's release artifacts, so both the 0.22.0-rc.2 base and candidate
+  from the image's release artifacts, so both the 0.22.0-rc.3 base and candidate
   images exercise re-shimming this layout.
 - `swap_ad_binary <release|0.10.0|<abs-path>>` replaces only the binary behind
   the shim at the standard path (the release's, 0.10.0's, or a stand-in
@@ -4688,7 +4688,7 @@ The contract for a scenario:
 These hold for every fmk script:
 
 - It runs on the image's recorded runtime/client, with committed base pins
-  0.22.0-rc.2, or a candidate overlay when one is given,
+  0.22.0-rc.3, or a candidate overlay when one is given,
   unless it selects the
   0.10.0 migration fixture or the isolated 0.17.0 displayed-state fixture
   through `SCENARIO_AD_START`. It runs at
@@ -5026,7 +5026,7 @@ step; every other change replaces only the binary behind it:
 
 | Leg | Behind the shim, in order |
 |---|---|
-| set-up | the selected current runtime (committed base 0.22.0-rc.2; a candidate overlay when one is given) |
+| set-up | the selected current runtime (committed base 0.22.0-rc.3; a candidate overlay when one is given) |
 | 8a | 0.10.0 (`swap_ad_binary 0.10.0`), then the release |
 | 8b | the release; nothing at the standard path (`hide_ad_install` moves the shim and the binary aside, and no `agent-director` is on the server's PATH); the stand-in reporting no parseable version (`restore_ad_install_with_stand_in unparseable pass`); the release |
 | 8c | 0.10.0, then the release once the server has stopped |
@@ -5196,7 +5196,7 @@ report, no daemon running, only `version` calls through the shim since the
 start (the shim log is read whole, since the refused daemon never wrote its
 PID file), no new tmux session and no new stub record line.
 
-The committed base holds the 0.22.0-rc.2 runtime and separate 0.17.0 and 0.10.0
+The committed base holds the 0.22.0-rc.3 runtime and separate 0.17.0 and 0.10.0
 fixtures. Candidate qualification overlays the selected current runtime/client, while
 23a still uses the stand-in reporting `<next-patch-above-floor>-rc.1`, the form
 8d's passing wrapper reports, to test prerelease comparison. That stand-in is

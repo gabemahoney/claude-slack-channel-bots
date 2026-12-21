@@ -65,9 +65,9 @@ build is a one-time per-host cost per version tag. `/ci` builds no
 not build the base: it stops (exit 2) and asks for one `/ci` run when the base
 is missing.
 
-The images run agent-director `0.22.0-rc.2` (commit `3a81c780b1fa0324d9acc52b660b9dffa5167496`), pinned in
+The images run agent-director `0.22.0-rc.3` (commit `e420dd8ecb0ec605f7347c6febb22245048a4345`), pinned in
 `docker/Dockerfile.test.base` by `AD_VERSION` and `AD_COMMIT`. The npm client
-is independently pinned by `AD_CLIENT_VERSION` to `0.22.0-rc.2`, matching CSCB's
+is independently pinned by `AD_CLIENT_VERSION` to `0.22.0-rc.3`, matching CSCB's
 exact package and lockfile dependency. The host compatibility floor remains
 `0.12.0`; the client version is independent of that floor. A separate off-PATH `0.17.0` fixture exercises
 legacy displayed states, alongside the retained `0.10.0` migration fixtures.
@@ -400,13 +400,13 @@ Every path is readable by every user, `testuser` included, except the global cli
 
 | Path | What it is |
 |---|---|
-| `/opt/agent-director/bin/agent-director` | The current release's binary (agent-director `0.22.0-rc.2`, commit `AD_COMMIT`), the image's default agent-director. Its directory holds nothing else and is first on the default `PATH` (`/opt/agent-director/bin:/usr/local/sbin:/usr/local/bin:…`). An fmk script (test-0, and every script whose name carries `-fmk-`) drops this directory from its `PATH` and installs its selected runtime into its own HOME; bun stays available. `/usr/local/bin` holds no agent-director. In the live image the runner's staged binary takes this path (see [The live image's agent-director](#the-live-images-agent-director)), and `docker/live/`'s scripts put this directory first on their `PATH` |
+| `/opt/agent-director/bin/agent-director` | The current release's binary (agent-director `0.22.0-rc.3`, commit `AD_COMMIT`), the image's default agent-director. Its directory holds nothing else and is first on the default `PATH` (`/opt/agent-director/bin:/usr/local/sbin:/usr/local/bin:…`). An fmk script (test-0, and every script whose name carries `-fmk-`) drops this directory from its `PATH` and installs its selected runtime into its own HOME; bun stays available. `/usr/local/bin` holds no agent-director. In the live image the runner's staged binary takes this path (see [The live image's agent-director](#the-live-images-agent-director)), and `docker/live/`'s scripts put this directory first on their `PATH` |
 | `/opt/agent-director/admin/agent-director-admin` | The release's operator tool (`delete`, `kill-finished`), from the same install. It and its directory are mode 0755, so a scenario harness running as `testuser` can run it by this path; `install.sh --binary` takes it as `--admin-binary`, as the fmk harness's install does (`install_ad_release` in `tests/integration/lib/scenario.sh`). Never on `PATH`: the build fails if `command -v agent-director-admin` finds one |
-| `/opt/agent-director/install/install.sh` | The runtime release's install script (mode 0755), from agent-director's source tree at `v0.22.0-rc.2`, checked against `AD_INSTALL_SH_SHA256`. Off `PATH`; its directory holds nothing else |
-| `/opt/agent-director/client/agent-director-0.22.0-rc.2.tgz` | The independently pinned TypeScript client tarball (`AD_CLIENT_VERSION`), from npm, checked against `AD_CLIENT_TGZ_SHA256` |
+| `/opt/agent-director/install/install.sh` | The runtime release's install script (mode 0755), from agent-director's source tree at `v0.22.0-rc.3`, checked against `AD_INSTALL_SH_SHA256`. Off `PATH`; its directory holds nothing else |
+| `/opt/agent-director/client/agent-director-0.22.0-rc.3.tgz` | The independently pinned TypeScript client tarball (`AD_CLIENT_VERSION`), from npm, checked against `AD_CLIENT_TGZ_SHA256` |
 | `/opt/agent-director/client/release.json` | Runtime provenance: `version`, `commit`, `binary_sha256`, `admin_sha256`, `installer_sha256`; independent client provenance: `client_version`, `client_tarball` (the path above), `client_tarball_sha256` |
 | `/opt/agent-director/check/ad-client-check.sh` | The client-under-test check (`docker/ad-client-check.sh`, mode 0755; `ci-live/lib/ad-client-check.ts` exports the path as `AD_CLIENT_CHECK`). Off `PATH`, outside the binary's directory. See [The client under test](#the-client-under-test) |
-| `/root/.bun/install/global/node_modules/agent-director` | The global agent-director client: installed with `bun add -g --ignore-scripts agent-director@0.22.0-rc.2` from npm at `AD_CLIENT_VERSION` (it has no dependencies), then checked against the current runtime with `ad-client-check.sh --client`. Root-only (`/root` is 0700): this base build and `docker/Dockerfile.live` read it, both as root; `testuser` cannot |
+| `/root/.bun/install/global/node_modules/agent-director` | The global agent-director client: installed with `bun add -g --ignore-scripts agent-director@0.22.0-rc.3` from npm at `AD_CLIENT_VERSION` (it has no dependencies), then checked against the current runtime with `ad-client-check.sh --client`. Root-only (`/root` is 0700): this base build and `docker/Dockerfile.live` read it, both as root; `testuser` cannot |
 | `/opt/agent-director-0.17.0/` | Separate legacy displayed-state fixture: `bin/agent-director`, `admin/agent-director-admin`, `install/install.sh` and `release.json`. All off `PATH`. Its record holds `version`, `commit`, `binary_sha256`, `admin_sha256` and `installer_sha256`; no separate npm client. Test 43 installs it only into a fresh scenario HOME/store/socket |
 | `/opt/agent-director-0.10.0/bin/agent-director` | agent-director 0.10.0's binary, off `PATH` |
 | `/opt/agent-director-0.10.0/agent-director-0.10.0.tgz` | The published agent-director 0.10.0 client, from npm |
@@ -2778,8 +2778,8 @@ sampled. `results.json` has them under
 
 ### The live image's agent-director
 
-The live image pairs the base's independently pinned npm client (`0.22.0-rc.2`)
-with the current runtime (`0.22.0-rc.2`): the build checks the staged binary
+The live image pairs the base's independently pinned npm client (`0.22.0-rc.3`)
+with the current runtime (`0.22.0-rc.3`): the build checks the staged binary
 against the runtime record and proves the client accepts it.
 
 - **The client.** The live image installs no agent-director client and reads

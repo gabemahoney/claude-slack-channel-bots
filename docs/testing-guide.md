@@ -699,8 +699,8 @@ The test process imports no client value, changes no PATH, never sets its own `C
 
 ### Pinned-release and uncertain-input regressions
 
-The current base is `cscb-ci-base:v19`: runtime and exact client `0.22.0-rc.2`,
-release commit `3a81c780b1fa0324d9acc52b660b9dffa5167496`. These committed pins
+The current base is `cscb-ci-base:v19`: runtime and exact client `0.22.0-rc.3`,
+release commit `e420dd8ecb0ec605f7347c6febb22245048a4345`. These committed pins
 are independent of the client minimum, retained `0.12.0` Phase 1 floor and
 additional `0.19.0` Agent Delivery serving floor. The legacy `0.17.0` fixture verifies its own installer.
 `ci-live-docker.test.ts` discovers every base consumer, the candidate included,
@@ -792,9 +792,9 @@ are explicit, never permission to dump raw files or the environment.
 
 Shell-script jq programs must run on jq 1.6. Never name a jq variable after a jq keyword (see `JQ_KEYWORDS` in `tests/fmk-source-audit.test.ts`); build evidence objects from CLI bindings with explicit `key: $variable` pairs, never `{name}` shorthand, which reads input fields. Cover extracted jq predicates with host-safe unit cases showing both true and false outcomes; `shell jq keyword audit and Test 18 executable programs` in that suite audits keyword variables and executes Test 18's jq programs.
 
-The `cscb-ci-base:v19` runtime is AD 0.22.0-rc.2, independently pinned from CSCB's
-0.22.0-rc.2 npm client, the installed client's minimum, the retained 0.12.0 Phase 1
-floor and additional 0.19.0 Agent Delivery serving floor. The published 0.22.0-rc.2
+The `cscb-ci-base:v19` runtime is AD 0.22.0-rc.3, independently pinned from CSCB's
+0.22.0-rc.3 npm client, the installed client's minimum, the retained 0.12.0 Phase 1
+floor and additional 0.19.0 Agent Delivery serving floor. The published 0.22.0-rc.3
 release candidate is the committed base for Idea `b.nnp`; these descriptions
 supply no runtime verdict.
 
@@ -897,7 +897,7 @@ successful own-value resume. Early EXIT scans cover success/failure output and
 every Slack API record's explicit `args_token_like=false` before releasing
 deferred diagnostics; intentional credential/package inputs are excluded.
 
-The committed runtime/client pins are the published 0.22.0-rc.2 on
+The committed runtime/client pins are the published 0.22.0-rc.3 on
 `cscb-ci-base:v19`, pinned by Idea `b.nnp`.
 The Published-client gate introduced the 0.19.1 pins on v12; v13 added bounded
 apt fail-over without changing them. Before that gate,

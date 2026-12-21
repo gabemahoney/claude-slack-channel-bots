@@ -374,7 +374,7 @@ export const STATUS_RESULT_FIELDS = {
   launch_started_at: true, readiness_unavailable: true, agent_defaults: true, delivery: true,
 } satisfies Record<keyof StatusResult, true>
 
-/** AD 0.22.0-rc.2 dist/types.d.ts:659-776: status has no raw-change timestamp.
+/** AD 0.22.0-rc.3 dist/types.d.ts:659-776: status has no raw-change timestamp.
  * Check runtime objects too: structural typing permits a get row as an override. */
 export function assertStatusResultFields(row: Partial<StatusResult>): void {
   if (Object.hasOwn(row, 'state_changed_at')) throw new Error('status fixture carries get-only state_changed_at')
@@ -1548,7 +1548,7 @@ export function cannedListRow(overrides: Partial<FullListRow>, persona?: CannedR
 
 /**
  * The fields a list row carried before agent-director 0.21.1's Light Row,
- * which 0.22.0-rc.2 keeps only on `get`: 0.19.1's `ListRow` less the Light Row.
+ * which 0.22.0-rc.3 keeps only on `get`: 0.19.1's `ListRow` less the Light Row.
  * `get` types them as 0.19.1's `ListRow` did, required or optional alike.
  */
 type PreLightListField =
@@ -1572,7 +1572,7 @@ export type StubListRow = ListRow & Partial<Pick<GetResult, PreLightListField>>
 /** A stub `list` answer whose rows may be full list fixtures. */
 export type StubListResult = Omit<ListResult, 'spawns'> & { spawns: StubListRow[] }
 
-/** The Light Row agent-director 0.22.0-rc.2's `list` answers for `row`: only the `ListRow` fields. */
+/** The Light Row agent-director 0.22.0-rc.3's `list` answers for `row`: only the `ListRow` fields. */
 export function lightRowOf(row: ListRow): ListRow {
   const { integration_mode, instance_id, parent_id, state, displayed_state, family_state, agent, labels, state_changed_at, prompt_marker } = row
   return omitUndefined(
@@ -1655,7 +1655,7 @@ export type PersonaGetResultOverrides =
 
 /**
  * The native released-client row. Canned rows leave out eight fields
- * agent-director 0.22.0-rc.2 types as required, unless a case gives them:
+ * agent-director 0.22.0-rc.3 types as required, unless a case gives them:
  * `row_version`, `transcript_status`, `prior_sessions`, `notes`,
  * `outstanding_prompts`, `family_outstanding_prompts`, `last_turn_errored`
  * and `busy_send`. That is on purpose: src treats each as absent (a missing
@@ -1669,7 +1669,7 @@ export type CannedGetResult = GetResult
 /**
  * A `prior_sessions` entry with no `recorded_at`, for a case of history with
  * no archive time, which CSCB never takes as pre-send (docs/architecture.md:
- * a missing bound keeps existing history required). agent-director 0.22.0-rc.2
+ * a missing bound keeps existing history required). agent-director 0.22.0-rc.3
  * types `recorded_at` as required, so this deliberate malformed entry is cast
  * here, at its builder.
  */
