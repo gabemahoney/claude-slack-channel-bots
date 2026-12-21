@@ -6,6 +6,14 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ## Unreleased
 
+- With [Handoff Restart](docs/cli.md#handoff-restart), a persona can continue another agent's Conversation while keeping its own Slack and agent-director identities. Use `clean_restart <bot> --from-agent <agent id>`. The `--from-agent` option is for Claude Code Personas, the only Personas this release supports.
+
+  The CLI and server check the request before the CLI stops the bot. The server saves the one-time request to disk and can relaunch the persona in the other agent's Conversation even if the CLI exits. The CLI reports whether it saw the handoff complete.
+
+  If the bot runs the command itself, stopping its session ends the CLI. Check `clean_restart.log` and the persona's original `agent-director get` record using the [handoff diagnostics](skills/debug-slack-channel-bots/SKILL.md#handoff-restart-results).
+
+  Before rolling back: an older CSCB release refuses `retired-keys.json` while it holds a saved handoff (a version 2 record), with `retired-keys-unreadable`. With CSCB stopped, move the upgraded record out of the state directory and restore the previous release's backup, as [Rolling back with a Handoff Binding](docs/migration.md#migration) says.
+
 - Restart/recovery and startup own-row reads now retry brief agent-director store contention within the same logical read, so a transient `ErrStoreBusy` no longer defers recovery by a full retry round or skips startup row reconciliation (b.kgd).
 
 - Development only: integration Tests 0, 14 and 16 verify recovery marks through confirmed agent-director store evidence, with strict caller checks and recovery trail records corroborating when retained. Failed scenarios retain bounded, masked AD trail and original shim/completion evidence before scenario-root deletion (b.3mw).
@@ -52,7 +60,7 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 - Release operators: `/publish prepare` now runs `SR-2.8` before Phase 1 preflight and requires an unsandboxed shell with Docker daemon access. Prepare requires the pinned base to exist; `/ci` may still build an absent base. `BASE_RECORD_READ_FAILED` now names the image, operation and cause, with distinct Docker-unreachable and "base image absent; build it" recovery; see [the pinned-release check](docker/README.md#pinned-agent-director-release-check) (b.htp).
 
-- The bundled agent-director client moves from 0.19.1 to the published `agent-director@0.21.1` (npm `latest`, GitHub release `v0.21.1`), and this CSCB release now installs together with agent-director 0.21.1: [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery) stages and runs the `v0.21.1` installer. The 0.12.0 Phase 1 and 0.19.0 Agent Delivery serving floors are unchanged, so 0.19.0 stays the minimum for server start and Bot Launches. Development only: the `/ci` base is now `cscb-ci-base:v18` with agent-director runtime 0.21.1 (commit `d5a80380`), so each host rebuilds the base on its next `/ci`; see [the pinned-release check](docker/README.md#pinned-agent-director-release-check).
+- The bundled agent-director client moves from 0.19.1 to the published `agent-director@0.22.0-rc.2` (GitHub release `v0.22.0-rc.2`), for Resume From Release, and this CSCB release now installs together with agent-director 0.22.0-rc.2: [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery) stages and runs the `v0.22.0-rc.2` installer. The 0.12.0 Phase 1 and 0.19.0 Agent Delivery serving floors are unchanged, so 0.19.0 stays the minimum for server start and Bot Launches. Development only: the `/ci` base is now `cscb-ci-base:v19` with agent-director runtime 0.22.0-rc.2 (commit `3a81c780`), so each host rebuilds the base on its next `/ci`; see [the pinned-release check](docker/README.md#pinned-agent-director-release-check).
 
 ### Fixed
 
@@ -80,7 +88,7 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
   See [Delivery stuck](docs/troubleshooting.md#delivery-stuck) and [permission recovery](skills/debug-slack-channel-bots/SKILL.md#agent-director-permission-recovery) (b.x8y).
 
-- Startup refusals, runtime stops and install-check host notes now name agent-director 0.21.1 as this CSCB release's install pair, independently of the unchanged 0.19.0 Agent Delivery floor. Follow [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery) (b.41e).
+- Startup refusals, runtime stops and install-check host notes now name agent-director 0.22.0-rc.2 as this CSCB release's install pair, independently of the unchanged 0.19.0 Agent Delivery floor. Follow [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery) (b.41e).
 - Release operators: `/publish promote` now creates a GitHub release after pushing the tag, using the prepared commit's version section in `CHANGELOG.md` and an install-pair line from its pinned agent-director client. Final versions use `--latest`; prereleases use `--prerelease`; existing releases are skipped.
 
   Before any push or publish, promote requires `gh` on PATH, valid version/notes/pin metadata in the prepared commit and one supported github.com push destination for origin; release lookup/create explicitly target that repository. GitHub release failure exits 53 and preserves the manifest for an operator retry; tag-push recovery also reruns promote. See the [release process](CONTRIBUTING.md#what-happens-during-a-release) (b.41e).
