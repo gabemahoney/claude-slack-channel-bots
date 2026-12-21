@@ -32,6 +32,11 @@ forms fail the build. A pause-key source postcheck is mandatory even when
 both fixes are already present. The input archive, package, client pin and
 timing runner stay unchanged.
 
+The only other such exception is `patch-runtime-check.py`. It moves the copied
+`check_ad_runtime`'s version test for a record without an overlay to `X.Y.Z`
+or `X.Y.Z-rc.N`, so the tag's scripts check an rc candidate instead of
+refusing it. An unknown form of that function fails the build.
+
 Run every command from a clean checkout of CSCB `main` that holds the release
 tags (`git fetch --tags` first). The driver reads the tested release's tests
 from tag `v<X.Y.Z>` in its own checkout, and `verdict.json` records the kit's
@@ -46,10 +51,10 @@ bun scripts/ad-gate/ad-gate.ts --candidate-dist DIR --candidate-version X.Y.Z --
 | Option | Meaning |
 |---|---|
 | `--candidate-dist DIR` | The candidate AD build: `agent-director[-linux-amd64]` and `agent-director-admin[-linux-amd64]`, with optional `agent-director-<version>.tgz`, `install.sh` and the build's checksums file. With a checksums file, every file taken must match it (see [`docker/README.md`'s Provenance checks](../../../docker/README.md#provenance-checks)). Required |
-| `--candidate-version X.Y.Z` | The version the candidate binary must report; the job's image build fails otherwise. Required |
+| `--candidate-version X.Y.Z` | The version the candidate binary must report: `X.Y.Z` or `X.Y.Z-rc.N`, since the gate refuses any other prerelease or build suffix. The job's image build fails if the binary reports another. Required |
 | `--candidate-commit SHA` | The candidate's commit. Recorded, and the image build fails unless the binary's commit starts with it. Also the source of `install.sh` (from the AD checkout) when DIR has none |
 | `--candidate-install-sh FILE` | The candidate's `install.sh`, when DIR has none and `--candidate-commit` is not given |
-| `--reference-tag vX.Y.Z` | The reference AD release. Default: the host's `agent-director version`. It must be tagged in the AD checkout and differ from the candidate's version |
+| `--reference-tag vX.Y.Z` | The reference AD release, `vX.Y.Z` or `vX.Y.Z-rc.N`. Default: the host's `agent-director version`. It must be tagged in the AD checkout and differ from the candidate's version |
 | `--cscb-version X.Y.Z` | A CSCB release to gate; repeatable. Default: npm's `latest`. Naming any replaces the default, so also name the latest release's version to keep it |
 | `--channel ID` | The Slack channel for the scheduler's job notices. Required |
 | `--shards N` | Each release's requested candidate shard count, 1 to 6. Each present online shard and timing batch reserves one; offline ordinary work needs at least one more, so N=1 can need three jobs. Default: whichever of 4–6 has the shortest estimated finish time on the scheduler's free slots at submission, shared by all releases; ties use fewer jobs (see [Shard choice](#shard-choice)). Overrides the slot reading. Reference subsets use N when given, otherwise up to 6 |

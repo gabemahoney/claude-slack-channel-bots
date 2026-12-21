@@ -3351,7 +3351,8 @@ function candidateClientInstallProblems(text: string): string[] {
   const required = [
     '[[ -f /etc/cscb-ci-image && $# == 1 ]] || exit 70',
     'record=/opt/agent-director/client/release.json',
-    '[[ "$(jq -r \'.candidate_overlay // false\' "${record}")" == true ]] || exit 0',
+    // Only a boolean candidate_overlay is an overlay, as docker/ad-client-check.sh and check_ad_runtime read it.
+    '[[ "$(jq \'.candidate_overlay == true\' "${record}")" == true ]] || exit 0',
     '[[ "$1" == /test-repo/node_modules/claude-slack-channel-bots ]] || exit 70',
     'target=$1/node_modules/agent-director',
     'tar -xzf /opt/agent-director/client/candidate.tgz -C "${target}" --strip-components=1 --no-same-owner',
@@ -3428,10 +3429,11 @@ describe('the client under test (source audit)', () => {
     expect(candidateClientInstallProblems(repoFile('tests/integration/fixtures/install-candidate-client.sh'))).toEqual([])
   })
 
-  test('candidate exception refuses a missing no-op guard, an ordinary client target and a replacement source', () => {
+  test('candidate exception refuses a missing no-op guard, a guard that takes a string "true" as an overlay, an ordinary client target and a replacement source', () => {
     const source = repoFile('tests/integration/fixtures/install-candidate-client.sh')
     for (const mutated of [
       source.replace('== true ]] || exit 0', '== true ]] || true'),
+      source.replace("jq '.candidate_overlay == true'", () => "jq -r '.candidate_overlay // false'"),
       source.replace('target=$1/node_modules/agent-director', 'target=/test-repo/node_modules/agent-director'),
       source.replace('/opt/agent-director/client/candidate.tgz', '/tmp/unrecorded.tgz'),
     ]) expect(candidateClientInstallProblems(mutated).length).toBeGreaterThan(0)

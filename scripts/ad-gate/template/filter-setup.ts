@@ -4,6 +4,16 @@
 import { spawnSync, type SpawnSyncOptionsWithStringEncoding, type SpawnSyncReturns } from 'node:child_process'
 import { isAbsolute } from 'node:path'
 
+/**
+ * The one agent-director version form the AD gate accepts: an exact X.Y.Z or
+ * a published X.Y.Z-rc.N, with no leading zeros. It is docker/ad-client-check.sh's
+ * VERSION_RE; ad-gate.ts imports it, and patch-client-check.py's copy and
+ * check_ad_runtime's ordinary-record pattern are pinned equal by tests.
+ * This module stays self-contained, because the job image copies it alone.
+ */
+export const AD_RELEASE_VERSION_SOURCE = '^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-rc\\.(0|[1-9][0-9]*))?$'
+export const AD_RELEASE_VERSION_PATTERN = new RegExp(AD_RELEASE_VERSION_SOURCE)
+
 export const FILTER_DELIVERY_FLOOR = '0.19.0'
 export const FILTER_SPAWN_TIMEOUT_MS = 30_000
 export const FILTER_SPAWN_MAX_OUTPUT_BYTES = 1024 * 1024
@@ -29,12 +39,15 @@ export interface FilterSetupOptions {
   readonly runChild?: FilterRunChild
 }
 
-/** Capability comparison only; the pinned client still owns its minimum-version check. */
+/**
+ * Capability comparison only; the pinned client still owns its minimum-version check.
+ * A published X.Y.Z-rc.N counts as its release X.Y.Z, as CSCB's own feature gates do.
+ */
 export function filterRequiresDelivery(version: string): boolean {
-  const match = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.exec(version)
-  const parts = match?.slice(1).map(Number)
+  const match = AD_RELEASE_VERSION_PATTERN.exec(version)
+  const parts = match?.slice(1, 4).map(Number)
   if (parts === undefined || !parts.every(Number.isSafeInteger)) {
-    throw new Error('filter setup: candidate binary version must be plain X.Y.Z')
+    throw new Error('filter setup: candidate binary version must be X.Y.Z or X.Y.Z-rc.N')
   }
   const floor = FILTER_DELIVERY_FLOOR.split('.').map(Number)
   for (let i = 0; i < floor.length; i += 1) {

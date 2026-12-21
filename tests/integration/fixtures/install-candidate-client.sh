@@ -4,7 +4,7 @@
 set -euo pipefail
 [[ -f /etc/cscb-ci-image && $# == 1 ]] || exit 70
 record=/opt/agent-director/client/release.json
-[[ "$(jq -r '.candidate_overlay // false' "${record}")" == true ]] || exit 0
+[[ "$(jq '.candidate_overlay == true' "${record}")" == true ]] || exit 0
 target=$1/node_modules/agent-director
 [[ "$1" == /test-repo/node_modules/claude-slack-channel-bots ]] || exit 70
 [[ ! -e "${target}" && ! -L "${target}" ]] || rm -rf "${target}"

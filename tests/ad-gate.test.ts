@@ -120,7 +120,9 @@ import {
   BURST_SHARD_CPUS_MAX,
   REVIEWED_TIMING_RUNNER_SHA256,
   fastestShardCount,
+  gateArgumentProblem,
   gateVerdict,
+  hostReferenceTag,
   parseRunLog,
   planProblems,
   planShards,
@@ -142,7 +144,9 @@ import {
   type ShardResult,
   type SubmitSettings,
 } from '../scripts/ad-gate/ad-gate.ts'
+import { AD_RELEASE_VERSION_PATTERN, AD_RELEASE_VERSION_SOURCE } from '../scripts/ad-gate/template/filter-setup.ts'
 import { BURST_DRIVER_SCRIPTS, CPUS_PER_SHARD, DRIVER_CPUS, DURATION_TABLE_HEADER, DURATION_TABLE_PATH, durationLineIgnoredNote, durationTableMissingNote, sortCanonical } from '../scripts/ci-run.ts'
+import { AD_FIXTURE_NEWER_VERSION, BUSY_SEND_AD_CANDIDATE_VERSION, CI_AD_CLIENT_VERSION, CI_AD_RUNTIME_COMMIT, CI_AD_RUNTIME_VERSION } from './test-helpers/agent-director-versions.ts'
 import { hostSafeChildEnv, resolveToolDir } from './test-helpers/host-safe-env.ts'
 
 // --- Fixtures ---
@@ -1372,6 +1376,8 @@ describe('submitCommands: burst-driver shards (b.ya4)', () => {
 const REPO_ROOT = join(import.meta.dir, '..')
 
 const FIXTURE_ADAPTATIONS = ['patch-gate-fixtures.py', 'cscb-tests-by9b.diff', 'cscb-tests-bqzj.diff'] as const
+// Every kit file that adapts the copied tests: the fixture adaptations and the check_ad_runtime version adaptation.
+const TEST_ADAPTATIONS = [...FIXTURE_ADAPTATIONS, 'patch-runtime-check.py'] as const
 const GATE_TEMPLATE = join(REPO_ROOT, 'scripts/ad-gate/template')
 
 test('the AD gate template installs the tested Bun pin and asserts the installed version', () => {
@@ -1633,7 +1639,21 @@ describe('patch-client-check.py', () => {
   // Byte-for-byte copies of docker/ad-client-check.sh from these CSCB tags.
   const legacy = readFileSync(join(import.meta.dir, 'fixtures', 'ad-gate', 'ad-client-check-v0.18.1.sh'), 'utf8')
   const native = readFileSync(join(import.meta.dir, 'fixtures', 'ad-gate', 'ad-client-check-v0.18.7.sh'), 'utf8')
-  const overlayLine = "CANDIDATE=$(jq -r '.candidate_overlay // false' \"${RELEASE_RECORD}\")\n"
+  // The current check's overlay read takes only boolean true; v0.19.x's took any value printing `true`.
+  const overlayLine = "CANDIDATE=$(jq '.candidate_overlay == true' \"${RELEASE_RECORD}\")\n"
+  const previousOverlayLine = "CANDIDATE=$(jq -r '.candidate_overlay // false' \"${RELEASE_RECORD}\")\n"
+  // CSCB v0.19.0–v0.19.5's form: the current check with the plain-only VERSION_RE and the older overlay read.
+  const previous = current.replace(/^VERSION_RE=.*$/m, 'VERSION_RE="${PLAIN_RELEASE_RE}"').replace(overlayLine, () => previousOverlayLine)
+  const PLAIN_DEFINITION = "PLAIN_RELEASE_RE='^[0-9]+\\.[0-9]+\\.[0-9]+$'\n"
+  const PUBLISHED_DEFINITION = `PUBLISHED_RELEASE_RE='${AD_RELEASE_VERSION_SOURCE}'\n`
+
+  test('the preceding overlay form differs from the current check in VERSION_RE and the overlay read', () => {
+    expect(current.split(overlayLine)).toHaveLength(2)
+    expect(previous.split(previousOverlayLine)).toHaveLength(2)
+    expect(previous.split(overlayLine)).toHaveLength(1)
+    expect(previous).not.toMatch(/^VERSION_RE='/m)
+    expect(current.split(PLAIN_DEFINITION)).toHaveLength(2)
+  })
 
   function patch(original: string): { code: number; stderr: string; text: string } {
     const dir = mkdtempSync(join(tmpdir(), 'ad-gate-patch-'))
@@ -1660,35 +1680,58 @@ describe('patch-client-check.py', () => {
     expect(result.text).toBe(current.replace(overlayLine, 'CANDIDATE=false\n'))
   })
 
-  test('the preceding overlay form retains its plain-release policy', () => {
-    const previous = current.replace(/^VERSION_RE=.*$/m, 'VERSION_RE="${PLAIN_RELEASE_RE}"')
-    expect(previous).not.toBe(current)
+  test('the preceding overlay form (v0.19.x) gets the published version pattern and the overlay off', () => {
     const result = patch(previous)
     expect(result.code).toBe(0)
     expect(result.stderr).toBe('')
-    expect(result.text).toBe(previous.replace(overlayLine, 'CANDIDATE=false\n'))
+    expect(result.text).toBe(current.replace(overlayLine, () => 'CANDIDATE=false\n'))
   })
 
-  test('the v0.18.1 check receives exactly the three original client-version edits', () => {
+  test('the v0.18.1 check reads client_version and tests both versions on the published pattern', () => {
+    const runtimeFail = ` \\\n    || fail '2 (version)' "the release record's version \${AD_VERSION} is not a plain major.minor.patch release"\n`
+    const clientCheck = `[[ "\${AD_CLIENT_VERSION}" =~ \${PUBLISHED_RELEASE_RE} ]] \\\n    || fail '2 (version)' "the release record's client_version \${AD_CLIENT_VERSION} is not an exact major.minor.patch or major.minor.patch-rc.N release"\n`
     const edits = [
       ['AD_TGZ_SHA256=$(record_field client_tarball_sha256)\n', 'AD_TGZ_SHA256=$(record_field client_tarball_sha256)\nAD_CLIENT_VERSION=$(record_field client_version)\n'],
-      ['[[ "${AD_VERSION}" =~ ${PLAIN_RELEASE_RE} ]]', '[[ "${AD_CLIENT_VERSION}" =~ ${PLAIN_RELEASE_RE} ]]'],
+      [`[[ "\${AD_VERSION}" =~ \${PLAIN_RELEASE_RE} ]]${runtimeFail}`, `[[ "\${AD_VERSION}" =~ \${PUBLISHED_RELEASE_RE} ]]${runtimeFail}${clientCheck}`],
       ['[ "${CLIENT_VERSION}" = "${AD_VERSION}" ]', '[ "${CLIENT_VERSION}" = "${AD_CLIENT_VERSION}" ]'],
+      [PLAIN_DEFINITION, `${PLAIN_DEFINITION}${PUBLISHED_DEFINITION}`],
     ] as const
     let expected = legacy
     for (const [old, replacement] of edits) {
       expect(expected.split(old)).toHaveLength(2)
-      expected = expected.replace(old, replacement)
+      // A function replacement: the published pattern holds `$'`, a String.replace pattern.
+      expected = expected.replace(old, () => replacement)
     }
     expect(patch(legacy)).toEqual({ code: 0, stderr: '', text: expected })
   })
 
-  test('the v0.18.7 check stays byte-identical', () => {
-    expect(patch(native)).toEqual({ code: 0, stderr: '', text: native })
+  test('the v0.18.7 check moves only its two version tests to the published pattern', () => {
+    const edits = [
+      ['[[ "${AD_VERSION}" =~ ${PLAIN_RELEASE_RE} ]]', '[[ "${AD_VERSION}" =~ ${PUBLISHED_RELEASE_RE} ]]'],
+      ['[[ "${AD_CLIENT_VERSION}" =~ ${PLAIN_RELEASE_RE} ]]', '[[ "${AD_CLIENT_VERSION}" =~ ${PUBLISHED_RELEASE_RE} ]]'],
+      [PLAIN_DEFINITION, `${PLAIN_DEFINITION}${PUBLISHED_DEFINITION}`],
+    ] as const
+    let expected = native
+    for (const [old, replacement] of edits) {
+      expect(expected.split(old)).toHaveLength(2)
+      // A function replacement: the published pattern holds `$'`, a String.replace pattern.
+      expected = expected.replace(old, () => replacement)
+    }
+    expect(patch(native)).toEqual({ code: 0, stderr: '', text: expected })
+  })
+
+  test('every other PLAIN_RELEASE_RE use stays plain', () => {
+    // The v0.19.x and current checks' Phase 1 floor test, the one plain use the patch leaves.
+    for (const original of [current, previous]) {
+      expect(patch(original).text.match(/=~ \$\{PLAIN_RELEASE_RE\}/g)).toEqual(['=~ ${PLAIN_RELEASE_RE}'])
+    }
+    for (const original of [legacy, native]) expect(patch(original).text).not.toContain('=~ ${PLAIN_RELEASE_RE}')
   })
 
   test.each([
-    ['changed overlay assignment', current.replace(overlayLine, overlayLine.replace('// false', '// true'))],
+    ['changed overlay assignment', current.replace(overlayLine, () => overlayLine.replace('== true', '!= false'))],
+    ['changed v0.19.x overlay assignment', previous.replace(previousOverlayLine, () => previousOverlayLine.replace('// false', '// true'))],
+    ['both overlay reads', current.replace(overlayLine, () => overlayLine + previousOverlayLine)],
     ['unrecognized published version pattern', current.replace(/^VERSION_RE=.*$/m, "VERSION_RE='^.*$'")],
     ['duplicate overlay mention', `${current}\n# candidate_overlay\n`],
     ['native check with an overlay mention', `${native}\n# candidate_overlay\n`],
@@ -1698,6 +1741,459 @@ describe('patch-client-check.py', () => {
     expect(result.stderr).toContain('ERROR: patch-client-check:')
     expect(result.stderr).toContain('candidate_overlay')
     expect(result.text).toBe(original)
+  })
+
+  // --- The patched checks, run ---
+  //
+  // Each form's own release-record, step 2 (version) and step 5 (binary)
+  // text, cut from the patched check and run by bash over a scratch release
+  // record, client package.json and an inert binary stub that prints one
+  // version JSON line. `MODE=--dir`, so step 2's package pin block
+  // is skipped; steps 1, 3, 4, 6 and 7 are not run.
+
+  interface CheckRun { version: string; commit?: string; clientVersion?: string; overlay?: unknown; reports?: { version: string; commit: string }; packageVersion?: string; binarySha256?: string }
+
+  function slice(text: string, from: string, to: string): string {
+    const start = text.indexOf(from)
+    const end = text.indexOf(to, start)
+    if (start < 0 || end < 0) throw new Error(`the check has no ${from} … ${to} section`)
+    return text.slice(start, end)
+  }
+
+  /** Step 5 with its one PATH lookup replaced by the harness's third argument. */
+  function binaryStep(step: string): string {
+    const lookup = /^BIN=\$\(command -v agent-director\) \|\| fail .*$/m
+    if (!lookup.test(step)) throw new Error('step 5 has no agent-director PATH lookup')
+    return step.replace(lookup, () => 'BIN="$3"')
+  }
+
+  function runChecks(checkText: string, run: CheckRun): { code: number; stdout: string; stderr: string } {
+    const dir = mkdtempSync(join(tmpdir(), 'ad-gate-check-'))
+    try {
+      const commit = run.commit ?? CI_AD_RUNTIME_COMMIT
+      const reports = run.reports ?? { version: run.version, commit }
+      // The host-safety guard refuses a PATH holding any `agent-director`,
+      // so step 5's PATH lookup is replaced by this stub's path.
+      const binary = join(dir, 'inert-binary')
+      const clientDir = join(dir, 'client')
+      mkdirSync(clientDir)
+      const stub = `#!/bin/bash\nprintf '%s\\n' '${JSON.stringify(reports)}'\n`
+      writeFileSync(binary, stub)
+      chmodSync(binary, 0o755)
+      const clientVersion = run.clientVersion ?? CI_AD_CLIENT_VERSION
+      writeFileSync(join(clientDir, 'package.json'), JSON.stringify({ name: 'agent-director', version: run.packageVersion ?? clientVersion }))
+      const record: Record<string, unknown> = {
+        version: run.version, commit, binary_sha256: run.binarySha256 ?? createHash('sha256').update(stub).digest('hex'),
+        client_version: clientVersion, client_tarball: join(dir, 'client.tgz'), client_tarball_sha256: '0'.repeat(64),
+      }
+      if (run.overlay !== undefined) record.candidate_overlay = run.overlay
+      writeFileSync(join(dir, 'release.json'), JSON.stringify(record))
+      const head = checkText.slice(0, checkText.indexOf('# --- The release record'))
+      const script = [
+        'set -euo pipefail',
+        'RELEASE_RECORD="$1"', 'CLIENT_DIR="$2"', 'MODE=--dir',
+        ...(head.match(/^(PLAIN_RELEASE_RE|PUBLISHED_RELEASE_RE)=.*$/gm) ?? []),
+        'fail() { echo "ERROR: ad-client check $1: $2" >&2; exit 1; }',
+        'SCRATCH=$(mktemp -d)', `trap 'rm -rf "\${SCRATCH}"' EXIT`,
+        'first_line() { local line=; read -r line < "$1" || true; printf "%s" "${line:-(no output)}"; }',
+        slice(checkText, '# --- The release record', '# --- Which client'),
+        slice(checkText, '# --- 2 version', '# --- 3 content'),
+        binaryStep(slice(checkText, '# --- 5 binary', '# --- 6 floor')),
+        'echo "checked ${AD_VERSION} ${BIN_VERSION}"',
+      ].join('\n')
+      writeFileSync(join(dir, 'checks.sh'), script)
+      const result = Bun.spawnSync([join(resolveToolDir('bash') ?? '', 'bash'), join(dir, 'checks.sh'), join(dir, 'release.json'), clientDir, binary], {
+        env: hostSafeChildEnv(dir, { tools: ['jq', 'mktemp', 'rm', 'sha256sum', 'cut'] }),
+        stdout: 'pipe',
+        stderr: 'pipe',
+        timeout: 5_000,
+      })
+      return { code: result.exitCode, stdout: result.stdout.toString(), stderr: result.stderr.toString() }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+
+  const PLAIN_CORE = CI_AD_RUNTIME_VERSION.replace(/-.*$/, '')
+  const UNAPPROVED = [
+    ['an unapproved prerelease', `${PLAIN_CORE}-beta.1`],
+    ['a branch candidate', BUSY_SEND_AD_CANDIDATE_VERSION],
+    ['a build suffix', `${PLAIN_CORE}+build.5`],
+    ['an rc with a build suffix', `${CI_AD_RUNTIME_VERSION}+build.5`],
+    ['a leading zero', `0${PLAIN_CORE}`],
+  ] as const
+  const FORMS = [['the current', () => current], ['the v0.19.x', () => previous], ['the v0.18.7', () => native], ['the v0.18.1', () => legacy]] as const
+  const patchedForm = (original: () => string): string => {
+    const result = patch(original())
+    if (result.code !== 0) throw new Error(result.stderr)
+    return result.text
+  }
+
+  describe.each(FORMS)('%s check, patched', (_form, original) => {
+    test('accepts the pinned rc runtime and client', () => {
+      const result = runChecks(patchedForm(original), { version: CI_AD_RUNTIME_VERSION })
+      expect(result.stderr).toBe('')
+      expect(result.code).toBe(0)
+      expect(result.stdout).toBe(`checked ${CI_AD_RUNTIME_VERSION} ${CI_AD_RUNTIME_VERSION}\n`)
+    })
+
+    test('accepts a plain release', () => {
+      const result = runChecks(patchedForm(original), { version: AD_FIXTURE_NEWER_VERSION, clientVersion: AD_FIXTURE_NEWER_VERSION })
+      expect(result.stderr).toBe('')
+      expect(result.code).toBe(0)
+    })
+
+    test.each(UNAPPROVED.flatMap(([name, version]) => [undefined, true, 'true'].map((overlay) => [name, version, overlay] as const)))(
+      'refuses %s runtime version (%s), candidate_overlay %p', (_name, version, overlay) => {
+        const result = runChecks(patchedForm(original), { version, overlay })
+        expect(result.code).toBe(1)
+        expect(result.stderr).toContain(`ERROR: ad-client check 2 (version): the release record's version ${version} is not`)
+      },
+    )
+
+    test.each(UNAPPROVED)('refuses %s client_version (%s)', (_name, version) => {
+      const result = runChecks(patchedForm(original), { version: CI_AD_RUNTIME_VERSION, clientVersion: version, overlay: 'true' })
+      expect(result.code).toBe(1)
+      expect(result.stderr).toContain(`ERROR: ad-client check 2 (version): the release record's client_version ${version} is not`)
+    })
+
+    test('refuses a client whose package version is not the record client_version', () => {
+      const result = runChecks(patchedForm(original), { version: CI_AD_RUNTIME_VERSION, packageVersion: AD_FIXTURE_NEWER_VERSION })
+      expect(result.code).toBe(1)
+      expect(result.stderr).toContain('ERROR: ad-client check 2 (version): the client at')
+    })
+
+    test('refuses a binary reporting another version', () => {
+      const result = runChecks(patchedForm(original), { version: CI_AD_RUNTIME_VERSION, reports: { version: AD_FIXTURE_NEWER_VERSION, commit: CI_AD_RUNTIME_COMMIT } })
+      expect(result.code).toBe(1)
+      expect(result.stderr).toContain(`ERROR: ad-client check 5 (binary): the first agent-director binary on PATH`)
+    })
+
+    test('refuses a binary reporting another commit', () => {
+      const result = runChecks(patchedForm(original), { version: CI_AD_RUNTIME_VERSION, reports: { version: CI_AD_RUNTIME_VERSION, commit: '0'.repeat(40) } })
+      expect(result.code).toBe(1)
+      expect(result.stderr).toContain(`ERROR: ad-client check 5 (binary): the first agent-director binary on PATH`)
+    })
+  })
+
+  // v0.18.1's check has no binary digest test; the gate image's build checks
+  // the candidate binary against the manifest's digest before it runs
+  // (template/Dockerfile's `sha256sum --check`).
+  test.each(FORMS.slice(0, 3))('%s check, patched, refuses a binary with another digest', (_form, original) => {
+    const result = runChecks(patchedForm(original), { version: CI_AD_RUNTIME_VERSION, binarySha256: '0'.repeat(64) })
+    expect(result.code).toBe(1)
+    expect(result.stderr).toContain('ERROR: ad-client check 5 (binary): the agent-director binary')
+    expect(result.stderr).toContain(`not the pinned ${'0'.repeat(64)}`)
+  })
+
+  test("the gate image checks the candidate binary's digest before it patches the check", () => {
+    const recipe = readFileSync(join(GATE_TEMPLATE, 'Dockerfile'), 'utf8')
+    const digest = recipe.indexOf('| sha256sum --check --status')
+    expect(digest).toBeGreaterThan(0)
+    expect(recipe.indexOf('python3 /opt/ad-gate/patch-client-check.py')).toBeGreaterThan(digest)
+  })
+
+  // Controls: the same runs over the unpatched checks.
+  test.each([['the v0.19.x', () => previous], ['the v0.18.7', () => native]] as const)('%s check, unpatched, refuses the pinned rc runtime', (_form, original) => {
+    const result = runChecks(original(), { version: CI_AD_RUNTIME_VERSION })
+    expect(result.code).toBe(1)
+    expect(result.stderr).toContain(`ERROR: ad-client check 2 (version): the release record's version ${CI_AD_RUNTIME_VERSION} is not`)
+  })
+
+  test('the current check, unpatched, widens to any prerelease under candidate_overlay true', () => {
+    const version = UNAPPROVED[0][1]
+    expect(runChecks(current, { version, overlay: true }).code).toBe(0)
+    expect(runChecks(current, { version }).code).toBe(1)
+  })
+
+  test.each(['true', 1, 'yes'])('the current check, unpatched, does not widen under candidate_overlay %p', (overlay) => {
+    const version = UNAPPROVED[0][1]
+    const result = runChecks(current, { version, overlay })
+    expect(result.code).toBe(1)
+    expect(result.stderr).toContain(`ERROR: ad-client check 2 (version): the release record's version ${version} is not an exact major.minor.patch or major.minor.patch-rc.N release`)
+  })
+
+  test('the v0.19.x overlay read, unpatched, widened under a string "true" (the patch turns it off)', () => {
+    const version = UNAPPROVED[0][1]
+    expect(runChecks(previous, { version, overlay: 'true' }).code).toBe(0)
+    expect(runChecks(patchedForm(() => previous), { version, overlay: 'true' }).code).toBe(1)
+  })
+})
+
+// --- The AD gate's version policy: X.Y.Z or a published X.Y.Z-rc.N ---
+
+describe("the AD gate's version policy", () => {
+  const CHECK = readFileSync(join(REPO_ROOT, 'docker', 'ad-client-check.sh'), 'utf8')
+  const PLAIN_CORE = CI_AD_RUNTIME_VERSION.replace(/-.*$/, '')
+  const UNAPPROVED = [
+    ['an unapproved prerelease', `${PLAIN_CORE}-beta.1`],
+    ['a branch candidate', BUSY_SEND_AD_CANDIDATE_VERSION],
+    ['a dotted rc', `${CI_AD_RUNTIME_VERSION}.1`],
+    ['a bare rc', `${PLAIN_CORE}-rc`],
+    ['an upper-case rc', `${PLAIN_CORE}-RC.1`],
+    ['an rc leading zero', `${PLAIN_CORE}-rc.01`],
+    ['a build suffix', `${PLAIN_CORE}+build.5`],
+    ['an rc with a build suffix', `${CI_AD_RUNTIME_VERSION}+build.5`],
+    ['a leading zero', `0${PLAIN_CORE}`],
+    ['two parts', PLAIN_CORE.split('.').slice(0, 2).join('.')],
+    ['a v prefix', `v${PLAIN_CORE}`],
+    ['empty', ''],
+  ] as const
+  const ACCEPTED: string[] = [CI_AD_RUNTIME_VERSION, CI_AD_CLIENT_VERSION, PLAIN_CORE, AD_FIXTURE_NEWER_VERSION, `${PLAIN_CORE}-rc.0`, '10.20.30-rc.11']
+  const argv = (version: string, ...extra: string[]): string[] =>
+    ['--candidate-dist', '/nonexistent/dist', '--candidate-version', version, '--channel', 'C0TEST', '--out', '/nonexistent/out', ...extra]
+
+  test("one pattern: filter-setup.ts's source is ad-client-check.sh's VERSION_RE and the copies in patch-client-check.py and patch-runtime-check.py", () => {
+    expect(/^VERSION_RE='([^']+)'$/m.exec(CHECK)?.[1]).toBe(AD_RELEASE_VERSION_SOURCE)
+    for (const name of ['patch-client-check.py', 'patch-runtime-check.py']) {
+      const patcher = readFileSync(join(GATE_TEMPLATE, name), 'utf8')
+      expect(/^PUBLISHED_RELEASE_RE = r'([^']+)'$/m.exec(patcher)?.[1], name).toBe(AD_RELEASE_VERSION_SOURCE)
+    }
+    expect(AD_RELEASE_VERSION_PATTERN.source).toBe(new RegExp(AD_RELEASE_VERSION_SOURCE).source)
+  })
+
+  test('no gate check names the pinned rc itself', () => {
+    for (const file of ['ad-gate.ts', 'prepare.sh', 'template/filter-setup.ts', 'template/patch-client-check.py', 'template/patch-runtime-check.py']) {
+      expect(readFileSync(join(REPO_ROOT, 'scripts', 'ad-gate', file), 'utf8')).not.toContain(CI_AD_RUNTIME_VERSION)
+    }
+  })
+
+  test.each(ACCEPTED)('the pattern accepts %s', (version) => {
+    expect(AD_RELEASE_VERSION_PATTERN.test(version)).toBe(true)
+  })
+
+  test.each(UNAPPROVED)('the pattern refuses %s (%p)', (_name, version) => {
+    expect(AD_RELEASE_VERSION_PATTERN.test(version)).toBe(false)
+  })
+
+  test.each(ACCEPTED)('--candidate-version and --reference-tag accept %s', (version) => {
+    expect(gateArgumentProblem(argv(version))).toBeNull()
+    expect(gateArgumentProblem(argv(PLAIN_CORE, '--reference-tag', `v${version}`))).toBeNull()
+  })
+
+  test.each(UNAPPROVED)('--candidate-version refuses %s (%p)', (_name, version) => {
+    expect(gateArgumentProblem(argv(version))).toBe('--candidate-version must be X.Y.Z or X.Y.Z-rc.N')
+  })
+
+  test.each(UNAPPROVED.filter(([name]) => name !== 'a v prefix'))('--reference-tag refuses %s (v%p)', (_name, version) => {
+    expect(gateArgumentProblem(argv(PLAIN_CORE, '--reference-tag', `v${version}`))).toBe('--reference-tag must be vX.Y.Z or vX.Y.Z-rc.N')
+  })
+
+  test('--reference-tag needs its v', () => {
+    expect(gateArgumentProblem(argv(PLAIN_CORE, '--reference-tag', PLAIN_CORE))).toBe('--reference-tag must be vX.Y.Z or vX.Y.Z-rc.N')
+  })
+
+  test('--cscb-version stays a plain release', () => {
+    expect(gateArgumentProblem(argv(PLAIN_CORE, '--cscb-version', PLAIN_CORE))).toBeNull()
+    expect(gateArgumentProblem(argv(PLAIN_CORE, '--cscb-version', `${PLAIN_CORE}-rc.1`))).toBe('--cscb-version must be X.Y.Z')
+  })
+
+  test.each(ACCEPTED)("the host's agent-director reporting %s names its tag", (version) => {
+    expect(hostReferenceTag(JSON.stringify({ version, commit: CI_AD_RUNTIME_COMMIT }))).toBe(`v${version}`)
+  })
+
+  test.each(UNAPPROVED)("the host's agent-director reporting %s (%p) is refused", (_name, version) => {
+    expect(() => hostReferenceTag(JSON.stringify({ version, commit: CI_AD_RUNTIME_COMMIT }))).toThrow(`the host's agent-director reports version ${JSON.stringify(version)}`)
+  })
+
+  test("the host's agent-director reporting no string version is refused", () => {
+    expect(() => hostReferenceTag(JSON.stringify({ version: 22, commit: CI_AD_RUNTIME_COMMIT }))).toThrow("the host's agent-director reports version 22")
+    expect(() => hostReferenceTag('[]')).toThrow("agent-director version's output is not a JSON object")
+  })
+
+  // --- prepare.sh: CSCB's AD pin and --ad-tag ---
+
+  const PREPARE = readFileSync(join(REPO_ROOT, 'scripts', 'ad-gate', 'prepare.sh'), 'utf8')
+  const PREPARE_DEFINITION = PREPARE.match(/^AD_RELEASE_RE='[^']*'$/gm) ?? []
+  const PIN_CHECK = /^\[\[ "\$\{AD_PIN\}" =~ .*\n.*\|\| die .*$/m.exec(PREPARE)?.[0]
+  const TAG_CHECK = /^ *\[\[ "\$\{AD_TAG\}" .* \|\| die .*$/m.exec(PREPARE)?.[0]
+
+  /** prepare.sh's pattern definition and one of its version checks, run by bash with `die` exiting 2. */
+  function runPrepareCheck(check: string | undefined, name: string, value: string): { code: number; stderr: string } {
+    expect(check).toBeDefined()
+    const shell = `set -euo pipefail\ndie() { echo "prepare.sh: $*" >&2; exit 2; }\n${PREPARE_DEFINITION[0]}\nCSCB_VERSION=9.8.7\n${name}="$1"\n${check}\n`
+    const result = Bun.spawnSync([join(resolveToolDir('bash')!, 'bash'), '-c', shell, 'prepare-check', value], {
+      env: hostSafeChildEnv(tmpdir(), { tools: [] }), stdout: 'pipe', stderr: 'pipe', timeout: 2_000,
+    })
+    return { code: result.exitCode, stderr: result.stderr.toString() }
+  }
+
+  test("prepare.sh defines the pattern once, equal to ad-client-check.sh's VERSION_RE, and its pin and --ad-tag checks both use it", () => {
+    expect(PREPARE_DEFINITION).toEqual([`AD_RELEASE_RE='${AD_RELEASE_VERSION_SOURCE}'`])
+    expect(PIN_CHECK).toStartWith('[[ "${AD_PIN}" =~ ${AD_RELEASE_RE} ]]')
+    expect(TAG_CHECK?.trim()).toStartWith('[[ "${AD_TAG}" == v* && "${AD_TAG#v}" =~ ${AD_RELEASE_RE} ]]')
+    // No other version pattern for AD: the inline patterns left are the commit's and CSCB's plain version.
+    expect(PREPARE.match(/=~ \S+/g)).toEqual(['=~ ^[0-9a-f]{7,40}$', '=~ ^[0-9]+\\.[0-9]+\\.[0-9]+$', '=~ ${AD_RELEASE_RE}', '=~ ${AD_RELEASE_RE}'])
+  })
+
+  test.each(ACCEPTED)('prepare.sh accepts the AD pin %s and the --ad-tag v%s', (version) => {
+    expect(runPrepareCheck(PIN_CHECK, 'AD_PIN', version)).toEqual({ code: 0, stderr: '' })
+    expect(runPrepareCheck(TAG_CHECK, 'AD_TAG', `v${version}`)).toEqual({ code: 0, stderr: '' })
+  })
+
+  test.each(UNAPPROVED)('prepare.sh refuses %s (%p) as the AD pin and, with its v, as --ad-tag', (_name, version) => {
+    expect(runPrepareCheck(PIN_CHECK, 'AD_PIN', version)).toEqual({ code: 2, stderr: `prepare.sh: CSCB 9.8.7 pins agent-director '${version}', not an exact X.Y.Z or X.Y.Z-rc.N\n` })
+    expect(runPrepareCheck(TAG_CHECK, 'AD_TAG', `v${version}`)).toEqual({ code: 2, stderr: `prepare.sh: --ad-tag 'v${version}' is not vX.Y.Z or vX.Y.Z-rc.N\n` })
+  })
+
+  test('prepare.sh refuses an --ad-tag without its v', () => {
+    expect(runPrepareCheck(TAG_CHECK, 'AD_TAG', PLAIN_CORE)).toEqual({ code: 2, stderr: `prepare.sh: --ad-tag '${PLAIN_CORE}' is not vX.Y.Z or vX.Y.Z-rc.N\n` })
+  })
+
+  // --- patch-runtime-check.py: the copied tests' check_ad_runtime ---
+  //
+  // The gate record names the candidate's own version with no overlay, and
+  // the copied tests' check_ad_runtime tests it. Byte copies of that function
+  // from the shipped tags: v0.18.2 to v0.18.7 share the inline form, v0.19.0
+  // to v0.19.5 the plain version_re form (v0.18.0 and v0.18.1 have none).
+
+  describe('patch-runtime-check.py', () => {
+    const PATCHER = join(GATE_TEMPLATE, 'patch-runtime-check.py')
+    const FUNCTION = /^check_ad_runtime\(\) \{\n[\s\S]*?^\}\n/m
+    const inline = readFileSync(join(import.meta.dir, 'fixtures', 'ad-gate', 'check-ad-runtime-v0.18.7.sh'), 'utf8')
+    const plain = readFileSync(join(import.meta.dir, 'fixtures', 'ad-gate', 'check-ad-runtime-v0.19.5.sh'), 'utf8')
+    const current = FUNCTION.exec(readFileSync(join(import.meta.dir, 'integration', 'lib', 'scenario.sh'), 'utf8'))?.[0] ?? ''
+    const REST = ' && "${commit}" =~ ^[0-9a-f]{40}$ && "${digest}" =~ ^[0-9a-f]{64}$ ]] \\\n'
+    const INLINE_TEST = `    [[ "\${version}" =~ ^[0-9]+\\.[0-9]+\\.[0-9]+$${REST}`
+    const VARIABLE_TEST = `    [[ "\${version}" =~ \${version_re}${REST}`
+    const PLAIN_DEFINITION = "    local version_re='^[0-9]+\\.[0-9]+\\.[0-9]+$'\n"
+    const PUBLISHED_DEFINITION = `    local version_re='${AD_RELEASE_VERSION_SOURCE}'\n`
+    // Wrapped so a test sees that nothing outside the function changes.
+    const wrap = (fn: string): string => `# scenario.sh head\ncheck_ad_runtime "\${bin}" "\${record}"\n${fn}\nad_release_at_least() { :; }\n`
+    const COMMIT = 'a'.repeat(40)
+
+    function patch(text: string): { code: number; stdout: string; stderr: string; text: string } {
+      const dir = mkdtempSync(join(tmpdir(), 'ad-gate-runtime-patch-'))
+      try {
+        mkdirSync(join(dir, 'tests', 'integration', 'lib'), { recursive: true })
+        const path = join(dir, 'tests', 'integration', 'lib', 'scenario.sh')
+        writeFileSync(path, text)
+        const result = Bun.spawnSync([join(resolveToolDir('python3')!, 'python3'), '-I', PATCHER, join(dir, 'tests'), '9.8.7'], {
+          env: hostSafeChildEnv(dir, { tools: ['python3'] }), stdout: 'pipe', stderr: 'pipe', timeout: 2_000,
+        })
+        return { code: result.exitCode, stdout: result.stdout.toString(), stderr: result.stderr.toString(), text: readFileSync(path, 'utf8') }
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    }
+
+    interface RuntimeRun { reports?: { version: string; commit: string }; digest?: string; overlay?: unknown }
+
+    /** The function in `text`, run by bash over a scratch release record and an inert binary printing one version line. Exit 91 is fail(). */
+    function runRuntime(text: string, version: string, run: RuntimeRun = {}): { code: number; stderr: string } {
+      const fn = FUNCTION.exec(text)?.[0]
+      expect(fn).toBeDefined()
+      const root = mkdtempSync(join(tmpdir(), 'ad-gate-runtime-run-'))
+      try {
+        const binary = join(root, 'inert-ad'), record = join(root, 'release.json')
+        const bytes = `#!/bin/bash\nprintf '%s\\n' '${JSON.stringify(run.reports ?? { version, commit: COMMIT })}'\n`
+        writeFileSync(binary, bytes, { mode: 0o755 })
+        writeFileSync(record, JSON.stringify({ version, commit: COMMIT, binary_sha256: run.digest ?? createHash('sha256').update(bytes).digest('hex'),
+          ...(run.overlay === undefined ? {} : { candidate_overlay: run.overlay }) }))
+        const shell = 'set -euo pipefail\nrequire_ci_image() { :; }\nrequire_scenario_home() { :; }\n' +
+          `fail() { printf '%s\\n' "$1" >&2; exit 91; }\n${fn}SCENARIO_ROOT="$3"\ncheck_ad_runtime "$1" "$2" gate\n`
+        const result = Bun.spawnSync([join(resolveToolDir('bash')!, 'bash'), '-c', shell, 'gate', binary, record, root], {
+          env: hostSafeChildEnv(root, { tools: ['bash', 'jq', 'sha256sum'] }), stdout: 'pipe', stderr: 'pipe', timeout: 5_000,
+        })
+        return { code: result.exitCode, stderr: result.stderr.toString() }
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    }
+
+    const patched = (fn: string): string => {
+      const result = patch(wrap(fn))
+      expect([result.code, result.stderr]).toEqual([0, ''])
+      return result.text
+    }
+    const FORMS = [['v0.18.7 inline', (): string => inline], ['v0.19.5 plain version_re', (): string => plain], ['current', (): string => current]] as const
+
+    test('the byte copies are the reviewed tag sections', () => {
+      // sha256 of check_ad_runtime() { … } at v0.18.2..v0.18.7 and at v0.19.0..v0.19.5.
+      expect(createHash('sha256').update(inline).digest('hex')).toBe('97963aa8f87d2237cb0f954cdcda3ab37e833def6932288050fb50e5f0765bcb')
+      expect(createHash('sha256').update(plain).digest('hex')).toBe('3272e968d15b5355c2bff12d6e549185a0ddf3b0dc0100dadeef53e04ad5ba89')
+      expect(current.split(PUBLISHED_DEFINITION)).toHaveLength(2)
+    })
+
+    test('the inline form gets a published version_re for its one version test, and nothing else changes', () => {
+      expect(inline.split(INLINE_TEST)).toHaveLength(2)
+      const result = patch(wrap(inline))
+      expect(result).toEqual({ code: 0, stdout: 'patch-runtime-check: CSCB 9.8.7: check_ad_runtime inline test; ordinary records take X.Y.Z or a published X.Y.Z-rc.N\n',
+        stderr: '', text: wrap(inline.replace(INLINE_TEST, () => PUBLISHED_DEFINITION + VARIABLE_TEST)) })
+    })
+
+    test('the plain version_re form gets the published pattern, its overlay branch unchanged', () => {
+      expect(plain.split(PLAIN_DEFINITION)).toHaveLength(2)
+      const result = patch(wrap(plain))
+      expect(result.code).toBe(0)
+      expect(result.stdout).toContain('check_ad_runtime plain version_re;')
+      expect(result.text).toBe(wrap(plain.replace(PLAIN_DEFINITION, () => PUBLISHED_DEFINITION)))
+      // The patched v0.19.x function is the current one, comments aside.
+      const code = (text: string): string => text.split('\n').filter((line) => !line.trimStart().startsWith('#')).join('\n')
+      expect(code(FUNCTION.exec(result.text)![0])).toBe(code(current))
+    })
+
+    test.each([['the current form', (): string => wrap(current), 'published version_re (already adapted)'], ['a tree with no check_ad_runtime', (): string => '# v0.18.1 scenario.sh\n', 'no check_ad_runtime']] as const)(
+      '%s is left unchanged', (_name, text, form) => {
+        expect(patch(text())).toEqual({ code: 0, stdout: `patch-runtime-check: CSCB 9.8.7: check_ad_runtime ${form}; ordinary records take X.Y.Z or a published X.Y.Z-rc.N\n`, stderr: '', text: text() })
+      })
+
+    test.each([
+      ['two definitions', (): string => wrap(plain) + plain],
+      ['a call with no definition', (): string => 'check_ad_runtime "${bin}" "${record}"\n'],
+      ['a changed inline test', (): string => wrap(inline.replace('{40}$ &&', '{7,40}$ &&'))],
+      ['an inline test beside a version_re', (): string => wrap(inline.replace(INLINE_TEST, () => PLAIN_DEFINITION + INLINE_TEST))],
+      ['a changed plain version_re', (): string => wrap(plain.replace(PLAIN_DEFINITION, () => PLAIN_DEFINITION.replace('+$', '*$')))],
+      ['both version_re definitions', (): string => wrap(plain.replace(PLAIN_DEFINITION, () => PLAIN_DEFINITION + PUBLISHED_DEFINITION))],
+      ['a second version test', (): string => wrap(plain.replace(VARIABLE_TEST, () => VARIABLE_TEST + '        || true\n' + VARIABLE_TEST))],
+      ['a changed refusal', (): string => wrap(plain.replace('malformed identity fields', 'bad fields'))],
+    ] as const)('refuses an unknown form: %s, and writes nothing', (_name, text) => {
+      const result = patch(text())
+      expect(result.code).toBe(1)
+      expect(result.stderr).toStartWith('ERROR: patch-runtime-check: CSCB 9.8.7: ')
+      expect(result.text).toBe(text())
+    })
+
+    // The patched forms, run.
+    const RUNNABLE = UNAPPROVED.filter(([name]) => name !== 'empty')
+
+    test.each(FORMS.flatMap(([form, fn]) => ACCEPTED.map((version) => [form, fn, version] as const)))('%s check, patched, accepts a record and binary at %s', (_form, fn, version) => {
+      expect(runRuntime(patched(fn()), version)).toEqual({ code: 0, stderr: '' })
+    })
+
+    test.each(FORMS.flatMap(([form, fn]) => RUNNABLE.map(([name, version]) => [form, fn, name, version] as const)))('%s check, patched, refuses %s (%s)', (_form, fn, _name, version) => {
+      for (const overlay of [undefined, false, 'true']) {
+        expect(runRuntime(patched(fn()), version, { overlay })).toEqual({ code: 91, stderr: 'gate: runtime record has malformed identity fields\n' })
+      }
+    })
+
+    test.each(FORMS)('%s check, patched, refuses a binary reporting another version or commit, or with another digest', (_form, fn) => {
+      const text = patched(fn())
+      const mismatch = { code: 1, stderr: expect.stringContaining('ad-runtime rejected: version/commit mismatch') }
+      expect(runRuntime(text, CI_AD_RUNTIME_VERSION, { reports: { version: PLAIN_CORE, commit: COMMIT } })).toEqual(mismatch)
+      expect(runRuntime(text, CI_AD_RUNTIME_VERSION, { reports: { version: CI_AD_RUNTIME_VERSION, commit: 'b'.repeat(40) } })).toEqual(mismatch)
+      expect(runRuntime(text, CI_AD_RUNTIME_VERSION, { digest: '0'.repeat(64) })).toEqual({ code: 1, stderr: expect.stringContaining('ad-runtime rejected: binary digest mismatch') })
+    })
+
+    test('the v0.19.5 check, patched, still widens only under a boolean overlay', () => {
+      const version = UNAPPROVED[0][1]
+      expect(runRuntime(patched(plain), version, { overlay: true }).code).toBe(0)
+      expect(runRuntime(patched(plain), version, { overlay: 'true' }).code).toBe(91)
+    })
+
+    // Controls: the unpatched tag forms refuse the pinned rc, so the gate needs the patch.
+    test.each([['v0.18.7 inline', inline], ['v0.19.5 plain version_re', plain]] as const)('the %s check, unpatched, refuses the pinned rc', (_form, fn) => {
+      expect(runRuntime(fn, CI_AD_RUNTIME_VERSION)).toEqual({ code: 91, stderr: 'gate: runtime record has malformed identity fields\n' })
+      expect(runRuntime(fn, PLAIN_CORE)).toEqual({ code: 0, stderr: '' })
+    })
+
+    test('the gate image patches the copied tests after the fixture adaptations and before anything runs them', () => {
+      const recipe = readFileSync(join(GATE_TEMPLATE, 'Dockerfile'), 'utf8')
+      const fixtures = recipe.indexOf('python3 /opt/ad-gate/patch-gate-fixtures.py /tests ')
+      expect(fixtures).toBeGreaterThan(recipe.indexOf('cp -a "${SRC}/tests" /tests;'))
+      expect(recipe.split(`python3 /opt/ad-gate/patch-runtime-check.py /tests "$(jq -er '.cscb.version' /opt/ad-gate/inputs/manifest.json)"; \\\n`)).toHaveLength(2)
+      expect(recipe.indexOf('python3 /opt/ad-gate/patch-runtime-check.py')).toBeGreaterThan(fixtures)
+    })
   })
 })
 
@@ -3047,12 +3543,12 @@ describe('the command line over a fake scheduler', () => {
     expect(copies.filter(words => words.includes('filter-setup.ts')).map(words => words.at(-1))).toEqual(['/opt/ad-gate/'])
   })
 
-  test('b.sms defect 3 stages and hashes fixture adaptations for both roles', () => {
+  test('b.sms defect 3 stages and hashes test adaptations for both roles', () => {
     const run = runs['network-shared']
     expect(run.code).toBe(0)
     for (const role of ['candidate', 'reference']) {
       const context = join(run.out, `cscb-${CSCB_VERSION}`, role, 'context')
-      for (const asset of FIXTURE_ADAPTATIONS) {
+      for (const asset of TEST_ADAPTATIONS) {
         expect(existsSync(join(context, asset)), `${role} context missing ${asset}`).toBe(true)
         const expected = readFileSync(join(GATE_TEMPLATE, asset))
         expect(readFileSync(join(context, asset))).toEqual(expected)
@@ -3061,10 +3557,10 @@ describe('the command line over a fake scheduler', () => {
     }
   })
 
-  test('b.sms defect 3 Dockerfile copies all fixture adaptation assets', () => {
+  test('b.sms defect 3 Dockerfile copies all test adaptation assets', () => {
     const dockerfile = readFileSync(join(GATE_TEMPLATE, 'Dockerfile'), 'utf8').replace(/\\\n/g, ' ')
     const copies = dockerfile.split('\n').filter(line => /^COPY\s/.test(line)).map(line => line.trim().split(/\s+/))
-    for (const asset of FIXTURE_ADAPTATIONS) {
+    for (const asset of TEST_ADAPTATIONS) {
       expect(copies.filter(words => words.includes(asset)).map(words => words.at(-1)), `Docker COPY missing ${asset}`).toEqual(['/opt/ad-gate/'])
     }
   })
@@ -3101,8 +3597,10 @@ ${run.slice(4)}
       const copied = events.indexOf('cp|-a|/opt/ad-gate/inputs/cscb-src/tests|/tests')
       expect(copied).toBeGreaterThanOrEqual(0)
       expect(events[copied + 1]).toBe('patch|/opt/ad-gate/patch-gate-fixtures.py|/tests|8.7.6|/opt/ad-gate/cscb-tests-by9b.diff|/opt/ad-gate/cscb-tests-bqzj.diff')
-      if (patchExit === 0) expect(events[copied + 2]).toBe('mkdir|-p|/test-repo')
-      else expect(events).toHaveLength(copied + 2)
+      if (patchExit === 0) {
+        expect(events[copied + 2]).toBe('patch|/opt/ad-gate/patch-runtime-check.py|/tests|8.7.6')
+        expect(events[copied + 3]).toBe('mkdir|-p|/test-repo')
+      } else expect(events).toHaveLength(copied + 2)
     } finally {
       rmSync(sandbox, { recursive: true, force: true })
     }

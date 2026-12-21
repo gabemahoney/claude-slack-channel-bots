@@ -107,7 +107,8 @@ AD_SHA256=$(record_field binary_sha256)
 AD_CLIENT_VERSION=$(record_field client_version)
 AD_TGZ=$(record_field client_tarball)
 AD_TGZ_SHA256=$(record_field client_tarball_sha256)
-CANDIDATE=$(jq -r '.candidate_overlay // false' "${RELEASE_RECORD}")
+# Only boolean true is an overlay (a string "true" is not), as check_ad_runtime reads it.
+CANDIDATE=$(jq '.candidate_overlay == true' "${RELEASE_RECORD}")
 
 # --- Which client --------------------------------------------------------
 if [ "${MODE}" = --package ]; then
