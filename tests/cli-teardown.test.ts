@@ -582,10 +582,11 @@ type StateReadErrorRow = readonly [label: string, make: () => unknown, errorClas
 /**
  * The teardown's own `status` read: `ErrSpawnNotFound` is no row, decided by
  * the client's class (a base `AgentDirectorError` merely named so is
- * UNCLASSIFIED); every other answer fails at once with the classifier's
+ * UNCLASSIFIED); native ErrStoreBusy is busy; every other error fails with the classifier's
  * class, never relabelled UNCLASSIFIED as the precheck's `get` relabels.
  */
 const STATE_READ_ERROR_ROWS: readonly StateReadErrorRow[] = [
+  ['a base error merely named ErrStoreBusy', () => errGeneric(STATUS_VERB, 'ErrStoreBusy', 'store busy'), AD_ERROR_CLASS_UNCLASSIFIED],
   ['ErrSpawnNotFound (no row)', () => errSpawnNotFound(), null],
   ['a base AgentDirectorError merely named ErrSpawnNotFound (not that class: no missing row)', () => errGeneric(STATUS_VERB, ERR_SPAWN_NOT_FOUND_NAME, 'spawn not found'), AD_ERROR_CLASS_UNCLASSIFIED],
   ...UNAVAILABLE_FORMS.map(([label, make]): StateReadErrorRow => [`${label} (UNAVAILABLE)`, () => make(STATUS_VERB), AD_ERROR_CLASS_UNAVAILABLE]),
@@ -602,6 +603,11 @@ const STATE_READ_ERROR_ROWS: readonly StateReadErrorRow[] = [
 ]
 
 describe('stateReadVerdictOf: the teardown\'s own status reads, before the pause and in the poll', () => {
+  test('b.coj: native ErrStoreBusy has a distinct busy verdict and keeps its report', () => {
+    const error = errStoreBusy(STATUS_VERB)
+    expect(stateReadVerdictOf({ error })).toEqual({ kind: 'busy', ...teardownErrorReportOf(error) })
+    assertNoLeak(stateReadVerdictOf({ error }))
+  })
   test('no row (null) is absent: the persona is stopped', () => {
     expect(stateReadVerdictOf({ row: null })).toEqual({ kind: STATE_READ_VERDICT_ABSENT })
   })
@@ -1639,9 +1645,9 @@ describe('the precheck, handoff get and teardown bounds', () => {
   })
 
   test.each(EXIT_TIMEOUTS.flatMap((e) => CALL_TIMEOUTS.map((c) => [e, c] as const)))(
-    'teardownBoundMs(%p, %p): the state read, the pause\'s tries, exit_timeout and the poll\'s last read, then the kill\'s tries with a read before each further one, each call taking the call timeout',
+    'teardownBoundMs(%p, %p): the state read\'s tries, the pause\'s tries, exit_timeout and the poll\'s last read, then the kill\'s tries with a read before each further one, each call taking the call timeout',
     (exitTimeoutS, callMs) => {
-      const stateRead = callMs
+      const stateRead = PRECHECK_TRIES * callMs + (PRECHECK_TRIES - 1) * PRECHECK_TRY_SPACING_MS
       const pause = PRECHECK_TRIES * callMs + (PRECHECK_TRIES - 1) * PRECHECK_TRY_SPACING_MS
       const poll = exitTimeoutMsOf(exitTimeoutS) + callMs
       const kill = KILL_RETRY_TRIES * callMs + (KILL_RETRY_TRIES - 1) * (KILL_RETRY_SPACING_MS + callMs)

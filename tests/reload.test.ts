@@ -75,8 +75,9 @@ import { recoveryHash } from '../src/shared-recovery.ts'
  * SPDX-License-Identifier: MIT
  */
 
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
+import * as nodeFs from 'node:fs'
 import { existsSync, mkdirSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
@@ -526,6 +527,73 @@ function expectNothingApplied(run: ReloadRun): void {
 // ---------------------------------------------------------------------------
 
 describe('a start without a record applies the configuration file or refuses', () => {
+  test.each([
+    { label: 'default', realFsync: false, pathScoped: false },
+    { label: 'default with an unrelated path failure', realFsync: false, pathScoped: true },
+    { label: 'native durability requested', realFsync: true, pathScoped: false },
+  ])('reload persistence bypasses a stalling native sync unless requested: $label', async ({ realFsync, pathScoped }) => {
+    await h.cleanup()
+    const nativeFsync = nodeFs.fsyncSync
+    const syncs: string[] = []
+    const sync = spyOn(nodeFs, 'fsyncSync').mockImplementation(fd => {
+      syncs.push(nodeFs.fstatSync(fd).isDirectory() ? 'directory' : 'file')
+      // A deterministic stand-in for a syscall that would stall the host.
+      // Reaching it on the default path must fail, without a real delay.
+      if (!realFsync) throw new Error('native fsync would stall')
+      nativeFsync(fd)
+    })
+    try {
+      h = realFsync ? makeReloadHarness({ realFsync: true }) : makeReloadHarness()
+      if (pathScoped) h.failWrites({ step: 'fsyncSync', path: h.retiredKeysFile })
+      const [alpha] = materialized('alpha')
+      const original = h.writeConfig(configOf(alpha!))
+      const run = await h.start({ dryRun: true })
+      expect(run.outcome.kind).toBe('applied')
+      expect(run.startDetection()).toBe(true)
+      expect(sourceBytesOf(h.readRecord()!)).toEqual(original)
+      const alphaKey = h.key('alpha'), bravoKey = h.key('bravo')
+      const alphaBuildsBefore = run.slack.buildsOf(alphaKey).length
+      const detection = run.checkpoint()
+      const [bravo] = materialized('bravo')
+      const changed = h.writeConfig(configOf(alpha!, bravo!))
+      await run.ticks.tick()
+      expect(run.since(detection).lifecycle).toEqual([])
+      expect(run.since(detection).slackBuilds).toBe(0)
+      expect(run.since(detection).slackCalls).toEqual([])
+      expect(run.lifecycle.timeline).toEqual([])
+      expect(run.appliedKeys()).toEqual([alphaKey])
+      expect(run.pendingWrites()).toEqual([{ path: h.paths.pending, ok: true }])
+      expect(sourceBytesOf(h.readRecord()!)).toEqual(original)
+      expectNoPostNoLeak(run)
+      const apply = run.checkpoint()
+      h.confirm()
+      await run.ticks.tick()
+      expect(run.since(apply).lifecycle).toEqual([
+        { op: 'bring-up', key: bravoKey, via: 'apply', result: { outcome: 'up', failures: [] } },
+        { op: 'launch', key: bravoKey, via: 'apply' },
+      ])
+      expect(run.lifecycle.timeline).toEqual([
+        { op: 'bring-up', key: bravoKey, phase: 'start' },
+        { op: 'bring-up', key: bravoKey, phase: 'settled' },
+      ])
+      expect(run.since(apply).lifecycle.filter(record => record.key === alphaKey)).toEqual([])
+      expect(run.slack.buildsOf(alphaKey)).toHaveLength(alphaBuildsBefore)
+      expect(run.since(apply).slackCalls).toEqual([])
+      expect(sourceBytesOf(h.readRecord()!)).toEqual(changed)
+      expect(run.appliedKeys()).toEqual(keysOf('alpha', 'bravo'))
+      expect(run.writes.every(write => write.ok)).toBe(true)
+      expect(run.removes).toContainEqual({ path: h.paths.apply, ok: true, removed: true, unsynced: false })
+      expectNoPostNoLeak(run)
+      if (realFsync) {
+        expect(syncs).toContain('file')
+        expect(syncs).toContain('directory')
+      } else expect(syncs).toEqual([])
+    } finally {
+      sync.mockRestore()
+      expectNoPostNoLeak(...h.runs)
+    }
+  })
+
   test('a valid configuration file is recorded byte for byte and exactly its personas are brought up', async () => {
     const personas = materialized('alpha', 'bravo')
     const configBytes = h.writeConfig(configOf(...personas))

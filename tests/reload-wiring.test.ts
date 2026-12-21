@@ -972,6 +972,7 @@ describe('server-wide settings after a confirmed apply', () => {
         port: 4200,
         session_restart_delay: 5,
         health_check_interval: 30,
+        messages_waiting_grace_period: 45,
         box_admin_channel: 'C0APPLIED01',
         exit_timeout: 7,
         stop_timeout: 9,

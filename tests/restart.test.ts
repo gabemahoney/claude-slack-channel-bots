@@ -3556,15 +3556,20 @@ describe('the restart path\'s relaunch after each escalate-dead verdict meets Er
     const h = (harness = makeRecoveryHarness({ alertThresholdMs: false }))
     const persona = h.config.personas[0]!
     const calls = h.stub.calls
+    let rereadSent = false
     h.script({
       spawnQueue: [cannedErr<SpawnResult>(errInstanceIdCollision())],
-      getQueue: [
-        cannedOk(cannedGetResult({ state: reach.state }, persona, h.home)),
-        ...(reach.script.sendKeysError ? Array(2).fill(cannedOk(cannedGetResult({ state: 'waiting' }, persona, h.home))) : []),
-        cannedOk(cannedGetResult({ state: LIVENESS_DEAD_ROW_ENDED }, persona, h.home)),
-        cannedOk(cannedGetResult(reread(h, requireSupportedPersona(persona)), persona, h.home)),
-      ],
-      getResult: cannedGetResult({ state: LIVENESS_DEAD_ROW_ENDED, session_id: 'a-session-id' }, persona, h.home),
+      // The store stays live until the sweep, then ended until resume loses
+      // its race. Provenance reads observe that same store state.
+      getFn: () => {
+        if (calls.findMissingCalls.length === 0) return cannedGetResult({ state: reach.state }, persona, h.home)
+        if (calls.resumeCalls.length === 0) return cannedGetResult({ state: LIVENESS_DEAD_ROW_ENDED }, persona, h.home)
+        if (!rereadSent) {
+          rereadSent = true
+          return cannedGetResult(reread(h, requireSupportedPersona(persona)), persona, h.home)
+        }
+        return cannedGetResult({ state: LIVENESS_DEAD_ROW_ENDED, session_id: 'a-session-id' }, persona, h.home)
+      },
       statusFn: () => cannedStatusResult({ state: calls.findMissingCalls.length > 0 ? LIVENESS_DEAD_ROW_MISSING : reach.state }),
       resumeQueue: [cannedErr(errSpawnNotResumable())],
       ...reach.script,
@@ -6756,21 +6761,22 @@ describe('on the recovery harness, a pending reading at either probe goes throug
   /**
    * A harness whose liveness read of P reads `pending` with `START` at
    * `point` (at the re-probe: `working` until a find-missing run was made,
-   * its `read-pane` answering GONE); P's `get`s answer `rows` in order, then
-   * `missing`. `runs` counts the find-missing runs made, held ones included.
+   * its `read-pane` answering GONE); P's `get`s keep the pending row
+   * until the sequence's sweep marks it missing. `runs` includes held runs.
    */
-  function build(point: ProbePoint, rows: ReadonlyArray<(h: RecoveryHarness, key: string) => ReturnType<typeof personaRow>>, runs: () => number = () => 0) {
+  function build(point: ProbePoint, row: (h: RecoveryHarness, key: string) => ReturnType<typeof personaRow>, runs: () => number = () => 0) {
     const h = (harness = makeRecoveryHarness({ alertThresholdMs: false }))
     const persona = h.config.personas[0]!
     const p = persona.key
     recordFailure(p)
     const pending = cannedStatusResult({ state: AGENT_DIRECTOR_PENDING_STATE, launch_started_at: START })
-    let gets = 0
     h.script({
       getFn: () => {
         if (point !== 'the first probe' && h.stub.calls.findMissingCalls.length + runs() === 0) return personaRow(h, p, { state: 'waiting' })
-        const row = rows[gets++]
-        return row === undefined ? personaRow(h, p, { state: LIVENESS_DEAD_ROW_MISSING }) : row(h, p)
+        const pendingStage = point === 'the first probe' ? 0 : 1
+        return h.stub.calls.findMissingCalls.length + runs() > pendingStage
+          ? personaRow(h, p, { state: LIVENESS_DEAD_ROW_MISSING })
+          : row(h, p)
       },
       ...(point === 'the first probe'
         ? { statusResult: pending }
@@ -6797,14 +6803,14 @@ describe('on the recovery harness, a pending reading at either probe goes throug
     expect(h.errors.filter((l) => l === reprobePendingLine(p))).toHaveLength(point === 'the first probe' ? 0 : 1)
   }
 
-  test.each(PROBE_POINTS)('%s reads a covered pending row → pending-deferred; one deferral naming the launch start, one get, P armed pending-only; no kill, launch, keystroke or sequence; nothing counted', async (point) => {
-    const { h, p, cwd } = build(point, [COVERED])
+  test.each(PROBE_POINTS)('%s reads a covered pending row → pending-deferred; one deferral naming the launch start, the upgrade and pending gets, P armed pending-only; no kill, launch, keystroke or sequence; nothing counted', async (point) => {
+    const { h, p, cwd } = build(point, COVERED)
 
     expect(await runRestartRetry(p, cwd, isLaunchInFlight)).toBe(RESTART_OUTCOME_PENDING_DEFERRED)
 
     expectReprobeLine(h, p, point)
     expectOneDeferral(h, p)
-    expect(h.stub.calls.getCalls).toHaveLength(point === 'the first probe' ? 1 : 4)
+    expect(h.stub.calls.getCalls).toHaveLength(point === 'the first probe' ? 2 : 5)
     expect(h.triggers).toEqual([{ key: p, kind: UNAVAILABLE_RETRY_CAUSE_PENDING_ROW }])
     expectPendingOnlyWatch(h, p)
     expect([h.stub.calls.killCalls, h.stub.calls.spawnCalls, h.stub.calls.resumeCalls]).toEqual([[], [], []])
@@ -6815,7 +6821,7 @@ describe('on the recovery harness, a pending reading at either probe goes throug
 
   test.each(PROBE_POINTS)('%s reads a pending row in another working directory (not covered) → pending-deferred; one deferral, the uncovered line and one sequence start at step 1 (conversation not kept, context recovery); the run makes no launch or keystroke and arms nothing; the sequence ends in one reuse', async (point) => {
     let hold: ReturnType<typeof holdFindMissing> | undefined
-    const { h, p, ref, cwd } = build(point, [ELSEWHERE], () => hold?.calls.length ?? 0)
+    const { h, p, ref, cwd } = build(point, ELSEWHERE, () => hold?.calls.length ?? 0)
     hold = holdFindMissing(h.stub.client)
 
     const run = runRestartRetry(p, cwd, isLaunchInFlight)
@@ -6931,7 +6937,7 @@ describe('an UNAVAILABLE or UNCLASSIFIED send-keys or relaunch in the restart ru
       // no sweep, no kill, no spawn or resume.
       expect(h.stub.calls.statusCalls).toHaveLength(2)
       expect(h.stub.calls.sendKeysCalls).toHaveLength(1)
-      expect(callCounts(h)).toEqual({ getCalls: 3, sendKeysCalls: 1, statusCalls: 2 })
+      expect(callCounts(h)).toEqual({ getCalls: 4, sendKeysCalls: 1, statusCalls: 2 })
       expect(h.errors.filter((l) => l.startsWith('[slack] escalate-dead'))).toEqual([])
       expect(h.triggers).toEqual([{ key: p, kind: cause }])
       expectNothingCounted(h, p)
@@ -8409,7 +8415,7 @@ describe('a restart run whose own liveness read latches P stops there', () => {
     ['the first probe', { liveReads: 0, refusedSend: false, calls: { statusCalls: 1 } }],
     // The probe reads working (live, P not connected), the reconnect adapter
     // reads working too; its read-pane answers GONE and it sweeps once.
-    ["re-probe after an escalate-dead reconnect", { liveReads: 2, refusedSend: true, calls: { getCalls: 3, statusCalls: 3, sendKeysCalls: 1, findMissingCalls: 1 } }],
+    ["re-probe after an escalate-dead reconnect", { liveReads: 2, refusedSend: true, calls: { getCalls: 4, statusCalls: 3, sendKeysCalls: 1, findMissingCalls: 1 } }],
   ]
 
   test.each(RESTART_ENTRIES.flatMap(([entry, run]) => PROBES.map(([probe, opts]) => [entry, probe, run, opts] as const)))(
@@ -8457,7 +8463,7 @@ describe('a restart run whose own liveness read latches P stops there', () => {
 
       expect(outcomes).toEqual([{ key: p, outcome: RESTART_OUTCOME_PENDING_DEFERRED }])
       expect(deferred).toEqual([p])
-      expect(callCounts(h)).toEqual({ statusCalls: 1 })
+      expect(callCounts(h)).toEqual({ statusCalls: 1, getCalls: 1 })
       expect(h.latch.isLatched(p)).toBe(false)
       expect(h.latchEvents).toEqual([])
       expect(h.episodeNotices).toEqual([])

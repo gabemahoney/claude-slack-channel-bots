@@ -8,17 +8,19 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 assert(existsSync('/etc/cscb-ci-image'), 'requires the CI image')
+const { readReceiptRow, isStoreBusyEnvelope } = await import('./ad-read-retry.ts')
 const [root, instance, cwd, mode] = process.argv.slice(2)
 assert(root && instance && cwd && ['absent', 'not_covered', 'fallback', 'covered', 'unknown', 'unknown_bound'].includes(mode))
 const pkg = process.env.CSCB_PKG_DIR!
 const moduleAt = (name: string) => import(join(pkg, 'src', name + '.ts'))
-const { Client } = await import(Bun.resolveSync('agent-director', pkg))
+const { Client, AgentDirectorError } = await import(Bun.resolveSync('agent-director', pkg))
 const { createDeliveryQueue } = await moduleAt('delivery-queue')
 const { createDeliveryEngines, createDeliveryLifecycle } = await moduleAt('delivery-engine')
 const { createCoveredReconnect, COVERED_DELIVERY_RETRY_MS } = await moduleAt('covered-delivery')
 const { NOT_NOW_RETRY_MS } = await moduleAt('delivery-constants')
 const { ErrCantSend, ErrUnknownErrorName, ErrInternal } = await moduleAt('agent-director-errors')
-const ad = await Client.create()
+const callTimeoutMs = 30000 // Preserve the pinned AD client's existing default allowance.
+const ad = await Client.create({ callTimeoutMs })
 const bin = join(process.env.HOME!, '.config/agent-director/bin')
 const control = join(bin, 'agent-director-busy-send.json')
 const covered = ['fallback', 'covered', 'unknown', 'unknown_bound'].includes(mode)
@@ -62,6 +64,7 @@ const events: any[] = [], errors: unknown[] = [], blockedNotices: string[] = [],
 const key = 'busy_fixture', stateDir = join(root, mode)
 const legacyCalls: any[] = []
 const client = {
+  // Production delivery reads stay single-attempt so the engine sees the real error.
   get: (params: any) => ad.get(params),
   async sendKeys(params: any) {
     if (params.send_mode) return custody('send-keys', params)
@@ -87,7 +90,8 @@ async function open() {
 async function tick() { now += 1000; await engine.tick(key) }
 try {
   await open()
-  const row = await ad.get({ instance_id: instance })
+  const row = await readReceiptRow(() => ad.get({ instance_id: instance }), Date.now() + callTimeoutMs,
+    error => isStoreBusyEnvelope(error, AgentDirectorError), { now: () => Date.now(), sleep: ms => Bun.sleep(ms) })
   if (mode === 'absent') assert.equal(row.busy_send, undefined, 'legacy runtime must really omit busy_send')
   else assert.equal(row.busy_send, covered ? 'covered' : 'not_covered')
   assert.equal(row.state, 'waiting')
@@ -168,7 +172,8 @@ try {
     assert.equal(events.filter(e => e.type === 'item-delivered').length, 1)
     assert.equal(wireCalls.filter(c => c.verb === 'send-keys').length, mode === 'fallback' ? 1 : 0)
     if (mode === 'fallback') {
-      assert.equal((await ad.get({ instance_id: instance })).busy_send, 'not_covered')
+      assert.equal((await readReceiptRow(() => ad.get({ instance_id: instance }), Date.now() + callTimeoutMs,
+        error => isStoreBusyEnvelope(error, AgentDirectorError), { now: () => Date.now(), sleep: ms => Bun.sleep(ms) })).busy_send, 'not_covered')
       const records = queue.item(key, accepted.seq).records
       assert(records.some((r: any) => r.kind === 'refused'), 'safe refusal was not persisted')
     }

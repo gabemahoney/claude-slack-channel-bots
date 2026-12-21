@@ -45,6 +45,13 @@ test('one literal text and threshold pin; command uses the safe persona key', ()
 })
 
 describe('long handover episode', () => {
+  test('Messages waiting grace does not delay handover alerts or their clear', async () => {
+    const r = await run({ messagesWaitingGracePeriod: 3600 })
+    r.observe(); await r.advance(HANDOVER_HOLD_ALERT_AFTER_MS + 1); r.observe(); await r.h.flush()
+    expect(r.notices()).toHaveLength(1)
+    r.observe({ handoverInProgress: false }); await r.h.flush()
+    expect(r.notices()).toHaveLength(2)
+  })
   test.each([undefined, 'C0ADMIN01', 'C0ALPHA01'])('one onset and clear at destinations with box-admin=%s, then a new episode', async admin => {
     const r = await run(), { h } = r
     h.config.box_admin_channel = admin

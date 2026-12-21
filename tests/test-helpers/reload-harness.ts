@@ -1668,6 +1668,8 @@ export interface StartedReloadRun extends ReloadRun {
 export interface ReloadHarnessOptions {
   /** Directory to create the root in; the OS temp directory by default. */
   parentDir?: string
+  /** Use native fsync for successful write/delete steps; otherwise only inject sync failures. */
+  realFsync?: boolean
   /**
    * Give every `h.persona` its own `claude_config_dir`, `h.configDir(<key>)`
    * (created), unless its overrides name one (`claude_config_dir:
@@ -1955,7 +1957,7 @@ function injectedWriteError(failure: WriteFailure): Error {
   })
 }
 
-/** A `DurableWriteFs` over the real calls, each failing while the armed failure names it. */
+/** Real file operations with simulated successful syncs unless native fsync is requested; each step can fail. */
 interface FailureSeam {
   readonly fs: DurableWriteFs
   forPath(path: string): DurableWriteFs
@@ -1963,7 +1965,7 @@ interface FailureSeam {
   clear(): void
 }
 
-function makeFailureSeam(defaultStep: DurableWriteStep): FailureSeam {
+function makeFailureSeam(defaultStep: DurableWriteStep, realFsync = false): FailureSeam {
   let failure: WriteFailure | undefined
   /** Calls of `failure.step` since `fail`. */
   let failingStepCalls = 0
@@ -1978,7 +1980,8 @@ function makeFailureSeam(defaultStep: DurableWriteStep): FailureSeam {
     }
   }
 
-  const direct: DurableWriteFs = { openSync, writeSync, fsyncSync, closeSync, renameSync, unlinkSync }
+  const sync = (fd: number): void => { if (realFsync) fsyncSync(fd) }
+  const direct: DurableWriteFs = { openSync, writeSync, fsyncSync: sync, closeSync, renameSync, unlinkSync }
   const seam: FailureSeam = {
     forPath(path) { return failure?.path && failure.path !== path ? direct : seam.fs },
     fs: {
@@ -1986,7 +1989,7 @@ function makeFailureSeam(defaultStep: DurableWriteStep): FailureSeam {
       writeSync: seamCall('writeSync', (fd: number, buffer: Uint8Array, offset: number, length: number) =>
         writeSync(fd, buffer, offset, length),
       ),
-      fsyncSync: seamCall('fsyncSync', (fd: number) => fsyncSync(fd)),
+      fsyncSync: seamCall('fsyncSync', sync),
       closeSync: seamCall('closeSync', (fd: number) => closeSync(fd)),
       renameSync: seamCall('renameSync', (from: string, to: string) => renameSync(from, to)),
       unlinkSync: seamCall('unlinkSync', (path: string) => unlinkSync(path)),
@@ -2139,10 +2142,10 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
     return readFileSync(path)
   }
 
-  const writeSeam = makeFailureSeam('openSync')
-  const removeSeam = makeFailureSeam('unlinkSync')
+  const writeSeam = makeFailureSeam('openSync', opts.realFsync)
+  const removeSeam = makeFailureSeam('unlinkSync', opts.realFsync)
   /** The stored-choice store's own write-failure seam, counted apart from `writeSeam`. */
-  const channelDeliveryWriteSeam = makeFailureSeam('openSync')
+  const channelDeliveryWriteSeam = makeFailureSeam('openSync', opts.realFsync)
 
   /** Runs that reached their `opts.stopBeforeWrite` stop point and were not stopped yet. */
   const runsStoppedBeforeWrite = new Set<ReloadRun>()

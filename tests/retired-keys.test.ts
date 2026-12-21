@@ -2157,10 +2157,10 @@ describe('a recorded key\'s reuse that timed out but launched sets its mark, kep
       expect(sequences).toEqual([])
 
       expect(readRetiredKeysRecord(h.stateDir)).toEqual(marked)
-      // The retry the launch's outcome armed reads the row (its read and its pending step's get) and launches nothing over it.
+      // The full retry reads status, tag provenance and the pending step; it launches nothing over the row.
       const order = recordCallOrder(h)
       await retryNow(h, p)
-      expect(order).toEqual(['status', 'get'])
+      expect(order).toEqual(['status', 'get', 'get'])
       expect(readRetiredKeysRecord(h.stateDir)).toEqual(marked)
       expect(replacementsOf(h, p)).toEqual({ spawns: 1, resumes: 0, kills: 0 })
       expect(newLifeLinesIn(h, ref)).toHaveLength(1)

@@ -40,6 +40,42 @@ afterEach(async () => {
 })
 const parked = () => new Promise<never>(() => {})
 
+test.each([0, 120, 360])('b.a4n grace %ss keeps Head/Stall arbitration and reporting adds no AD reads', async seconds => {
+  const r = await makeStallOracleHarness({}, { messagesWaitingGracePeriod: seconds }); runs.push(r)
+  r.e.p().row.state = 'ended'; r.e.p().connected = false
+  await r.e.accept('private grace oracle original'); await r.e.tick(); await r.n.flush()
+  const start = r.clock.now(), before = r.e.calls.length
+  r.e.engine.reportingStatus('alpha')
+  expect(r.e.calls.length).toBe(before)
+  const waiting = () => r.posts().filter(p => p.text.includes('*Messages waiting*'))
+  const stuck = () => r.posts().filter(p => p.text.includes('*Delivery stuck*'))
+  expect(waiting()).toHaveLength(seconds === 0 ? 1 : 0)
+  if (seconds > 0) {
+    await advance(r, seconds * 1000 - 1)
+    expect(waiting()).toEqual([])
+    expect(stuck()).toHaveLength(seconds > 300 ? 1 : 0)
+    await advance(r, 1)
+    expect(waiting()).toHaveLength(1)
+  }
+  await advance(r, 2 * DELIVERY_STUCK_AFTER_MS)
+  expect(waiting()).toHaveLength(1)
+  expect(stuck()).toHaveLength(seconds > 300 ? 1 : 0)
+  expect(r.clock.now()).toBeGreaterThan(start)
+  expect(JSON.stringify(r.posts())).not.toContain('private grace oracle original')
+})
+
+test('b.a4n a server restart gives an old recovered down item a fresh full grace', async () => {
+  const r = await makeStallOracleHarness(); runs.push(r)
+  r.e.p().row.state = 'ended'; r.e.p().connected = false
+  await r.e.accept('private recovered grace item'); await r.e.tick()
+  await advance(r, 100_000)
+  await r.restart()
+  await advance(r, 119_999)
+  expect(r.posts().filter(p => p.text.includes('*Messages waiting*'))).toEqual([])
+  await advance(r, 1)
+  expect(r.posts().filter(p => p.text.includes('*Messages waiting*'))).toHaveLength(1)
+})
+
 /** Fire every production timer on the shared clock, without adding the engine
  * harness's manual half-poll ticks. The 30-minute horizons retain every actual
  * engine poll, backoff and reporting deadline at their production cadence. */

@@ -9,8 +9,22 @@ export function redactRealObservation(text: string, env: Record<string, string |
 if (import.meta.main) {
   try {
     if (!existsSync('/etc/cscb-ci-image')) throw new Error('CI image required')
-    const { projectFailureState } = await import('../../real-agent/ai-failure-diagnostics.ts')
-    const status = JSON.parse(readFileSync(process.argv[2]!, 'utf8'))
-    console.log(`recorded: AD state ${JSON.stringify(projectFailureState(status))}`)
+    const command = process.argv[2]
+    if (command === 'capture-life' || command === 'wait-life-exit') {
+      const { captureLiveLife, waitForLifeExit, ExitBarrierError } = await import('./ended-life.ts')
+      try {
+        const evidence = JSON.parse(readFileSync(process.argv[3]!, 'utf8'))
+        if (command === 'capture-life') console.log(JSON.stringify(captureLiveLife(evidence)))
+        else await waitForLifeExit(evidence)
+      } catch (error) {
+        // The shared barrier admits only fixed labels, numbers and errno codes.
+        console.error(`FAIL: real life observation: ${error instanceof ExitBarrierError ? error.message : 'invalid life evidence'}`)
+        process.exit(1)
+      }
+    } else {
+      const { projectFailureState } = await import('../../real-agent/ai-failure-diagnostics.ts')
+      const status = JSON.parse(readFileSync(command!, 'utf8'))
+      console.log(`recorded: AD state ${JSON.stringify(projectFailureState(status))}`)
+    }
   } catch { console.error('recorded: AD state diagnostic unavailable'); process.exit(1) }
 }

@@ -6,7 +6,17 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ## Unreleased
 
+- Restart/recovery and startup own-row reads now retry brief agent-director store contention within the same logical read, so a transient `ErrStoreBusy` no longer defers recovery by a full retry round or skips startup row reconciliation (b.kgd).
+
+- Development only: integration Tests 0, 14 and 16 verify recovery marks through confirmed agent-director store evidence, with strict caller checks and recovery trail records corroborating when retained. Failed scenarios retain bounded, masked AD trail and original shim/completion evidence before scenario-root deletion (b.3mw).
+
 - Permission verdicts and notices now retain each message copy's original tool and input section, including its truncation or short payload-rejection summary, replacing only the buttons or previous status. Requests first seen after relay fallback or a recorded decision include their request section without buttons; rejected posts retry with the short section plus notice. Messages whose request text was already erased by an earlier version are not repaired (b.v34).
+
+- **Breaking:** Every `reply` call now requires `reply_in`: `"channel"` for the main conversation (including a DM), or `"thread"` with `thread_ts` naming the thread. Missing/invalid choices, unnamed threads and `"channel"` with `thread_ts` are refused before posting anything. Files follow that choice; with `"channel"`, they post top level instead of under the first text message. `message_id` never selects a place. Update custom bot prompts and tool callers; see [Tools](docs/bots.md#tools).
+
+- *Messages waiting* now gives down bots and old-life or upgrade-replacement waits a 2-minute grace, so a short restart can finish without that notice. The server-wide `messages_waiting_grace_period` is in seconds, defaults to `120`, and accepts `0` for immediate notices. Confirmed changes take effect at the next server start. Latched, invalid-flags and failed-kill holds remain immediate; other alerts keep their timing. See [Messages waiting](skills/debug-slack-channel-bots/SKILL.md#messages-waiting) (b.a4n).
+
+- After an unclean stop, *Thread Memory changed while stopped* goes only to `box_admin_channel` and `server.log`, once per affected persona; when unset or equal to the persona's own Notice Destination, it goes to the log only. The other, changed wording keeps its persona destination and log. See [server settings](docs/server-settings.md#server-wide-settings) (b.qr3).
 
 - Resume now handles AD's `ErrSessionInUse` refusal with the uncounted `session-in-use` retry cause, preserving the persona's row, conversation and queue. It never kills or attaches to the holder or starts a replacement in response. Covered reconnect defers through its existing retry owner.
 
@@ -45,6 +55,18 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 - The bundled agent-director client moves from 0.19.1 to the published `agent-director@0.21.1` (npm `latest`, GitHub release `v0.21.1`), and this CSCB release now installs together with agent-director 0.21.1: [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery) stages and runs the `v0.21.1` installer. The 0.12.0 Phase 1 and 0.19.0 Agent Delivery serving floors are unchanged, so 0.19.0 stays the minimum for server start and Bot Launches. Development only: the `/ci` base is now `cscb-ci-base:v18` with agent-director runtime 0.21.1 (commit `d5a80380`), so each host rebuilds the base on its next `/ci`; see [the pinned-release check](docker/README.md#pinned-agent-director-release-check).
 
 ### Fixed
+
+- Development only: the apt helper collects phase completion status once and refuses a raw wait status of 127 or an unaccountable completion with `CSCB-APT result=invalid reason=phase-wait-failed`, exit 2. Individual supervising waits withhold their diagnostics, and terminal cleanup discards outstanding shell job notifications while preserving phase output and real group verification.
+
+  Forked child processes no longer run the helper's EXIT cleanup or act on the parent's phase group or status storage. Source analysis and a deterministic native experiment establish the fork-to-exec mechanism for the `wait_for: No record of process` warning; the candidate's native fork-gate result and new Bash 5.1.16 plain/loaded 300×2 regression proof remain required. See [the helper contract](docker/README.md#bounded-ubuntu-apt-builds) (b.zj9).
+
+- Development only: Ubuntu apt builds can finish when every mirror is slow but a progressing download is projected to finish within its hard allowance. An `update` or download-only `install` phase can extend its soft share once, using apt acquisition status; the 540 s total, later mirrors' reserves, explicit caps and stall checks still apply.
+
+  Share rotation keeps completed and partial indexes, and successful NodeSource setup keeps its indexes; every attempt still requires a strict refresh. The informational `CSCB-APT attempt=<n> phase=<update|install> result=share-extended source=apt-status eta=<s.cc> remaining=<s.cc>` line records an extension. See [the helper and bounds](docker/README.md#bounded-ubuntu-apt-builds) (b.ief).
+
+- Development only: the apt helper gives a KILLed process group up to 5 s to exit before starting the next mirror, ending verification as soon as no live member remains. With default bounds and two or three mirrors, cleanup allowance `G=11 s` and reserve per later mirror `R=41 s` leave work edges at 499 s for two mirrors and 458 s for three.
+
+  The conservative build total is now `2 × (540 + 11) + 572 = 1674 s`, leaving 126 s below the 1800 s build cap. See [termination and reserve bounds](docker/README.md#bounded-ubuntu-apt-builds) (b.wbu).
 
 - Development only: Ubuntu apt builds rotate on failure, insufficient apt-file progress or a network phase's fair share of the remaining 540 s invocation budget. When reserves fit, network and local phases also preserve later mirrors' turns, including termination time; tiny override budgets retain total-budget precedence. Mirrors stopped only for their share or reserve are retried after the others. Progress sums positive byte deltas and recognizes completed-file changes, so apt's file cleanup does not erase active setup work (b.89g). Package downloads and local installation have separate bounds; the optional update/download/setup caps are unset by default.
 

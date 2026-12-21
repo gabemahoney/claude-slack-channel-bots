@@ -36,6 +36,9 @@ export async function makeDeliveryNoticeHarness(options: {
   recordQueued?: boolean
   /** Composed engine/reporting tests share one clock, including notifier retries. */
   clock?: FakeClock
+  /** Existing immediate-notice controls explicitly pass 0; omit for the production default. */
+  messagesWaitingGracePeriod?: number
+  reportingStatus?: (key: string) => DeliveryStatus | undefined
 } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'delivery-notices-'))
   const config = makeMultiPersonaConfig(options.personas ?? [
@@ -48,10 +51,18 @@ export async function makeDeliveryNoticeHarness(options: {
   /** Each queued-stage call; `finalReceipt` is the reporting layer's third argument (true from final-delivery reporting). */
   const queued: { key: string; item: QueueItem; finalReceipt?: boolean }[] = []
   const states = new Map(config.personas.map(p => [p.key, { up: true } as DeliveryReportState]))
+  const statuses = new Map<string, DeliveryStatus>()
   const queueIo = durableIo({ base: options.fs })
   h.clock.settleOn(queueIo)
   const queue = options.queue ?? await makeQueue(root, { fs: queueIo.fs, now: h.clock.now, onEvent: event => reporting?.queueEvent(event) })
   const reporting = createDeliveryReporting({ queue, episodes: rig.episodes, persona: key => config.personas.find(p => p.key === key), state: key => states.get(key)!,
+    messagesWaitingGracePeriod: options.messagesWaitingGracePeriod,
+    reportingStatus: options.reportingStatus ?? (key => {
+      const saved = statuses.get(key)
+      if (!saved) return undefined
+      const item = queue.item(key, saved.seq)
+      return item ? { ...saved, count: queue.openCount(key), ageMs: h.clock.now() - itemOpenedAt(item) } : undefined
+    }),
     log: line => logs.push(line), notify: (key: string, text: string, noticeOptions?: PersonaNoticeOptions) => h.notifier.notify(key, text, noticeOptions),
     postOriginalNotice: createOriginalConversationPoster({ clientFor: key => asWebClient(h.stub(key).web), ownPosts: options.ownPosts }),
     delivered: (key, item) => { delivered.push({ key, item }) }, now: h.clock.now,
@@ -72,6 +83,7 @@ export async function makeDeliveryNoticeHarness(options: {
   }
   function waiting(item: QueueItem, reason: DeliveryReason = 'not-now', patch: Partial<DeliveryStatus> = {}, key = alpha) {
     const facts = status(item, patch, key)
+    statuses.set(key, facts)
     reporting.engineEvent({ type: 'waiting', key, seq: item.accepted.seq, reason, ageMs: facts.ageMs, status: facts })
   }
   return { root, config, h, rig, queue, reporting, logs, blocked, delivered, queued, states, alpha, beta, ref, accept, status, waiting,
@@ -122,6 +134,7 @@ export async function makeStorageNoticeHarness(options: {
   let owner: OwnPostJoins | undefined
   const observer = createOwnPostObserver(() => owner)
   const n = await makeDeliveryNoticeHarness({
+    messagesWaitingGracePeriod: 0, // Storage-warning controls use immediate unrelated notices.
     channel_mode: options.channel_mode,
     leakMarker: LEAK_SENTINEL,
     ownPosts: options.ownPosts ?? (options.threads ? observer : undefined),

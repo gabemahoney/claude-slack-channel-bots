@@ -109,8 +109,9 @@ Each `install` attempt runs update (`apt-get --error-on=any update`),
 configure (`dpkg --configure -a`), install (download-only), then install-local
 (`--no-download`). Both install steps receive the same package arguments.
 Each `nodesource-20` attempt first runs a separate configure phase and the
-whole upstream NodeSource 20 setup pipeline, then clears setup indexes and
-runs that same update/configure/download/local sequence for `nodejs`.
+whole upstream NodeSource 20 setup pipeline, then runs that same
+update/configure/download/local sequence for `nodejs`. Successful setup's
+indexes remain available to the helper's mandatory strict update.
 
 The helper accepts Ubuntu's `VERSION_CODENAME`, writes
 `mirror+file:/etc/apt/mirrors/ubuntu.list` sources for the base, updates and
@@ -123,16 +124,46 @@ The default mirror order is `http://mirrors.mit.edu/ubuntu`,
 Each attempt lists all mirrors with priorities 1 through N, lowest first.
 APT falls through per file on errors or inactivity.
 
-A failed or stalled phase, an explicit phase cap, a network phase's budget
-share or a reserved-turn limit moves to the next attempt, rotating priority
-and clearing indexes.
-For each network phase, the share is the remaining invocation budget divided
-by the mirrors not yet tried in that rotation; the last gets all that remains.
+A failed or stalled phase, an explicit phase cap, an unextended network share
+or a reserved-turn limit moves to the next attempt, rotating priority.
+When multiple mirrors remain in a rotation, each network phase's soft share
+is the remaining invocation budget divided by those mirrors. A single or
+last mirror has no soft share. A progressing `update` or download-only
+`install` phase can extend its share once when an apt acquisition forecast
+fits within its hard time left. The hard edge is the
+earliest of the invocation deadline, the reserved-turn work deadline below,
+and any explicit phase cap; it never moves.
+
+The helper reads apt's acquisition status on a private regular-file fd 3,
+separate from stdout/stderr and the watched apt trees, with `LC_ALL=C` for
+these two commands. It removes the status percentage's completed-item credit
+to estimate byte progress, and uses the slower of the rate since the first
+usable observation and the rolling-window rate. Both rates require positive
+growth over at least a full stall window; cached initial percentages confer
+no rate.
+The remaining-time estimate rounds up to centiseconds, and equality with the
+hard time left qualifies. Unknown/discovering work, absent or unsupported
+records, acquisition resets and changing item counts discard the estimate
+until a usable history exists again. No estimate means the ordinary share.
+The whole NodeSource setup pipeline has unknown later work, so a nested apt
+acquisition cannot extend its share. Local phases have no acquisition forecast.
+
+An admitted extension emits exactly one line:
+
+```text
+CSCB-APT attempt=<n> phase=<update|install> result=share-extended source=apt-status eta=<s.cc> remaining=<s.cc>
+```
+
+`eta` is the forecast time left; `remaining` is time to the immutable hard
+edge at admission. Both have two decimal places. The same apt process keeps
+running, with the existing stall watchdog and hard timeout still enforced;
+a later slowdown can still exhaust that allowance. Every switch retains
+`CSCB-APT switch attempt=<n> mirror=<old> next=<new> reason=<reason>`.
 
 The first rotation also reserves turns across the entire attempt, so successive
 network phases, local work and termination cannot starve later mirrors when
 the reserves fit. Let T be the configured total seconds, W the stall window,
-N the configured mirror count, and G = 7 s (5 s TERM/KILL, 1 s exit verification,
+N the configured mirror count, and G = 11 s (5 s TERM/KILL, 5 s exit verification,
 1 s boundary-clock allowance). Compute once, rounding down to centiseconds:
 
 ```text
@@ -144,19 +175,19 @@ At an attempt's start, with r later untried mirrors, keep the reserve only
 if the remaining budget is greater than r * R. That decision stays fixed for
 all phases of that attempt. Network and local work stop by the invocation
 deadline minus r * R; the existing cleanup then consumes at most G of that
-allocation, leaving a useful turn for the next mirror. Earlier network shares
-and explicit/local caps still apply. Baseline sampling and each new phase
+allocation, leaving a useful turn for the next mirror. Unextended network
+shares and explicit/local caps still apply. Baseline sampling and each new phase
 recheck that work deadline; a phase with no time left starts no command and
 ends the attempt as share-ended.
 
-With T = 540 s and W = 30 s, M = 30 s and R = 37 s for two or three mirrors.
-With two mirrors, mirror 1's work stops by elapsed 503 s; allowing G leaves
-mirror 2 at least 30 s. With three, mirror 1 stops by 466 s; after cleanup,
-mirror 2 can work through 503 s and clean up before mirror 3's final 30 s.
-These are reserve limits in addition to the per-phase shares; a progressing
+With T = 540 s and W = 30 s, M = 30 s and R = 41 s for two or three mirrors.
+With two mirrors, mirror 1's work stops by elapsed 499 s; allowing G leaves
+mirror 2 at least 30 s. With three, mirror 1 stops by 458 s; after cleanup,
+mirror 2 can work through 499 s and clean up before mirror 3's final 30 s.
+These reserve limits also bind share extensions; a progressing
 325 s first attempt can still succeed without a whole-attempt equal-share cut.
 
-For an 8 s total and two mirrors, M = 0.5 s and R = 7.5 s, so mirror 1's
+For a 12 s total and two mirrors, M = 0.5 s and R = 11.5 s, so mirror 1's
 work stops by 0.5 s, allowing cleanup before mirror 2. If the reserves cannot
 fit, the existing total-budget rule takes precedence and may exhaust before
 every mirror is tried. For example, a 1 s total cannot hold a two-mirror
@@ -186,13 +217,27 @@ counted, and setup's internal local work shares its watched window.
 Configure and install-local have separate 240 s limits and no progress test.
 Every phase also respects the remaining invocation budget and any reserved-turn work deadline.
 
-Each phase runs in its own process group under `timeout -k 5s`. On abort,
+Each phase runs in its own process group under `timeout -k 5s` at its hard
+edge. The watcher enforces an earlier soft share and explicitly sends TERM
+when it cannot extend that share. On abort,
 the helper supervises the group through TERM, KILL after at most 5 s, and up
-to 1 s to verify exit before starting another mirror.
+to 5 s to verify exit before starting another mirror. Verification ends as
+soon as no live group member remains.
 
-The helper clears lists, retaining completed and partial archives across
-attempts; apt's own
-hooks or changed package versions/sources can still prevent their reuse.
+The helper clears lists before the first attempt and before any attempt
+following a failure, stall or explicit cap. Across an attempt boundary it
+retains completed and partial indexes only after a `share-ended` result,
+including a reserved-turn ending. Successful NodeSource setup also keeps its
+indexes for that attempt's strict update. The stable `mirror+file:`
+source URI keeps Ubuntu index identities unchanged when mirror priorities
+rotate; third-party files retain their own source identities. Every attempt
+still runs `apt-get --error-on=any update` before installation. Apt validates
+retained data against release/index integrity checks and can refetch changed
+files. A failed strict refresh starts no install and restores clean-list
+behavior for the next mirror. Retention does not promise HTTP Range resume.
+
+Completed and partial archives remain available across all attempts; apt's
+own hooks or changed package versions/sources can still prevent their reuse.
 Dockerfiles retain responsibility for final index cleanup.
 
 | Override | Default | Meaning |
@@ -225,7 +270,7 @@ A recovered sample emits no extra diagnostic and never resets a deadline.
 The total budget starts at helper entry and never resets between
 phases or mirrors. Budget expiry takes precedence over phase failure, cap
 or stall and starts no further phase or mirror. Each invocation has a 540 s
-ceiling plus at most 5 s termination grace and 1 s exit verification.
+ceiling plus at most 5 s termination grace and 5 s exit verification.
 
 Retries consume those same deadlines; reserve another 1 s for samples at
 their boundaries, including the post-KILL sample that starts verification
@@ -236,7 +281,7 @@ requested-delay allowances, not bounds on OS scheduling or filesystem I/O.
 Every current kit calls the helper at most twice. Successful builds since
 2026-12-14T20:20Z took at most 572 s in total, apt included; using that whole
 build as a conservative allowance for other work gives
-`2 × (540 + 5 + 1 + 1) + 572 = 1666 s`, **134 s below the 1800 s build cap**.
+`2 × (540 + 5 + 5 + 1) + 572 = 1674 s`, **126 s below the 1800 s build cap**.
 
 Overrides change this allocation. The scheduler's per-job image cleanup
 usually removes the apt layer, so this budget assumes no cache reuse.
@@ -244,8 +289,8 @@ usually removes the apt layer, so this budget assumes no cache reuse.
 Good-mirror measurement job `j20261214185902-31ee67` recorded updates at most
 6.4 s, base installs at most 19 s, NodeSource setup at most 19.3 s and nodejs
 download at most 40.2 s. These are sizing context, not network phase caps;
-local work has its own limit and each network phase has its share of the
-remaining budget. The helper retains the job-scheduler README's “Bounded apt in job
+local work has its own limit and network soft shares use the remaining
+invocation budget. The helper retains the job-scheduler README's “Bounded apt in job
 builds” mirror and recovery mechanism.
 
 The ordinary base build reads the helper from the repository context.
@@ -267,8 +312,8 @@ decimal places. An absent `reserve` means no reserve is kept for that attempt.
 The mirror field is the attempt's first choice, not proof of which host served
 a file.
 
-Phase starts, failures, stalls, share endings, mirror switches and success go to stdout; terminal exhaustion
-and invalid results go to stderr:
+Phase starts, failures, stalls, share endings and extensions, mirror switches
+and success go to stdout; terminal exhaustion and invalid results go to stderr:
 
 ```text
 CSCB-APT attempt=N phase=P result=failed exit=RC
@@ -282,6 +327,9 @@ CSCB-APT clock-read-failed step=STEP status=RC attempts=N
 CSCB-APT result=invalid reason=CAUSE
 ```
 
+Each supervising wait withholds its own diagnostics individually. Phase
+stdout/stderr and the `CSCB-APT` lines remain visible on their usual streams.
+
 Success exits 0; exhaustion or budget expiry exits 1. A stall emits no
 duplicate failed record; budget expiry emits no `attempts=` terminal record.
 `elapsed` is integer seconds at expiry observation, before group cleanup.
@@ -294,8 +342,14 @@ The `share` field is the effective network or reserve allowance. A reserved
 phase that cannot start logs `share=0.00 elapsed=0.00`; its mirror is eligible
 for a deferred retry, and the following switch uses `reason=share`.
 
+Only the original helper process runs EXIT cleanup. Excluding forked tick and
+phase children, which can receive TERM before exec, prevents child-side stale
+waits and cleanup of the parent's phase group or status storage.
+
 A finished result keeps its exit status through EXIT cleanup, which needs no
-clock once its phase has stopped.
+clock once its phase has stopped. Terminal cleanup discards outstanding shell
+job notifications while retaining the phase's process-group identity for real
+group-exit verification.
 
 An unfinished phase's cleanup retries its
 clock too; if that still fails, it sends group KILL without another wait or
@@ -306,9 +360,17 @@ while that supervisor is alive; this clockless fallback does not verify exit.
 
 Invalid arguments/configuration or local setup exits 2. Supervisor refusal
 causes are `clock-read-failed` (a failed or invalid clock stat read or
-`getconf CLK_TCK` result), `progress-read-failed` (byte sampling) and
-`phase-stop-failed` (group-exit verification); fix that environment failure
-before retrying. A live group surviving verification refuses the next mirror.
+`getconf CLK_TCK` result), `progress-read-failed` (byte sampling),
+`phase-stop-failed` (group-exit verification) and `phase-wait-failed` (a raw
+127 from a phase wait or an unaccountable completion).
+
+These refusals exit 2
+without starting another phase or mirror; resolve the cause before retrying.
+A live group surviving verification refuses the next mirror.
+
+A raw phase-wait
+127 is never reported as a failed mirror or masked as a timeout; it can mean
+either a command exited 127 or its status was unavailable.
 
 Clock refusal adds the `clock-read-failed step=...` stderr line before the
 unchanged invalid result. `status` is the child's step code (11 through 16
@@ -1538,10 +1600,19 @@ status and termination, and records the actual start CLI PID/start identity
 in `cscb-processes`. Without its spool, ordinary shards and host starts keep
 the original start path, environment and cwd, with no harness tmux pre-start.
 
-A separate per-request signal FIFO relays TERM, INT and HUP exactly, before
-and after the client learns the CLI PID. The first interruption sets a 5 s
-broker deadline before KILL and reaping of an unresponsive CLI, and a 6 s
-client deadline bounds interrupted submission and output-reader cleanup.
+The client traps TERM, INT and HUP during request setup, queuing signals
+until the per-request signal FIFO opens and relaying them in delivery order
+across that handoff and before/after CLI PID discovery. Submission continues after
+an early interruption. The 6 s client deadline for interrupted submission
+and output-reader cleanup starts when the client handles the first
+interruption; a signal arriving during a foreground setup utility is handled
+when that utility returns, so the deadline does not bound a stalled utility.
+
+A request-setup failure removes the request and exits with the first handled
+interruption's status, or 70 without an interruption; invalid profile inputs
+exit 64. The broker's first relayed interruption starts its 5 s deadline
+before KILL and reaping of an unresponsive CLI.
+
 Both FIFO readers retain partial lines across read timeouts. The harness
 bounds the broker client to 90 s, relays TERM on expiry and allows 10 s
 before KILL; a timeout prints captured start output and a step-named FAIL.

@@ -15,6 +15,130 @@ const quote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`
 const call = (us: number, parent: number, args: string) => `call\t1700000000.${us.toString().padStart(6, '0')}\t100\t${parent}\tparent\t${args}`
 // Stamped in millisecond .010: eligible calls start before 1700000000.011000.
 const tickOf = (tickSource: string) => JSON.stringify({ instance_id: 'row', prior_state: 'waiting', source: tickSource, ts: '2023-11-14T22:13:20.010Z' })
+
+// b.3mw stable-row helpers: strict parsing/raw selection and the real
+// seven-column caller projection, with only process observations supplied.
+const confirmedRow = JSON.stringify({ instance_id: 'row', state: 'missing',
+  confirmations: { state: { status: 'confirmed', source: 'tmux', reason: null,
+    confirmed_at: '2023-11-14T22:13:20.010Z' } } })
+function sharedMarkCheck(body: string[], calls: string[] = [call(10200, 42, 'get --instance-id row')],
+  ends?: (calls: string[]) => string) {
+  return probe(calls, undefined, [], undefined, false, { ends, check: body.join('\n') })
+}
+test.each([
+  { stamp: '2023-11-14T22:13:20.000Z', expected: '1700000000000' },
+  { stamp: '2023-11-14T22:13:20.999Z', expected: '1700000000999' },
+])('b.3mw shared mark parser preserves exact UTC milliseconds: $stamp', ({ stamp, expected }) => {
+  expect(declaration('ad_mark_time_ms')).not.toBe('')
+  const result = sharedMarkCheck([declaration('ad_mark_time_ms'), `ad_mark_time_ms ${quote(stamp)}`])
+  expect(result.status, result.stderr).toBe(0)
+  expect(result.stdout.trim()).toBe(expected)
+})
+test.each(['', 'now', '2023-11-14T22:13:20Z', '2023-11-14T22:13:20.01Z', '2023-11-14T22:13:20.0100Z',
+  '2023-11-14T22:13:20.010+00:00', '2023-99-14T22:13:20.010Z'])('b.3mw shared mark parser rejects non-contract stamp %j', stamp => {
+  expect(declaration('ad_mark_time_ms')).not.toBe('')
+  expect(sharedMarkCheck([declaration('ad_mark_time_ms'), `ad_mark_time_ms ${quote(stamp)}`]).status).toBe(1)
+})
+
+test('b.3mw shared confirmed attribution returns the read/sweep union before the physical cut', () => {
+  const calls = [call(100, 42, 'get --instance-id row'), call(10200, 43, 'find-missing'), call(10800, 99, 'get --instance-id row')]
+  const result = sharedMarkCheck([declaration('ad_confirmed_mark_callers'),
+    `ad_confirmed_mark_callers ${quote(confirmedRow)} pending 0 2`], calls)
+  expect(result.status, result.stderr).toBe(0)
+  const found = rows(result.stdout)
+  expect(found.map(row => [row[0], row[2], row[3], row[4], row[5], row[6]])).toEqual([
+    ['1', '42', 'get', 'cscb', '100', '-'], ['2', '43', 'find-missing', 'cscb', '100', '-'],
+  ])
+})
+test('b.3mw shared confirmed attribution rejects a foreign candidate before the cut', () => {
+  const result = sharedMarkCheck([declaration('ad_confirmed_mark_callers'),
+    `ad_confirmed_mark_callers ${quote(confirmedRow)} pending 0 2`],
+    [call(100, 42, 'get --instance-id row'), call(10200, 99, 'find-missing')])
+  expect(result.status).toBe(1)
+  expect(result.stderr).toContain('ambiguous')
+})
+
+function sharedCompletion(ends: ((calls: string[]) => string) | undefined, gone: Record<string, boolean>) {
+  expect(declaration('ad_mark_producers_finished')).not.toBe('')
+  const calls = [call(10200, 42, 'get --instance-id row').replace('\t100\t', '\t700001\t'),
+    call(10400, 43, 'find-missing').replace('\t100\t', '\t700002\t')]
+  return sharedMarkCheck([declaration('ad_confirmed_mark_callers'), declaration('ad_mark_producers_finished'),
+    `ad_mark_producer_gone() { case "$1" in ${Object.entries(gone).map(([pid, value]) => `${pid}) return ${value ? 0 : 1} ;;`).join(' ')} *) fail 'unconfigured producer probe' ;; esac; }`,
+    `candidates="$(ad_confirmed_mark_callers ${quote(confirmedRow)} pending 0 2)" || exit $?`,
+    'printf \'%s\\n\' "$candidates"',
+    'ad_mark_producers_finished "$candidates"',
+  ], calls, ends)
+}
+test('b.3mw shared every-producer check accepts exact late ends despite uncertain process probes', () => {
+  const result = sharedCompletion(calls => endOf(calls, 0, 12000) + endOf(calls, 1, 13000), { 700001: false, 700002: false })
+  expect(result.status, result.stderr).toBe(0)
+  expect(rows(result.stdout).map(row => row[6])).toEqual(['1700000000012000', '1700000000013000'])
+})
+test('b.3mw shared every-producer check rejects a live second candidate after an exact first end', () => {
+  expect(sharedCompletion(calls => endOf(calls, 0, 12000), { 700001: false, 700002: false }).status).toBe(1)
+})
+test('b.3mw shared missing sidecars accept independently proven exited producers', () => {
+  expect(sharedCompletion(undefined, { 700001: true, 700002: true }).status).toBe(0)
+})
+test.each(['offset', 'pid', 'duplicate', 'partial'] as const)('b.3mw shared unusable %s end never proves producer completion', mode => {
+  const result = sharedCompletion(calls => {
+    let end = endOf(calls, 1, 13000)
+    if (mode === 'offset') { const fields = end.trimEnd().split('\t'); fields[2] = String(Number(fields[2]) + 1); end = fields.join('\t') + '\n' }
+    if (mode === 'pid') end = end.replace('\t700002\t', '\t799999\t')
+    if (mode === 'duplicate') end += end
+    if (mode === 'partial') end = end.trimEnd()
+    return endOf(calls, 0, 12000) + end
+  }, { 700001: false, 700002: false })
+  expect(result.status).toBe(1)
+})
+
+test.each([
+  { state: 'gone', status: 0 }, { state: 'zombie', status: 0 }, { state: 'live', status: 1 },
+  { state: 'permission', status: 1 }, { state: 'reused', status: 1 }, { state: 'unreadable', status: 1 },
+])('b.3mw shared producer probe treats $state as completion=$status', ({ state, status }) => {
+  expect(declaration('ad_mark_producer_gone')).not.toBe('')
+  // Execute the real Python probe with synthetic kill/stat observations;
+  // neither os.kill nor open can reach a host process or native /proc file.
+  const wrapper = [
+    'import builtins, errno, io, os, sys', `state = ${JSON.stringify(state)}`,
+    'def kill(pid, signal):', '    assert pid == 700001 and signal == 0',
+    '    if state == "gone": raise ProcessLookupError(errno.ESRCH, "gone")',
+    '    if state == "permission": raise PermissionError(errno.EPERM, "denied")',
+    'def read_stat(path, *args, **kwargs):', '    assert path == "/proc/700001/stat"',
+    '    if state == "unreadable": raise PermissionError(errno.EACCES, "denied")',
+    '    return io.StringIO("700001 (fixture) " + ("Z" if state == "zombie" else "R") + " 1 1")',
+    'os.kill = kill', 'builtins.open = read_stat', 'exec(compile(sys.stdin.read(), "inert-producer-probe", "exec"))',
+  ].join('\n')
+  const result = sharedMarkCheck([declaration('ad_mark_producer_gone'),
+    `python3() { [[ "$1" == - ]] || fail 'unexpected probe invocation'; shift; command python3 -c ${quote(wrapper)} "$@"; }`,
+    'ad_mark_producer_gone 700001'])
+  expect(result.status, result.stderr).toBe(status)
+})
+
+function sharedTicks(events: Record<string, unknown>[]) {
+  expect(declaration('ad_pending_mark_ticks')).not.toBe('')
+  return sharedMarkCheck([declaration('ad_trail_events'), declaration('ad_pending_mark_ticks'),
+    'SCENARIO_AD_ROOT="${SCENARIO_AD_SHIM_LOG%/*}"',
+    `printf '%s' ${quote(events.map(event => JSON.stringify(event) + '\n').join(''))} > "$SCENARIO_AD_ROOT/ad-trail.jsonl"`,
+    'ad_pending_mark_ticks row 1700000000005'])
+}
+const rawPendingTick = { event: 'ad.find_missing.tick', instance_id: 'row', prior_state: 'pending', new_state: 'missing',
+  source: 'ad_recovery', reconciliation_reason: 'tmux_absent', ts: '2023-11-14T22:13:20.010Z' }
+test('b.3mw shared tick selector retains wrong-state/reason/source and duplicate candidates', () => {
+  const events = [rawPendingTick, { ...rawPendingTick, new_state: 'waiting', source: 'wrong', reconciliation_reason: 'wrong' }, rawPendingTick]
+  const result = sharedTicks(events)
+  expect(result.status, result.stderr).toBe(0)
+  expect(result.stdout.trim().split('\n').map(line => JSON.parse(line))).toEqual(events)
+})
+test('b.3mw shared tick selector excludes other instances, prior episodes and genuine note-only ticks', () => {
+  const result = sharedTicks([{ ...rawPendingTick, instance_id: 'other' }, { ...rawPendingTick, ts: '2023-11-14T22:13:20.004Z' },
+    { event: 'ad.find_missing.tick', instance_id: 'row', ts: rawPendingTick.ts, liveness_note: 'unreported' }, rawPendingTick])
+  expect(result.status, result.stderr).toBe(0)
+  expect(JSON.parse(result.stdout)).toEqual(rawPendingTick)
+})
+test.each([null, 'not-a-time', '2023-11-14T22:13:20Z'])('b.3mw shared state-bearing timestamp is validated before episode filtering: %j', ts => {
+  expect(sharedTicks([{ ...rawPendingTick, ts }]).status).toBe(1)
+})
 const pnClearingEvent = () => pnDeclaration('p2_clearing_schedule').split('ROUND_END_MARK[${OI_KEY}]="$(ad_shim_mark)"')[1]
   ?.split('    free_snapshot "${PN_KEY}"')[0] ?? ''
 

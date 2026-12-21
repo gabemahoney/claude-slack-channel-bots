@@ -131,7 +131,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { basename, join, relative, resolve } from 'node:path'
+import { basename, dirname, join, relative, resolve } from 'node:path'
 import {
   AD_ERROR_CLASS_CONFIG,
   AD_ERROR_CLASS_CONFLICT,
@@ -319,6 +319,7 @@ import {
   KILL_RETRY_NEXT_NOT_RETRIED,
   KILL_RETRY_SPACING_MS,
   KILL_RETRY_TRIES,
+  KILL_RETRY_VERDICT_CONFIG_STOP,
   KILL_RETRY_VERDICT_FINISHED,
   KILL_RETRY_VERDICT_GO,
   killRetryEndLine,
@@ -1169,6 +1170,8 @@ function survivorReport(command: CliTeardownCommand, persona: CliTeardownPersona
 interface ReportDestinations {
   readonly serverLog?: boolean
   readonly startupErrors?: boolean
+  /** Report time when a later answer check advances the fake clock. */
+  readonly reportedAt?: number
 }
 
 /**
@@ -1186,7 +1189,7 @@ function expectReported(b: Bundle, command: CliTeardownCommand, reports: readonl
   const last = failed > 0 ? [teardownNotStoppedLine(command, failed)] : []
   expect(stderr.filter((l) => l.startsWith(`${command}: `) || lines.includes(l))).toEqual([...lines, ...last])
   if (failed > 0) expect(stderr.at(-1)).toBe(last[0])
-  expect(serverLogTexts(b.clock.now())).toEqual(to.serverLog === false ? [] : lines)
+  expect(serverLogTexts(to.reportedAt ?? b.clock.now())).toEqual(to.serverLog === false ? [] : lines)
   expect(startupErrorEntries()).toEqual(to.startupErrors === false ? [] : reports.map((r) => r.entry))
   assertNoLeak({ stderr, consoleErrorArgs: errorSpy.mock.calls, files: writtenTeardownLogs() })
 }
@@ -5721,12 +5724,152 @@ describe('the teardown\'s pause by class', () => {
 // the first wait TEARDOWN_POLL_FIRST_WAIT_MS, each later one doubled up to
 // TEARDOWN_POLL_MAX_WAIT_MS, the last cut short at exit_timeout, until the
 // row is ended, missing or absent; at exit_timeout it kills, and never later.
-// The state read before the pause and every poll read fail the persona at
-// once on any error but ErrSpawnNotFound, with no retry. The poll reads and
+// Native ErrStoreBusy retries the initial get within PRECHECK_TRIES calls;
+// a busy poll consumes the existing window. Every other error except
+// ErrSpawnNotFound fails at once. The poll reads and
 // writes no record and never clears a retired-key entry.
 // ---------------------------------------------------------------------------
 
 describe('the teardown\'s state read and poll on the injected clock (hatch note )', () => {
+  test.each(forEachCommand([
+    ['ended', ENDED_ROW],
+    ['live, then ended after pause', WAITING_ROW],
+  ] as const))('b.coj %s: an initial busy get then %s stops the persona', async (command, _label, row, [, make, run]) => {
+    const b = make({ teardownRead: scripted<PrecheckRow>(thrown(errStoreBusy('get')), row, ENDED_ROW) })
+    await run(b)
+    const [firstRead] = b.stateReadCallTimes
+    expect(b.stateReadCallTimes.slice(0, 2)).toEqual([firstRead!, firstRead! + PRECHECK_TRY_SPACING_MS])
+    expect(b.getCalls).toHaveLength(b.precheckGetCalls.length + 2)
+    expect(b.pauseCalls).toEqual(row === ENDED_ROW ? [] : [opsId()])
+    expect(b.killCalls).toEqual([])
+    expectTeardownStopped(b, command)
+    assertNoLeak({ stderr, consoleErrorArgs: errorSpy.mock.calls })
+  })
+
+  test.each(COMMANDS)('b.coj %s: a busy poll then ended uses the next scheduled status read', async (command, make, run) => {
+    const b = make({ teardownRead: scripted<PrecheckRow>(WAITING_ROW, thrown(errStoreBusy('status')), ENDED_ROW) })
+    await run(b)
+    const [pausedAt] = callTimesOf(b, PAUSE_VERB)
+    expect(b.stateReadCallTimes).toEqual([pausedAt!, pausedAt! + TEARDOWN_POLL_FIRST_WAIT_MS, pausedAt! + 3 * TEARDOWN_POLL_FIRST_WAIT_MS])
+    expect(b.getCalls).toHaveLength(b.precheckGetCalls.length + 1)
+    expect(b.statusCalls).toEqual([opsId(), opsId()])
+    expect(b.killCalls).toEqual([])
+    expectTeardownStopped(b, command)
+    assertNoLeak({ stderr, consoleErrorArgs: errorSpy.mock.calls })
+  })
+
+  test.each(COMMANDS)('b.coj TR1 %s: busy polls retain the last pending observation through the timeout kill', async (command, make, run) => {
+    const exitTimeoutS = 1
+    const initial = { ...WAITING_ROW, launch_started_at: SAMPLE_LAUNCH_START_DEFAULT }
+    const pending = { state: AGENT_DIRECTOR_PENDING_STATE, launch_started_at: SAMPLE_LAUNCH_START_DEFAULT }
+    const poll = scripted<PrecheckRow>(initial, pending, thrown(errStoreBusy(STATUS_VERB)))
+    const [killError, configError] = [errTmuxUnresponsive(KILL_VERB), errConfigMalformed()]
+    let kills = 0
+    const b = make({ config: opsConfig({ exit_timeout: exitTimeoutS }),
+      teardownRead: async () => {
+        if (kills > 0) throw configError
+        return poll()
+      },
+      directorKill: async () => { kills++; throw killError },
+    })
+
+    await run(b)
+
+    const [pausedAt] = callTimesOf(b, PAUSE_VERB)
+    const deadline = pausedAt! + exitTimeoutMsOf(exitTimeoutS)
+    expect(b.stateReadCallTimes).toEqual([pausedAt!, ...pollReadTimes(pausedAt!, exitTimeoutS), deadline + KILL_RETRY_SPACING_MS])
+    expect(callTimesOf(b, KILL_VERB)).toEqual([deadline])
+    expect(b.pauseCalls).toEqual([opsId()])
+    const outcome = killOutcomeOf({ thrown: killError }, TEARDOWN_KILL_OPTIONS)
+    expect(opsKillRetryLines()).toEqual([
+      killRetryTryLine(opsKillLogPrefix(), opsId(), 1, KILL_RETRY_TRIES, outcome, KILL_RETRY_NEXT_AGAIN),
+      killRetryReadLine(opsKillLogPrefix(), opsId(), 2, teardownKillReadOf({ error: configError }), KILL_RETRY_VERDICT_CONFIG_STOP, killRetrySeedOfState(pending.state)),
+      killRetryEndLine(opsKillLogPrefix(), opsId(), { outcome, end: KILL_RETRY_END_READ_CONFIG, tries: 1, reads: 1, alert: { kind: KILL_RETRY_ALERT_NONE } }),
+    ])
+    expectTeardownFailed(b, command, [failedReport(command, OPS_PERSONA, configError, AD_ERROR_CLASS_CONFIG)])
+    assertNoLeak({ stderr, consoleErrorArgs: errorSpy.mock.calls })
+  })
+
+  test.each(forEachCommand([['instant answers', 0], ['full call timeout', DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS]]))('b.coj %s: repeated initial busy gets are bounded with %s', async (command, _label, callMs, [, make, run]) => {
+    const error = errStoreBusy('get')
+    const b = make({ callMs, teardownRead: async () => { throw error } })
+    await run(b)
+    const [firstRead] = b.stateReadCallTimes
+    expect(b.stateReadCallTimes).toEqual(Array.from({ length: PRECHECK_TRIES }, (_, i) => firstRead! + i * (callMs + PRECHECK_TRY_SPACING_MS)))
+    const finishedAt = firstRead! + PRECHECK_TRIES * callMs + (PRECHECK_TRIES - 1) * PRECHECK_TRY_SPACING_MS
+    expect(listTimesOf(b)[0] ?? b.exitTimes[0]).toBe(finishedAt)
+    expect([b.pauseCalls, b.killCalls, b.statusCalls]).toEqual([[], [], []])
+    expectTeardownFailed(b, command, [failedReport(command, OPS_PERSONA, error, AD_ERROR_CLASS_UNCLASSIFIED)], { reportedAt: finishedAt })
+    assertNoLeak({ stderr, consoleErrorArgs: errorSpy.mock.calls })
+  })
+
+  test.each(forEachCommand([0, 1, 10].flatMap(exit_timeout => [0, DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS].map(callMs => [
+    `exit_timeout=${exit_timeout}, callMs=${callMs}`, { exit_timeout, callMs },
+  ] as const))))('b.coj %s: busy-only poll stays in its window (%s) then kills', async (command, _label, { exit_timeout, callMs }, [, make, run]) => {
+    let read = false
+    const b = make({ config: opsConfig({ exit_timeout }), callMs, teardownRead: async () => {
+      if (!read) { read = true; return WAITING_ROW }
+      throw errStoreBusy('status')
+    } })
+    await run(b)
+    const pauseEnd = callTimesOf(b, PAUSE_VERB)[0]! + callMs
+    const deadline = pauseEnd + exitTimeoutMsOf(exit_timeout)
+    let at = pauseEnd, wait = TEARDOWN_POLL_FIRST_WAIT_MS
+    const expected: number[] = []
+    while (at < deadline) {
+      at += Math.min(wait, deadline - at)
+      expected.push(at)
+      at += callMs
+      wait = Math.min(wait * 2, TEARDOWN_POLL_MAX_WAIT_MS)
+    }
+    expect(b.stateReadCallTimes.slice(1)).toEqual(expected)
+    expect(callTimesOf(b, KILL_VERB)).toEqual([at])
+    expect(at).toBeLessThanOrEqual(deadline + callMs)
+    expect(b.pauseCalls).toEqual([opsId()])
+    expectTeardownStopped(b, command)
+    assertNoLeak({ stderr, consoleErrorArgs: errorSpy.mock.calls })
+  })
+
+  test.each(forEachCommand([
+    ['covered waiting', { state: 'waiting', busy_send: 'covered' }],
+    ['covered pending', { state: 'pending', busy_send: 'covered' }],
+  ] as const))('b.coj %s: a busy get preserves fresh %s pause selection', async (command, _label, row, [, make, run]) => {
+    let gets = 0
+    const pauses: Array<Parameters<DirectorClient['pause']>[0]> = []
+    const b = make({ teardownRead: async () => ENDED_ROW })
+    const client = makeStubClient({
+      getFn: request => {
+        if (++gets === 2) throw errStoreBusy('get')
+        return cannedGetResult({ instance_id: request.instance_id, ...row })
+      },
+      pauseFn: request => { pauses.push({ ...request }); return {} },
+    })
+    const ops = createDirectorOps(() => client as unknown as DirectorClient)
+    b.deps.directorGet = ops.directorGet
+    b.deps.directorPause = ops.directorPause
+    await run(b)
+    expect(gets).toBe(3) // precheck, busy initial read, fresh row
+    expect(pauses).toEqual([{ instance_id: opsId(), ...(row.state === 'pending' ? {} : { only_if_waiting: true }) }])
+    expect(b.killCalls).toEqual([])
+    expectTeardownStopped(b, command)
+    assertNoLeak({ pauses, stderr, consoleErrorArgs: errorSpy.mock.calls })
+  })
+
+  test.each(forEachCommand([['changed', true], ['unchanged', false]] as const))('b.coj %s: busy first get retains the baseline for an underway pause and %s launch', async (command, _label, changed, [, make, run]) => {
+    const old = { state: AGENT_DIRECTOR_PENDING_STATE, launch_started_at: SAMPLE_LAUNCH_START_DEFAULT }
+    const b = make({ config: opsConfig({ exit_timeout: 1 }),
+      teardownRead: scripted<PrecheckRow>(thrown(errStoreBusy('get')), old, changed ? NEXT_LIFE_PENDING_ROW : old),
+      directorPause: async () => { throw errSpawnNotPausable(PAUSE_VERB, 'pause_in_progress') },
+    })
+    await run(b)
+    expect(b.pauseCalls).toEqual([opsId()])
+    expect(b.killCalls).toEqual(changed ? [] : [opsId()])
+    expect(stderr.filter(line => line.includes('reads a new launch start'))).toHaveLength(changed ? 1 : 0)
+    if (!changed) expect(callTimesOf(b, KILL_VERB)).toEqual([callTimesOf(b, PAUSE_VERB)[0]! + exitTimeoutMsOf(1)])
+    expectTeardownStopped(b, command)
+    assertNoLeak({ stderr, consoleErrorArgs: errorSpy.mock.calls })
+  })
+
   /** The poll's read times after a pause at `pausedAt` with `exitTimeoutS`: the doubling waits, the last cut short at the deadline. */
   function pollReadTimes(pausedAt: number, exitTimeoutS: number): number[] {
     const deadline = pausedAt + exitTimeoutMsOf(exitTimeoutS)
@@ -5825,7 +5968,23 @@ describe('the teardown\'s state read and poll on the injected clock (hatch note 
     ['UNUSABLE NAME (the unusable-name ErrInternal)', [() => errUnusableName(), AD_ERROR_CLASS_UNUSABLE_NAME]],
     ['UNCLASSIFIED (a plain ErrInternal)', [() => errInternal(), AD_ERROR_CLASS_UNCLASSIFIED]],
     [`UNCLASSIFIED (${ERR_SCHEMA_MISMATCH_NAME})`, [() => errSchemaMismatch(), AD_ERROR_CLASS_UNCLASSIFIED]],
+    ['a base error merely named ErrStoreBusy', [() => errGeneric('status', 'ErrStoreBusy', 'store busy'), AD_ERROR_CLASS_UNCLASSIFIED]],
   ]
+
+  test.each(forEachCommand<{ spec: readonly [() => unknown, AdErrorClass]; poll: boolean }>(STATUS_ERROR_ROWS.flatMap(([label, spec]) => [
+    [`initial get: ${label}`, { spec, poll: false }],
+    [`poll: ${label}`, { spec, poll: true }],
+  ] as const)))('b.coj %s: after busy, %s still fails immediately', async (command, _label, { spec: [makeError, errorClass], poll }, [, make, run]) => {
+    const error = makeError()
+    const answers = poll ? [WAITING_ROW, thrown(errStoreBusy('status')), thrown(error)] : [thrown(errStoreBusy('get')), thrown(error)]
+    const b = make({ teardownRead: scripted<PrecheckRow>(...answers) })
+    await run(b)
+    expect(b.stateReadCalls).toHaveLength(poll ? 3 : 2)
+    expect(b.pauseCalls).toEqual(poll ? [opsId()] : [])
+    expect(b.killCalls).toEqual([])
+    expectTeardownFailed(b, command, [failedReport(command, OPS_PERSONA, error, errorClass)])
+    assertNoLeak({ stderr, consoleErrorArgs: errorSpy.mock.calls })
+  })
 
   test.each(forEachCommand(STATUS_ERROR_ROWS))('%s: the state read before the pause answering %s fails the persona at once: one read, no pause, no kill', async (command, _label, [makeError, errorClass], [, make, run]) => {
     const error = makeError()
@@ -6668,13 +6827,14 @@ describe('the teardown\'s report and where each line goes', () => {
 //
 // The longest failing paths, each run with calls answering at once and with
 // each call taking the call timeout: the precheck's get and read-pane each
-// answer UNAVAILABLE twice and then pass; then (a) every pause try answers
+// answer UNAVAILABLE twice and then pass; the initial teardown get answers
+// ErrStoreBusy twice before supplying the live row; then (a) every pause try answers
 // UNAVAILABLE and the kill follows with no poll, (b) the pause succeeds at
 // once and the poll reads waiting until exit_timeout, or (c) the pause
 // answers UNAVAILABLE on every try but the last and the poll reads waiting
 // until exit_timeout; then every kill try answers UNAVAILABLE, every read
 // between them failing in (a) and (b) and reading waiting in (c). Run (c)
-// reaches every part of teardownBoundMs: the state read, the pause's tries,
+// reaches every part of teardownBoundMs: the state read's tries, the pause's tries,
 // the poll to exit_timeout and the kill's tries with their reads. Each run's
 // precheck takes no more than precheckBoundMs, and its teardown, from its
 // first status read to the persona's failure, no more than teardownBoundMs,
@@ -6704,6 +6864,7 @@ describe('the precheck\'s and the teardown\'s bounded cost on the injected clock
   async function runShape([, make, run]: Command, shape: Shape, callMs: number): Promise<Bundle> {
     let pauses = 0
     let kills = 0
+    let initialReads = 0
     const b = make({
       config: opsConfig({ exit_timeout: EXIT_TIMEOUT_S, agent_director_call_timeout_ms: CALL_TIMEOUT_MS }),
       callMs,
@@ -6713,6 +6874,7 @@ describe('the precheck\'s and the teardown\'s bounded cost on the injected clock
         if (++pauses <= shape.pauseFailures) throw errTmuxUnresponsive(PAUSE_VERB)
       },
       teardownRead: async () => {
+        if (pauses === 0 && ++initialReads < PRECHECK_TRIES) throw errStoreBusy('get')
         if (kills > 0 && shape.killReadsFail) throw errCallTimeout(STATUS_VERB)
         return WAITING_ROW
       },
@@ -6752,7 +6914,7 @@ describe('the precheck\'s and the teardown\'s bounded cost on the injected clock
       // poll's reads to exit_timeout (none after an escalated pause), and
       // every kill try with a read between each two.
       const pauseTimes = callTimesOf(b, PAUSE_VERB)
-      expect([b.getCalls.length, b.readPaneCalls.length, pauseTimes.length]).toEqual([PRECHECK_TRIES + 1, PRECHECK_TRIES, Math.min(shape.pauseFailures + 1, PRECHECK_TRIES)])
+      expect([b.getCalls.length, b.readPaneCalls.length, pauseTimes.length]).toEqual([2 * PRECHECK_TRIES, PRECHECK_TRIES, Math.min(shape.pauseFailures + 1, PRECHECK_TRIES)])
       const polls = shape.pauseFailures < PRECHECK_TRIES
       const pauseEnd = pauseTimes.at(-1)! + callMs
       const [firstKill] = callTimesOf(b, KILL_VERB)
@@ -7144,15 +7306,27 @@ describe('callWithCliTries', () => {
 
   test('static (comments stripped): callWithCliTries waits only through the sleep it is given, PRECHECK_TRY_SPACING_MS at a time, bounded by PRECHECK_TRIES; the precheck\'s, the pause\'s and the answer check\'s tries each go through it with deps.sleep', () => {
     const code = stripComments(readFileSync(CLI_SOURCE, 'utf-8'))
-    const bodyOf = (name: string): string => {
-      const at = indicesOf(new RegExp(`\\bfunction\\s+${name}\\b`, 'g'), code)
+    const bodyOf = (name: string, source = code): string => {
+      const at = indicesOf(new RegExp(`\\bfunction\\s+${name}\\b`, 'g'), source)
       expect([name, at.length]).toEqual([name, 1])
-      return code.slice(...balancedAfter(code, at[0]!, '{', '}'))
+      const [, argsEnd] = balancedAfter(source, at[0]!, '(', ')')
+      return source.slice(...balancedAfter(source, argsEnd + 1, '{', '}'))
     }
     const helper = bodyOf('callWithCliTries')
-    expect(helper).toMatch(/\bsleep\(\s*PRECHECK_TRY_SPACING_MS\s*\)/)
-    expect(helper).toMatch(/\bPRECHECK_TRIES\b/)
-    expect(/\bDate\.now\b|\bsetTimeout\b|\bsetInterval\b|\bdeps\./.test(helper)).toBe(false)
+    const sharedImport = importSource(code, 'callWithAdTries')
+    expect(sharedImport).toBe('./ad-call-tries.ts')
+    expect(splitTopLevel(onlyCallArguments(helper, 'callWithAdTries'))).toEqual(['call', 'retry', 'sleep', 'waitBeforeRetry'])
+    const shared = stripComments(readFileSync(resolve(dirname(CLI_SOURCE), sharedImport!), 'utf8'))
+    const sharedHelper = bodyOf('callWithAdTries', shared)
+    expect(sharedHelper).toMatch(/\bsleep\(\s*AD_CALL_TRY_SPACING_MS\s*\)/)
+    expect(sharedHelper).toMatch(/\btries\s*<\s*AD_CALL_TRIES\b/)
+    const policy = stripComments(readFileSync(resolve(dirname(CLI_SOURCE), 'cli-teardown.ts'), 'utf8'))
+    expect(policy).toMatch(/\bPRECHECK_TRIES\s*=\s*AD_CALL_TRIES\b/)
+    expect(policy).toMatch(/\bPRECHECK_TRY_SPACING_MS\s*=\s*AD_CALL_TRY_SPACING_MS\b/)
+    expect(importSource(policy, 'AD_CALL_TRIES')).toBe(sharedImport)
+    expect(importSource(policy, 'AD_CALL_TRY_SPACING_MS')).toBe(sharedImport)
+    expect(importedSpecifiers(shared)).toEqual([])
+    expect(/\bDate\.now\b|\bsetTimeout\b|\bsetInterval\b|\bdeps\./.test(helper + sharedHelper)).toBe(false)
     for (const name of ['precheckTries', 'pauseTries', 'agentDirectorAnswers']) {
       const body = bodyOf(name)
       expect([name, /\bcallWithCliTries\([^]*\bdeps\.sleep\b/.test(body)]).toEqual([name, true])

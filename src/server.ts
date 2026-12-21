@@ -73,7 +73,7 @@ import type { Client } from 'agent-director'
 import { createDeliveryEngines, createDeliveryLifecycle, DeliveryBudgetWait, type DeliveryEngines, type DeliveryLifecycle, type DeliveryEngineEvent } from './delivery-engine.ts'
 import { createDeliveryAdScope } from './delivery-ad-scope.ts'
 import { buildCoveredDeliveryBlockedNotice, buildCoveredOrderBreakNotice } from './covered-delivery.ts'
-import { setDeliveryLifecycle, setDeliveryPersonaLookup, inspectPersonaUpgrade, isTagUpgradePending, hasNotConnectedEpisode, applyDeliveryOwnRowRead, handleDeliveryKeyError, handleDeliveryReadError, recoverDeliveryGone, refreshDeliveryTranscript } from './session-manager.ts'
+import { setDeliveryLifecycle, setDeliveryPersonaLookup, inspectPersonaUpgrade, buildRecoveryUpgradeInspector, isTagUpgradePending, hasNotConnectedEpisode, applyDeliveryOwnRowRead, handleDeliveryKeyError, handleDeliveryReadError, recoverDeliveryGone, refreshDeliveryTranscript } from './session-manager.ts'
 import type { WebClient } from '@slack/web-api'
 import { join, resolve } from 'path'
 import { fileURLToPath } from 'url'
@@ -2209,14 +2209,14 @@ export function _buildReconnectSessionAdapter(
   getPersona?: (key: string) => Persona | undefined,
   isLatched?: (key: string) => boolean,
   appliedPersona: (key: string) => Persona | undefined = getAppliedPersona,
-  options: { noNotice?: boolean } = {},
+  options: { noNotice?: boolean; retryStoreBusy?: boolean } = {},
 ):(key: string) => Promise<'success' | ReconnectEscalateDead | 'transient' | 'pending'> {
   // `key` is the persona key.
   const run: (key: string) => Promise<'success' | ReconnectEscalateDead | 'transient' | 'pending' | 'retry-disabled' | 'confirmation-cancelled'> = async (key: string) => {
     if (!ownRowRetryReadGoes(key)) return 'confirmation-cancelled'
     if (stopExpiredCoveredReconnect(key)) return 'retry-disabled'
     prepareSubmissionInput(key)
-    const upgrade = await inspectPersonaUpgrade(key, getPersona?.(key) ?? appliedPersona(key))
+    const upgrade = await inspectPersonaUpgrade(key, getPersona?.(key) ?? appliedPersona(key), false, options)
     if (!ownRowRetryReadGoes(key)) return 'confirmation-cancelled'
     if (upgrade !== 'current') { if (!isLiveRowSequenceRunning(key)) deliveryLifecycle?.defer(key); return 'transient' }
     if (getSessionByPersona(key)?.connected === true && !deliveryLifecycle?.reconnectInput(key) && !deliveryLifecycle?.inputHeld(key) && !deliveryLifecycle?.coveredReconnect(key) && !deliveryLifecycle?.coveredReconnectRun(key)) { deliveryLifecycle?.clearDeferred(key); return 'success' }
@@ -2280,7 +2280,7 @@ export function _buildReconnectSessionAdapter(
       // since the probe had just read the row live and not `pending`, and
       // its 'pending' answer cannot carry a gone answer. The cost is the
       // rule running at the next retry, whose first probe reads the row.
-      await deferPendingRow(key, launchStartedAt, appliedPersona, { mayRunRule: false })
+      await deferPendingRow(key, launchStartedAt, appliedPersona, { mayRunRule: false, retryStoreBusy: options.retryStoreBusy === true })
       return 'pending'
     }
     // Widened return type (single counting site): surface the
@@ -2330,7 +2330,7 @@ export function _buildReconnectSessionAdapter(
     if (oldLifeNow !== undefined) return replaceOwnRowOldLife(key, state, oldLifeNow)
     // the reconnect's last read is this adapter's
     // `status` read; the fresh waiting row still decides before keys.
-    const result = await reconnectMcpWithCause(key, latchRowStateRead(state))
+    const result = await reconnectMcpWithCause(key, latchRowStateRead(state), undefined, options)
     if (!ownRowRetryReadGoes(key)) return 'confirmation-cancelled'
     if (result.outcome === 'ok') return 'success'
     if (result.outcome === 'connection-unconfirmed') return result.cancelled ? 'confirmation-cancelled' : 'transient'
@@ -2851,7 +2851,7 @@ export async function deferPendingRow(
   // the rule, and a gone answer, only at a retry of P's timer.
   const atRetry = options.mayRunRule !== false && isInsideTimerRetry(key)
   try {
-    const step = await readAndStepPendingRow(persona)
+    const step = await readAndStepPendingRow(persona, { retryStoreBusy: options.retryStoreBusy !== false })
     switch (step.kind) {
       case PENDING_ROW_STEP_NOT_PENDING:
         if (atRetry && isFinishedRowState(step.state)) return deferralGone(key, step.state)
@@ -2928,6 +2928,8 @@ export function deferralStepFailedLine(key: string, failure: string): string {
 
 /** What `deferPendingRow` is told about its caller. */
 export interface DeferPendingRowOptions {
+  /** False for a delivery-owned reconnect; ordinary restart deferral opts in. */
+  readonly retryStoreBusy?: boolean
   /**
    * False for the reconnect adapter's deferral (`_buildReconnectSessionAdapter`),
    * whose answer the restart path reads as `pending` only: no pending-row
@@ -4125,6 +4127,8 @@ export async function main(): Promise<void> {
   // delivery clients and retry ownership even with health checks disabled.
   deliveryReporting = createDeliveryReporting({
     queue: deliveryQueue!, episodes: noticeEpisodes,
+    messagesWaitingGracePeriod: personaConfig.messages_waiting_grace_period,
+    reportingStatus: key => deliveryEngines?.reportingStatus(key),
     postOriginalNotice: createOriginalConversationPoster({ clientFor, ownPosts }),
     persona: getAppliedPersona,
     state: key => ({
@@ -4749,13 +4753,13 @@ export async function main(): Promise<void> {
   initRestart({
     canRestart: canRelaunch,
     isSessionAlive: isSessionAliveAdapter,
-    inspectUpgrade: async key => (await inspectPersonaUpgrade(key)) !== 'current',
+    inspectUpgrade: buildRecoveryUpgradeInspector(),
     isSessionConnected: (key) => {
       const session = getSessionByPersona(key)
       return session?.connected === true
     },
     // the persona locates a `working` row's transcript (its
-    reconnectSession: _buildReconnectSessionAdapter(getAppliedPersona, (key) => conflictLatch.isLatched(key)),
+    reconnectSession: _buildReconnectSessionAdapter(getAppliedPersona, (key) => conflictLatch.isLatched(key), getAppliedPersona, { retryStoreBusy: true }),
     launchSession: async (key, _cwd, _sessionId, deadEvidence) => {
       if (!personaConfig) return false
       // Launches the applied persona with this key; false when there is none.
@@ -4929,7 +4933,7 @@ export async function main(): Promise<void> {
   initHealthCheck({
     isSessionAlive: isSessionAliveAdapter,
     isReconnectDeferred: key => !!deliveryLifecycle?.deferred(key),
-    inspectUpgrade: async key => (await inspectPersonaUpgrade(key)) !== 'current',
+    inspectUpgrade: buildRecoveryUpgradeInspector(),
     // same connectedness adapter wired into initRestart above
     // (registry entry with connected === true). Lets the tick notice
     // alive-but-disconnected rows and route them to scheduleRestart.

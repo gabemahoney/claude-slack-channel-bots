@@ -34,7 +34,7 @@ export async function runEnabledReconnectBranch(options: {
   const [open, close] = balancedAfter(source, start, '{', '}')
   const { key, row, life, client } = options
   const deps = {
-    handoff: { requestId: undefined }, DeliveryBudgetWait, OwnRowSettleCancelled,
+    handoff: { requestId: undefined }, options: {}, DeliveryBudgetWait, OwnRowSettleCancelled,
     PersonaEligibilityChanged, isSupportedPersona, deliveryLaunchFailureNameOf, launchWithBusySendTiming, isLaunchTimeoutError,
     ownRowRetryReadGoes, current: () => ownRowRetryReadGoes(key) && options.appliedPersona(key) !== undefined,
     configuredPersonaForDelivery: options.appliedPersona,

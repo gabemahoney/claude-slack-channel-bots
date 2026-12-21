@@ -162,6 +162,7 @@ import { join, resolve } from 'path'
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, statSync, unlinkSync } from 'fs'
 import { spawn, spawnSync } from 'child_process'
 import { childEnv, scrubProcessEnv } from './child-env.ts'
+import { callWithAdTries } from './ad-call-tries.ts'
 import {
   dialNamedRestart, NAMED_RESTART_WAIT_MS, namedRestartAcknowledged, namedRestartNotAcknowledgedLine, parseHandoffAnswer,
 } from './clean-restart-intent.ts'
@@ -236,6 +237,7 @@ import {
   STATE_READ_VERDICT_FAIL,
   STATE_READ_VERDICT_FINISHED,
   STATE_READ_VERDICT_LIVE,
+  STATE_READ_VERDICT_BUSY,
   TEARDOWN_OUTCOME_FAILED,
   TEARDOWN_OUTCOME_STOPPED,
   TEARDOWN_POLL_FIRST_WAIT_MS,
@@ -756,9 +758,9 @@ function isClientTooOldRefusal(err: unknown): boolean {
  * ), and no wait after the last call. Answers the last answer;
  * the caller decides what an answer that still asks for another try means.
  * The one source of the CLI's "3 calls 2 s apart" tries: the precheck's
- * `get` and `read-pane` retry UNAVAILABLE or ErrStoreBusy; each handoff
- * `get` (Source and final Original) retries only UNAVAILABLE.
- * The teardown's `pause` also retries
+ * `get` and `read-pane` retry UNAVAILABLE or ErrStoreBusy; the teardown's own
+ * initial get retries only ErrStoreBusy; each handoff `get` (Source and final
+ * Original) retries only UNAVAILABLE. The teardown's `pause` also retries
  * definite conditional refusals; `clean_restart`'s answer
  * check retries its `list` on any error. `waitBeforeRetry` allows an immediate
  * next call after a definite no-action refusal. Never throws unless
@@ -770,12 +772,7 @@ export async function callWithCliTries<A>(
   sleep: (ms: number) => Promise<void>,
   waitBeforeRetry: (answer: A) => boolean = () => true,
 ): Promise<A> {
-  let answer = await call()
-  for (let tries = 1; retry(answer) && tries < PRECHECK_TRIES; tries++) {
-    if (waitBeforeRetry(answer)) await sleep(PRECHECK_TRY_SPACING_MS)
-    answer = await call()
-  }
-  return answer
+  return callWithAdTries(call, retry, sleep, waitBeforeRetry)
 }
 
 // ---------------------------------------------------------------------------
@@ -1053,8 +1050,9 @@ export function createCli(deps: CliDeps): CliHandlers {
    * (`PersonaTeardownOutcome`, `src/cli-teardown.ts`) and the launch start
    * its state read showed; it never throws for an agent-director answer:
    *
-   *   1. one `get` read of `cscb_<key>` (`stateReadVerdictOf`): no row or
-   *      a finished row is stopped; any other error fails the persona;
+   *   1. `get` of `cscb_<key>` (`stateReadVerdictOf`), retrying ErrStoreBusy
+   *      within PRECHECK_TRIES calls: no row or a finished row is stopped;
+   *      any other error, or exhausted busy tries, fails the persona;
    *   2. conditional `pause` for a covered, non-pending row, plain otherwise
    *      (AD completes shutdown; the row may read `ended` or `missing`), decided by
    *      `pauseVerdictOf`: UNAVAILABLE and definite conditional refusals share
@@ -1065,8 +1063,9 @@ export function createCli(deps: CliDeps): CliHandlers {
    *      fails the persona with no kill;
    *   3. after a successful or underway pause, `status` reads with a doubling wait until
    *      the row is `ended`, `missing` or absent, or `exit_timeout` passes;
-   *      the last wait is cut short at `exit_timeout`; a read error fails the
-   *      persona (`stateReadVerdictOf`). A read that shows the persona's next
+   *      the last wait is cut short at `exit_timeout`; ErrStoreBusy supplies
+   *      no answer and keeps that schedule/window; every other read error fails
+   *      the persona (`stateReadVerdictOf`). A read that shows the persona's next
    *      life stops it, with no kill: with `serverRelaunches`, any live read after a completed pause
    *      (AD completed the pause, whether the row reads `ended` or `missing`); otherwise a
    *      launch start other than the one step 1 read. An underway pause
@@ -1080,18 +1079,23 @@ export function createCli(deps: CliDeps): CliHandlers {
    * the whole teardown, with every call taking the call timeout, ends within
    * `teardownBoundMs(exit_timeout, callTimeoutMs)` (`src/cli-teardown.ts`
    * ): no other wait, no sleep past `exit_timeout` and no call
-   * beyond the state read, the pause's tries, the poll and the kill's tries
+   * beyond the state read's tries, the pause's tries, the poll and the kill's tries
    * with their reads. A kill does not guarantee an `ended` row; the next
    * server's start recovers such a row. Log lines name the persona as its
    * JSON-quoted name with its key.
    */
   async function teardownPersona(persona: CliTeardownPersona, exit_timeout: number, serverRelaunches: boolean): Promise<PersonaTeardown> {
-    let initialAnswer: StateReadAnswer
-    try {
-      initialAnswer = { row: await deps.directorGet(personaInstanceId(persona.key)) }
-    } catch (error) {
-      initialAnswer = { error }
-    }
+    const initialAnswer = await callWithCliTries(
+      async (): Promise<StateReadAnswer> => {
+        try {
+          return { row: await deps.directorGet(personaInstanceId(persona.key)) }
+        } catch (error) {
+          return { error }
+        }
+      },
+      answer => stateReadVerdictOf(answer).kind === STATE_READ_VERDICT_BUSY,
+      deps.sleep,
+    )
     const launchStartBefore = launchStartOfAnswer(initialAnswer)
     return {
       outcome: await teardownPersonaFrom(persona, exit_timeout, serverRelaunches, initialAnswer, launchStartBefore),
@@ -1111,14 +1115,14 @@ export function createCli(deps: CliDeps): CliHandlers {
     const ref = renderPersonaRef(persona.name, persona.key)
 
     // State read. "No spawn row" is reported only for a row that is
-    // genuinely absent (ErrSpawnNotFound, by class); any other error (
-    // agent-director unreachable, no client installed) fails the persona.
+    // genuinely absent (ErrSpawnNotFound, by class); an exhausted busy get
+    // or any other error (agent-director unreachable, no client installed) fails.
     const initial = stateReadVerdictOf(initialAnswer)
     if (initial.kind === STATE_READ_VERDICT_ABSENT) {
       console.error(`[slack] teardownBots: no spawn row for persona ${ref} — skipping`)
       return teardownStopped(TEARDOWN_STOPPED_NO_ROW)
     }
-    if (initial.kind === STATE_READ_VERDICT_FAIL) return teardownFailed(TEARDOWN_STEP_STATE_READ, initial)
+    if (initial.kind === STATE_READ_VERDICT_FAIL || initial.kind === STATE_READ_VERDICT_BUSY) return teardownFailed(TEARDOWN_STEP_STATE_READ, initial)
     if (initial.kind !== STATE_READ_VERDICT_LIVE) {
       console.error(`[slack] teardownBots: persona ${ref} already terminal (state=${initial.state}) — skipping`)
       return teardownStopped(TEARDOWN_STOPPED_ALREADY_FINISHED)
@@ -1157,6 +1161,7 @@ export function createCli(deps: CliDeps): CliHandlers {
       wait = Math.min(wait * 2, TEARDOWN_POLL_MAX_WAIT_MS)
       const polledAnswer = await teardownStatusAnswer(id)
       const polled = stateReadVerdictOf(polledAnswer)
+      if (polled.kind === STATE_READ_VERDICT_BUSY) continue
       if (polled.kind === STATE_READ_VERDICT_FAIL) return teardownFailed(TEARDOWN_STEP_POLL, polled)
       if (polled.kind !== STATE_READ_VERDICT_LIVE) {
         console.error(`[slack] teardownBots: persona ${ref} exited cleanly in ${deps.now() - startTime}ms`)

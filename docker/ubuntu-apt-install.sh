@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Shared Ubuntu build installer: job-scheduler README, "Bounded apt in job builds".
 # Adopt its mirror+file priorities, rotation and interrupted-dpkg recovery.
-# Network phases rotate on failure, stall or their remaining-budget share.
+# Network phases rotate on failure, stall or an unfinishable budget share.
 # Download packages separately from local dpkg/install work (240s per phase).
 # Each invocation has a 540s total ceiling, plus at most 5s to kill its group.
-# Allow 1s after KILL to verify exit and reserve 1s for boundary clock retries:
-# two invocations + the measured 572s whole-build allowance take <=1666s,
+# Allow 5s after KILL to verify exit and reserve 1s for boundary clock retries:
+# two invocations + the measured 572s whole-build allowance take <=1674s,
 # below 1800s. Override bounds for probes.
 set -euo pipefail
 
@@ -138,13 +138,70 @@ for suite in "$codename" "$codename-updates" "$codename-security"; do
     printf 'deb mirror+file:%s %s main restricted universe multiverse\n' "$mirror_list" "$suite"
 done > "$apt_dir/sources.list"
 
-phase_pid= tick_pid= phase_deadline=0
+POST_KILL_VERIFY_CS=500
+phase_pid= tick_pid= phase_deadline=0 status_dir= status_fd=
+phase_collected=0 group_verified=0 wait_owner=
+close_status() {
+    if [[ -n $status_fd ]]; then
+        exec {status_fd}<&-
+        status_fd=
+    fi
+}
+cleanup_status_files() {
+    close_status
+    if [[ -n $status_dir ]]; then
+        rm -rf -- "$status_dir"
+        status_dir=
+    fi
+}
 cancel_tick() {
     if [[ -n $tick_pid ]]; then
         kill "$tick_pid" 2>/dev/null || :
-        wait "$tick_pid" 2>/dev/null || :
-        tick_pid=
+        # EXIT may interrupt a wait after Bash consumed its status but before
+        # the caller published that fact. Signal it, without waiting again.
+        if [[ -z $wait_owner ]]; then
+            wait_owner=tick
+            wait "$tick_pid" 2>/dev/null || :
+            tick_pid= wait_owner=
+        fi
     fi
+}
+
+# The sole owner of the raw phase status. An event can select the tick while
+# Bash retains an already-ended phase only in its saved PID-status table.
+collect_phase() {
+    (( ! phase_collected )) || return 0
+    local completed= rc=0
+    wait_owner=phase
+    if [[ $1 == event ]]; then
+        wait_owner=event
+        wait -n -p completed "$phase_pid" "$tick_pid" 2>/dev/null || rc=$?
+        # An unusable identity cannot prove the tick is still pending. Keep
+        # ownership through refusal so EXIT disposes of it without rewaiting.
+        if [[ ${completed-} != "$phase_pid" ]]; then
+            if [[ ${completed-} == "$tick_pid" ]]; then
+                # Publish tick consumption before a phase-gone fallback or
+                # cancellation can try to collect the same tick again.
+                tick_pid=
+            elif [[ -n ${completed-} ]]; then
+                invalid phase-wait-failed
+            fi
+            if kill -0 "$phase_pid" 2>/dev/null; then
+                [[ -n ${completed-} ]] || invalid phase-wait-failed
+                wait_owner=
+                return 1
+            fi
+            rc=0 wait_owner=phase
+            wait "$phase_pid" 2>/dev/null || rc=$?
+        fi
+    else
+        wait "$phase_pid" 2>/dev/null || rc=$?
+    fi
+    # Keep ownership through publication, including a trapped signal in the
+    # wait's return path. A collected leader does not verify its descendants.
+    phase_rc=$rc phase_collected=1 wait_owner=
+    ((phase_rc != 127)) || invalid phase-wait-failed
+    return 0
 }
 
 # A killed orphan can remain as a zombie until init reaps it. Check only this
@@ -176,7 +233,7 @@ stop_phase() {
         until=$((reserve_deadline + 500))
     fi
     cancel_tick
-    if [[ -n $phase_pid ]]; then
+    if [[ -n $phase_pid ]] && (( ! group_verified )); then
         # timeout already sends TERM at its deadline. A second TERM can make
         # GNU timeout escalate immediately instead of allowing its 5s grace.
         clock || return 1
@@ -192,26 +249,45 @@ stop_phase() {
         # Signal delivery precedes process exit. Wait for live writers to stop
         # before reporting completion or giving the next mirror their files.
         clock || return 1
-        local reaped_by=$((now + 100))
+        local reaped_by=$((now + POST_KILL_VERIFY_CS))
         while kill -0 -- "-$phase_pid" 2>/dev/null && group_running; do
             clock || return 1
             if ((now >= reaped_by)); then
                 trap - EXIT
+                cleanup_status_files || :
                 invalid phase-stop-failed
             fi
             sleep 0.01
         done
-        wait "$phase_pid" 2>/dev/null || :
+        group_verified=1
+    fi
+    if [[ -n $phase_pid ]]; then
+        # EXIT already has its selected signal/error status. Only normal
+        # supervision collects a phase outcome, once live writers are gone.
+        if [[ ! -v cleanup_status ]]; then collect_phase finished; fi
         phase_pid=
     fi
+    close_status
 }
 cleanup() {
     local cleanup_status=$?
     trap - EXIT ERR
+    # EXIT discards uncollected outcomes. Remove the phase's shell job before
+    # signalling or any foreground cleanup can announce its killed status.
+    # Keep its PID/PGID for the same kernel-based group verification below.
+    if [[ -n $phase_pid ]] && (( ! phase_collected )); then
+        builtin disown "$phase_pid" 2>/dev/null || :
+    fi
+    # An interrupted wait may already have consumed the tick. Its owner is
+    # abandoned on EXIT; dispose of notification without another wait. With
+    # no active owner, cancel_tick still collects its pending tick normally.
+    if [[ -n $tick_pid && -n $wait_owner ]]; then
+        builtin disown "$tick_pid" 2>/dev/null || :
+    fi
     cancel_tick
     # Normal terminal paths already verified and cleared the phase. A broken
     # clock after that must not replace success/exhaustion with a refusal.
-    if [[ -n $phase_pid ]]; then
+    if [[ -n $phase_pid ]] && (( ! group_verified )); then
         if clock && stop_phase "$((now + 500))"; then
             :
         else
@@ -220,9 +296,10 @@ cleanup() {
             kill -KILL -- "-$phase_pid" 2>/dev/null || :
         fi
     fi
+    cleanup_status_files || :
     exit "$cleanup_status"
 }
-trap cleanup EXIT
+trap 'case "$BASHPID" in "$$") cleanup ;; esac' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
@@ -253,23 +330,101 @@ sample_bytes() {
     for path in "${!current[@]}"; do completed_files[$path]=${current[$path]}; done
 }
 
-# Wait for either the actual command or one sample tick. Explicit wait also
-# handles commands which finish before wait -n registers their completed job.
+# Wait for either the actual command or one sample tick. The collector also
+# handles a phase that finishes before wait -n registers its completed job.
 wait_tick() {
-    local completed= rc=0
     sleep 1 &
     tick_pid=$!
-    wait -n -p completed "$phase_pid" "$tick_pid" 2>/dev/null || rc=$?
-    if [[ ${completed-} == "$phase_pid" ]] || ! kill -0 "$phase_pid" 2>/dev/null; then
-        if [[ ${completed-} != "$phase_pid" ]]; then
-            rc=0
-            wait "$phase_pid" || rc=$?
-        fi
-        phase_rc=$rc
+    if collect_phase event; then
         cancel_tick
         return 1
     fi
-    tick_pid=
+    return 0
+}
+
+reset_estimate() {
+    status_times=() status_fractions=()
+    status_head=0 status_tail=-1 status_count=0 status_item=0
+    status_first_at=0 status_first_fraction=0 status_at=0
+}
+
+# This is apt's acquisition status protocol, never its terminal progress bar.
+# Unsupported/discovering acquisitions earn no time beyond the ordinary share.
+record_status() {
+    local line=$1 item whole fraction shown count percent value correction
+    if [[ ! $line =~ ^dlstatus:([1-9][0-9]{0,5}):([0-9]{1,3})\.([0-9]{4}):Retrieving\ file\ ([1-9][0-9]{0,5})\ of\ ([1-9][0-9]{0,5})(\ \([^\(\)]*\))?$ ]]; then
+        reset_estimate
+        return
+    fi
+    item=${BASH_REMATCH[1]} whole=${BASH_REMATCH[2]} fraction=${BASH_REMATCH[3]}
+    shown=${BASH_REMATCH[4]} count=${BASH_REMATCH[5]}
+    percent=$((10#$whole * 10000 + 10#$fraction))
+    if ((item != shown || item > count || percent <= 0 || percent >= 1000000)); then
+        reset_estimate
+        return
+    fi
+    # APT 2.4 weights bytes at 80% and completed items at 20%. Recover the
+    # byte fraction (100% = 1,000,000), rounding its item credit upward.
+    correction=$(((1000000 * (item - 1) + count - 1) / count))
+    value=$(((5 * percent - correction) / 4))
+    if ((value <= 0 || value >= 1000000)); then reset_estimate; return; fi
+    if ((status_tail >= 0)) && ((count != status_count || item < status_item || value < status_fractions[status_tail])); then
+        reset_estimate
+    fi
+    if ((status_tail < 0)); then
+        status_first_at=$now status_first_fraction=$value
+    fi
+    status_count=$count status_item=$item status_at=$now
+    if ((status_tail < 0 || status_times[status_tail] != now)); then status_tail=$((status_tail + 1)); fi
+    status_times[status_tail]=$now status_fractions[status_tail]=$value
+    while ((status_head < status_tail && status_times[status_head + 1] <= now - stall_seconds * 100)); do
+        unset 'status_times[status_head]' 'status_fractions[status_head]'
+        status_head=$((status_head + 1))
+    done
+}
+
+sample_status() {
+    [[ -n $status_fd ]] || return 0
+    local fragment rc count
+    # Read bounded pieces from a regular file at its current offset. Preserve
+    # partial writes; discard oversized lines through their next newline.
+    for ((count = 0; count < 64; count++)); do
+        fragment= rc=0
+        IFS= read -r -n 1025 fragment <&"$status_fd" || rc=$?
+        if ((${#fragment} == 1025 || ${#status_fragment} + ${#fragment} > 1024)); then
+            status_discard=1 status_fragment=
+            reset_estimate
+        elif (( ! status_discard )); then
+            status_fragment+=$fragment
+        fi
+        if ((rc != 0)); then return 0; fi
+        if ((${#fragment} < 1025)); then
+            if (( ! status_discard )); then record_status "$status_fragment"; fi
+            status_fragment= status_discard=0
+        fi
+    done
+    # A producer flooding the status file is not a usable forecast.
+    reset_estimate
+}
+
+extend_share() {
+    local phase=$1 growth=$2 activity_at=$3 remaining=$((phase_deadline - now))
+    local value delta span eta recent
+    [[ $phase == update || $phase == install ]] || return 1
+    ((status_tail >= 0 && remaining > 0 && now - status_at <= stall_seconds * 100)) || return 1
+    ((growth >= stall_bytes || now - activity_at < stall_seconds * 100)) || return 1
+    value=${status_fractions[status_tail]}
+    delta=$((value - status_first_fraction)) span=$((status_at - status_first_at))
+    ((delta > 0 && span >= stall_seconds * 100)) || return 1
+    eta=$((((1000000 - value) * span + delta - 1) / delta))
+    delta=$((value - status_fractions[status_head])) span=$((status_at - status_times[status_head]))
+    ((delta > 0 && span >= stall_seconds * 100)) || return 1
+    recent=$((((1000000 - value) * span + delta - 1) / delta))
+    if ((recent > eta)); then eta=$recent; fi
+    ((eta > 0 && eta <= remaining)) || return 1
+    printf 'CSCB-APT attempt=%s phase=%s result=share-extended source=apt-status eta=%s.%02d remaining=%s.%02d\n' \
+        "$attempt" "$phase" "$((eta / 100))" "$((eta % 100))" "$((remaining / 100))" "$((remaining % 100))"
+    share_deadline=0 share=$((phase_deadline - phase_start))
 }
 
 watch_phase() {
@@ -281,7 +436,7 @@ watch_phase() {
         if ((now >= phase_deadline)); then
             phase_ended_at=$now
             stop_phase "$((phase_deadline + 500))"
-            phase_rc=124
+            phase_timed_out=1
             break
         fi
         if ((watched)); then
@@ -290,14 +445,14 @@ watch_phase() {
             budget
             # A completed phase wins over a sampled low-growth observation.
             if ! kill -0 "$phase_pid" 2>/dev/null; then
-                wait "$phase_pid" || phase_rc=$?
+                collect_phase finished
                 break
             fi
-            # Traversal/clock retries also consume the original phase limit.
+            # Traversal/clock retries also consume the immutable hard limit.
             if ((now >= phase_deadline)); then
                 phase_ended_at=$now
                 stop_phase "$((phase_deadline + 500))"
-                phase_rc=124
+                phase_timed_out=1
                 break
             fi
             tail=$((tail + 1))
@@ -321,6 +476,14 @@ watch_phase() {
                     phase_result=stalled
                     return 1
                 fi
+            fi
+            sample_status
+        fi
+        if ((share_deadline > 0 && now >= share_deadline)); then
+            if ! extend_share "$phase" "$growth" "$activity_at"; then
+                phase_ended_at=$now phase_share_ended=1 phase_timed_out=1
+                stop_phase "$((now + 500))"
+                break
             fi
         fi
     done
@@ -355,26 +518,43 @@ run_phase() {
     # Account for baseline traversal too: no command starts on stale budget.
     budget
     check_reserve "$phase" || return 1
+    if [[ $phase == update || $phase == install ]]; then
+        if [[ -z $status_dir ]]; then status_dir=$(mktemp -d) || invalid local-setup-failed; fi
+        printf '' > "$status_dir/acquire"
+        exec {status_fd}< "$status_dir/acquire"
+        budget
+        check_reserve "$phase" || { close_status; return 1; }
+    fi
     local phase_start=$now limit=$((deadline - now)) duration limit_reason=budget share=0 phase_ended_at=0
+    local share_deadline=0 phase_share_ended=0 phase_timed_out=0 status_fragment= status_discard=0
+    local -a status_times=() status_fractions=()
+    local status_head status_tail status_count status_item status_first_at status_first_fraction status_at
+    reset_estimate
     if ((watched && mirrors_left > 1)); then
         share=$((limit / mirrors_left))
         # GNU timeout treats zero as unlimited; retain a positive backstop
         # even when a probe gives more mirrors than remaining centiseconds.
         if ((share == 0)); then share=1; fi
-        limit=$share limit_reason=share
+        share_deadline=$((now + share))
     fi
     if ((reserve_total > 0 && reserve_deadline - now < limit)); then
         limit=$((reserve_deadline - now))
-        share=$limit limit_reason=share
+        limit_reason=share
     fi
     if [[ -n $cap ]] && ((cap * 100 <= limit)); then limit=$((cap * 100)); limit_reason=cap; fi
     phase_deadline=$((now + limit))
+    if ((share_deadline >= phase_deadline)); then share_deadline=0; fi
+    if [[ $limit_reason == share ]] && ((share == 0 || share > limit)); then share=$limit; fi
     printf -v duration '%s.%02ds' "$((limit / 100))" "$((limit % 100))"
     printf 'CSCB-APT attempt=%s mirror=%s phase=%s%s\n' "$attempt" "$mirror" "$phase" "$order_field"
     order_field=
-    setsid timeout -k 5s "$duration" "$@" &
+    phase_rc=0 phase_collected=0 group_verified=0
+    if [[ -n $status_fd ]]; then
+        LC_ALL=C setsid timeout -k 5s "$duration" "$@" 3>> "$status_dir/acquire" &
+    else
+        setsid timeout -k 5s "$duration" "$@" &
+    fi
     phase_pid=$!
-    phase_rc=0
     watch_phase "$phase" "$watched" "$phase_start" "$bytes" || return 1
     budget
     if ((phase_ended_at == 0)); then phase_ended_at=$now; fi
@@ -385,21 +565,24 @@ run_phase() {
         stop_phase "$until"
     fi
     budget
-    if (((phase_rc == 124 || phase_rc == 137) && phase_ended_at >= phase_deadline)) && [[ $limit_reason == share ]]; then
+    ((phase_collected)) || invalid phase-wait-failed
+    local result_rc=$phase_rc
+    if ((phase_timed_out)); then result_rc=124; fi
+    if ((phase_share_ended)) || { (((result_rc == 124 || result_rc == 137) && phase_ended_at >= phase_deadline)) && [[ $limit_reason == share ]]; }; then
         end_share "$phase" "$share" "$((phase_ended_at - phase_start))"
         return 1
     fi
-    if ((phase_rc != 0)); then
-        printf 'CSCB-APT attempt=%s phase=%s result=failed exit=%s\n' "$attempt" "$phase" "$phase_rc"
+    if ((result_rc != 0)); then
+        printf 'CSCB-APT attempt=%s phase=%s result=failed exit=%s\n' "$attempt" "$phase" "$result_rc"
         return 1
     fi
 }
 
 mirror_count=${#mirror_urls[@]}
-# 5s TERM/KILL + 1s exit verification + 1s boundary-clock allowance. Scale
+# 5s TERM/KILL + 5s exit verification + 1s boundary-clock allowance. Scale
 # only the useful turn, using the original total and population, never the
 # shrinking remainder. Tiny totals can make a full reserve infeasible.
-reserve_cleanup=700
+reserve_cleanup=$((500 + POST_KILL_VERIFY_CS + 100))
 turn=$(((total_seconds * 100 - (mirror_count - 1) * reserve_cleanup) / mirror_count))
 if ((turn < 1)); then turn=1; fi
 if ((turn > stall_seconds * 100)); then turn=$((stall_seconds * 100)); fi
@@ -432,20 +615,19 @@ try_mirror() {
         order_field+=$reserve_field
     fi
     shopt -s nullglob dotglob
-    rm -rf -- "$lists"/* || invalid local-setup-failed
+    if [[ $phase_result != share ]]; then rm -rf -- "$lists"/* || invalid local-setup-failed; fi
 
     if [[ $mode == nodesource-20 ]]; then
         # The first phase carries order= even if recovery refuses this mirror.
         run_phase configure 0 "$local_seconds" dpkg --configure -a || return 1
         run_phase setup 1 "$setup_seconds" bash -o pipefail -ec \
             'curl -fsSL https://deb.nodesource.com/setup_20.x | bash -' || return 1
-        # Setup performs its own apt work. Do not reuse its indexes for update.
-        rm -rf -- "$lists"/* || invalid local-setup-failed
+        # Keep setup's indexes, but still require our strict refresh below.
     fi
 
-    run_phase update 1 "$update_seconds" apt-get --error-on=any update || return 1
+    run_phase update 1 "$update_seconds" apt-get -o APT::Status-Fd=3 --error-on=any update || return 1
     run_phase configure 0 "$local_seconds" dpkg --configure -a || return 1
-    run_phase install 1 "$install_seconds" apt-get install -y --download-only "$@" || return 1
+    run_phase install 1 "$install_seconds" apt-get -o APT::Status-Fd=3 install -y --download-only "$@" || return 1
     run_phase install-local 0 "$local_seconds" apt-get install -y --no-download "$@" || return 1
 }
 

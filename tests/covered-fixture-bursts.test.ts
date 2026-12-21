@@ -1,9 +1,11 @@
 import { expect, test } from 'bun:test'
+import { redactSlackLogText } from '../src/slack-log-redaction.ts'
+import { assertNoLeak, sentinelInMessage, LEAK_SENTINEL, REDACTED_SENTINEL_TAIL } from './test-helpers/credentials.ts'
 import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { coveredScenarioAssertion, pairReceipt, textHash, type HookRecord } from './integration/fixtures/stub-submission-audit.ts'
+import { formatFixtureError, coveredScenarioAssertion, pairReceipt, textHash, type HookRecord } from './integration/fixtures/stub-submission-audit.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import ts from 'typescript'
 
@@ -225,6 +227,15 @@ test.each(['46-held', '66-held', '66-fifo', '47-fifo'] as const)('b.vz1 unchange
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
+// Keep predicate/reason controls separate from the complete main-wiring case,
+// while poisoning the same forbidden diagnostic fields in their error inputs.
+function diagnosticError(error: Error): Error {
+  error.message += ` (${sentinelInMessage('covered-fixture')})`
+  return Object.assign(error, { errDetails: LEAK_SENTINEL, data: LEAK_SENTINEL,
+    original: { message: LEAK_SENTINEL }, headers: { authorization: LEAK_SENTINEL },
+    body: LEAK_SENTINEL, stack: LEAK_SENTINEL })
+}
+
 test.each(['overtake', undefined] as const)('b.vz1 CLI prints assertion reason or generic evidence error: %s', reason => {
   const source = readFileSync(join(import.meta.dir, 'integration/fixtures/stub-submission-audit.ts'), 'utf8')
   const catchBody = source.slice(source.lastIndexOf('  catch (error) {') + '  catch (error) {'.length, source.lastIndexOf('    process.exitCode = 1'))
@@ -232,23 +243,26 @@ test.each(['overtake', undefined] as const)('b.vz1 CLI prints assertion reason o
   // never invoke its image-only observer or CLI entrypoint on the host.
   const body = catchBody.replace('(error as { evidenceReason?: string })?', 'error?')
   const lines: string[] = []
-  new Function('scenarioReason', 'assertionReason', 'scenarioEvidence', 'process', 'scenarioFailureEvidence', 'error', 'console', body)(
-    reason, reason, {}, { argv: ['', '', 'worker-scenario'] }, () => ({}), Error('private error'), { error: (line: string) => lines.push(line) })
-  expect(lines.at(-1)).toBe('FAIL: stub-submission-audit: ' + (reason ?? 'unreadable or invalid fixture evidence'))
-  expect(lines.join('\n')).not.toContain('private error')
+  new Function('scenarioReason', 'assertionReason', 'scenarioEvidence', 'process', 'scenarioFailureEvidence', 'error', 'console', 'describeError', body)(
+    reason, reason, {}, { argv: ['', '', 'worker-scenario'] }, () => ({}), diagnosticError(Error('private error')), { error: (line: string) => lines.push(line) }, (error: unknown) => formatFixtureError(error, redactSlackLogText))
+  assertNoLeak(lines)
+  expect(lines.at(-1)?.startsWith('FAIL: stub-submission-audit: ' + (reason ?? 'unreadable or invalid fixture evidence') + ': ')).toBe(true)
+  expect(lines.at(-1)).toContain(`private error (${REDACTED_SENTINEL_TAIL})`)
 })
 
 test.each(['undispatched', 'fifo-count', 'fifo-argument'] as const)('review CR3 real predicate-to-catch path: %s', fault => {
   const source = readFileSync(join(import.meta.dir, 'integration/fixtures/stub-submission-audit.ts'), 'utf8')
   const start = source.indexOf('        if (!coveredScenarioAssertion('), end = source.indexOf("        console.log('covered')", start)
   const catchBody = source.slice(source.lastIndexOf('  catch (error) {') + '  catch (error) {'.length, source.lastIndexOf('    process.exitCode = 1'))
-  const code = ts.transpile(`let scenarioReason, assertionReason; try { ${source.slice(start, end)} } catch (error) { ${catchBody} }`, { target: ts.ScriptTarget.ES2022 })
+  const code = ts.transpile(`let scenarioReason, assertionReason; try { ${source.slice(start, end)} } catch (error) { diagnosticError(error); ${catchBody} }`, { target: ts.ScriptTarget.ES2022 })
   const f = burst([[2]]), lines: string[] = []
   const mode = fault === 'undispatched' ? 'undispatched' : 'fifo'
   const args = fault === 'undispatched' ? ['2'] : fault === 'fifo-count' ? ['2.001', '9'] : ['absent', '1']
-  new Function('coveredScenarioAssertion', 'mode', 'row', 'queue', 'hooks', 'args', 'reference', 'results', 'scenarioEvidence', 'process', 'scenarioFailureEvidence', 'console', code)(
-    coveredScenarioAssertion, mode, f.row, f.queue, f.hooks, args, f.reference, [], {}, { argv: ['', '', 'worker-scenario'] }, () => ({}), { error: (line: string) => lines.push(line) })
-  expect(lines.at(-1)).toBe('FAIL: stub-submission-audit: count/head-binding')
+  new Function('coveredScenarioAssertion', 'mode', 'row', 'queue', 'hooks', 'args', 'reference', 'results', 'scenarioEvidence', 'process', 'scenarioFailureEvidence', 'console', 'describeError', 'diagnosticError', code)(
+    coveredScenarioAssertion, mode, f.row, f.queue, f.hooks, args, f.reference, [], {}, { argv: ['', '', 'worker-scenario'] }, () => ({}), { error: (line: string) => lines.push(line) }, (error: unknown) => formatFixtureError(error, redactSlackLogText), diagnosticError)
+  assertNoLeak(lines)
+  expect(lines.at(-1)?.startsWith('FAIL: stub-submission-audit: count/head-binding: ')).toBe(true)
+  expect(lines.at(-1)).toContain(`covered scenario evidence failed (${REDACTED_SENTINEL_TAIL})`)
 })
 
 // Inert declaration extraction only: no stub entrypoint, AD, tmux, image,

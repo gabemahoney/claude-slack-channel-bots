@@ -401,11 +401,14 @@ export async function readWorkerEvidence(key: string, queue?: readonly any[]): P
   if (!existsSync('/etc/cscb-ci-image') || !/^[a-z0-9_]+$/.test(key)) throw new Error('worker evidence requires CI image and persona key')
   const root = realpathSync(process.env.SCENARIO_ROOT!)
   const pkg = process.env.CSCB_PKG_DIR ?? '/test-repo/node_modules/claude-slack-channel-bots'
-  const { Client } = await import(import.meta.resolve('agent-director', join(pkg, 'src/agent-director-client.ts')))
+  const { Client, AgentDirectorError } = await import(import.meta.resolve('agent-director', join(pkg, 'src/agent-director-client.ts')))
+  const { readReceiptRow, isStoreBusyEnvelope } = await import('./ad-read-retry.ts')
   const client = await Client.create({ createIfMissing: false, callTimeoutMs: 5000,
     logger: { debug() {}, info() {}, warn() {}, error() {} } })
   try {
-    const row = await client.get({ instance_id: `cscb_${key}` })
+    const row = await readReceiptRow<import('agent-director').GetResult>(() => client.get({ instance_id: `cscb_${key}` }), Date.now() + 5000,
+      error => isStoreBusyEnvelope(error, AgentDirectorError),
+      { now: () => Date.now(), sleep: ms => Bun.sleep(ms) })
     if (row.instance_id !== `cscb_${key}` || row.agent !== 'claude' || !row.session_id ||
       row.labels?.service !== 'cscb' || row.labels?.persona !== key) throw new Error('worker evidence binding failed')
     if (row.busy_send === 'covered' && queue && !confirmedPairsHaveSingleOwner(queue)) throw new Error('ambiguous confirmed pair ownership')
@@ -529,11 +532,24 @@ async function runEvidence(): Promise<void> {
   }
 }
 
+/** Diagnostic strings only; never serialize an AD error's payload or stack. */
+export function formatFixtureError(error: unknown, redact: (text: string) => string): string {
+  try {
+    const value = error as { constructor?: { name?: unknown }; errName?: unknown; message?: unknown } | null
+    const text = (value: unknown) => typeof value === 'string' ? redact(value) : 'unknown'
+    return JSON.stringify({ class: text(value?.constructor?.name), errName: text(value?.errName), message: text(value?.message) })
+  } catch { return 'error details unavailable' }
+}
+
 if (import.meta.main) {
   let scenarioReason: string | undefined
   let assertionReason: string | undefined
   let scenarioEvidence: { row?: WorkerRow; queue?: any[]; hooks?: HookRecord[]; results?: DeliveryObservation[] } = {}
+  let describeError = (_error: unknown) => 'error details unavailable'
   try {
+    const pkg = process.env.CSCB_PKG_DIR ?? '/test-repo/node_modules/claude-slack-channel-bots'
+    const { redactSlackLogText } = await import(pkg + '/src/slack-log-redaction.ts')
+    describeError = error => formatFixtureError(error, redactSlackLogText)
     if (process.argv[2] === 'worker-scenario') {
       const { realpathSync } = await import('node:fs')
       const [_, key, path, mode, ...args] = process.argv.slice(2)
@@ -592,7 +608,7 @@ if (import.meta.main) {
       if ((error as { evidenceReason?: string })?.evidenceReason === 'read-instability') scenarioReason = 'read-instability'
       console.error('stub-submission-audit: ' + JSON.stringify(scenarioFailureEvidence(scenarioReason ?? 'count/head-binding', e.row, e.queue, e.hooks, e.results)))
     }
-    console.error('FAIL: stub-submission-audit: ' + (assertionReason ?? 'unreadable or invalid fixture evidence'))
+    console.error('FAIL: stub-submission-audit: ' + (assertionReason ?? 'unreadable or invalid fixture evidence') + ': ' + describeError(error))
     process.exitCode = 1
   }
 }

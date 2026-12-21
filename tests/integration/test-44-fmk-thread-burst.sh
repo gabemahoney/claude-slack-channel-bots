@@ -334,7 +334,7 @@ start_pending_post() {
     slack_stub_post_lost "${key}" "${HOLD_CHANNEL}" false times=100000
     slack_stub_history_fault "${key}" history hang "channel=${HOLD_CHANNEL}" times=100000
     request="$(stub_session_submit "${WORK[${key}]}" reply \
-        "$(jq -cn --arg channel "${HOLD_CHANNEL}" --arg message "$(scenario_text pending-post)" '{chat_id:$channel,text:$message}')")"
+        "$(jq -cn --arg channel "${HOLD_CHANNEL}" --arg message "$(scenario_text pending-post)" '{chat_id:$channel,reply_in:"channel",text:$message}')")"
     printf '%s\n' "${request}" > "${EVIDENCE}/${key}.post-request"
     wait_until 30 'own post did not reach the held answer' post_fault_seen "${key}"
     capture_posts "${key}" "${EVIDENCE}/${key}.posts.jsonl"

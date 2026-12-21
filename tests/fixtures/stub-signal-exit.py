@@ -12,8 +12,10 @@ import sys
 import time
 
 root, original = map(Path, sys.argv[1:3])
-covered = sys.argv[3] == 'covered'
+covered = sys.argv[3] in ('covered', 'covered-no-request')
+no_request = sys.argv[3] == 'covered-no-request'
 fatal = getattr(signal, sys.argv[4])
+extra_hold = float(sys.argv[5]) if len(sys.argv) > 5 else 0
 worker = root / 'worker.sh'
 # Same host-only refire fence as the round-13 controls. EXIT/read paths stay real.
 worker.write_text(re.sub(r'^start_refire\(\) \{\n[\s\S]*?^\}',
@@ -30,11 +32,12 @@ child = None
 journal = root / 'stub-claude-exits.jsonl'
 
 
-def wait_for(check):
-    until = time.monotonic() + 2
+def wait_for(check, until=None, barrier='read barrier'):
+    if until is None:
+        until = time.monotonic() + 2
     while not check():
-        assert child.poll() is None, 'stub exited before the read barrier'
-        assert time.monotonic() < until, 'stub did not reach the read barrier'
+        assert child.poll() is None, f'stub exited before the {barrier}'
+        assert time.monotonic() < until, f'stub did not reach the {barrier}'
         time.sleep(0.002)
 
 
@@ -66,11 +69,32 @@ try:
         'do_select', 'pipe_read', 'wait_woken'))
     with journal.open('ab') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        barrier = root / f'stub-claude-exit-barrier.{child.pid}'
+        ready = Path(str(barrier) + '.ready')
+        if covered and not no_request:
+            barrier.touch()
         started = time.monotonic()
         os.kill(child.pid, fatal)  # Exactly one signal to one PID.
-        # Outlive read -t's 100 ms alarm, within the stub's 200 ms flock bound.
-        time.sleep(0.15)
+        if no_request:
+            # Keep contention real until the bounded attempt has completed;
+            # elapsed driver time cannot prove when the stub started waiting.
+            while child.poll() is None and time.monotonic() - started < 1:
+                time.sleep(0.002)
+            assert child.poll() is not None, 'stub did not exit while journal remained locked'
+        elif covered:
+            # The stub publishes only after its contended flock times out in
+            # EXIT, while this lock is still held beyond the read alarm.
+            wait_for(lambda: ready.is_file() and ready.read_text() == 'ready\n',
+                     until=started + 1, barrier='EXIT lock timeout')
+        else:
+            time.sleep(0.15)  # Preserve the existing legacy no-record control.
+        # Deliberate late-driver fault, after ready but before unlock.
+        if extra_hold and not no_request:
+            time.sleep(extra_hold)
+        lock_held = time.monotonic() - started
         fcntl.flock(lock, fcntl.LOCK_UN)
+        if covered and not no_request:
+            Path(str(barrier) + '.released').touch()
     # poll() observes only. No subprocess/spawn timeout can provide the death.
     while child.poll() is None and time.monotonic() - started < 1:
         time.sleep(0.002)
@@ -80,8 +104,15 @@ try:
         state = ' '.join(line for line in status_path.read_text().splitlines()
                          if line.startswith(('State:', 'SigBlk:')))
     rows = [json.loads(line) for line in journal.read_text().splitlines()]
-    print(f'covered={covered} signal={sys.argv[4]} pid={child.pid} rc={child.returncode} elapsed={elapsed:.6f} {state}', flush=True)
+    print(f'covered={covered} signal={sys.argv[4]} pid={child.pid} rc={child.returncode} elapsed={elapsed:.6f} lock_held={lock_held:.6f} no_request={no_request} {state}', flush=True)
+    assert lock_held >= 0.1, lock_held
     assert child.returncode == -fatal and elapsed <= 1, state
+    if no_request:
+        assert lock_held > 0.2, lock_held
+        assert not barrier.exists() and not ready.exists() and not Path(str(barrier) + '.released').exists()
+        assert rows == [], (state, rows)
+        assert (root / 'stderr').read_bytes() == b''
+        sys.exit(0)
     session = json.loads((root / 'SessionStart.json').read_text())['session_id']
     expected = [{'cause': 'exit-unattributed', 'pid': child.pid,
         'session_hash': hashlib.sha256(session.encode()).hexdigest(), 'at': rows[0]['at']}] if covered and rows else []

@@ -65,8 +65,10 @@
  * {@link stateReadVerdictOf} decides the teardown's own `get` before the
  * pause and each `status` in the poll: a finished
  * row (`ended`, `missing`) or no row (`ErrSpawnNotFound`, by class) ends the
- * persona's teardown as stopped; any other state is live and goes on; any
- * other error fails the persona at once with its class, with no retry.
+ * persona's teardown as stopped; any other state is live and goes on.
+ * ErrStoreBusy retries the initial get within PRECHECK_TRIES calls; in the
+ * poll it supplies no answer and the existing schedule/window continues.
+ * Every other error fails at once with its class, with no retry.
  *
  * {@link pauseVerdictOf} decides each `pause` answer on a live row by class
  * (every answer through `classifyAdError`):
@@ -192,6 +194,7 @@ import {
   type AdErrorClass,
 } from './ad-error-class.ts'
 import { AD_CONFIG_FILE_DISPLAY_NAME } from './ad-config-file.ts'
+import { AD_CALL_TRIES, AD_CALL_TRY_SPACING_MS } from './ad-call-tries.ts'
 import { ERR_INTERNAL_NAME, ErrSpawnNotFound, ErrStoreBusy } from './agent-director-errors.ts'
 import {
   KILL_OUTCOME_KILLED,
@@ -266,18 +269,19 @@ export { AD_CONFIG_FILE_DISPLAY_NAME }
 
 /**
  * Most calls the precheck makes of one `get` or `read-pane` that answers
- * UNAVAILABLE or ErrStoreBusy (step 3); also the most calls for each
- * handoff get (Source and final Original, UNAVAILABLE only), `pause` calls of one
- * persona's teardown and the most `list` calls of `clean_restart`'s
+ * UNAVAILABLE or ErrStoreBusy (step 3); also the most initial teardown `get`
+ * calls on ErrStoreBusy, the most calls for each handoff get (Source and final
+ * Original, UNAVAILABLE only), `pause` calls of one persona's teardown and the
+ * most `list` calls of `clean_restart`'s
  * answer check.
  */
-export const PRECHECK_TRIES = 3
+export const PRECHECK_TRIES = AD_CALL_TRIES
 
 /**
- * The wait between two tries of one precheck call, either handoff get, one teardown's `pause`
+ * The wait between two tries of one precheck call, either handoff get, one teardown's initial `get` or `pause`
  * and of `clean_restart`'s answer check, on the CLI's injected clock.
  */
-export const PRECHECK_TRY_SPACING_MS = 2_000
+export const PRECHECK_TRY_SPACING_MS = AD_CALL_TRY_SPACING_MS
 
 // ---------------------------------------------------------------------------
 // Answers
@@ -611,17 +615,17 @@ export interface TeardownStateRow {
   readonly launch_started_at?: string | null
 }
 
-/** A `status` read that answered: the row, or null for no row (`ErrSpawnNotFound`). */
+/** A teardown `get` or `status` read that answered: the row, or null for no row (`ErrSpawnNotFound`). */
 export interface StateReadRowAnswer {
   readonly row: TeardownStateRow | null
 }
 
-/** A `status` read that threw or rejected: the value as thrown. */
+/** A teardown `get` or `status` read that threw or rejected: the value as thrown. */
 export interface StateReadErrorAnswer {
   readonly error: unknown
 }
 
-/** One answer to one of the teardown's `status` reads. */
+/** One answer to a teardown `get` or `status` read. */
 export type StateReadAnswer = StateReadRowAnswer | StateReadErrorAnswer
 
 /** No row (`ErrSpawnNotFound`): the persona is stopped. */
@@ -630,7 +634,9 @@ export const STATE_READ_VERDICT_ABSENT = 'absent'
 export const STATE_READ_VERDICT_FINISHED = 'finished'
 /** A row in any other state, one CSCB does not know included: the teardown goes on. */
 export const STATE_READ_VERDICT_LIVE = 'live'
-/** Any other error: the persona's teardown fails at once, with no retry. */
+/** ErrStoreBusy: retry the initial get, or continue the poll within its existing window. */
+export const STATE_READ_VERDICT_BUSY = 'busy'
+/** Every other error: the persona's teardown fails at once, with no retry. */
 export const STATE_READ_VERDICT_FAIL = 'fail'
 
 /** The verdict over a read that found no row. */
@@ -649,21 +655,27 @@ export interface StateReadFailVerdict extends TeardownErrorReport {
   readonly kind: typeof STATE_READ_VERDICT_FAIL
 }
 
+/** A transient store read failure, retaining its report if the initial-get tries run out. */
+export interface StateReadBusyVerdict extends TeardownErrorReport {
+  readonly kind: typeof STATE_READ_VERDICT_BUSY
+}
+
 /** The verdict over one of the teardown's `status` reads. */
-export type StateReadVerdict = StateReadAbsentVerdict | StateReadRowVerdict | StateReadFailVerdict
+export type StateReadVerdict = StateReadAbsentVerdict | StateReadRowVerdict | StateReadFailVerdict | StateReadBusyVerdict
 
 const STATE_READ_ABSENT: StateReadAbsentVerdict = Object.freeze({ kind: STATE_READ_VERDICT_ABSENT })
 
 /**
- * The verdict over one of the teardown's own `status` reads, the read before
+ * The verdict over one of the teardown's own row reads, the get before
  * the pause and each read of the poll: no row
  * (`ErrSpawnNotFound`, by class) is absent; a finished row is finished; any
- * other state is live; any other error fails at once with its class, a
+ * other state is live; ErrStoreBusy is busy; every other error fails with its class, a
  * CONFIG answer naming the config file. Pure; never throws.
  */
 export function stateReadVerdictOf(answer: StateReadAnswer): StateReadVerdict {
   if ('error' in answer) {
     if (isAdErrorInstance(answer.error, ErrSpawnNotFound)) return STATE_READ_ABSENT
+    if (isAdErrorInstance(answer.error, ErrStoreBusy)) return { kind: STATE_READ_VERDICT_BUSY, ...teardownErrorReportOf(answer.error) }
     return { kind: STATE_READ_VERDICT_FAIL, ...teardownErrorReportOf(answer.error) }
   }
   if (answer.row === null) return STATE_READ_ABSENT
@@ -936,7 +948,7 @@ export function handoffGetBoundMs(callTimeoutMs: number): number {
  * call taking `callTimeoutMs`. Personas are torn down in parallel, so this
  * also bounds the teardown of a persona set. Pure; never throws.
  *
- *   the state read                     1 call
+ *   the state read                     PRECHECK_TRIES calls, PRECHECK_TRY_SPACING_MS apart
  *   the pause                          PRECHECK_TRIES calls, PRECHECK_TRY_SPACING_MS apart
  *   the poll                           exit_timeout, then its last `status` call
  *   the kill                           KILL_RETRY_TRIES calls, KILL_RETRY_SPACING_MS apart,
@@ -948,7 +960,7 @@ export function handoffGetBoundMs(callTimeoutMs: number): number {
  */
 export function teardownBoundMs(exitTimeoutSeconds: number, callTimeoutMs: number): number {
   const call = callBoundMs(callTimeoutMs)
-  const stateRead = call
+  const stateRead = triesBoundMs(PRECHECK_TRIES, PRECHECK_TRY_SPACING_MS, call, 0)
   const pause = triesBoundMs(PRECHECK_TRIES, PRECHECK_TRY_SPACING_MS, call, 0)
   const poll = exitTimeoutMsOf(exitTimeoutSeconds) + call
   const kill = triesBoundMs(KILL_RETRY_TRIES, KILL_RETRY_SPACING_MS, call, 1)

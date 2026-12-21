@@ -137,6 +137,11 @@ declare -A REFIRE_PID=()
 declare -A REFIRE_FROM=()
 REFIRE_AD_BEFORE=0
 REFIRE_CSCB_BEFORE=0
+NOLS_MARK_FROM=0
+NOLS_SEED_ROW=""
+NOLS_STUB_PID=""
+NOLS_STUB_ARGV=()
+NOLS_HOOK_WORDS=()
 
 # The harness-only step legs. Two rows the harness spawns early (the store
 # and operator legs need their sessions older than a bound); ids no row
@@ -1875,7 +1880,7 @@ mcp_drop_for_early() {
 # regression is tests/server.test.ts, 'native reconnect mapping (b.a4b)'.
 mcp_start_early() {
     local dir="$1" text="$2" args config
-    args="$(jq -cn --arg text "${text}" '{chat_id:"C0T0MCP01",text:$text}')"
+    args="$(jq -cn --arg text "${text}" '{chat_id:"C0T0MCP01",reply_in:"channel",text:$text}')"
     MCP_EARLY_ID="$(stub_session_submit "${dir}" reply "${args}")"
     printf -v config '{"mcpServers":{"slack-channel-router":{"type":"http","url":"http://127.0.0.1:%s/mcp"}}}' "${SCENARIO_PORT}"
     bun "${SCENARIO_BIN}/stub-mcp-session.ts" "${config}" "${dir}" --early-call "${MCP_EARLY_ID}" \
@@ -2681,27 +2686,129 @@ leg_stop_status_failure() {
 
 # True when the store (no agent-director call) holds row <instance-id> in <state>.
 store_state_is() {
-    [[ "$(ad_store_peek "$1" | jq -r '.state // empty')" == "$2" ]]
+    STORE_STATE_ROW="$(ad_store_peek "$1")" || exit 1
+    [[ "$(jq -r '.state // empty' <<< "${STORE_STATE_ROW}")" == "$2" ]]
+}
+
+# Only the modern NOLS reporting stub routes its first registered hook
+# through the existing shim. The real held worker's settings stay intact.
+t0_nols_refire_settings() {
+    jq -e --arg shim "${SCENARIO_AD_BIN}" '
+        .hooks.SessionStart[0].hooks[0] as $hook |
+        if $hook.type == "command" and
+            ($hook.command | type == "string" and length > 0) and
+            ($hook.args | type == "array" and length > 0 and all(.[]; type == "string"))
+        then .hooks.SessionStart[0].hooks[0].command = $shim
+        else error("NOLS SessionStart hook is not exec form") end
+    ' <<< "$1" || fail 'no launch start: cannot route the copied hook through the scenario shim'
+}
+
+# A call from this exact stub is not a CSCB call or an arbitrary harness
+# call. Permit only its row's status and the unchanged registered hook argv.
+t0_nols_stub_call() {
+    local step="$1" line="$2" status_words=(status --instance-id "${NOLS_ID}")
+    read_call "${step}" "${line}"
+    [[ -n "${NOLS_STUB_PID}" && "${CALL_PPID}" == "${NOLS_STUB_PID}" ]] || return 1
+    same_words CALL_PARENT NOLS_STUB_ARGV || return 1
+    same_words CALL_WORDS status_words || same_words CALL_WORDS NOLS_HOOK_WORDS
+}
+
+# Confirmation and tick projections share their first five columns. Check
+# every candidate against the original shim line, never just one chosen call.
+stop_no_launch_start_callers() {
+    local step="$1" pid="$2" callers="$3" pos time parent verb role cli ended line
+    while IFS=$'\t' read -r pos time parent verb role cli ended; do
+        [[ "${parent}" == "${pid}" && "${verb}" == status && "${role}" == other ]] \
+            || fail "${step}: a marking candidate is not the identified stub's status"
+        line="$(sed -n "${pos}p" "${SCENARIO_AD_SHIM_LOG}")"
+        t0_nols_stub_call "${step}" "${line}" || fail "${step}: a marking candidate has foreign stub argv"
+    done <<< "${callers}"
+}
+
+# One valid tick corroborates the mark. To classify an absent tick, retain
+# the same no-launch episode, prove every candidate CLI finished, then read
+# again. A tick arriving on that final snapshot takes the present path.
+stop_no_launch_start_evidence_ready() {
+    local step="$1" edit_ms="$2" callers="$3" pass n row stamp
+    for pass in 1 2; do
+        T0_NOLS_TICKS="$(ad_pending_mark_ticks "${NOLS_ID}" "${edit_ms}")" || exit 1
+        n="$(jq -s 'length' <<< "${T0_NOLS_TICKS}")" || exit 1
+        (( n <= 1 )) || fail "${step}: duplicate recovery ticks"
+        if (( n )); then
+            jq -e --arg id "${NOLS_ID}" --argjson seed "${NOLS_SEED_ROW}" '
+                .instance_id == $id and
+                .prior_state == "pending" and .new_state == "missing" and .source == "ad_recovery" and
+                (if .reconciliation_reason == "tmux_name_held" then
+                    .tmux_session_name == $seed.tmux_session_name
+                elif .reconciliation_reason == "tmux_absent" then
+                    ((has("tmux_session_name") | not) or .tmux_session_name == $seed.tmux_session_name)
+                else false end)
+            ' <<< "${T0_NOLS_TICKS}" > /dev/null || fail "${step}: contradictory recovery tick"
+            stamp="$(ad_mark_time_ms "$(jq -r '.ts' <<< "${T0_NOLS_TICKS}")")" || exit 1
+            (( stamp >= edit_ms && stamp <= $(_scenario_now_ms) )) || fail "${step}: recovery tick outside the edit window"
+            return 0
+        fi
+        (( pass == 1 )) || return 0
+        row="$(ad_store_peek "${NOLS_ID}")" || exit 1
+        jq -e --argjson seed "${NOLS_SEED_ROW}" '
+            .state == "missing" and (.launch_started_at // null) == null and (.launch_token // null) == null and
+            [.instance_id, .tmux_session_name, (.session_id // ""), .cwd, .labels] ==
+            ($seed | [.instance_id, .tmux_session_name, (.session_id // ""), .cwd, .labels])
+        ' <<< "${row}" > /dev/null || fail "${step}: the seeded no-launch episode changed"
+        ad_mark_producers_finished "${callers}" || return 1
+    done
 }
 
 # stop_no_launch_start_marked <step> <stub-pid> <edit-ms>: from 0.18.0 the
 # stub's own status read checks the edited row; pending with no launch start
-# is past its grace, so that read marks it missing (an ad_recovery tick) and
-# the stub stops silently, with no stop line and no SessionStart after the mark.
+# is past its grace. The confirmed store mark is authority; a retained tick
+# corroborates it. The stub stops silently with no SessionStart at/after the mark.
 stop_no_launch_start_marked() {
-    local step="$1" pid="$2" edit_ms="$3" tick mark_t times=() n
+    local step="$1" pid="$2" edit_ms="$3" mark_ms mark_t tick_t times=() n row cut observed_ms
+    local callers proof STORE_STATE_ROW
     wait_until 10 "${step}: the store never held ${NOLS_ID} missing after the edit" store_state_is "${NOLS_ID}" missing
-    tick="$(ad_missing_tick "${NOLS_ID}" "${edit_ms}")" \
-        || fail "${step}: no ad.find_missing.tick record marked ${NOLS_ID} missing after the edit"
-    [[ "$(jq -r '.source // empty' <<< "${tick}")" == ad_recovery ]] \
-        || fail "${step}: the mark is not a read's check (source ad_recovery): ${tick}"
-    mark_t="$(date -u -d "$(jq -r '.ts' <<< "${tick}")" +%s.%3N)" || fail "${step}: the mark's ts does not read as a time: ${tick}"
+    observed_ms="$(_scenario_now_ms)"
+    cut="$(ad_shim_mark)"
+    [[ "${pid}" == "${NOLS_STUB_PID}" ]] || fail "${step}: a different reporting stub was supplied"
+    jq -e --arg id "${NOLS_ID}" --argjson seed "${NOLS_SEED_ROW}" '
+        .instance_id == $id and .state == "missing" and (.launch_started_at // null) == null and
+        (.launch_token // null) == null and $seed.state == "pending" and
+        [.instance_id, .tmux_session_name, (.session_id // ""), .cwd, .labels] ==
+        ($seed | [.instance_id, .tmux_session_name, (.session_id // ""), .cwd, .labels])
+    ' <<< "${STORE_STATE_ROW}" > /dev/null || fail "${step}: passive mark belongs to another no-launch episode"
+    ad_capture get --instance-id "${NOLS_ID}"
+    (( AD_RC == 0 )) || fail "${step}: the verifier get failed"
+    row="$(cat "${AD_OUT}")"
+    jq -e --arg id "${NOLS_ID}" --argjson seed "${NOLS_SEED_ROW}" '
+        .instance_id == $id and .state == "missing" and (.launch_started_at // null) == null and
+        [.instance_id, .tmux_session_name, (.session_id // ""), .cwd, .labels] ==
+        ($seed | [.instance_id, .tmux_session_name, (.session_id // ""), .cwd, .labels]) and
+        .confirmations.state.status == "confirmed" and .confirmations.state.source == "tmux" and
+        .confirmations.state.reason == null and (.confirmations.state | has("reason") and has("confirmed_at"))
+    ' <<< "${row}" > /dev/null || fail "${step}: no confirmed tmux missing mark of the seeded row"
+    mark_ms="$(ad_mark_time_ms "$(jq -r '.confirmations.state.confirmed_at' <<< "${row}")")" || exit 1
+    (( mark_ms >= edit_ms && mark_ms <= observed_ms )) || fail "${step}: confirmed mark outside the edit window"
+    printf -v mark_t '%d.%03d' "$(( mark_ms / 1000 ))" "$(( mark_ms % 1000 ))"
+    callers="$(ad_confirmed_mark_callers "${row}" pending "${NOLS_MARK_FROM}" "${cut}")" \
+        || fail "${step}: no unambiguous caller could have made the confirmed mark"
+    stop_no_launch_start_callers "${step}" "${pid}" "${callers}"
     sleep "${REFIRE_QUIET_S}"
+    stop_no_launch_start_evidence_ready "${step}" "${edit_ms}" "${callers}" \
+        || fail "${step}: recovery tick unavailable while a possible producer is still running"
+    if [[ -n "${T0_NOLS_TICKS}" ]]; then
+        proof="$(ad_mark_caller "${T0_NOLS_TICKS}" "${NOLS_MARK_FROM}" - "${cut}")" \
+            || fail "${step}: no caller could have made the corroborating tick"
+        stop_no_launch_start_callers "${step}" "${pid}" "${proof}"
+        tick_t="$(date -u -d "$(jq -r '.ts' <<< "${T0_NOLS_TICKS}")" +%s.%3N)" || exit 1
+    fi
     ! has_stop_line "${NOLS_ID}" || fail "${step}: a stop line names ${NOLS_ID}; the stub read the row as pending, not missing"
     trail_read times "${TRAIL_IGNORED_FROM}" --argjson p "${pid}"
     n="${#times[@]}"
     (( n >= 2 )) || fail "${step}: ${n} SessionStart record(s) from the stub, not its report-in and a re-fire"
     expect_none_after "${step}" "a SessionStart record from the stub ${pid}" "${mark_t}" "${times[@]}"
+    if [[ -n "${T0_NOLS_TICKS}" ]]; then
+        expect_none_after "${step}" "a SessionStart record from the stub ${pid}" "${tick_t}" "${times[@]}"
+    fi
     trail_read times "${TRAIL_FIRED_FOR}" --arg id "${NOLS_ID}"
     (( ${#times[@]} == n )) || fail "${step}: ${#times[@]} SessionStart record(s) for ${NOLS_ID}, not the stub's ${n}"
     pid_alive "${pid}" || fail "${step}: the stub ended: it did not stop re-firing on its own"
@@ -2709,12 +2816,23 @@ stop_no_launch_start_marked() {
 }
 
 leg_stop_no_launch_start() {
-    local step="stop: no launch start" dir pid times=() n edit_ms
+    local step="stop: no launch start" dir pid times=() n edit_ms settings
     hold_row "${step}" "${NOLS_ID}" refire-nols-held
+    settings="${HELD_SETTINGS}"
+    if ad_release_at_least 0.18.0; then
+        NOLS_SEED_ROW="$(ad_store_peek "${NOLS_ID}")" || exit 1
+        settings="$(t0_nols_refire_settings "${HELD_SETTINGS}")" || exit 1
+        mapfile -d '' -t NOLS_HOOK_WORDS < <(jq -j '.hooks.SessionStart[0].hooks[0].args[] | . + "\u0000"' <<< "${settings}")
+        NOLS_MARK_FROM="$(ad_shim_mark)"
+    fi
     dir="$(make_workdir refire-nols)"
     stub_mode "${dir}" "${STUB_MODE_AT_ONCE}"
-    refire_stub "${step}" t0-stop-nols "${dir}" "${NOLS_ID}" "${HELD_SETTINGS}"
+    refire_stub "${step}" t0-stop-nols "${dir}" "${NOLS_ID}" "${settings}"
     pid="${STUB_PID}"
+    if ad_release_at_least 0.18.0; then
+        NOLS_STUB_PID="${pid}"
+        mapfile -d '' -t NOLS_STUB_ARGV < "/proc/${pid}/cmdline"
+    fi
     # It re-fires while the row reads pending with its launch start.
     wait_until 15 "${step}: the stub never re-fired for ${NOLS_ID}" records_from_at_least "${pid}" 2
     ! has_stop_line "${NOLS_ID}" || fail "${step}: a stop line names ${NOLS_ID} before the edit"
@@ -2801,8 +2919,8 @@ leg_stub_lines_not_cscb() {
     window_copy "${dir}" 1 0 "$(( REFIRE_AD_BEFORE + 1 ))" "${ad_after}"
     # Before 0.18.0 both stop legs write a stop line. From 0.18.0 the
     # no-launch-start leg stops silently after its status marks the row
-    # missing; only the status-failure leg writes one. Harness calls stay
-    # in the same shim log format.
+    # missing; only the status-failure leg writes one. Its reporting stub's
+    # status/hook calls use the existing shim, with that exact stub's parent.
     if ad_release_at_least 0.18.0; then expected_stops=1; fi
     mapfile -d '' -t mine < "/proc/self/cmdline"
     while IFS= read -r line; do
@@ -2811,7 +2929,10 @@ leg_stub_lines_not_cscb() {
             stop) stops=$(( stops + 1 )) ;;
             call)
                 read_call "${step}" "${line}"
-                same_words CALL_PARENT mine || fail "${step}: a call line whose parent is not the scenario's shell: ${line:0:200}…"
+                if ! same_words CALL_PARENT mine; then
+                    ad_release_at_least 0.18.0 && t0_nols_stub_call "${step}" "${line}" \
+                        || fail "${step}: a call line whose parent/argv is neither the scenario's shell nor the identified NOLS stub: ${line:0:200}…"
+                fi
                 ;;
             *) fail "${step}: a shim log line of kind '${_L_KIND}': ${line}" ;;
         esac

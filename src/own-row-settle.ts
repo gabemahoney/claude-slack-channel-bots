@@ -105,11 +105,17 @@ export function onOwnRowReadCancelled(ownership: OwnRowReadOwnership, cancel: ()
   return detach
 }
 
+/** A caller's stop owns only this qualification wait, never all reads of the persona. */
+export interface OwnRowWaitStop {
+  goes(): boolean
+  onStop(listener: () => void): () => void
+}
+
 /** Qualify only ambiguous reads; the caller supplies its original client/error/budget path. */
 export async function qualifyOwnRowRead<T extends PendingRowFields & { readonly state_changed_at?: unknown }>(
   initial: T,
   read: () => Promise<T>,
-  options: { owner: unknown; additionalOwners?: readonly unknown[]; goes: () => boolean; services?: Partial<OwnRowSettleServices>; ownership?: OwnRowReadOwnership; readSettleEvidence?: () => Promise<{ readonly state_changed_at?: unknown }> },
+  options: { owner: unknown; additionalOwners?: readonly unknown[]; goes: () => boolean; services?: Partial<OwnRowSettleServices>; ownership?: OwnRowReadOwnership; readSettleEvidence?: () => Promise<{ readonly state_changed_at?: unknown }>; waitStops?: () => readonly OwnRowWaitStop[] },
 ): Promise<T> {
   const ownership = options.ownership ?? beginOwnRowRead(options.owner)
   ownership.check()
@@ -131,11 +137,31 @@ export async function qualifyOwnRowRead<T extends PendingRowFields & { readonly 
   }
   const check = (): void => { ownership.check(); if (cancelled || !goes()) throw new OwnRowSettleCancelled() }
   const wait = async (ms: number): Promise<void> => {
-    if (ms > 0) await new Promise<void>(resolve => {
-      wake = resolve
-      stopTimer = armNeverEarlyWait(services.clock, services.clock.now(), ms, resolve)
-    })
-    check()
+    const stops = options.waitStops?.() ?? []
+    const subscriptions: (() => void)[] = []
+    const detach = (): void => { for (const unsubscribe of subscriptions.splice(0)) unsubscribe() }
+    const checkStops = (): void => {
+      try { if (stops.every(stop => stop.goes())) return } catch { /* fail closed */ }
+      throw new OwnRowSettleCancelled()
+    }
+    try {
+      checkStops()
+      if (ms > 0) await new Promise<void>(resolve => {
+        wake = resolve
+        for (const stop of stops) {
+          if (cancelled) break
+          const unsubscribe = stop.onStop(() => { detach(); cancel() })
+          if (cancelled) unsubscribe()
+          else subscriptions.push(unsubscribe)
+        }
+        if (!cancelled) {
+          checkStops()
+          stopTimer = armNeverEarlyWait(services.clock, services.clock.now(), ms, resolve)
+        }
+      })
+      checkStops()
+      check()
+    } finally { detach() }
   }
   try {
     await wait(waitMs)
