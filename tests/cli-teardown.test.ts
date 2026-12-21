@@ -148,6 +148,8 @@ import {
   handoffRequestLine,
   handoffResultOf,
   handoffServerRefusalLine,
+  handoffBindingWindowMs,
+  handoffUncertainLine,
   onlyServerStoppedLine,
   pauseVerdictAfterLastTry,
   pauseVerdictOf,
@@ -1516,17 +1518,24 @@ describe('clean_restart --from-agent diagnostics', () => {
     expect(sessionEndingCommandsIn(line.replace(quote, ''))).toEqual([])
   })
 
-  test('the request and server refusal quote untrusted input on one line, and an unsupported reply gives the server remedy', () => {
+  test('the request and server refusal quote untrusted input on one line; only the legacy reply gives the server remedy', () => {
     const input = `agent "A"\r\nline\u2028two\u2029\u0000\t${sentinelInMessage('handoff', APP_TOKEN_PREFIX)}`
     const quote = JSON.stringify(`agent "A" line two \u0000\t${REDACTED_SENTINEL_TAIL}`)
-    const lines = [handoffRequestLine(REPORT_PERSONA, input), handoffServerRefusalLine(REPORT_PERSONA, input), HANDOFF_NOT_SUPPORTED_LINE]
+    const lines = [
+      handoffRequestLine(REPORT_PERSONA, input), handoffServerRefusalLine(REPORT_PERSONA, input), HANDOFF_NOT_SUPPORTED_LINE, handoffUncertainLine(REPORT_PERSONA),
+    ]
     assertNoLeak(lines)
     expect(CLEAN_RESTART_FROM_AGENT_FLAG).toBe('--from-agent')
     expect(lines).toEqual([
       `[slack] clean_restart: requesting --from-agent ${quote} for persona ${ref}`,
       `clean_restart: the running server refused --from-agent for persona ${ref}: ${quote}. Nothing was stopped.`,
       "clean_restart: the running server does not support --from-agent. Nothing was stopped. Run clean_restart --server from a terminal outside the bot's session.",
+      `clean_restart: the running server did not confirm --from-agent for persona ${ref}. ` +
+        "Teardown did not start, but the server may have saved the request, so a relaunch within its Binding Window can still resume the Successor AD's Conversation. " +
+        "Read the Original AD's get and clean_restart.log before you retry or restart anything.",
     ])
+    // The uncertain line never advises a server restart, because the server may hold the saved request.
+    expect(lines[3]).not.toContain('--server')
     expect(lines.flatMap(sessionEndingCommandsIn)).toEqual([])
   })
 
@@ -1665,5 +1674,29 @@ describe('the precheck, handoff get and teardown bounds', () => {
     expect(handoffGetBoundMs(callMs)).toBe((PRECHECK_TRIES - 1) * PRECHECK_TRY_SPACING_MS)
     expect(precheckBoundMs(callMs)).toBe(precheckBoundMs(0))
     expect(teardownBoundMs(1, callMs)).toBe(teardownBoundMs(1, 0))
+  })
+
+  test.each(EXIT_TIMEOUTS.flatMap((e) => CALL_TIMEOUTS.map((c) => [e, c] as const)))(
+    'handoffBindingWindowMs(%p, %p, delay): whole-millisecond settings give the teardown bound plus the relaunch wait unchanged',
+    (exitTimeoutS, callMs) => {
+      for (const delayS of [0, 11, 61]) {
+        const sum = teardownBoundMs(exitTimeoutS, callMs) + cleanRestartRelaunchWaitMs(delayS)
+        if (!Number.isInteger(sum)) continue
+        expect(handoffBindingWindowMs(exitTimeoutS, callMs, delayS)).toBe(sum)
+      }
+    },
+  )
+
+  // Each case adds about half a millisecond to a whole-ms sum, so rounding up adds exactly one.
+  test.each([
+    ['exit_timeout', 120.0005, 1234, 11, teardownBoundMs(120, 1234) + cleanRestartRelaunchWaitMs(11) + 1],
+    ['session_restart_delay', 7, 1234, 61.0005, teardownBoundMs(7, 1234) + cleanRestartRelaunchWaitMs(61) + 1],
+  ] as const)('a fractional %s rounds the window up once to a positive safe integer', (_name, exitTimeoutS, callMs, delayS, expected) => {
+    const window = handoffBindingWindowMs(exitTimeoutS, callMs, delayS)
+    expect(window).toBe(expected)
+    expect(Number.isSafeInteger(window)).toBe(true)
+    const unrounded = teardownBoundMs(exitTimeoutS, callMs) + cleanRestartRelaunchWaitMs(delayS)
+    expect(window - unrounded).toBeGreaterThan(0)
+    expect(window - unrounded).toBeLessThan(1)
   })
 })

@@ -6,7 +6,7 @@
 import type { Persona, ServerSettings } from './config.ts'
 import { meetsAdFeatureVersion } from './ad-version-gate.ts'
 import { dialPersonaOperator, type ClearLatchDialAnswer, type ClearLatchRequest } from './clear-latch.ts'
-import { cleanRestartRelaunchWaitMs, teardownBoundMs } from './cli-teardown.ts'
+import { handoffBindingWindowMs } from './cli-teardown.ts'
 import { RESUME_FROM_MIN_VERSION } from './covered-delivery.ts'
 import type { HandoffBinding } from './handoff-binding.ts'
 import { handoffNotAppliedLine, type HandoffOutcomeSink } from './handoff-outcome.ts'
@@ -47,30 +47,45 @@ export function namedRestartAcknowledged(answer: ClearLatchDialAnswer, key: stri
 /** The server mints a lowercase UUIDv4 with crypto.randomUUID() for each handoff. */
 const HANDOFF_REQUEST_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 
+/** The route's answer to an unexpected failure, which can follow a committed binding. */
+const NAMED_RESTART_UNEXPECTED_FAILURE_STATUS = 500
+const NAMED_RESTART_UNEXPECTED_FAILURE_REASON = 'Internal Server Error'
+
+/**
+ * What an answer shows about the server. `refused`: it saved nothing.
+ * `legacy`: an older server, which saved nothing and marked an ordinary stop.
+ * `uncertain`: it may have saved the binding.
+ */
 export type HandoffAnswer =
   | { kind: 'accepted'; requestId: string }
   | { kind: 'refused'; reason: string }
-  | { kind: 'unsupported' }
+  | { kind: 'legacy' }
+  | { kind: 'uncertain' }
 
 /**
- * Only a complete echo authorizes a handoff stop. A key-only 200 may be
- * from an older server. Acceptance here proves neither adoption nor
- * report-in. The CLI uses the ID to find the server's outcome after the
- * relaunch wait. Only the ID or refusal reason leaves this parser.
+ * Only a complete echo authorizes a handoff stop. Acceptance here proves
+ * neither adoption nor report-in; the CLI uses the ID to find the server's
+ * outcome after the relaunch wait. A non-200 with a reason is a refusal,
+ * except a 500 other than the failed write's: the route answers an unexpected
+ * failure with 500 after it may have saved. Only a key-only 200 shows an older
+ * server. Only the ID or refusal reason leaves this parser.
  */
 export function parseHandoffAnswer(answer: ClearLatchDialAnswer, key: string, fromAgent: string): HandoffAnswer {
-  if (typeof answer?.body !== 'string' || typeof answer.status !== 'number') return { kind: 'unsupported' }
+  const uncertain = { kind: 'uncertain' } as const
+  if (typeof answer?.body !== 'string' || typeof answer.status !== 'number') return uncertain
   let body: unknown
-  try { body = JSON.parse(answer.body) } catch { return { kind: 'unsupported' } }
-  if (!body || typeof body !== 'object' || Array.isArray(body)) return { kind: 'unsupported' }
-  const { ok, persona, from_agent, request_id, error } = body as Record<string, unknown>
+  try { body = JSON.parse(answer.body) } catch { return uncertain }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return uncertain
+  const fields = body as Record<string, unknown>
+  const { ok, persona, from_agent, request_id, error } = fields
   if (answer.status !== 200) {
-    return typeof error === 'string' && error.trim() !== ''
-      ? { kind: 'refused', reason: error }
-      : { kind: 'unsupported' }
+    if (typeof error !== 'string' || error.trim() === '') return uncertain
+    if (answer.status === NAMED_RESTART_UNEXPECTED_FAILURE_STATUS && error !== HANDOFF_RESTART_WRITE_FAILED_REASON) return uncertain
+    return { kind: 'refused', reason: error }
   }
-  if (ok !== true || persona !== key || from_agent !== fromAgent ||
-      typeof request_id !== 'string' || !HANDOFF_REQUEST_ID.test(request_id)) return { kind: 'unsupported' }
+  if (ok !== true || persona !== key) return uncertain
+  if (!Object.hasOwn(fields, 'from_agent') && !Object.hasOwn(fields, 'request_id')) return { kind: 'legacy' }
+  if (from_agent !== fromAgent || typeof request_id !== 'string' || !HANDOFF_REQUEST_ID.test(request_id)) return uncertain
   return { kind: 'accepted', requestId: request_id }
 }
 
@@ -124,8 +139,7 @@ function saveNamedRestartHandoff(key: string, fromAgent: string, deps: NamedRest
     fromAgent,
     requestId: crypto.randomUUID(),
     acknowledgedAt: new Date(deps.now()).toISOString(),
-    windowMs: teardownBoundMs(settings.exit_timeout, settings.agent_director_call_timeout_ms)
-      + cleanRestartRelaunchWaitMs(settings.session_restart_delay),
+    windowMs: handoffBindingWindowMs(settings.exit_timeout, settings.agent_director_call_timeout_ms, settings.session_restart_delay),
   }
   const saved = deps.handoffStore.putHandoffBinding(key, binding)
   if (saved.outcome === 'failed') {
@@ -185,6 +199,6 @@ export async function handleNamedRestart(req: Request, remoteAddress: string | n
       : { ok: true, persona: persona.key })
   } catch (err) {
     logNamedRestartFailure(deps, namedRestartIntentFailedLine(persona, describeThrownValue(err)))
-    return json(500, { error: 'Internal Server Error' })
+    return json(NAMED_RESTART_UNEXPECTED_FAILURE_STATUS, { error: NAMED_RESTART_UNEXPECTED_FAILURE_REASON })
   }
 }

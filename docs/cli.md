@@ -74,17 +74,17 @@ The command stops nothing and exits 1 for an unknown target, no running server o
 
 After the [precheck](#precheck-before-stopping-bots), the CLI needs a PID-matching `server.port` and the server's acknowledgement for every supported target before stopping any. It connects directly to `127.0.0.1`, ignoring proxies, with 30 seconds per bot in configuration order. The server must listen on `127.0.0.1` or `0.0.0.0`.
 
-A missing acknowledgement stops nothing and exits 1. Acknowledgement exempts only the current launch's intentional stop from resume failure counting, even if the CLI dies, and leaves any [resume-outcome hold](../skills/debug-slack-channel-bots/SKILL.md#an-unobserved-connected-resume-outcome) in place.
-
-The CLI protects each bot's next launch during [teardown](#what-the-command-prints-when-a-bot-cant-be-stopped), then waits for stopped bots to return, up to 90 s or `session_restart_delay` plus 30 s, whichever is longer.
+A missing acknowledgement stops nothing and exits 1. Acknowledgement exempts only the current launch's intentional stop from resume failure counting, even if the CLI dies, and leaves any [resume-outcome hold](../skills/debug-slack-channel-bots/SKILL.md#an-unobserved-connected-resume-outcome) in place. The CLI protects each bot's next launch during [teardown](#what-the-command-prints-when-a-bot-cant-be-stopped), then waits for stopped bots to return, up to 90 s or `session_restart_delay` plus 30 s, whichever is longer.
 
 An ordinary named restart reports each stopped bot's relaunch or missed deadline on the terminal and in `clean_restart.log`. It exits 0 only if every named bot is supported, stopped successfully and seen live again. See [named restart diagnostics](../skills/debug-slack-channel-bots/SKILL.md#clean_restart-bot-the-named-bots).
 
 #### Handoff Restart
 
-`--from-agent` is for Claude Code Personas, the only Personas this release supports. Choose one persona by name or key and give the [agent-director](agent-director.md#handoff-restart) (AD) ID of an independent agent, the **Successor**. A Conversation ID won't work.
+`--from-agent` is for Claude Code Personas, the only Personas this release supports. Choose one persona by name or key and give the [agent-director](agent-director.md#handoff-restart) (AD) ID of an independent agent, the **Successor**, not a Conversation ID. An ID may start with `-`; write one that is `--server`, `--from-agent` or starts with `--from-agent=` as `--from-agent=<agent id>`.
 
 The persona keeps its Slack identity, configuration and AD identity (the **Original**). It continues the Successor's Conversation using the Original's stored prompt, without importing the Successor's settings or prompt arguments. Supplying the persona's own ID (`cscb_<key>`) gives an ordinary named restart.
+
+The Successor must be a Claude Code agent outside CSCB in the Original's AD store, with the same working directory and account folder, and a current session whose transcript exists and isn't empty. AD checks the agent type, folders and transcript only at relaunch; if one fails, the persona resumes its own Conversation instead.
 
 1. After [confirming changes](reload.md#when-next-launch-and-server-wide-changes-take-effect), apply any waiting model, effort or account-folder change with an ordinary `clean_restart <bot>`. Keep `resume_enabled` on.
 2. Quiet both agents. Finish any turns, resolve open permission prompts and stop typing into either session.
@@ -94,7 +94,9 @@ The persona keeps its Slack identity, configuration and AD identity (the **Origi
 
 If the Original exits early, run the handoff immediately. [Automatic relaunch](server-settings.md#server-wide-settings) can deliver queued messages to its old Conversation first. Work in flight has the usual named restart limits, so parts of one split message can reach both Conversations.
 
-[Refusals before teardown](../skills/debug-slack-channel-bots/SKILL.md#handoff-restart-refusals) stop nothing and exit 1. The [handoff result](../skills/debug-slack-channel-bots/SKILL.md#handoff-restart-results) replaces the ordinary relaunch line on the terminal and in `clean_restart.log`, with exit 0 only for a completed handoff and a successful named restart. If the CLI did not see completion, it exits 1 even though a slow relaunch can finish later.
+[Refusals before teardown](../skills/debug-slack-channel-bots/SKILL.md#handoff-restart-refusals) stop nothing and exit 1. A server refusal gives its reason and means nothing was saved; only an older server's reply asks for `clean_restart --server`. If the server doesn't confirm the request, it may still be saved for a relaunch within its window, so read the Original AD's `get` and `clean_restart.log` before you retry or restart anything.
+
+The [handoff result](../skills/debug-slack-channel-bots/SKILL.md#handoff-restart-results) replaces the ordinary relaunch line on the terminal and in `clean_restart.log`, with exit 0 only for a completed handoff and a successful named restart. If the CLI did not see completion, it exits 1 even though a slow relaunch can finish later.
 
 Stopping the calling persona ends the CLI before it can report. In that case, or if the CLI was killed, check `clean_restart.log` for a server outcome and [inspect the Original AD's `get`](../skills/debug-slack-channel-bots/SKILL.md#handoff-restart-results) for state, current `session_id` and, if needed, `prior_sessions`. Logging is best effort, and even `accepted` alone cannot confirm that the persona reported in.
 
@@ -133,7 +135,7 @@ Ends one persona's hold on the running server, whichever of these held it: a *He
 claude-slack-channel-bots clear-latch <persona>
 ```
 
-`<persona>` is the persona's name or its key in the configuration the server runs; quote a name with spaces for your shell. Only that persona's hold is cleared.
+`<persona>` is the persona's name or its key in the configuration the server runs; quote a name with spaces for your shell. Only that persona's hold is cleared. It needs no agent-director, reads no configuration file and writes or removes no file.
 
 Use it once a human has resolved the hold's cause through the "Operator actions" section of agent-director's README: it brings the persona back at once instead of at the server's own check every 2 minutes, and it ends a hold that check cannot clear, such as one on a description the server does not recognise. It is for a human only: no bot is offered it. No restart is needed. The connected-resume outcome hold has no automatic check: after review, explicitly clear it to retry the retained conversation.
 
@@ -146,8 +148,6 @@ It reaches the server at `127.0.0.1`, at the port the running server recorded in
 On any other `bind` the command cannot reach the server. An ordinary reported-in observation can still clear a *Held: launch start not recorded* hold without that listener; see [how that hold clears](../skills/debug-slack-channel-bots/SKILL.md#a-persona-posts-a-held-launch-start-not-recorded-notice).
 
 The connected-resume outcome hold stays held even after incidental live evidence. For other automatically checked latch kinds, a hold ends only by the server's own check every 2 minutes, by the persona's teardown (removing it, or a destructive change to it), or by a server restart, which drops every hold.
-
-It needs no agent-director, reads no configuration file and writes or removes no file.
 
 ---
 

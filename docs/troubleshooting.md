@@ -100,8 +100,6 @@ Covered reconnect handles a missing or never-written current transcript by bring
 
 **Delivery notices or delivery diagnostic lines** For *Message not saved* or [`queue-unwritable`](../skills/debug-slack-channel-bots/SKILL.md#queue-unwritable), fix storage; for [Delivery stuck](#delivery-stuck), check the named stall reason; for [Held legacy input](#held-legacy-input), follow its receipt or unknown-outcome status; for *Message not taken in*, follow its remedy; for *Messages waiting*, resolve the persona's state; for *Queue record unreadable*, preserve its file and ask the senders to resend. Accepted messages stay queued unless an operator abandons the head; *Message not delivered* reports that action. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-delivery-notices-or-delivery-diagnostic-lines).
 
-Short down or restart-transient waits can be silent for the 2-minute default `messages_waiting_grace_period`; operator holds remain immediate. See [Messages waiting](../skills/debug-slack-channel-bots/SKILL.md#messages-waiting).
-
 **One stuck message blocks every later message** A human checks the terminal and resolves any draft first; the operator can stop CSCB's delivery of the first eligible item, including an unresolved Post Hold, while retaining its text/history. Memory Holds cannot be abandoned. For any item already handed to agent-director or whose admission is unknown, the notice says CSCB stopped delivering it and it may still arrive. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-one-stuck-message-blocks-every-later-message).
 
 **Delivery order changed** The named message may arrive after a later message; CSCB keeps it for delivery. Check the affected requests in `server.log` and avoid sending a duplicate. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-delivery-order-changed).
@@ -154,11 +152,9 @@ Short down or restart-transient waits can be silent for the 2-minute default `me
 
 **`clean_restart` or `stop --stop-bots` exits non-zero with `nothing was stopped`** Fix the named precheck failure before retrying; the server and bots remain running. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-clean_restart-or-stop---stop-bots-exits-non-zero-with-nothing-was-stopped).
 
-**`clean_restart` exits 2 with `Usage:`** Use `--server` alone, name one or more bots, or use `clean_restart <bot> --from-agent <agent id>` with exactly one bot and a nonempty agent ID. Usage errors stop nothing. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-clean_restart-exits-2-with-usage).
+**`clean_restart` exits 2 with `Usage:`** Use `--server` alone, name one or more bots, or use `clean_restart <bot> --from-agent <agent id>` with exactly one bot and a nonempty agent ID, written `--from-agent=<agent id>` when the ID is itself a `clean_restart` flag. Usage errors stop nothing. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-clean_restart-exits-2-with-usage).
 
-For a refused or unsupported `clean_restart <bot> --from-agent <agent id>`, read the named refusal in `clean_restart.log` and follow its [recovery steps](../skills/debug-slack-channel-bots/SKILL.md#handoff-restart-refusals).
-
-For [handoff results](../skills/debug-slack-channel-bots/SKILL.md#handoff-restart-results), including missing output when the bot restarts itself or the CLI is killed, check `clean_restart.log` and the Original AD's `get` for its state and current session.
+For a `clean_restart <bot> --from-agent <agent id>` that stopped nothing, follow its [line](../skills/debug-slack-channel-bots/SKILL.md#handoff-restart-refusals): a server refusal saved nothing, only an older server's reply calls for `clean_restart --server`, and an unconfirmed request may still be saved. For that line, for [handoff results](../skills/debug-slack-channel-bots/SKILL.md#handoff-restart-results) and for missing output after the bot restarts itself or the CLI is killed, read `clean_restart.log` and the Original AD's `get` before you retry or restart anything.
 
 **The server and every bot are down after `clean_restart --server` run from a bot** Start from a separate terminal with `claude-slack-channel-bots start`; `clean_restart --server` must also run outside a bot's session. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-the-server-and-every-bot-are-down-after-clean_restart---server-run-from-a-bot).
 

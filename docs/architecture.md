@@ -4224,8 +4224,9 @@ A failed precheck prints its lines and exits 1 the same way (stderr only: no `se
 | `clean_restart --server` | Whole fleet, steps 1–9 below; `--server` must stand alone |
 | `clean_restart <bot>…` | One or more bot names or keys, the [named-bots form](#clean_restart-bot-the-named-bots) |
 | `clean_restart <bot> --from-agent <agent id>` | Exactly one bot, followed by the option and one agent ID |
+| `clean_restart <bot> --from-agent=<agent id>` | The same, with the ID taken literally from everything after the first `=` |
 
-Bot arguments and the agent ID must be nonempty and must not start with `-`. Any other form, including no arguments, a missing value, multiple bots with `--from-agent` or a combination with `--server`, prints `CLEAN_RESTART_USAGE` on stderr and exits 2 with nothing loaded, built or stopped.
+Bot arguments must be nonempty and must not start with `-`. The agent ID must be nonempty; in the separate form it is taken literally, even when it starts with `-`, unless it is a reserved switch (`--server`, `--from-agent` or anything starting with `--from-agent=`), which only the joined form can pass. Any other form, including no arguments, a missing value, a repeated option, multiple bots with `--from-agent` or a combination with `--server`, prints `CLEAN_RESTART_USAGE` on stderr and exits 2 with nothing loaded, built or stopped.
 
 After the ordinary initialization and precheck, a supplied ID equal to the selected persona's own `personaInstanceId(key)` takes the ordinary named restart path: identical request, output and exit, with no Source lookup or handoff feature check. A distinct ID takes the handoff checks below.
 
@@ -4394,9 +4395,17 @@ The named-bots form selects only the requested bots and leaves the server runnin
 
    `parseHandoffAnswer` (`src/clean-restart-intent.ts`) validates the reply. `requestNamedRestart` keeps the request ID, `fromAgent`, the two pre-request session IDs (`originalSessionId`, `sourceSessionId`) and the listener's log path in `approval.handoff`. ACK authorizes teardown only.
 
-   For a handoff, a non-200 response with a nonblank string `error` prints the safely rendered server refusal. Every other unacknowledged result, including a key-only 200, malformed reply, failed dial, timeout or missing/stale listener record, uses `HANDOFF_NOT_SUPPORTED_LINE` and its `clean_restart --server` remedy. Both paths exit 1 without teardown; ordinary requests retain `namedRestartNotAcknowledgedLine`.
+   For a handoff, `parseHandoffAnswer` classifies every unacknowledged answer by what the server may already have committed, because the route saves the binding before it answers:
 
-   The handoff request line is logged once at dispatch to `clean_restart.log`; check and server refusals and the unsupported line use the fatal path, reaching that log and the terminal once. Untrusted IDs and reasons are redacted, capped and quoted by the builders in `src/cli-teardown.ts`; if redirect fails, output stays on the terminal. See [Handoff restart refusals](../skills/debug-slack-channel-bots/SKILL.md#handoff-restart-refusals) for the diagnostics.
+   | Answer | Class and line |
+   |---|---|
+   | Non-200 with a nonempty string `error`, except a 500 other than `HANDOFF_RESTART_WRITE_FAILED_REASON` | Refused; nothing was saved. `handoffServerRefusalLine` quotes the reason. |
+   | 200 with `ok: true` and the exact key, and neither a `from_agent` nor a `request_id` property | Legacy; an older server saved no binding but marked the stop. `HANDOFF_NOT_SUPPORTED_LINE` names `clean_restart --server`. |
+   | Anything else: a failed dial or timeout, an unreadable or malformed body, a wrong echo, a non-200 without a reason, or the catch path's 500 `Internal Server Error`, which can follow a committed binding | Uncertain. `handoffUncertainLine` says teardown did not start, the request may be saved for a relaunch within its Binding Window, and to read the Original AD's `get` and `clean_restart.log`; it never advises a server restart. |
+
+   With no running server's PID-matching listener record, no request is sent and the line stays `namedRestartNotAcknowledgedLine`, as for ordinary requests. Every path exits 1 without teardown.
+
+   The handoff request line is logged once at dispatch to `clean_restart.log`; check and server refusals and the legacy and uncertain lines use the fatal path, reaching that log and the terminal once. Untrusted IDs and reasons are redacted, capped and quoted by the builders in `src/cli-teardown.ts`; if redirect fails, output stays on the terminal. See [Handoff restart refusals](../skills/debug-slack-channel-bots/SKILL.md#handoff-restart-refusals) for the diagnostics.
 
    All selected keys must ACK before any teardown. Each request keeps the `NAMED_RESTART_WAIT_MS` (30 s) bound, adding at most 30 s per selected key before the existing teardown bound, with no AD call or request retry.
 
@@ -5607,8 +5616,8 @@ The one line the test-only `test_timer_overrides` block writes, to the standard 
 
 | Line | Meaning |
 |---|---|
-| `[slack] clean_restart: the running server did not acknowledge the named restart; no bots were stopped` | `namedRestartNotAcknowledgedLine`: CLI exits 1 before teardown; terminal and `clean_restart.log` only, no response body or argument echo |
-| `[slack] named restart notification for persona "<name>" (key=<key>) failed: <failure>` | `namedRestartIntentFailedLine`: internal notification failure; `<failure>` uses `describeThrownValue`, and the route returns fixed HTTP 500. A committed binding survives a subsequent mark failure; see the [endpoint's persistence contract](#post-named-restart) and [diagnostic remedy](../skills/debug-slack-channel-bots/SKILL.md#clean_restart-bot-the-named-bots). |
+| `[slack] clean_restart: the running server did not acknowledge the named restart; no bots were stopped` | `namedRestartNotAcknowledgedLine`: CLI exits 1 before teardown; terminal and `clean_restart.log` only, no response body or argument echo. A handoff gives it only with no running server's listener record; its other unacknowledged answers get the [handoff lines](#clean_restart-event-12) |
+| `[slack] named restart notification for persona "<name>" (key=<key>) failed: <failure>` | `namedRestartIntentFailedLine`: internal notification failure; `<failure>` uses `describeThrownValue`, and the route returns fixed HTTP 500. A committed binding survives a subsequent mark failure, so a handoff CLI prints `handoffUncertainLine` for this answer; see the [endpoint's persistence contract](#post-named-restart) and [diagnostic remedy](../skills/debug-slack-channel-bots/SKILL.md#clean_restart-bot-the-named-bots). |
 
 Fixed handoff refusal reasons and remedies are in [Handoff Restart server refusals](../skills/debug-slack-channel-bots/SKILL.md#handoff-restart-server-refusals); replaced/cleared outcomes use the [shared discard lines](#server-handoff-outcome-lines).
 
@@ -6246,11 +6255,11 @@ After the body read, decision, write, mark and response construction form one sy
 
 A failed put returns 500 with `Could not save the Handoff Binding; acknowledgement refused`, installs no new binding in memory, preserves the prior one there, marks nothing and emits no replacement outcome. The supplied failure line is logged once; [the record's failed-rollback qualification](#retired-keysjson-state_dirretired-keysjson) explains why disk can differ.
 
-If marking throws after a committed put, the new binding stays and the route returns 500 with `Internal Server Error`, logging the sanitized `namedRestartIntentFailedLine`. There is no compensating write or extra line; an earlier binding's replacement line stands. A later eligible launch within the window may therefore use the binding even after the caller saw 500.
+If marking throws after a committed put, the new binding stays and the route returns 500 with `Internal Server Error`, logging the sanitized `namedRestartIntentFailedLine`. There is no compensating write or extra line; an earlier binding's replacement line stands. A later eligible launch within the window may therefore use the binding even after the caller saw 500, so the CLI reads this answer as uncertain, not as a refusal.
 
 An ordinary valid request bypasses handoff admission and clears only the same key's current binding before marking. Failed clear logs its supplied failure once and leaves the binding absent in this server's memory while ordinary marking/answering proceed. Committed replacement and ordinary clear report the old binding through the [shared discard rules](#server-handoff-outcome-lines): an expired binding gets the window reason instead of replaced/cleared.
 
-The Binding Window is `teardownBoundMs` plus `cleanRestartRelaunchWaitMs` ([bound helpers](../src/cli-teardown.ts)), computed from settings in effect at acknowledgement and stored with the injected wall-clock time. The [lazy window check](#retired-keysjson-state_dirretired-keysjson) admits `acknowledgement ≤ now < acknowledgement + window`, treats a future acknowledgement as expired and arms no timer.
+The Binding Window is `teardownBoundMs` plus `cleanRestartRelaunchWaitMs`, rounded up once to a whole millisecond by `handoffBindingWindowMs` ([bound helpers](../src/cli-teardown.ts)), computed from settings in effect at acknowledgement and stored with the injected wall-clock time. The rounding lets fractional `exit_timeout` or `session_restart_delay` seconds produce a window the store accepts, because the store keeps its positive-safe-integer rule. The [lazy window check](#retired-keysjson-state_dirretired-keysjson) admits `acknowledgement ≤ now < acknowledgement + window`, treats a future acknowledgement as expired and arms no timer.
 
 The durable request survives loss of the CLI; it proves neither adoption nor [relaunch](#auto-restart). This route stops nothing, releases no hold, adds no wait/retry and touches only the named persona; the [CLI's bounded acknowledgement phase](#clean_restart-bot-the-named-bots) remains separate. Refusal bodies contain no raw request, exception or AD text; structured source/request diagnostics use the [shared rendering and best-effort logs](#retired-key-record-lines).
 

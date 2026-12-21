@@ -17,12 +17,14 @@ import { cleanRestartRelaunchWaitMs, teardownBoundMs } from '../src/cli-teardown
 import type { PersonaConfig } from '../src/config.ts'
 import { createConflictLatch, LATCH_CASE_RESUME_OUTCOME_UNOBSERVED, latchRowStateRead, REFUSED_OPERATION_NONE } from '../src/conflict-latch.ts'
 import { RESUME_FROM_MIN_VERSION } from '../src/covered-delivery.ts'
-import type { HandoffBinding } from '../src/handoff-binding.ts'
+import { isHandoffBindingInWindow, type HandoffBinding } from '../src/handoff-binding.ts'
 import { createHandoffOutcomeSink, HANDOFF_OUTCOME_LOG_FILE_NAME, handoffNotAppliedLine } from '../src/handoff-outcome.ts'
 import { INTERJECT_BODY_CAP_BYTES } from '../src/interject.ts'
 import { appendLogLine } from '../src/logging.ts'
 import { describeThrownValue, MAX_LOGGED_MESSAGE_LENGTH } from '../src/persona-connection-errors.ts'
-import { loadRetiredKeyStore, retiredKeysPath, RETIRED_KEY_CAUSE_REMOVED } from '../src/retired-keys.ts'
+import {
+  loadRetiredKeyStore, retiredKeysCannotPutHandoffLine, retiredKeysPath, RETIRED_KEY_CAUSE_REMOVED, RETIRED_KEYS_WRITE_FAILED, RETIRED_KEYS_WRITTEN,
+} from '../src/retired-keys.ts'
 import { _resetInFlightLaunches, _resetRetiredKeyStore, markResumeIntentionallyStopped, retiredKeyReadingOf, setConflictLatch, setRetiredKeyStore, unreportedResumeFallbackFor } from '../src/session-manager.ts'
 import { makeStubCallLog, makeStubClient } from './test-helpers/agent-director-stub.ts'
 import { DEV_PLACEHOLDER_VERSION, DEV_UNPARSEABLE_VERSION, OLD_AD_VERSION } from './test-helpers/agent-director-versions.ts'
@@ -350,7 +352,9 @@ describe('named restart admission', () => {
 })
 
 describe('named restart durable acknowledgement and discard composition', () => {
-  test.each([' source with spaces ', ' ', 'unknown-ad-row', 'row\nwith\rcontrols', fakeToken(BOT_TOKEN_PREFIX, 'source')])(
+  // The CLI passes an ID that starts with '-' or equals a clean_restart flag as written.
+  test.each([' source with spaces ', ' ', 'unknown-ad-row', 'row\nwith\rcontrols', fakeToken(BOT_TOKEN_PREFIX, 'source'),
+    '-abc', '--server', '--from-agent', '--from-agent=x', '-a=b'])(
     'an arbitrary nonempty source is echoed and stored exactly without AD validation', async source => {
       const h = rig({ empty: true })
       const { response, body } = await h.answer(handoffRequest(source))
@@ -395,6 +399,57 @@ describe('named restart durable acknowledgement and discard composition', () => 
     expect(handoffLines(h.dir)).toEqual(h.outcomes)
   })
 
+  // Each setting adds half a millisecond to a whole-ms window, so its saved
+  // window is one millisecond more than the same window with whole settings.
+  test.each([
+    ['exit_timeout', { exit_timeout: 120.0005 }, (call: number, delay: number, _exit: number) =>
+      teardownBoundMs(120, call) + cleanRestartRelaunchWaitMs(delay) + 1],
+    ['session_restart_delay', { session_restart_delay: 61.0005 }, (call: number, _delay: number, exit: number) =>
+      teardownBoundMs(exit, call) + cleanRestartRelaunchWaitMs(61) + 1],
+  ] as const)('a fractional %s is acknowledged with a window rounded up once to a whole millisecond that reloads and expires there', async (_name, fraction, oracle) => {
+    const h = rig({ empty: true })
+    const config = h.deps.getPersonaConfig() as PersonaConfig
+    const settings = { ...config, exit_timeout: 7, agent_director_call_timeout_ms: 1234, session_restart_delay: 11, ...fraction }
+    h.apply(settings)
+    const unrounded = teardownBoundMs(settings.exit_timeout, settings.agent_director_call_timeout_ms) + cleanRestartRelaunchWaitMs(settings.session_restart_delay)
+    expect(Number.isInteger(unrounded)).toBe(false)
+    const windowMs = oracle(settings.agent_director_call_timeout_ms, settings.session_restart_delay, settings.exit_timeout)
+    expect(windowMs - unrounded).toBeGreaterThan(0)
+    expect(windowMs - unrounded).toBeLessThan(1)
+
+    const { response, body } = await h.answer(handoffRequest())
+    expect(response.status).toBe(200)
+    const expected = { fromAgent: 'source-agent', requestId: requestId(body), acknowledgedAt: new Date(ACK_MS).toISOString(), windowMs }
+    expect(h.marks).toEqual([{ key: persona.key, memory: expected, disk: expected }])
+    expect(h.failureLines).toEqual([])
+    expect(h.logs).toEqual([])
+    expect(readFileSync(retiredKeysPath(h.dir), 'utf8')).toContain(`"window_ms": ${windowMs}`)
+
+    // The record's validator still refuses the unrounded window.
+    expect(h.store.putHandoffBinding(peer.key, { ...expected, windowMs: unrounded })).toEqual({
+      outcome: RETIRED_KEYS_WRITE_FAILED, failureLine: retiredKeysCannotPutHandoffLine(peer.key, JSON.stringify(retiredKeysPath(h.dir)), ': invalid binding'),
+    })
+    expect(readHandoffBindings(h.dir)?.get(persona.key)).toEqual(expected)
+
+    // A restart reads the saved window back and judges it at whole milliseconds.
+    // The peer's one-minute fixture binding is past its window at both ticks.
+    const lastInWindow = ACK_MS + windowMs - 1
+    expect([isHandoffBindingInWindow(expected, lastInWindow), isHandoffBindingInWindow(expected, lastInWindow + 1)]).toEqual([true, false])
+    for (const [at, kept] of [[lastInWindow, true], [lastInWindow + 1, false]] as const) {
+      const reloadLogs: string[] = []
+      const reloaded = loadRetiredKeyStore(h.dir, { log: line => reloadLogs.push(line), now: () => at })
+      if (reloaded.kind !== 'loaded') throw new Error('the saved record did not reload')
+      expect(reloaded.store.handoffBinding(persona.key)).toEqual(expected)
+      const startup = reloaded.store.discardHandoffBindingsAtStart(new Set([persona.key, peer.key]), at)
+      expect(startup.outcome).toBe(RETIRED_KEYS_WRITTEN)
+      expect(startup.discarded.filter(discard => discard.key === persona.key))
+        .toEqual(kept ? [] : [{ key: persona.key, binding: expected, at, reason: 'past-window' }])
+      expect(reloaded.store.handoffBinding(persona.key)).toEqual(kept ? expected : undefined)
+      expect(readHandoffBindings(h.dir)?.get(persona.key)).toEqual(kept ? expected : undefined)
+      expect(reloadLogs).toEqual([])
+    }
+  })
+
   test.each(['before-rename', 'restored', 'double-fault'] as const)('failed put (%s) refuses without marking or discarding the old binding', async fault => {
     const h = rig()
     const before = readFileSync(retiredKeysPath(h.dir))
@@ -403,6 +458,8 @@ describe('named restart durable acknowledgement and discard composition', () => 
     const { response, body } = await h.answer(handoffRequest(sentinelInMessage('failed-put-source')))
     expect(response.status).toBe(500)
     expect(body).toEqual({ error: HANDOFF_RESTART_WRITE_FAILED_REASON })
+    expect(parseHandoffAnswer({ status: response.status, body: JSON.stringify(body) }, persona.key, sentinelInMessage('failed-put-source')))
+      .toEqual({ kind: 'refused', reason: HANDOFF_RESTART_WRITE_FAILED_REASON })
     expect(h.marks).toEqual([])
     expect(h.removes).toEqual([])
     expect(h.outcomes).toEqual([])
@@ -437,6 +494,8 @@ describe('named restart durable acknowledgement and discard composition', () => 
     expect(h.outcomes).toEqual(replacement)
     expect(handoffLines(h.dir)).toEqual(replacement)
     expect(h.logs).toEqual([...replacement, namedRestartIntentFailedLine(persona, describeThrownValue(h.failure))])
+    // The request was saved, so the CLI reads this answer as uncertain, not as a refusal.
+    expect(parseHandoffAnswer({ status: response.status, body: JSON.stringify(body) }, persona.key, 'source-agent')).toEqual({ kind: 'uncertain' })
   })
 
   test.each([
@@ -681,10 +740,25 @@ describe('handoff acknowledgement', () => {
     expect(parse({ status: 200, body })).toEqual({ kind: 'accepted', requestId: id })
   })
 
-  test('an older server’s key-only acknowledgement authorizes only an ordinary restart', () => {
-    const answer = { status: 200, body: JSON.stringify({ ok: true, persona: persona.key }) }
+  test.each([
+    ['key-only', { ok: true, persona: persona.key }],
+    ['key-only with an unknown field', { ok: true, persona: persona.key, ignored: sentinelInMessage('extra') }],
+  ])('an older server’s %s acknowledgement authorizes only an ordinary restart and reads as legacy', (_label, fields) => {
+    const answer = { status: 200, body: JSON.stringify(fields) }
     expect(namedRestartAcknowledged(answer, persona.key)).toBe(true)
-    expect(parse(answer)).toEqual({ kind: 'unsupported' })
+    expect(parse(answer)).toEqual({ kind: 'legacy' })
+  })
+
+  // Only the exact legacy form reads as legacy; a near miss may come from a server that saved the request.
+  test.each([
+    ['false ok', { ok: false, persona: persona.key }],
+    ['different key', { ok: true, persona: peer.key }],
+    ['missing key', { ok: true }],
+    ['source only', { ok: true, persona: persona.key, from_agent: source }],
+    ['request ID only', { ok: true, persona: persona.key, request_id: requestId }],
+    ['null source and request ID', { ok: true, persona: persona.key, from_agent: null, request_id: null }],
+  ])('a key-only near miss (%s) is uncertain', (_label, fields) => {
+    expect(parse({ status: 200, body: JSON.stringify(fields) })).toEqual({ kind: 'uncertain' })
   })
 
   // Change one field at a time. JSON.stringify drops properties whose value is undefined.
@@ -709,8 +783,8 @@ describe('handoff acknowledgement', () => {
     ['wrong UUID variant', { request_id: requestId.replace('-8f07-', '-cf07-') }],
     ['uppercase UUID', { request_id: requestId.toUpperCase() }],
     ['trailing text', { request_id: requestId + ' ' }],
-  ] as const)('%s cannot authorize a handoff', (_label, change) => {
-    expect(parse({ status: 200, body: JSON.stringify({ ...echo, ...change }) })).toEqual({ kind: 'unsupported' })
+  ] as const)('%s cannot authorize a handoff and is uncertain', (_label, change) => {
+    expect(parse({ status: 200, body: JSON.stringify({ ...echo, ...change }) })).toEqual({ kind: 'uncertain' })
   })
 
   test.each([
@@ -729,13 +803,27 @@ describe('handoff acknowledgement', () => {
     ['non-JSON failure', { status: 503, body: 'unavailable' }],
     ['blank reason', { status: 409, body: '{"error":"  "}' }],
     ['non-string reason', { status: 409, body: '{"error":["busy"]}' }],
-  ] as const)('%s gives the unsupported result', (_label, answer) => {
-    expect(parse(answer)).toEqual({ kind: 'unsupported' })
+    ['JSON-RPC error object', { status: 404, body: '{"jsonrpc":"2.0","error":{"code":-32601,"message":"Not found"},"id":null}' }],
+    ['unexpected failure after a save', { status: 500, body: '{"error":"Internal Server Error"}' }],
+    ['any other 500 reason', { status: 500, body: '{"error":"busy"}' }],
+  ] as const)('%s gives the uncertain result', (_label, answer) => {
+    expect(parse(answer)).toEqual({ kind: 'uncertain' })
   })
 
   test('a non-200 refusal keeps its reason for rendering even alongside a complete echo', () => {
     const reason = 'another restart is pending'
     const body = JSON.stringify({ ...echo, error: reason, ignored: sentinelInMessage('extra') })
     expect(parse({ status: 409, body })).toEqual({ kind: 'refused', reason })
+  })
+
+  // The route's own refusals, each sent before anything is saved, keep their reasons.
+  test.each([
+    [400, 'Missing or invalid persona key'],
+    [404, 'Persona not found in the applied config'],
+    [409, HANDOFF_RESTART_RETIRED_KEY_REASON],
+    [500, HANDOFF_RESTART_WRITE_FAILED_REASON],
+    [503, 'Server is shutting down'],
+  ] as const)('a %i refusal keeps its reason', (status, reason) => {
+    expect(parse({ status, body: JSON.stringify({ error: reason }) })).toEqual({ kind: 'refused', reason })
   })
 })

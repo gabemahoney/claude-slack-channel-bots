@@ -17,7 +17,8 @@
  *                    the named personas, then exit only their instances,
  *                    leaving the running server to relaunch them, and report
  *                    each relaunch. A single bot may take `--from-agent <agent id>`
- *                    to request a handoff. Its own ID is an ordinary restart.
+ *                    or `--from-agent=<agent id>` to request a handoff. Its
+ *                    own ID is an ordinary restart.
  *                    With no argument it prints its usage line
  *                    (`CLEAN_RESTART_USAGE`) and exits 2. It does not detect
  *                    where it runs: `--server` run from a bot, or a list
@@ -267,6 +268,7 @@ import {
   handoffRequestLine,
   handoffResultOf,
   handoffServerRefusalLine,
+  handoffUncertainLine,
   onlyServerStoppedLine,
   pauseVerdictAfterLastTry,
   personaTeardownReportOf,
@@ -376,6 +378,7 @@ export const CLI_USAGE_LINES: readonly string[] = Object.freeze([
   'clean_restart flags:',
   `  ${CLEAN_RESTART_SERVER_FLAG}       Instead of naming bots: exit all managed sessions, then stop and start the server`,
   `  ${CLEAN_RESTART_FROM_AGENT_FLAG} <agent id>  After exactly one bot name or key: request that agent's conversation on relaunch`,
+  `  ${CLEAN_RESTART_FROM_AGENT_FLAG}=<agent id>  The same, for any ID, including one equal to a clean_restart flag`,
   '',
   `Warning: clean_restart ${CLEAN_RESTART_SERVER_FLAG} run from a bot, or clean_restart naming the calling bot, takes that bot down too`,
 ])
@@ -881,15 +884,31 @@ type CleanRestartForm =
   | { readonly kind: 'server' }
   | { readonly kind: 'bots'; readonly targets: readonly string[]; readonly fromAgent?: string }
 
+/** `--from-agent=<agent id>`: everything after the first `=` is the ID, so any ID can be given. */
+const CLEAN_RESTART_FROM_AGENT_PREFIX = `${CLEAN_RESTART_FROM_AGENT_FLAG}=`
+
+/**
+ * A separate value is literal, a leading `-` included, unless it is a
+ * `clean_restart` switch: that stays a missing value, a repeated option or
+ * `--server` alongside a bot. Pure.
+ */
+function isCleanRestartSwitch(arg: string): boolean {
+  return arg === CLEAN_RESTART_SERVER_FLAG || arg === CLEAN_RESTART_FROM_AGENT_FLAG || arg.startsWith(CLEAN_RESTART_FROM_AGENT_PREFIX)
+}
+
 /**
  * Count arguments before resolving names or dropping duplicates. A handoff
- * takes exactly one bot followed by the option and its value. Pure.
+ * takes exactly one bot followed by the option and its value, as two
+ * arguments or one `--from-agent=<agent id>`. Pure.
  */
 function cleanRestartFormOf(args: readonly string[]): CleanRestartForm | undefined {
   if (args.length === 1 && args[0] === CLEAN_RESTART_SERVER_FLAG) return { kind: 'server' }
-  if (args.length === 3 && args[1] === CLEAN_RESTART_FROM_AGENT_FLAG) {
-    const [target, , fromAgent] = args
-    if (!target || target.startsWith('-') || !fromAgent || fromAgent.startsWith('-')) return undefined
+  const [target, option, value] = args
+  let fromAgent: string | undefined
+  if (args.length === 3 && option === CLEAN_RESTART_FROM_AGENT_FLAG && value !== undefined && !isCleanRestartSwitch(value)) fromAgent = value
+  if (args.length === 2 && option?.startsWith(CLEAN_RESTART_FROM_AGENT_PREFIX)) fromAgent = option.slice(CLEAN_RESTART_FROM_AGENT_PREFIX.length)
+  if (fromAgent !== undefined) {
+    if (!target || target.startsWith('-') || !fromAgent) return undefined
     return { kind: 'bots', targets: [target], fromAgent }
   }
   if (args.length === 0 || args.some((arg) => arg === '' || arg.startsWith('-'))) return undefined
@@ -2092,7 +2111,8 @@ export function createCli(deps: CliDeps): CliHandlers {
     const stateDir = deps.resolveStateDir()
     const server = readServerPid(join(stateDir, 'server.pid'), deps)
     const record = server.kind === SERVER_PID_RUNNING ? readServerPortRecord(serverPortFilePath(stateDir), server.pid, deps) : undefined
-    const unacknowledged = { ok: false, line: handoff ? HANDOFF_NOT_SUPPORTED_LINE : namedRestartNotAcknowledgedLine() } as const
+    // No request is sent without a running server's port record, so nothing can have been saved.
+    const unacknowledged = { ok: false, line: namedRestartNotAcknowledgedLine() } as const
     if (!record?.ok) return unacknowledged
     const { port } = record.record
     if (handoff) {
@@ -2101,10 +2121,15 @@ export function createCli(deps: CliDeps): CliHandlers {
         console.error(handoffRequestLine(persona, handoff.fromAgent))
         return deps.dialNamedRestart(port, persona.key, handoff.fromAgent)
       }, NAMED_RESTART_WAIT_MS)
-      if (outcome.kind !== 'answered') return unacknowledged
-      const answer = parseHandoffAnswer(outcome.answer, persona.key, handoff.fromAgent)
-      if (answer.kind === 'refused') return { ok: false, line: handoffServerRefusalLine(persona, answer.reason) }
-      if (answer.kind === 'unsupported') return unacknowledged
+      // A lost, late or failed reply may follow the server's save.
+      const answer = outcome.kind === 'answered'
+        ? parseHandoffAnswer(outcome.answer, persona.key, handoff.fromAgent)
+        : { kind: 'uncertain' } as const
+      switch (answer.kind) {
+        case 'refused': return { ok: false, line: handoffServerRefusalLine(persona, answer.reason) }
+        case 'legacy': return { ok: false, line: HANDOFF_NOT_SUPPORTED_LINE }
+        case 'uncertain': return { ok: false, line: handoffUncertainLine(persona) }
+      }
       const logPath = join(stateDir, HANDOFF_OUTCOME_LOG_FILE_NAME)
       return { ok: true, handoff: { ...handoff, requestId: answer.requestId, logPath } }
     }

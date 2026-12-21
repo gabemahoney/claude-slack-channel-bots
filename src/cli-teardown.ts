@@ -996,6 +996,19 @@ export function cleanRestartRelaunchWaitMs(sessionRestartDelaySeconds: number): 
   return Math.max(CLEAN_RESTART_RELAUNCH_WAIT_MS, delayMs + CLEAN_RESTART_RELAUNCH_MARGIN_MS)
 }
 
+/**
+ * A Handoff Binding's window, in ms: {@link teardownBoundMs} plus
+ * {@link cleanRestartRelaunchWaitMs}, rounded up once to a whole millisecond.
+ * A fractional `exit_timeout` or `session_restart_delay` is valid, and the
+ * retired-key record stores only a positive safe integer. The CLI's own waits
+ * keep their unrounded bounds. Pure; never throws.
+ */
+export function handoffBindingWindowMs(
+  exitTimeoutSeconds: number, callTimeoutMs: number, sessionRestartDelaySeconds: number,
+): number {
+  return Math.ceil(teardownBoundMs(exitTimeoutSeconds, callTimeoutMs) + cleanRestartRelaunchWaitMs(sessionRestartDelaySeconds))
+}
+
 // ---------------------------------------------------------------------------
 // Lines
 // ---------------------------------------------------------------------------
@@ -1358,10 +1371,26 @@ export function handoffServerRefusalLine(persona: CliTeardownPersona, reason: st
   return `${CLI_COMMAND_CLEAN_RESTART}: the running server refused ${CLEAN_RESTART_FROM_AGENT_FLAG} for persona ${renderPersonaRef(persona.name, persona.key)}: ${quotedHandoffText(reason)}. Nothing was stopped.`
 }
 
-/** No verified handoff acknowledgement, including a key-only 200. */
+/**
+ * Only for the known legacy reply: a 200 that acknowledges the key with neither
+ * an agent ID nor a request ID. Only an older server answers so, and it saved
+ * nothing, so only this line gives the server restart remedy.
+ */
 export const HANDOFF_NOT_SUPPORTED_LINE =
   `${CLI_COMMAND_CLEAN_RESTART}: the running server does not support ${CLEAN_RESTART_FROM_AGENT_FLAG}. Nothing was stopped. ` +
   `Run clean_restart ${CLEAN_RESTART_SERVER_FLAG} from a terminal outside the bot's session.`
+
+/**
+ * Any other unacknowledged handoff: a lost or late reply, a failed dial, an
+ * unreadable or wrong answer, a non-200 without a reason, or the server's
+ * unexpected-failure answer. The server may have saved the binding before it
+ * answered, so this line never advises a server restart. Pure.
+ */
+export function handoffUncertainLine(persona: CliTeardownPersona): string {
+  return `${CLI_COMMAND_CLEAN_RESTART}: the running server did not confirm ${CLEAN_RESTART_FROM_AGENT_FLAG} for persona ${renderPersonaRef(persona.name, persona.key)}. ` +
+    "Teardown did not start, but the server may have saved the request, so a relaunch within its Binding Window can still resume the Successor AD's Conversation. " +
+    "Read the Original AD's get and clean_restart.log before you retry or restart anything."
+}
 
 /** Sessions saved before the POST, ordinary wait verdict and the two observations after it. */
 export interface HandoffObservation {

@@ -26216,6 +26216,18 @@ describe('the launch owner acts only on its entry request', () => {
     expectHandoffLines(next.h)
   })
 
+  // The CLI passes an agent ID that starts with '-' or equals one of its flags as written.
+  test.each(['-abc', '--server', '--from-agent', '--from-agent=x'])('a saved agent ID %p reaches resume_from exactly', async fromAgent => {
+    const { h, p } = buildRecoveryCase({ harnessNow: true, personas: [{}] })
+    const binding = { ...handoffBindingFor('dash', h.clock.now()), fromAgent }
+    expect(h.retiredKeys.putHandoffBinding(p, binding).outcome).toBe('written')
+    collidedOver(h, p, ENDED_WITH_SESSION)
+    expect(await h.launch(p)).toEqual({ key: p, action: 'resumed' })
+    assertNoLeak({ captured: h.captured() })
+    expect(h.stub.calls.resumeCalls.map(c => c.resume_from)).toEqual([fromAgent])
+    expectHandoffLines(h, handoffAcceptedLine(p, binding))
+  })
+
   // Retired keys cannot also have a binding. Both amnesia diagnoses require
   // an already invoked resume, covered by the Source/Target routing cases.
   const finality = {

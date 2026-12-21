@@ -20,9 +20,9 @@ A refused Bot keeps its identity and durable state and receives no persona-speci
 
 ### Handoff Restart
 
-For a [named restart](cli.md#restarting-named-bots) with a different agent ID, CSCB uses `resume_from` to resume that agent’s current Conversation on the persona’s own row. Handoff Restart requires agent-director **0.22.0 or later**, including `0.22.0-rc.N`. Passing the ordinary install and server checks alone doesn’t establish support.
+For a [named restart](cli.md#restarting-named-bots) with a different agent ID, CSCB uses `resume_from` to resume that agent’s current Conversation on the persona’s own row. That agent must be a Claude Code agent outside CSCB in the same store, with the persona row’s working directory and account folder, and a current session whose transcript exists and isn’t empty. Handoff Restart requires agent-director **0.22.0 or later**, including `0.22.0-rc.N`, and passing the ordinary install and server checks alone doesn’t establish support.
 
-If agent-director marks a refusal with `resume_from`, CSCB can try the persona’s own session once. This includes a live holder or a missing transcript for the requested Conversation. See [server handoff outcomes](../skills/debug-slack-channel-bots/SKILL.md#server-handoff-outcomes) before requesting another handoff.
+If agent-director marks a refusal with `resume_from`, CSCB can try the persona’s own session once. This includes a live holder, a mismatched agent or folder, and a missing or empty transcript for the requested Conversation. See [server handoff outcomes](../skills/debug-slack-channel-bots/SKILL.md#server-handoff-outcomes) before requesting another handoff.
 
 ### Resume of a session another row records
 

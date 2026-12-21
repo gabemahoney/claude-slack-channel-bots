@@ -227,6 +227,7 @@ import {
   handoffRequestLine,
   handoffResultOf,
   handoffServerRefusalLine,
+  handoffUncertainLine,
   onlyServerStoppedLine,
   precheckBoundMs,
   precheckFailureLine,
@@ -679,7 +680,9 @@ interface Overrides {
   dialNamedRestart?: CliDeps['dialNamedRestart']
 }
 
-import { dialNamedRestart, handleNamedRestart, namedRestartNotAcknowledgedLine, NAMED_RESTART_WAIT_MS } from '../src/clean-restart-intent.ts'
+import {
+  dialNamedRestart, handleNamedRestart, HANDOFF_RESTART_WRITE_FAILED_REASON, namedRestartNotAcknowledgedLine, NAMED_RESTART_WAIT_MS,
+} from '../src/clean-restart-intent.ts'
 
 interface Bundle {
   deps: CliDeps
@@ -2948,7 +2951,17 @@ describe(NAMED_RESTART_SUITE, () => {
     ['flag before bot', ['--from-agent', 'source', OTHER_BOT]],
     ['server with source', ['--server', '--from-agent', 'source']],
     ['server as ID', [CALLER_BOT, '--from-agent', '--server']],
+    ['option as ID', [CALLER_BOT, '--from-agent', '--from-agent']],
+    ['joined option as ID', [CALLER_BOT, '--from-agent', '--from-agent=source']],
     ['repeated option', [CALLER_BOT, '--from-agent', 'one', '--from-agent', 'two']],
+    ['empty joined agent ID', [CALLER_BOT, '--from-agent=']],
+    ['joined option alone', ['--from-agent=source']],
+    ['joined option before bot', ['--from-agent=source', CALLER_BOT]],
+    ['joined option with an ID after it', [CALLER_BOT, '--from-agent=one', 'two']],
+    ['repeated joined option', [CALLER_BOT, '--from-agent=one', '--from-agent=two']],
+    ['joined and separate options', [CALLER_BOT, '--from-agent=one', '--from-agent', 'two']],
+    ['joined option after server', ['--server', '--from-agent=source']],
+    ['flag-like bot with joined option', ['-bot', '--from-agent=source']],
   ])('%s: usage on stderr and exit 2; nothing loaded, built or stopped', async (_label, args) => {
     const b = bundle()
 
@@ -3660,8 +3673,15 @@ describe(NAMED_RESTART_SUITE, () => {
     })
   })
 
-  const unsupported: ReadonlyArray<readonly [string, () => ClearLatchDialAnswer]> = [
-    ['old key-only success', () => answer({ ok: true, persona: target.key })],
+  test('handoff old key-only success gives the server restart remedy, never a stop', async () => {
+    const { b } = handoffBundle({ overrides: { dialNamedRestart: async () => answer({ ok: true, persona: target.key }) } })
+    const run = await restart(b)
+    expectDispatch(run, sourceId, withSource, HANDOFF_NOT_SUPPORTED_LINE)
+    expect(run.terminal[0]).toContain(`clean_restart ${CLEAN_RESTART_SERVER_FLAG}`)
+  })
+
+  // A server that saved the request can answer any of these, so none advises a server restart.
+  const uncertain: ReadonlyArray<readonly [string, () => ClearLatchDialAnswer]> = [
     ['missing echo', () => answer({ ...ack(), from_agent: undefined })],
     ['different source', () => answer(ack('different-agent'))],
     ['missing key', () => answer({ ...ack(), persona: undefined })],
@@ -3674,13 +3694,16 @@ describe(NAMED_RESTART_SUITE, () => {
     ['missing status', () => ({ body: JSON.stringify(ack()) } as ClearLatchDialAnswer)],
     ['missing body', () => ({ status: 200 } as ClearLatchDialAnswer)],
     ['malformed body', () => ({ status: 200, body: LEAK_SENTINEL })],
+    ['non-200 answer without a reason', () => answer({ error: '' }, 409)],
+    ['unexpected failure after the save', () => answer({ error: 'Internal Server Error' }, 500)],
     ['transport error', () => { throw Object.assign(new Error(sentinelInMessage('dial')), { body: LEAK_SENTINEL }) }],
   ]
-  test.each(unsupported)('handoff %s gives the server restart remedy, never a stop', async (_label, reply) => {
+  test.each(uncertain)('handoff %s gives the uncertain line, never a stop or a server restart', async (_label, reply) => {
     const { b } = handoffBundle({ overrides: { dialNamedRestart: async () => reply() } })
     const run = await restart(b)
-    expectDispatch(run, sourceId, withSource, HANDOFF_NOT_SUPPORTED_LINE)
-    expect(run.terminal[0]).toContain(`clean_restart ${CLEAN_RESTART_SERVER_FLAG}`)
+    expectDispatch(run, sourceId, withSource, handoffUncertainLine(target))
+    expect(run.terminal[0]).toContain("Original AD's get and clean_restart.log")
+    expect(run.terminal[0]).not.toContain(CLEAN_RESTART_SERVER_FLAG)
   })
 
   test.each(['missing port', 'stale PID'] as const)('handoff %s prevents dispatch and its request log', async problem => {
@@ -3690,21 +3713,34 @@ describe(NAMED_RESTART_SUITE, () => {
     const run = await restart(b)
     expect(b.restartDials).toEqual([])
     expect(trace(b)).toEqual(withSource)
+    expect(b.pauseCalls).toEqual([])
     expect(b.exitCodes).toEqual([1])
-    expect(run.terminal).toEqual([HANDOFF_NOT_SUPPORTED_LINE])
-    expect(run.log).toEqual([CLEAN_RESTART_NAMED_BOTS_LINE, HANDOFF_NOT_SUPPORTED_LINE])
+    expect(run.terminal).toEqual([namedRestartNotAcknowledgedLine()])
+    expect(run.log).toEqual([CLEAN_RESTART_NAMED_BOTS_LINE, namedRestartNotAcknowledgedLine()])
   })
 
-  test('lost answer times out once; a late valid handoff ACK cannot start teardown', async () => {
+  test('lost answer times out once with the uncertain line; a late valid handoff ACK cannot start teardown', async () => {
     const late = Promise.withResolvers<ClearLatchDialAnswer>()
     const { b } = handoffBundle({ overrides: { dialNamedRestart: () => late.promise } })
     const run = await restart(b)
     expect(b.exitTimes).toEqual([NAMED_RESTART_WAIT_MS])
     late.resolve(answer(ack()))
     await b.clock.flush()
-    expectDispatch(run, sourceId, withSource, HANDOFF_NOT_SUPPORTED_LINE)
+    expectDispatch(run, sourceId, withSource, handoffUncertainLine(target))
     expect(stderr).toEqual(run.terminal)
     assertNoLeak([stderr, errorSpy.mock.calls, run.log, writtenTeardownLogs()])
+  })
+
+  // Each refusal comes before the server saves anything, so the CLI prints its reason.
+  test.each([
+    ['changed persona', 404, 'Persona not found in the applied config'],
+    ['server shutting down', 503, 'Server is shutting down'],
+    ['request error', 400, 'Missing or invalid persona key'],
+    ['failed write', 500, HANDOFF_RESTART_WRITE_FAILED_REASON],
+  ] as const)('handoff %s refusal prints its reason, never a stop', async (_label, status, reason) => {
+    const { b } = handoffBundle({ overrides: { dialNamedRestart: async () => answer({ error: reason }, status) } })
+    const run = await restart(b)
+    expectDispatch(run, sourceId, withSource, handoffServerRefusalLine(target, reason))
   })
 
   test('interleaved handoffs cannot borrow the other command’s acknowledgement', async () => {
@@ -3771,7 +3807,38 @@ describe(NAMED_RESTART_SUITE, () => {
     expect(refused).toContain('fresh start pending')
   })
 
-  test.each(['check refusal', 'unsupported answer'] as const)('%s reaches the terminal once when logging fails', async failure => {
+  // An agent-director ID may start with '-' or equal a clean_restart flag.
+  test.each([
+    ['a leading dash', handoffArgs('-abc'), '-abc'],
+    ['a leading double dash', handoffArgs('--abc'), '--abc'],
+    ['an equals sign', handoffArgs('-a=b'), '-a=b'],
+    ['the joined form', [OTHER_BOT, `${CLEAN_RESTART_FROM_AGENT_FLAG}=${sourceId}`], sourceId],
+    ['the joined form for the server flag', [OTHER_BOT, `${CLEAN_RESTART_FROM_AGENT_FLAG}=${CLEAN_RESTART_SERVER_FLAG}`], CLEAN_RESTART_SERVER_FLAG],
+    ['the joined form for the option itself', [OTHER_BOT, `${CLEAN_RESTART_FROM_AGENT_FLAG}=${CLEAN_RESTART_FROM_AGENT_FLAG}`], CLEAN_RESTART_FROM_AGENT_FLAG],
+    ['the joined form keeping later equals signs', [OTHER_BOT, `${CLEAN_RESTART_FROM_AGENT_FLAG}==x=`], '=x='],
+  ])('an agent ID given with %s reaches the Source lookup and the acknowledgement exactly', async (_label, args, id) => {
+    const bodies: string[] = []
+    const { b, calls } = handoffBundle({ overrides: {
+      // The real dial, so the POST body is the one a server reads.
+      dialNamedRestart: (port, key, from) => dialNamedRestart(port, key, (_options, respond) => {
+        const request = Object.assign(new EventEmitter(), { end(bytes: Buffer) {
+          bodies.push(bytes.toString())
+          const response = Object.assign(new EventEmitter(), { statusCode: 200 })
+          respond(response as unknown as IncomingMessage)
+          response.emit('data', JSON.stringify(ack(id)))
+          response.emit('end')
+        } })
+        return request as unknown as ClientRequest
+      }, from),
+    } })
+    const run = await restart(b, args)
+    expect(calls.getCalls.slice(0, 2)).toEqual([{ instance_id: otherId() }, { instance_id: id }])
+    expect(b.restartDials).toEqual([[23456, target.key, id, 0]])
+    expect(bodies.map(body => JSON.parse(body))).toEqual([{ persona: target.key, from_agent: id }])
+    expectDispatch(run, id, [...livePrecheck, `get:${id}`])
+  })
+
+  test.each(['check refusal', 'legacy answer'] as const)('%s reaches the terminal once when logging fails', async failure => {
     const absent = failure === 'check refusal'
     const { b } = handoffBundle({ source: absent ? errSpawnNotFound() : sourceRow(),
       overrides: { dialNamedRestart: async () => answer({ ok: true, persona: target.key }) } })
@@ -8299,7 +8366,8 @@ function usageEntries(output: string): {
       section = line.match(/^(\S+) flags:\s*$/)?.[1]
       continue
     }
-    const name = line.match(/^\s+(\S+)/)?.[1]
+    // A joined flag entry (`--from-agent=<agent id>`) is named up to its `=`.
+    const name = line.match(/^\s+([^\s=]+=?)/)?.[1]
     if (name === undefined) continue // a blank line
     const isFlag = name.startsWith('-')
     if (section === undefined && !isFlag) listed.push(name)
@@ -8365,16 +8433,28 @@ describe('unknown subcommand', () => {
     const usage = usageEntries(result.output)
     expect(usage.synopsis.sort()).toEqual(['abandon-message', 'clean_restart', 'clear-latch', 'credentials', 'start', 'stop'])
     expect(usage.listed.sort()).toEqual(['abandon-message', 'clean_restart', 'clear-latch', 'credentials', 'start', 'stop'])
-    expect(usage.flags).toEqual({ stop: ['--stop-bots'], clean_restart: [CLEAN_RESTART_SERVER_FLAG, CLEAN_RESTART_FROM_AGENT_FLAG] })
+    expect(usage.flags).toEqual({
+      stop: ['--stop-bots'],
+      clean_restart: [CLEAN_RESTART_SERVER_FLAG, CLEAN_RESTART_FROM_AGENT_FLAG, `${CLEAN_RESTART_FROM_AGENT_FLAG}=`],
+    })
     expect(usage.unexpected).toEqual([])
-    // The second --server is the warning line's.
-    expect(usage.allFlags).toEqual(['--stop-bots', CLEAN_RESTART_SERVER_FLAG, CLEAN_RESTART_FROM_AGENT_FLAG, CLEAN_RESTART_SERVER_FLAG])
+    // The second --from-agent is the joined spelling's; the second --server is the warning line's.
+    expect(usage.allFlags).toEqual([
+      '--stop-bots',
+      CLEAN_RESTART_SERVER_FLAG,
+      CLEAN_RESTART_FROM_AGENT_FLAG,
+      CLEAN_RESTART_FROM_AGENT_FLAG,
+      CLEAN_RESTART_SERVER_FLAG,
+    ])
     expect(reloadTermsIn(result.output)).toEqual([])
     // Named bots in the entry, both options in order, then the warning last.
     expect(CLI_USAGE_LINES.filter((line) => /^\s+clean_restart\s+<bot name or key> \[<bot name or key>…\]: /.test(line))).toHaveLength(1)
     const flagsAt = CLI_USAGE_LINES.indexOf('clean_restart flags:')
     expect(CLI_USAGE_LINES[flagsAt + 1]).toStartWith(`  ${CLEAN_RESTART_SERVER_FLAG} `)
     expect(CLI_USAGE_LINES[flagsAt + 2]).toStartWith(`  ${CLEAN_RESTART_FROM_AGENT_FLAG} <agent id>  After exactly one bot name or key:`)
+    expect(CLI_USAGE_LINES[flagsAt + 3]).toBe(
+      `  ${CLEAN_RESTART_FROM_AGENT_FLAG}=<agent id>  The same, for any ID, including one equal to a clean_restart flag`,
+    )
     const warning = CLI_USAGE_LINES.at(-1)!
     expect(warning).toStartWith('Warning: ')
     expect(warning).toContain(`clean_restart ${CLEAN_RESTART_SERVER_FLAG} run from a bot`)

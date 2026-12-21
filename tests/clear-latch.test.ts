@@ -1505,7 +1505,7 @@ describe('named restart over the shared loopback transport', () => {
     assertNoLeak({ own, peer, accepted, result, mismatched })
     expect(accepted).toEqual({ kind: 'accepted', requestId: idB })
     expect(result).toEqual(expected)
-    expect(mismatched).toEqual({ kind: 'unsupported' })
+    expect(mismatched).toEqual({ kind: 'uncertain' })
     expectOnePost(first, { persona: A_KEY, from_agent: sourceA })
     expectOnePost(second, { persona: B_KEY, from_agent: sourceB })
   })

@@ -1310,7 +1310,7 @@ describe('every suite that touches config, credentials or reload calls assertNoL
     [
       'cli-teardown',
       ['precheckVerdictOf', 'precheckFailureLine', 'pauseVerdictOf', 'stateReadVerdictOf', 'teardownErrorReportOf',
-        'handoffGetBoundMs', 'handoffRefusalLine', 'handoffRequestLine', 'handoffServerRefusalLine'],
+        'handoffGetBoundMs', 'handoffRefusalLine', 'handoffRequestLine', 'handoffServerRefusalLine', 'handoffUncertainLine', 'handoffBindingWindowMs'],
       'PRECHECK_TRIES, PRECHECK_TRY_SPACING_MS, CLEAN_RESTART_FROM_AGENT_FLAG, HANDOFF_NOT_SUPPORTED_LINE',
       ['PrecheckVerdict', 'HandoffRefusal'],
     ],

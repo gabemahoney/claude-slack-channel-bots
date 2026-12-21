@@ -254,7 +254,7 @@ Whoever runs this skill (the operator, or a Claude session acting for one):
 10. **Trouble with `stop --stop-bots` or `clean_restart`?**
     For an initialization or precheck failure, see
     [A precheck failed: nothing was stopped](#a-precheck-failed-nothing-was-stopped).
-    If `--from-agent` was refused, see [Handoff restart refusals](#handoff-restart-refusals).
+    If `--from-agent` was refused or not confirmed, see [Handoff restart refusals](#handoff-restart-refusals).
     For `handoff completed`, `handoff was not seen to complete` or no result
     after your own bot stopped, see [Handoff restart results](#handoff-restart-results).
     `stop --stop-bots` printed `only the server was stopped` and exited 1?
@@ -7322,12 +7322,12 @@ and `<s>` is the wait in seconds.
 
 | Line | Meaning and cause | Fix |
 |---|---|---|
-| `Usage: claude-slack-channel-bots clean_restart --server, claude-slack-channel-bots clean_restart <bot name or key> [<bot name or key>…], or claude-slack-channel-bots clean_restart <bot name or key> --from-agent <agent id>` (exit 2) | Missing, empty or misplaced arguments, an unknown flag, or anything alongside `--server`. Nothing was loaded or stopped. | Use one form above. Put `--from-agent` after exactly one bot and supply one agent ID. Naming the same bot twice counts as two arguments here. For a name starting with `-`, use the key. |
+| `Usage: claude-slack-channel-bots clean_restart --server, claude-slack-channel-bots clean_restart <bot name or key> [<bot name or key>…], or claude-slack-channel-bots clean_restart <bot name or key> --from-agent <agent id>` (exit 2) | Missing, empty or misplaced arguments, an unknown flag, anything alongside `--server`, or an agent ID after `--from-agent` that is itself a `clean_restart` flag. Nothing was loaded or stopped. | Use one form above. Put `--from-agent` after exactly one bot and supply one agent ID; an ID may start with `-`. Write an ID that is `--server`, `--from-agent` or starts with `--from-agent=` as `--from-agent=<agent id>`, because everything after the first `=` is the ID. Naming the same bot twice counts as two arguments here. For a name starting with `-`, use the key. |
 | `clean_restart: argument <n> names no persona in the running configuration (declared: <personas>); nothing was stopped` (exit 1) | The `<n>`th argument is no persona's name or key in the configuration the server runs (the last-applied record, else `config.json`). It is never repeated, in case a token was typed there; `<personas>` is `none` when none is declared. | Use a name or key from the list; quote a name with spaces. |
 | `clean_restart: no server is running, so nothing would relaunch the named bots; nothing was stopped. Run clean_restart --server from a terminal (not from a bot's session), or start, instead` (exit 1) | `STATE_DIR/server.pid` is absent or stale, read as `stop` reads it. | With the operator's say-so, `claude-slack-channel-bots start`, which brings up supported bots, or `clean_restart --server` from a terminal. |
 | `clean_restart: session_restart_delay is 0, so the server would not relaunch the named bots; nothing was stopped. Run clean_restart --server from a terminal (not from a bot's session) instead` (exit 1) | Auto-restart is off in the applied configuration, so a stopped bot would stay down. | With the operator's say-so, `clean_restart --server` from a terminal. For the list form later, set a non-zero `session_restart_delay`, confirm the change, and restart the server: the running server keeps the value it started with. |
-| `[slack] clean_restart: the running server did not acknowledge the named restart; no bots were stopped` (exit 1) | An ordinary named restart could not verify the running PID/port, or one selected key's request failed, was refused, timed out or returned an invalid ACK. No selected row was paused or killed by this command. | Check the running server and its PID-matching `server.port`, its loopback listener and `server.log`, then retry. No response body or argument is printed. |
-| `[slack] named restart notification for persona "<name>" (key=<key>) failed: <failure>` (server log) | The notification failed internally and returned fixed HTTP 500. If a Handoff Binding was saved before marking the stop failed, it stays recorded: a later launch within its window may use it despite the missing ACK. No rollback or extra discard line follows; an earlier binding's replacement line stands. | Report the sanitized failure with surrounding lines. The CLI stops nothing without ACK; check agent-director for the persona's actual conversation before requesting another handoff. |
+| `[slack] clean_restart: the running server did not acknowledge the named restart; no bots were stopped` (exit 1) | An ordinary named restart could not verify the running PID/port, or one selected key's request failed, was refused, timed out or returned an invalid ACK. A Handoff Restart gives this line only when it found no PID-matching `server.port`, so it sent no request and nothing was saved; its other unacknowledged answers have [their own lines](#handoff-restart-refusals). No selected row was paused or killed by this command. | Check the running server and its PID-matching `server.port`, its loopback listener and `server.log`, then retry. No response body or argument is printed. |
+| `[slack] named restart notification for persona "<name>" (key=<key>) failed: <failure>` (server log) | The notification failed internally and returned fixed HTTP 500. If a Handoff Binding was saved before marking the stop failed, it stays recorded: a later launch within its window may use it despite the missing ACK. No rollback or extra discard line follows; an earlier binding's replacement line stands. | Report the sanitized failure with surrounding lines. The CLI stops nothing without ACK; for a Handoff Restart it prints the [uncertain line](#handoff-restart-refusals). Check agent-director for the persona's actual conversation before requesting another handoff. |
 
 An acknowledged Handoff Restart replaces the ordinary relaunch line below
 with one [handoff result](#handoff-restart-results).
@@ -7453,24 +7453,35 @@ see [Handoff restart results](#handoff-restart-results).
 [slack] clean_restart: requesting --from-agent "<agent id>" for persona "<name>" (key=<key>)
 ```
 
-Either line below means exit 1 without a stop and goes to stderr and
-`clean_restart.log`. Treat the quoted agent ID, description and server reason
-as untrusted even though the CLI redacts and limits them.
+Only HTTP 200 with `ok: true`, the exact persona key and agent ID, and a
+UUIDv4 request ID acknowledges the handoff. Each line below instead means
+exit 1 with teardown not started, and goes to stderr and `clean_restart.log`.
+Whether the server saved the request decides what to do next, because a saved
+[Handoff Binding](#handoff-binding) can still act at a relaunch within its window.
+
+Treat the quoted agent ID, description and server reason as untrusted even
+though the CLI redacts and limits them.
 
 | Line | What happened and what to do |
 |---|---|
-| `clean_restart: the running server refused --from-agent for persona "<name>" (key=<key>): "<reason>". Nothing was stopped.` | Find the quoted reason under [Handoff Restart server refusals](#handoff-restart-server-refusals) and follow its next step; check it against the server's configuration and `server.log`. |
-| `clean_restart: the running server does not support --from-agent. Nothing was stopped. Run clean_restart --server from a terminal outside the bot's session.` | Check the PID, `server.port` and loopback connection because a missing, late or malformed reply also gives this line. The CLI needs HTTP 200, `ok: true`, the exact persona key and source ID, and a UUIDv4 request ID. If an older server acknowledged only the key, run `claude-slack-channel-bots clean_restart --server` with the operator's approval from a separate terminal to load the upgrade. |
+| `clean_restart: the running server refused --from-agent for persona "<name>" (key=<key>): "<reason>". Nothing was stopped.` | The server saved nothing. Find the quoted reason under [Handoff Restart server refusals](#handoff-restart-server-refusals) and follow its next step; check it against the server's configuration and `server.log`. |
+| `clean_restart: the running server does not support --from-agent. Nothing was stopped. Run clean_restart --server from a terminal outside the bot's session.` | An older CSCB server acknowledged only the persona key, so it saved no handoff. It marked the intentional stop, as for an ordinary named restart. With the operator's approval, run `claude-slack-channel-bots clean_restart --server` from a separate terminal to load the upgrade, then retry. |
+| `clean_restart: the running server did not confirm --from-agent for persona "<name>" (key=<key>). Teardown did not start, but the server may have saved the request, so a relaunch within its Binding Window can still resume the Successor AD's Conversation. Read the Original AD's get and clean_restart.log before you retry or restart anything.` | The reply was lost, late, unreadable or malformed, echoed the wrong persona or agent ID, or was a non-200 answer without a reason or the server's `Internal Server Error` after an unexpected failure. The server may have saved the binding before it answered, so don't restart the server or the bot yet, because a relaunch within the window can use it. Run the [read-only checks](#read-only-checks-for-named-bots) and judge completion by the [Handoff completed](#handoff-completed) checks: the Original AD's `get` must show a live state other than `pending` with the Successor AD's session, and a later [server outcome](#server-handoff-outcomes) for this agent ID in `clean_restart.log` must be `accepted`. A matching `session_id` without that line can't show this request ran, because the Original may have recorded that session before it. Until both checks pass, the result stays uncertain, so check `server.log` for a [notification failure](#clean_restart-bot-the-named-bots) or a [write failure](#handoff-writes-in-serverlog) before you decide whether to retry, because an acknowledged retry replaces any saved request. |
 
 ### Handoff Restart server refusals
 
-For a quoted server refusal, use its reason below. An older server's
-unsupported ACK acknowledges no handoff. The server checks these facts in
-order after its ordinary request checks, without calling AD or stopping a
-bot. See the write-failure entry before retrying a failed save.
+For a quoted server refusal, use its reason below. Every reason means the
+server saved nothing and marked no stop.
+
+The first three rows are the request checks every named restart shares. The
+handoff checks follow in order, without calling AD or stopping a bot. See the
+write-failure entry before retrying a failed save.
 
 | Server reason | Cause and next step |
 |---|---|
+| `Unreadable request body`, `Request body too large`, `Invalid JSON` or `Missing or invalid persona key` (HTTP 400); `Forbidden` (HTTP 403); `Method Not Allowed` (HTTP 405) | The server could not accept the request. Check that the agent ID is the one agent-director returned and that `server.port` belongs to this server, then report the reason with the CSCB version if it repeats. |
+| `Persona not found in the applied config` (HTTP 404) | The running server no longer applies this persona key, for example after a confirmed removal or rename. Retry with the persona's current name or key. |
+| `Server is shutting down` (HTTP 503) | The server is stopping. Retry once it is running again; if it stays stopped, start it from a terminal. |
 | `Invalid from_agent: expected a nonempty string` (HTTP 400) | The field was present but empty or not a string. Supply a nonempty agent ID for a handoff, or omit the field for an ordinary Named Restart. |
 | `Handoff Restart requires agent-director 0.22.0 or later` (HTTP 409) | The server's cached client version does not meet the feature floor; `0.22.0-rc.N` qualifies. Ask the operator to arrange a compatible installation and server restart through [Checking your agent-director install](../../docs/agent-director.md#checking-your-agent-director-install); this skill changes no binary. |
 | `Handoff Restart is unavailable because resume_enabled is false in the running server` (HTTP 409) | The setting in effect disables resume. If the operator wants resume enabled, confirm that configuration change and restart the server, because the running server keeps this setting's start-time value. |
@@ -9144,7 +9155,7 @@ Final actions that discard a binding include `spawned`, `fresh-retired`,
 later launch starts its own attempt.
 
 The Binding Window starts at acknowledgement and lasts for the teardown
-bound plus the relaunch wait set then. Graceful and abrupt server stops
+bound plus the relaunch wait set then, rounded up to a whole millisecond. Graceful and abrupt server stops
 preserve the binding without extending its window.
 
 ### Handoff writes in `server.log`
@@ -9876,6 +9887,7 @@ because the command could not check the bot. For a single refusal line, see
 
 Nothing was loaded or stopped. Check the [usage line](#clean_restart-bot-the-named-bots)
 because `--server` must stand alone and `--from-agent` needs exactly one bot and one agent ID.
+Write an ID that is itself a `clean_restart` flag as `--from-agent=<agent id>`.
 
 ### Symptom: The server and every bot are down after `clean_restart --server` run from a bot
 
