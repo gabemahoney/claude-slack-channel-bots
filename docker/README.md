@@ -1253,7 +1253,7 @@ signs in, changes permissions or relinks the file.
 | Refusal | Action |
 |---|---|
 | `test runner did not write a valid verdict.txt` | Report failure with exit 1. Keep the unverified tail private. |
-| `Codex login home must be separate from all build inputs.` | Separate the trees and check for aliases, links and nonregular login files. If the trees are already separate, check the selected home, source and temporary root against the [standalone path encoding rule](#host-login-and-private-handoffs). |
+| `Codex login home must be separate from all build inputs.` | The runner's working directory is checked too. Separate the trees and check for aliases, links and nonregular login files. If the trees are already separate, check the selected home, source and temporary root against the [standalone path encoding rule](#host-login-and-private-handoffs). |
 | `non-runnable: docker/Dockerfile.test.base sets no ARG AD_VERSION: run /ci from the repo root` | Check the base recipe's location, ownership and single version pin. |
 | `non-runnable: check the base pins and file ownership and links from the repo root` | Verify the live release inputs before downloading anything. |
 | `non-runnable: base build input inventory unavailable` | Restore the regular ignore file for the standalone base build. |

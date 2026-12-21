@@ -144,14 +144,17 @@ export async function remoteMain(root: string, commit: string, model: string): P
     // anything; silently stripping an unexpected credential is not admission.
     requireKeylessEnvironment(process.env)
     if (hostname() !== CODEX_HOST || model !== CODEX_MODEL || !/^[a-f0-9]{40}$/.test(commit)) throw new Error('remote identity/model refused')
-    requireSeparateInputs(env, root, tree, join(root, 'kit/base'))
+    // In-process runners admit against process.cwd(), including when SSH's
+    // login shell started us from HOME. Check that cwd before any install.
+    process.chdir(tree)
+    requireSeparateInputs(env, root, tree, join(root, 'kit/base'), process.cwd())
     checkCodexInstaller(tree, join(root, 'kit/base'))
     // Bun 1.4.5 on the Codex host satisfies engines.bun >=1.4.1.
     if (await run(['bun', 'install', '--frozen-lockfile', '--ignore-scripts'], 'install.log') !== 0) throw new Error('dependency installation failed')
     const modules = await commitModules(tree)
     requireRefreshableCodex(modules)
     const { ci, codex, matrix } = modules
-    if (!ci.checkBuildInputs(env, tree, root, join(root, 'kit/base')).ok) throw new Error(LOGIN_REFUSAL)
+    if (!ci.checkBuildInputs(env, tree, root, join(root, 'kit/base'), process.cwd()).ok) throw new Error(LOGIN_REFUSAL)
     const args = CODEX_CI_ARGS
     if (!ci.validateRun(args, tree, env).ok) throw new Error('collab1 ci-run validation refused')
     const deps = codex.realCodexLoginDeps(path => {

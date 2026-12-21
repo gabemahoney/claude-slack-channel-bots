@@ -6269,6 +6269,8 @@ describe('keyless collab1 and explicit proof merge', () => {
     ['obsolete host', 'gmahoney-collab1', false],
     ['replacement host', 'gmahoney-test2', true],
     ['existing child guarantees', CODEX_HOST, true],
+    ['login-shell cwd', CODEX_HOST, true],
+    ['preflight cwd overlap', CODEX_HOST, false],
     ['clean two-shard pass', CODEX_HOST, true],
     ['failed gate', CODEX_HOST, false],
     ['rejected verdict', CODEX_HOST, false],
@@ -6355,13 +6357,20 @@ describe('keyless collab1 and explicit proof merge', () => {
     // Generate the three observed grants only under the remote user's private
     // home. No value or mask set is part of the copied kit or process argv.
     const operations = `
-      import { mkdirSync, renameSync, writeFileSync } from 'node:fs'
+      import { appendFileSync, mkdirSync, renameSync, writeFileSync } from 'node:fs'
       import { join } from 'node:path'
       import { readCodexLogin } from ${JSON.stringify(join(repo, 'scripts/codex-login.ts'))}
+      import { refuseLoginInBuildInputs } from ${JSON.stringify(join(repo, loginHelpers[0]))}
       const dir = join(process.env.HOME, '.codex'), path = join(dir, 'auth.json')
       const current = () => Object.values(readCodexLogin(path).json.tokens)
       const scenario = ${JSON.stringify(scenario)}
       const lane = ${JSON.stringify(join(root, 'lane'))}
+      function checkAdmission(owner) {
+        if (scenario !== 'login-shell cwd' && scenario !== 'preflight cwd overlap') return
+        appendFileSync(${JSON.stringify(join(root, 'admission-cwds.jsonl'))}, JSON.stringify({ owner, cwd: process.cwd() }) + '\\n')
+        const checked = refuseLoginInBuildInputs(dir, [process.cwd(), ${JSON.stringify(tree)}])
+        if (!checked.ok) throw new Error(checked.reason)
+      }
     `
     writeFileSync(join(scripts, 'ci-run.ts'), operations + `
       export * from ${JSON.stringify(join(repo, 'scripts/ci-run.ts'))}
@@ -6389,6 +6398,7 @@ describe('keyless collab1 and explicit proof merge', () => {
       export const createRealRunnerDeps = () => ({})
       ${realLane ? '' : 'export const parseResults = JSON.parse'}
       export function main([runId, ...args], deps) {
+        checkAdmission('ci.main')
         if (Object.keys(deps.env).sort().join() !== 'HOME,PATH,TMPDIR') throw new Error()
         const first = current()
         deps.retainCodexSecrets(first)
@@ -6433,6 +6443,7 @@ describe('keyless collab1 and explicit proof merge', () => {
     writeFileSync(join(scripts, 'real-agent-matrix.ts'), operations + `
       export function assertCodexJobLog() {}
       export function runMatrix(options, io) {
+        checkAdmission('matrix.runMatrix')
         if (scenario.startsWith('config-')) writeFileSync(join(dir, 'heavy-started'), '')
         if (!options.codexOnly || options.planOnly || Object.keys(io.env).sort().join() !== 'HOME,PATH,TMPDIR') throw new Error()
         const previous = [...io.priorSecrets]
@@ -6465,10 +6476,12 @@ describe('keyless collab1 and explicit proof merge', () => {
     for (const tool of ['bun', 'docker', 'codex']) writeFileSync(join(bin, tool), adapter, { mode: 0o755 })
     const bootstrap = join(root, 'remote-bootstrap.ts')
     writeFileSync(bootstrap, `
-      import { mock } from 'bun:test'
+      import { mock, spyOn } from 'bun:test'
       import * as os from 'node:os'
       const [modulePath, root, host, commit, model] = process.argv.slice(2)
       mock.module('node:os', () => ({ ...os, hostname: () => host }))
+      // Leave the actual cwd unsafe to test preflight independently of chdir.
+      if (${scenario === 'preflight cwd overlap'}) spyOn(process, 'chdir').mockImplementation(() => {})
       process.argv = [process.execPath, modulePath, root, commit, model, 'scripts/ci-run.ts', '20261206t000000z-slcodex1']
       const { remoteMain } = await import(modulePath)
       try { await remoteMain(root, commit, model) } catch (error) {
@@ -6480,7 +6493,8 @@ describe('keyless collab1 and explicit proof merge', () => {
     `)
     const child = runInFakeHome({
       scriptPath: bootstrap, args: [join(entry, 'scripts/sched-lanes/collab1-remote.ts'), root, host, sha, CODEX_MODEL],
-      home, cwd: root, tools: [], pathDirs: [bin], timeoutMs: 3000, env: {
+      home, cwd: scenario === 'login-shell cwd' || scenario === 'preflight cwd overlap' ? home : root,
+      tools: [], pathDirs: [bin], timeoutMs: 3000, env: {
         GH_TOKEN_PERSONAL: fakeToken('', 'personal'), GH_TOKEN_WORK: fakeToken('', 'work'), GH_TOKEN_ANYTHING: fakeToken('', 'anything'), GH_TOKENOTHER: fakeToken('', 'prefix'),
       },
     })
@@ -6508,6 +6522,18 @@ describe('keyless collab1 and explicit proof merge', () => {
     assertNoLeak({ manifest, calls })
     expect(manifest.hostname).toBe(host)
     expect(manifest.outcome).toBe(admitted ? 'PASS' : 'FAIL')
+    if (scenario === 'login-shell cwd') {
+      const admissions = readFileSync(join(root, 'admission-cwds.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+      assertNoLeak(admissions)
+      expect(admissions).toEqual([{ owner: 'ci.main', cwd: tree }, { owner: 'matrix.runMatrix', cwd: tree }])
+    }
+    if (scenario === 'preflight cwd overlap') {
+      expect(manifest).toMatchObject({ laneExit: null, reportExit: null, heavyExit: null, exportHash: null,
+        reason: remoteFailureReason(new Error('Codex login home must be separate from all build inputs.')) })
+      expect(calls).toEqual([])
+      expect(readdirSync(join(root, 'logs'))).toEqual([])
+      expect(existsSync(join(root, 'admission-cwds.jsonl'))).toBe(false)
+    }
     expect(readFileSync(local.auth).equals(fakeCodexGrant('local').bytes)).toBe(true)
     if (failed || sample || scenario === 'detector failure') {
       const certified = scenario === 'failed gate', heavy = !!sample && !failed
