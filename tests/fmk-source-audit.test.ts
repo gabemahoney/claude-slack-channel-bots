@@ -8520,7 +8520,7 @@ t72_peer_unchanged typed 3 "$before"
     const [, first, second] = regionFixture([ordinary, handoff])
     const code = `${regionPrelude}
 t72_cli_regions typed 0 "$FIRST" ordinary
-t72_cli_regions typed "$FIRST" "$SECOND" handoff ${SOURCE}
+t72_cli_regions typed "$FIRST" "$SECOND" handoff ${SOURCE} adopted
 `
     const result = spawnSync('bash', ['-c', code], { encoding: 'utf8', timeout: 4000,
       env: hostSafeChildEnv(home, { tools: ['bash'], extras: { FIXTURE_ROOT: home, FIRST: String(first), SECOND: String(second) } }) })
@@ -8545,9 +8545,10 @@ t72_cli_regions typed "$FIRST" "$SECOND" handoff ${SOURCE}
       const result = regions(ordinaryRun(ordinaryExtra, ordinaryAnswers), handoffRun(handoffExtra, handoffAnswers, spacing))
       expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: '' })
       const lines = result.stdout.trim().split('\n')
-      expect(lines).toHaveLength(2)
+      expect(lines).toHaveLength(3)
       expect(lines[0]).toMatch(new RegExp(`^recorded: Handoff call regions kind=ordinary original_gets=2 source_gets=0 .* relaunch=${sequence} server_retries=${ordinaryRetries} `))
       expect(lines[1]).toMatch(new RegExp(`^recorded: Handoff call regions kind=handoff original_gets=3 source_gets=1 .* relaunch=${sequence} server_retries=${handoffRetries} `))
+      expect(lines[2]).toBe(`recorded: Handoff relaunch comparison leg=adopted persona=typed match=yes ordinary=${sequence} handoff=${sequence}`)
     })
   test('CLI region observer folds a native ErrStoreBusy teardown retry and keeps the healthy counts', () => {
     const result = regions([...cliOrdinary([BUSY, OK]), ...polled(50), ...relaunch(2400), tick(9050)], handoffRun())
@@ -8559,34 +8560,52 @@ t72_cli_regions typed "$FIRST" "$SECOND" handoff ${SOURCE}
   // duplicate record), on the ordinary side, the handoff side and the CLI teardown.
   const notBusy: Array<[string, string | undefined]> = [['success', OK], ['another AD error', OTHER], ['no error record', NONE], ['a duplicate record', 'duplicate'],
     ['a busy record without an answer time', 'untimed'], ['an untimed busy record then a timed one', 'untimed-first']]
+  // The relaunch comparison is recorded diagnostic evidence: a mismatch prints
+  // both sequences and fails nothing.
+  const BASE_SEQ = 'get,status,get,get', EXTRA_GET_SEQ = 'get,status,get,get,get'
+  const comparison = (result: ReturnType<typeof regions>, ordinarySeq: string, handoffSeq: string) => {
+    expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: '' })
+    const lines = result.stdout.trim().split('\n')
+    expect(lines).toHaveLength(3)
+    expect(lines[2]).toBe(`recorded: Handoff relaunch comparison leg=adopted persona=typed match=no ordinary=${ordinarySeq} handoff=${handoffSeq}`)
+  }
   test.each(notBusy)('CLI region observer counts a same-spacing server get after %s on either side', (_label, answer) => {
-    const handoff = regions(ordinaryRun([], busyThen(1)), handoffRun([], [answer, OK]))
-    expect({ status: handoff.status, stderr: handoff.stderr }).toEqual({ status: 1, stderr: 'handoff added a server read or wait\n' })
-    const ordinary = regions(ordinaryRun([], [answer, OK]), handoffRun([], busyThen(1)))
-    expect({ status: ordinary.status, stderr: ordinary.stderr }).toEqual({ status: 1, stderr: 'handoff added a server read or wait\n' })
+    comparison(regions(ordinaryRun([], busyThen(1)), handoffRun([], [answer, OK])), BASE_SEQ, EXTRA_GET_SEQ)
+    comparison(regions(ordinaryRun([], [answer, OK]), handoffRun([], busyThen(1))), EXTRA_GET_SEQ, BASE_SEQ)
   })
   test.each(notBusy)('CLI region observer counts a same-spacing teardown get after %s', (_label, answer) => {
     const result = regions([...cliOrdinary([answer, OK]), ...polled(50), ...relaunch(2400), tick(9050)], handoffRun())
     expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 1, stderr: 'extra/out-of-order CLI get\n' })
   })
   test.each([
-    ['a server Source get', ordinaryRun(), handoffRun([srv('get', 600, 5, SOURCE)]), 'server looked up the Source'],
-    ['an extra server Target pane probe', ordinaryRun(), handoffRun([srv('read-pane', 600)]), 'handoff added a server read or wait'],
-    ['an extra server Target get', ordinaryRun(), handoffRun([get(1200)]), 'handoff added a server read or wait'],
-    ['an extra get just after a read-free tick', ordinaryRun(), handoffRun([tick(5000), get(5009)]), 'handoff added a server read or wait'],
-    ['an extra get interleaved between relaunch calls', ordinaryRun(), handoffRun([tick(403, 2), get(407)]), 'handoff added a server read or wait'],
-    ['an extra get after a tick with a delayed end bound', ordinaryRun(), handoffRun([tick(5000, 900), get(5910)]), 'handoff added a server read or wait'],
-    ['an extra get after a dispatch gap', ordinaryRun(), handoffRun([tick(5000), get(5600)]), 'handoff added a server read or wait'],
-    ['an extra Target status adjacent to a peer status', ordinaryRun(), handoffRun([srv('status', 5000), srv('status', 5040, 5, PEER)]),
-      'handoff added a server read or wait'],
-    ['a lone extra Target status', ordinaryRun(), handoffRun([srv('status', 5000)]), 'handoff added a server read or wait'],
-    ['a busy get retried 1 ms before the production spacing after its answer', ordinaryRun(), handoffRun([], busyThen(1), { gap: SPACING - 1 }),
-      'handoff added a server read or wait'],
+    ['an extra server Target pane probe', handoffRun([srv('read-pane', 600)]), 'get,status,get,read-pane,get'],
+    ['an extra server Target get', handoffRun([get(1200)]), EXTRA_GET_SEQ],
+    ['an extra get just after a read-free tick', handoffRun([tick(5000), get(5009)]), EXTRA_GET_SEQ],
+    ['an extra get interleaved between relaunch calls', handoffRun([tick(403, 2), get(407)]), EXTRA_GET_SEQ],
+    ['an extra get after a tick with a delayed end bound', handoffRun([tick(5000, 900), get(5910)]), EXTRA_GET_SEQ],
+    ['an extra get after a dispatch gap', handoffRun([tick(5000), get(5600)]), EXTRA_GET_SEQ],
+    ['an extra Target status adjacent to a peer status', handoffRun([srv('status', 5000), srv('status', 5040, 5, PEER)]), 'get,status,get,get,status'],
+    ['a lone extra Target status', handoffRun([srv('status', 5000)]), 'get,status,get,get,status'],
+    ['a busy get retried 1 ms before the production spacing after its answer', handoffRun([], busyThen(1), { gap: SPACING - 1 }), EXTRA_GET_SEQ],
     // Start-to-start spacing is met here, but the pause after the busy answer is 105 ms.
-    ['a long-running busy get retried too soon after its answer', ordinaryRun(), handoffRun([], busyThen(1), { ms: [SPACING - 100], gap: 105 }),
-      'handoff added a server read or wait'],
-    ['one physical get past the production try count', ordinaryRun(), handoffRun([], busyThen(AD_CALL_TRIES)), 'handoff added a server read or wait'],
-    ['an extra id-less server call', ordinaryRun(), handoffRun([{ who: 'server', verb: 'version', args: 'version --json', at: 600 }]), 'handoff added a server read or wait'],
+    ['a long-running busy get retried too soon after its answer', handoffRun([], busyThen(1), { ms: [SPACING - 100], gap: 105 }), EXTRA_GET_SEQ],
+    ['one physical get past the production try count', handoffRun([], busyThen(AD_CALL_TRIES)), EXTRA_GET_SEQ],
+    ['an extra id-less server call', handoffRun([{ who: 'server', verb: 'version', args: 'version --json', at: 600 }]), 'get,status,get,id-less-version,get'],
+  ] as Array<[string, RegionCall[], string]>)('CLI region observer records, without failing, a relaunch mismatch from %s', (_label, handoff, handoffSeq) => {
+    comparison(regions(ordinaryRun(), handoff), BASE_SEQ, handoffSeq)
+  })
+  test('CLI region observer still fails a handoff with no ordinary relaunch baseline', () => {
+    const [, only] = regionFixture([handoffRun()])
+    const code = `${regionPrelude}
+t72_cli_regions typed 0 "$ONLY" handoff ${SOURCE} adopted
+`
+    const result = spawnSync('bash', ['-c', code], { encoding: 'utf8', timeout: 4000,
+      env: hostSafeChildEnv(home, { tools: ['bash'], extras: { FIXTURE_ROOT: home, ONLY: String(only) } }) })
+    expect(result.error).toBeUndefined(); expect(result.signal).toBeNull()
+    expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 1, stderr: 'handoff has no ordinary relaunch baseline\n' })
+  })
+  test.each([
+    ['a server Source get', ordinaryRun(), handoffRun([srv('get', 600, 5, SOURCE)]), 'server looked up the Source'],
     ['a second CLI version check', ordinaryRun([version(105)]), handoffRun(), 'CLI made an id-less call other than its one startup version check'],
     ['an id-less CLI list', ordinaryRun([{ who: 'cli', verb: 'list', args: '--store-path \\~/state.db list --label service=cscb', at: 1000 }]), handoffRun(),
       'CLI made an id-less call other than its one startup version check'],

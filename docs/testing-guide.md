@@ -1017,22 +1017,24 @@ aside by rule:
   gets.
 
 Spawn and resume are checked by Test 72's Launch checks. Any other server
-Target call or id-less server call stays in the compared sequence, so it must
-match the ordinary run; a server call naming the Source fails. The CLI may
-make one id-less call, its startup `version --json`, before its first counted
-call.
+Target call or id-less server call stays in the compared sequence; a server
+call naming the Source fails. The CLI may make one id-less call, its startup
+`version --json`, before its first counted call.
 
 These rules have limits: Test 72 does not meet the requirement that its
 result not depend on poll timing. The observer has no operation provenance,
 so it cannot tell a permission-poll read or status from a relaunch one, and
-the two runs must make the same number of them in the same order. Those
-counts follow the poll interval and the relaunch's own status waits, which
-can differ between runs.
+the sequences match only when both runs make the same number of them in the
+same order. Those counts follow the poll interval and the relaunch's own
+status waits, which can differ between runs.
 
-So the comparison is diagnostic evidence, not proof of the relaunch budget.
-Poll timing alone can fail it, and one poll `get` missing from the handoff
-window can hide one extra relaunch `get` in its place. Telling them apart
-needs an operation tag from production.
+So the comparison is diagnostic evidence, not proof of the relaunch budget,
+and a mismatch does not fail Test 72. A match proves nothing either: one poll
+`get` missing from the handoff window can hide one extra relaunch `get` in its
+place. Telling them apart needs an operation tag from production.
+
+The adopted and refused handoff legs each print their comparison result. A
+handoff leg with no ordinary sequence to compare fails.
 
 Separately, a busy answer that its caller did not retry can license a later
 `get` of another operation, which then passes as that retry.
@@ -1062,10 +1064,14 @@ parser and finality matrices. The finished [server handoff](architecture.md#serv
 and [named CLI restart](architecture.md#clean_restart-bot-the-named-bots)
 references retain those behavior contracts.
 
-Safe output uses `recorded: Handoff runtime`, `recorded: Handoff call regions`
-and `recorded: Handoff Restart`, with validated request/kind/completed/log-count
-facts. The call-regions line also prints the retries and poll ticks the
-[call-budget rules](#agent-director-call-budget-checks) set aside.
+Safe output uses `recorded: Handoff runtime`, `recorded: Handoff call regions`,
+`recorded: Handoff relaunch comparison` and `recorded: Handoff Restart`, with
+validated request/kind/completed/log-count facts. The call-regions line also
+prints the retries and poll ticks the
+[call-budget rules](#agent-director-call-budget-checks) set aside. The
+comparison line prints the leg (`adopted` or `refused`), the persona,
+`match=yes` or `match=no`, and the ordinary and handoff relaunch sequences as
+verbs only.
 
 Private `handoff/{adopted,refused}.{source-row,final-row,original.life,trail-input,clean.log,server.log,out,evidence}`
 and `handoff/{source,adopted}.life` files are scratch inputs removed by
