@@ -1022,12 +1022,20 @@ match the ordinary run; a server call naming the Source fails. The CLI may
 make one id-less call, its startup `version --json`, before its first counted
 call.
 
-These rules have limits. Because poll reads and statuses stay in the
-sequence, the two runs must make the same number of them in the same order,
-and those counts follow the poll interval and the relaunch's own status
-waits; telling them apart needs an operation tag from production. A busy
-answer that its caller did not retry can license a later `get` of another
-operation, which then passes as that retry.
+These rules have limits: Test 72 does not meet the requirement that its
+result not depend on poll timing. The observer has no operation provenance,
+so it cannot tell a permission-poll read or status from a relaunch one, and
+the two runs must make the same number of them in the same order. Those
+counts follow the poll interval and the relaunch's own status waits, which
+can differ between runs.
+
+So the comparison is diagnostic evidence, not proof of the relaunch budget.
+Poll timing alone can fail it, and one poll `get` missing from the handoff
+window can hide one extra relaunch `get` in its place. Telling them apart
+needs an operation tag from production.
+
+Separately, a busy answer that its caller did not retry can license a later
+`get` of another operation, which then passes as that retry.
 
 The installed printer's `resumeFromSupported` uses `RESUME_FROM_MIN_VERSION`
 (`0.22.0`, `src/covered-delivery.ts`) and the production feature comparator;
@@ -2966,10 +2974,17 @@ Other shared fixture builders in `tests/test-helpers/`:
   - `deliveredRecord(seq = 1, at = 1000, { part?, receipt? } = {})` defaults to part one and the fixture path/UUID receipt. A supplied receipt replaces that default entirely: pass its path with UUID, offset (including zero), or both.
 
     Offset-only credit must acquire no default UUID. Receipt, engine and queue consumers retain independent expected results and deliberate malformed inputs; derive valid inputs from these builders.
-- `recovery-harness.ts`: production retry, launch, AD row, pending-rule, latch and live-row-sequence composition over one stub and fake clock. Drive launch/retry/latch/shutdown through the shared harness, advance the injected clock, and await in-flight work. Its routing uses a real shared authority and explicit positive membership; the down-recovery driver preaccepts the original event through the actual queue before replay. The four suites consuming the changed `expectLostMessageReports` path use a named focused selection for this change, not a full-suite claim for every importer. The harness has no startup autoanswer loop. Own-launch fixtures use an authoritative AD launch start inside the call window; pending recovery keeps grace/bound and standard backoff. Its opt-in `appliedConfig` reader binds launch, delivery and eligibility lookups to a real reload controller’s live applied authority; ordinary fixtures keep their local configuration.
-  The `retiredKeys(keys)` and `handoffs(keys)` options seed a single startup record for the production reader. Launch and `h.startSweep()` share `h.retiredKeys` and the installed outcome sink, using `h.clock.now` and `h.errors`. With `harnessNow: true` the session manager also uses that clock. Cleanup resets the store and sink together.
+- `recovery-harness.ts`: production retry, launch, AD row, pending-rule, latch and live-row-sequence composition over one stub and fake clock. Drive launch/retry/latch/shutdown through the shared harness, advance the injected clock, and await in-flight work. Its routing uses a real shared authority and explicit positive membership; the down-recovery driver preaccepts the original event through the actual queue before replay.
 
-  `bindHandoff(h, key, id?, windowMs?)` writes through that store at the harness time. `h.failRetiredKeyWrites(count?)` injects failures recorded in `h.retiredKeyWrites`. `expectHandoffLines(h, ...lines)` filters `h.errors` by the four outcome prefixes and checks the full lines in order there and in `handoffLines(h.stateDir)`. It leak-checks both with `h.captured()`, including state files.
+  The four suites consuming the changed `expectLostMessageReports` path use a named focused selection for this change, not a full-suite claim for every importer. The harness has no startup autoanswer loop. Own-launch fixtures use an authoritative AD launch start inside the call window; pending recovery keeps grace/bound and standard backoff.
+
+  Its opt-in `appliedConfig` reader binds launch, delivery and eligibility lookups to a real reload controller’s live applied authority; ordinary fixtures keep their local configuration.
+
+  The `retiredKeys(keys)` and `handoffs(keys)` options seed a single startup record for the production reader. Launch and `h.startSweep()` share `h.retiredKeys` and the installed outcome sink, using `h.clock.now` and `h.errors`. With `harnessNow: true` the session manager also uses that clock, and cleanup resets the store and sink together.
+
+  `bindHandoff(h, key, id?, windowMs?)` writes through that store at the harness time. `h.failRetiredKeyWrites(count?)` injects failures recorded in `h.retiredKeyWrites`.
+
+  `expectHandoffLines(h, ...lines)` filters `h.errors` by the four outcome prefixes and checks the full lines in order there and in `handoffLines(h.stateDir)`. It leak-checks both with `h.captured()`, including state files.
 - `covered-reconnect.ts` supplies `runEnabledReconnectBranch` with the real `resumeWithHandoff`, an absent request snapshot and both local signal constructors for unbound lifecycle and timing cases. Bound cases use the installed recovery harness.
 
 - `reload-terms.ts`: `RELOAD_TERMS` and `reloadTermsIn`, the one reload-term list (see Unadvertised Reload Checks).

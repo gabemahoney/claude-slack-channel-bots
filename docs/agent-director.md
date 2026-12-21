@@ -1,14 +1,16 @@
 # agent-director
 
-The pinned client is the published Resume From Release candidate `0.22.0-rc.2` from npm `next`. Resume From requires feature version `0.22.0`; its version check reads this candidate as `0.22.0`.
+The exact client pin is `agent-director@0.22.0-rc.2`, the published Resume From Release candidate from npm `next`. This CSCB release and agent-director 0.22.0-rc.2 install together: [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery). Resume From requires feature version `0.22.0`; its version check reads this candidate as `0.22.0`.
 
-CSCB requires agent-director CLI 0.19.0 or later for server start and Bot Launches; its exact client pin is `agent-director@0.22.0-rc.2`. This CSCB release and agent-director 0.22.0-rc.2 install together: [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery). Covered busy-send instances have additional compatibility limits below. Workers require Claude Code 2.1.280 or later.
+CSCB requires agent-director CLI 0.19.0 or later for server start and Bot Launches, and workers require Claude Code 2.1.280 or later. Covered busy-send instances have additional compatibility limits below.
 
 CSCB runs every bot through [agent-director](https://github.com/gabemahoney/agent-director), installed system-wide. This page covers checking that install, the `install-cscb` skill that walks you through a failed check, and the agent-director settings CSCB reads.
 
 ## Delivery and reconnect compatibility
 
-CSCB chooses delivery per persona from agent-director's `get` result. Instances with `busy_send` absent or `not_covered` support delivery and automatic reconnect with the pinned client. The bundled `agent-director@0.22.0-rc.2` client also supports covered delivery when agent-director reports `busy_send: covered` and the persona is connected and ready for delivery. A successful install check does not establish covered-delivery support.
+CSCB chooses delivery per persona from agent-director's `get` result. Instances with `busy_send` absent or `not_covered` support delivery and automatic reconnect with the pinned client.
+
+The pinned client also supports covered delivery when agent-director reports `busy_send: covered` and the persona is connected and ready for delivery. A successful install check does not establish covered-delivery support.
 
 With a matching busy-send client and agent-director 0.19.0 or later (release candidates included), ordinary covered reconnect conditionally pauses the waiting persona, then resumes with explicit Agent Delivery in the same Conversation, replacing its worker once. Startup recovery, restored service after an Agent Delivery refusal and missing delivery route recovery use this path, including with `session_restart_delay: 0`.
 
@@ -60,16 +62,13 @@ The script checks the system-installed binary against the installed client's own
 
 The check is diagnostic: it never prompts, installs or fetches the skill. It does not check [CSCB's Bun minimum](../README.md#prerequisites); neither does postinstall. A pass with a note permits installation beside that binary, but the server refuses it at start and stops if a runtime re-check finds it. See [Startup errors](troubleshooting.md#startup-errors); the floor refusals are not install-check failure labels.
 
+---
+
 ## Installing the install-cscb skill
 
-If `bun run install-check` passes with a note, or it or the startup gate
-reports one of the `ad-system-install-*` failure classes, you can install the `install-cscb`
-Claude skill for an interactive walkthrough. The skill drives the same
-shared check module and walks through each failure class. Missing/too-old
-installs ultimately reach [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery),
-while each of the eight `ErrSystemInstallUnreachable.reason` values has its
-own read-only diagnosis. A missing binary in a bot launcher's HOME/PATH does
-not prove a fresh host; the existing store and workers must be located first.
+If `bun run install-check` passes with a note, or it or the startup gate reports one of the `ad-system-install-*` failure classes, you can install the `install-cscb` Claude skill for an interactive walkthrough. The skill drives the same shared check module and walks through each failure class.
+
+Missing/too-old installs ultimately reach [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery), while each of the eight `ErrSystemInstallUnreachable.reason` values has its own read-only diagnosis. A missing binary in a bot launcher's HOME/PATH does not prove a fresh host; the existing store and workers must be located first.
 
 The skill is not auto-installed by `bun install`; fetch it from CSCB's GitHub repo:
 
@@ -94,7 +93,7 @@ The skill is not auto-installed by `bun install`; fetch it from CSCB's GitHub re
    /install-cscb
    ```
 
-The skill names the current joint installation, [downgrade procedure](migration.md#downgrading-to-an-earlier-release) and bundled `agent-director@0.22.0-rc.2` client. It repeats `bun run install-check` and relays its notes exactly; it installs or upgrades nothing.
+The skill names the current joint installation, [downgrade procedure](migration.md#downgrading-to-an-earlier-release) and bundled `agent-director@0.22.0-rc.2` client. It repeats `bun run install-check` and relays its notes exactly; it installs or upgrades nothing. Read the [Handoff Binding precautions](migration.md#rolling-back-with-a-handoff-binding) before downgrading.
 
 The Phase 1 and Agent Delivery notes retain the distinct meanings above, and neither admits server start. Unknown note text stays visible for diagnosis.
 

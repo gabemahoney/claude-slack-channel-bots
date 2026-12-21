@@ -9049,7 +9049,8 @@ because the server writes both sections together.
   writes its PID file, connects to Slack or launches anything. The start
   never guesses which keys are retired.
 - **Fix:** Restore read access to the regular file first to keep its state.
-  For a rollback, follow [Migration](../../docs/migration.md#migration).
+  For a rollback, follow [Rolling back with a Handoff
+  Binding](../../docs/migration.md#rolling-back-with-a-handoff-binding).
   For a damaged record, explain the cost below and get the operator's
   approval before moving it aside. Choose an unused backup name to preserve
   earlier evidence, then start again after the move.
@@ -9076,12 +9077,9 @@ Match `request_id` in the state directory's `clean_restart.log` and `server.log`
 because requests can share a source. Each append is independent and best
 effort. Rotation, a failed write or an abrupt stop can lose either line.
 
-Have the operator replace `<key>` with the persona key and check the Original
-AD's `state`, current `session_id` and `prior_sessions` even if a line is missing.
-
-```sh
-agent-director get --instance-id 'cscb_<key>'
-```
+Check the Original AD's `state`, current `session_id` and prior session IDs
+even if a line is missing. Use the [read-only checks](#read-only-checks-for-named-bots)
+with the prior-session projection in [Handoff restart results](#handoff-restart-results).
 
 The first resume of a new Launch Attempt after acknowledgement uses the
 binding within its window. An earlier attempt, its joiners and its ordinary

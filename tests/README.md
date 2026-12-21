@@ -5563,7 +5563,9 @@ the printed line afterwards. Accepted alone supplies no report-in proof.
 
 Existing namedRestart request/answer/store predicates and the immutable runtime
 record are reused. The image-marker-before-import and scratch-HOME guards
-remain; `fmk-driver.ts` is unchanged. Raw AD rows, transcript references,
+remain.
+
+Raw AD rows, transcript references,
 provider descriptions, CLI/log captures and printer errors stay in private
 scenario scratch and are removed by cleanup. Public success/failure evidence
 uses only validated metadata, never credentials, saved environment, holder

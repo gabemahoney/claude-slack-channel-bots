@@ -10,17 +10,17 @@ The command waits up to 30 seconds for the PID file. It prints the PID and exits
 
 If the server exits during startup, `start` prints its exit code and up to 20 lines from that run's log, then exits 1. Check for another running server, [configuration errors](../skills/debug-slack-channel-bots/SKILL.md#configuration-rejections) or [record errors](../skills/debug-slack-channel-bots/SKILL.md#the-last-applied-record-cant-be-read-or-is-invalid). Never delete the last-applied record to bypass a failure.
 
+---
+
 ## `claude-slack-channel-bots stop`
 
-Reads `STATE_DIR/server.pid` and sends `SIGTERM` to the process.
+Reads `STATE_DIR/server.pid` and sends `SIGTERM` to the process. Plain `stop` leaves the managed bots running so they survive a server restart; pass `--stop-bots` to exit them gracefully too.
 
 - **PID file missing:** prints `server is not running` and exits 0.
 - **Stale PID file** (process no longer running): removes the PID file and `server.port`, prints `server is not running (removed stale PID file)`, exits 0.
 - **Live process:** sends `SIGTERM`, polls for exit for up to `stop_timeout` seconds (default 30s), read from the last-applied record when there is one. Prints `[slack] Server stopped.` on clean exit. Escalates to `SIGKILL` if the process does not exit within `stop_timeout`, then prints `[slack] Server killed.` once it has exited. Either way, it removes the PID file and `server.port` (see [PID file](#pid-file)).
 
 On `SIGTERM`, the server gives already-typed queued messages a [shared submission window](../skills/debug-slack-channel-bots/SKILL.md#typed-shutdown-settle) of up to three seconds within `stop_timeout`. It sends at most one Enter per eligible draft when agent-director reports the bot waiting. It waits for no reply and keeps unsubmitted work queued for receipt checks and redelivery.
-
-Plain `stop` leaves the managed bots running — they are meant to survive a server restart. Pass `--stop-bots` to gracefully exit the bots too.
 
 After the [precheck](#precheck-before-stopping-bots), `stop --stop-bots` stops the server first to prevent relaunch during teardown. It then [stops every configured persona](#what-the-command-prints-when-a-bot-cant-be-stopped), including refused ones, preserving rows and session IDs. A successful conditional pause fences new hand-overs, but plain pause, force-kill or a host restart can still lose a message recorded as delivered.
 
@@ -29,6 +29,8 @@ The server stays stopped even if a bot cannot be stopped. In that case the comma
 Use `stop --stop-bots` before [switching over to agent-director Phase 1](migration.md#switching-over-to-agent-director-phase-1). It accepts any version the client admits and uses plain pause if conditional support is absent or unknown. [Below the client's minimum](../skills/debug-slack-channel-bots/SKILL.md#the-two-cli-commands-on-an-old-binary), it stops only the server, says every worker and row was left alone and exits 1.
 
 A configuration that cannot be loaded, a bad record or a missing or pre-persona file included, is best-effort: it prints `[slack] stop --stop-bots: could not load config — skipping bot teardown:` with the cause, and no persona is checked. The command still connects to agent-director, with the default call timeout. Once the connection succeeds, the server is stopped and the teardown is skipped. A failed connection stops nothing (see [Precheck before stopping bots](#precheck-before-stopping-bots)); on an agent-director below the client's own minimum only the server is stopped, as described above.
+
+---
 
 ## `claude-slack-channel-bots clean_restart`
 
@@ -42,9 +44,9 @@ Use `--server` alone or [name the bots to restart](#restarting-named-bots). Miss
 
 **Run `--server` from a separate terminal.** If the command stops the bot running it, the CLI ends with that session before it can restart the server. For a named restart, the server stays up and handles relaunch independently.
 
-All forms use the last-applied record, falling back to `config.json` only when there is no record. Pending edits do not apply. If loading fails, the command prints the cause and exits 1 before stopping anything. Preserve both files for [record recovery](../skills/debug-slack-channel-bots/SKILL.md#the-last-applied-record-cant-be-read-or-is-invalid).
+All forms use the last-applied record, falling back to `config.json` only when there is no record. Pending edits do not apply. Progress goes to `STATE_DIR/clean_restart.log`, and errors and *Process outlived kill* warnings also appear on the terminal.
 
-Progress goes to `STATE_DIR/clean_restart.log`. Errors and *Process outlived kill* warnings also appear on the terminal.
+If loading fails, the command prints the cause and exits 1 before stopping anything. Preserve both files for [record recovery](../skills/debug-slack-channel-bots/SKILL.md#the-last-applied-record-cant-be-read-or-is-invalid).
 
 ### `clean_restart --server`
 
@@ -96,11 +98,11 @@ If the Original exits early, run the handoff immediately. [Automatic relaunch](s
 
 [Refusals before teardown](../skills/debug-slack-channel-bots/SKILL.md#handoff-restart-refusals) stop nothing and exit 1. A server refusal gives its reason and means nothing was saved; only an older server's reply asks for `clean_restart --server`. If the server doesn't confirm the request, it may still be saved for a relaunch within its window, so read the Original AD's `get` and `clean_restart.log` before you retry or restart anything.
 
-The [handoff result](../skills/debug-slack-channel-bots/SKILL.md#handoff-restart-results) replaces the ordinary relaunch line on the terminal and in `clean_restart.log`, with exit 0 only for a completed handoff and a successful named restart. If the CLI did not see completion, it exits 1 even though a slow relaunch can finish later.
+The [handoff result](../skills/debug-slack-channel-bots/SKILL.md#handoff-restart-results) replaces the ordinary relaunch line on the terminal and in `clean_restart.log`, with exit 0 only for a completed handoff and a successful named restart. If the CLI did not see completion, it exits 1 even though a slow relaunch can finish later. A server stop before relaunch preserves an unused [handoff](../skills/debug-slack-channel-bots/SKILL.md#handoff-binding), which the next start can use only within its original window.
 
 Stopping the calling persona ends the CLI before it can report. In that case, or if the CLI was killed, check `clean_restart.log` for a server outcome and [inspect the Original AD's `get`](../skills/debug-slack-channel-bots/SKILL.md#handoff-restart-results) for state, current `session_id` and, if needed, `prior_sessions`. Logging is best effort, and even `accepted` alone cannot confirm that the persona reported in.
 
-A server stop before relaunch preserves an unused [handoff](../skills/debug-slack-channel-bots/SKILL.md#handoff-binding). The next start can use it only within its original window.
+---
 
 ## Precheck before stopping bots
 
@@ -110,6 +112,8 @@ Before `stop --stop-bots` or `clean_restart` stops anything, it checks that agen
 2. Selection comes from the last-applied record (else `config.json`): all configured personas for `stop --stop-bots`, supported personas for `clean_restart --server`, supported named personas for named restart. For each selected persona it reads the persona's instance, `cscb_<key>`. A persona with no instance, or whose instance has finished, is skipped. A running instance has one line of its screen read.
 
 A connection failure prints the initialization error, while a failed persona check names each affected persona and error class. Either ends with `nothing was stopped` and exit 1. [Fix the cause](../skills/debug-slack-channel-bots/SKILL.md#a-precheck-failed-nothing-was-stopped) before retrying.
+
+---
 
 ## `claude-slack-channel-bots credentials`
 
@@ -126,6 +130,8 @@ With piped input, send one value per line: `yes` only when the credentials file 
 It prints `Credentials file of persona "<name>" (key=<key>): <path>`, then runs the package's `scripts/write-credentials.sh` with `bash` for that path. The script checks both tokens locally (nonempty, `xoxb-` / `xapp-`, letters, digits and dashes), then with Slack `auth.test` and `apps.connections.open`, printing `bot_token: ok (auth.test)` and `app_token: ok (apps.connections.open)`, or the key and Slack's error code. Only when both pass, it writes JSON with `bot_token` and `app_token` in one replacement with mode 0600 and prints `Wrote <path> with mode 0600. bot_token and app_token both validated.`
 
 Needs `bash` and `curl`; exit codes are `0` when written, `2` without exactly one persona (prints `Usage: claude-slack-channel-bots credentials <persona name or key>`), and `1` otherwise, with nothing written. A configuration that cannot be loaded prints `credentials: cannot read the personas in <path>:` followed by the loader's error; an unknown name or key prints `credentials: no persona in <path> has that name or key; declare it there first (declared: …)`, listing the declared personas; neither asks for a token. On a running server, a new or replaced credentials file waits for [confirmation](reload.md#reload) like a `config.json` edit; the wizard explains [token validation failures](../skills/setup-slack-channel-bots/SKILL.md#credentials-command).
+
+---
 
 ## `claude-slack-channel-bots clear-latch`
 
@@ -165,9 +171,7 @@ An unresolved Post Hold is eligible, even when the queue holds only unresolved t
 claude-slack-channel-bots abandon-message <persona> <ts>
 ```
 
-Use the running persona's name or key (quote names with spaces). Copy the item's `ts` from the [held legacy input](troubleshooting.md#held-legacy-input) notice or its `covered-legacy-held`, `message-not-taken-in`, `message-retyped` or `delivery-stuck` line in `server.log`.
-
-For Slack, interject and cron items, pass only the timestamp with exactly six fractional digits. If edits share a timestamp, the current eligible head takes precedence over retained older revisions.
+Use the running persona's name or key (quote names with spaces). Copy the item's `ts` from the [held legacy input](troubleshooting.md#held-legacy-input) notice or its `covered-legacy-held`, `message-not-taken-in`, `message-retyped` or `delivery-stuck` line in `server.log`. For Slack, interject and cron items, pass only the timestamp with exactly six fractional digits; if edits share a timestamp, the current eligible head takes precedence over retained older revisions.
 
 The server records the abandonment before confirming success, logs `message-abandoned`, and attempts a *Message not delivered* notice that says the text is kept. If agent-director may still hold the item, including when its admission is unknown, the notice says CSCB stopped delivering it and it may still arrive; otherwise, including when all covered submissions were definitively refused, it says the item was not delivered and an operator stopped its delivery.
 
@@ -193,6 +197,4 @@ Every server sharing the agent-director store must run a CSCB version with these
 
 Using the same persona key in two servers is unsupported: instance IDs and tmux names are shared. The `slack-channel-bot` and `slack-channel-bot-typed` templates are also shared, with the last startup or refresh winning; separate state directories do not isolate template settings. Use separate Linux users with separate HOMEs when independent templates are needed.
 
-Beside it, `STATE_DIR/server.port` records the server's process ID and the port it actually listens on. The server writes it once it is listening and removes it on shutdown.
-
-A start that finds a stale PID file removes a stale `server.port` with it, and `stop` removes it with the PID file. `clear-latch`, `abandon-message` and named `clean_restart` read it to find the server, using it only when its process ID matches `server.pid`.
+Beside it, `STATE_DIR/server.port` records the server's process ID and the port it actually listens on; the server writes it once it is listening and removes it on shutdown. A start that finds a stale PID file removes a stale `server.port` with it, and `stop` removes it with the PID file. `clear-latch`, `abandon-message` and named `clean_restart` read it to find the server, using it only when its process ID matches `server.pid`.
