@@ -255,6 +255,7 @@ import { _assignFixture, configBytes, fixtureThreadHybridSince, makeSharedAuthor
 
 import { AD_ERROR_CLASS_CONFIG, AD_ERROR_CLASS_CONFLICT, AD_ERROR_CLASS_UNAVAILABLE, AD_ERROR_CLASS_UNCLASSIFIED, AD_ERROR_CLASS_UNUSABLE_NAME, classifyAdError, LAUNCH_TIMEOUT_FORM_TMUX_UNRESPONSIVE, launchTimeoutFormOf } from '../src/ad-error-class.ts'
 import { LAUNCH_TIMEOUT_PHRASE } from '../src/ad-description-phrases.ts'
+import { AD_CALL_TRIES, AD_CALL_TRY_SPACING_MS } from '../src/ad-call-tries.ts'
 import { LAUNCH_CALL_END_LAUNCH_TIMEOUT, launchCallWindowOf, thisLaunchRowOf } from '../src/session-manager.ts'
 import { collided, makeRecoveryHarness, personaRow } from './test-helpers/recovery-harness.ts'
 import { adConfigMalformedOnset } from '../src/outage-state.ts'
@@ -8411,6 +8412,276 @@ t72_peer_unchanged typed 3 "$before"
     expect(result.status).toBe(mode === 'unchanged' ? 0 : 1)
     expect(result.stderr).toBe(mode === 'unchanged' ? '' : mode === 'peer-new-connection'
       ? 'named restart changed its peer MCP connection\n' : 'named restart touched its peer\n')
+  })
+
+  // The CLI region observer and its rule helpers, extracted as they ship, over
+  // synthetic shim rows and `.errors` native answers: an ordinary run, then a handoff.
+  const scenarioSource = readFileSync(join(import.meta.dir, 'integration/lib/scenario.sh'), 'utf8')
+  const inWindow = scenarioSource.match(/^_scenario_in_window\(\) \{[\s\S]*?^\}/m)![0]
+  const SPACING = AD_CALL_TRY_SPACING_MS
+  test('Test 72 takes the retry policy from the production exports and sets nothing aside by timing', () => {
+    expect(source).toContain('T72_CALL_TRIES="$(bun "${PRINTER}" AD_CALL_TRIES)"')
+    expect(source).toContain('T72_RETRY_SPACING_MS="$(bun "${PRINTER}" AD_CALL_TRY_SPACING_MS)"')
+    expect(source).not.toMatch(/T72_POLL_FOLLOW_US|T72_SWEEP_US|T72_RETRY_MIN_US|T72_RETRY_MAX_US|T72_CALL_TRIES=[0-9]/)
+    // The opt-in record exists before the first server starts.
+    expect(source.indexOf('( umask 077; : > "${SCENARIO_AD_SHIM_LOG}.errors" )')).toBeGreaterThan(-1)
+    expect(source.indexOf('( umask 077; : > "${SCENARIO_AD_SHIM_LOG}.errors" )')).toBeLessThan(source.indexOf('start_server --live'))
+  })
+  const regionHelpers = ['t72_call_ends', 't72_call_errors', 't72_carries_id', 't72_retry', 't72_cli_regions', 't72_move_check'].map(helper).join('\n')
+  const regionPrelude = [
+    'set -euo pipefail',
+    `T72_CALL_TRIES=${AD_CALL_TRIES} T72_RETRY_SPACING_US=${AD_CALL_TRY_SPACING_MS * 1000}`,
+    'declare -A T72_END=() T72_ERR=() T72_ANSWERED=() ID=([typed]=cscb_target) ORDINARY_SERVER_READS=()',
+    'SERVER_PID=500',
+    'SCENARIO_AD_SHIM_LOG="$FIXTURE_ROOT/shim.log"',
+    "fail() { printf '%s\\n' \"$*\" >&2; exit 1; }",
+    inWindow,
+    '_scenario_cscb_ad_rows() {',
+    '    local line pos',
+    '    [[ "$1" == t72_cli_regions && -z "$2" && -z "$3" && "$6" == with-pid ]] || exit 3',
+    '    while IFS= read -r line; do',
+    "        pos=\"${line%%$'\\t'*}\"",
+    "        if _scenario_in_window \"$pos\" \"$4\" \"$5\"; then printf '%s\\n' \"$line\"; fi",
+    '    done < "$FIXTURE_ROOT/rows"',
+    '    return 0',
+    '}',
+    regionHelpers,
+  ].join('\n')
+  // `err` is a get's recorded native answer: an AD error name, '-' for none,
+  // 'duplicate' for two records of one call, 'untimed' for a busy record
+  // without an answer time, 'untimed-first' for that record followed by a
+  // timed busy record of the same call, or absent for no record.
+  type RegionCall = { who: 'server' | 'cli'; verb: string; id?: string; args?: string; at: number; ms?: number; err?: string }
+  const TARGET = 'cscb_target', SOURCE = 'source_agent', PEER = 'cscb_peer', BASE_US = 1797838600_000000
+  const BUSY = 'ErrStoreBusy', OK = '-', OTHER = 'ErrSpawnNotFound', NONE = undefined
+  const usText = (us: number) => `${Math.floor(us / 1e6)}.${String(us % 1e6).padStart(6, '0')}`
+  const tick = (at: number, ms = 7): RegionCall => ({ who: 'server', verb: 'list', args: '--store-path \\~/state.db list --label service=cscb', at, ms })
+  const srv = (verb: string, at: number, ms = 5, id = TARGET, extra = '', err?: string): RegionCall =>
+    ({ who: 'server', verb, id, at, ms, err, args: `--store-path \\~/state.db ${verb} --instance-id ${id}${extra}` })
+  const get = (at: number, err: string | undefined = OK) => srv('get', at, 5, TARGET, '', err)
+  const cli = (verb: string, at: number, id = TARGET, ms = 5, err?: string): RegionCall => ({ who: 'cli', verb, id, at, ms, err })
+  const version = (at: number): RegionCall => ({ who: 'cli', verb: 'version', args: 'version --json', at })
+  // A tick that reads the Target: the poller's get starts 2 ms after the list returns.
+  const polled = (at: number) => [tick(at), get(at + 9)]
+  // One logical read made of physical gets with the given native answers and
+  // durations (5 ms by default). Each next get starts `gap` ms after the
+  // previous answer ended: the production spacing plus 5 ms by default.
+  type Tries = { gap?: number; ms?: number[] }
+  const tries = (at: number, answers: Array<string | undefined>, { gap = SPACING + 5, ms = [] }: Tries = {},
+    make = (t: number, a: string | undefined, d: number) => srv('get', t, d, TARGET, '', a)) => {
+    let t = at
+    return answers.map((answer, k) => { const d = ms[k] ?? 5, call = make(t, answer, d); t += d + gap; return call })
+  }
+  const relaunch = (at: number, extra = '', answers: Array<string | undefined> = [OK], spacing?: Tries) => {
+    const reads = tries(at + 20, answers, spacing)
+    const resumeAt = reads[reads.length - 1]!.at + 10
+    return [srv('status', at), srv('spawn', at + 10), ...reads, srv('resume', resumeAt, 50, TARGET, extra), get(resumeAt + 270)]
+  }
+  const cliOrdinary = (teardown: Array<string | undefined> = [OK], spacing?: Tries) => {
+    const reads = tries(130, teardown, spacing, (t, a, d) => cli('get', t, TARGET, d, a))
+    const after = reads[reads.length - 1]!.at - 130
+    return [version(100), cli('get', 110, TARGET, 5, OK), cli('read-pane', 120), ...reads, cli('pause', 140 + after, TARGET, 200),
+      cli('status', 500 + after), cli('status', 900 + after), cli('status', 1700 + after)]
+  }
+  const cliHandoff = () => [version(100), cli('get', 110, TARGET, 5, OK), cli('read-pane', 120), cli('get', 125, SOURCE, 5, OK),
+    cli('get', 130, TARGET, 5, OK), cli('pause', 140, TARGET, 200), cli('status', 500), cli('status', 900), cli('get', 1800, TARGET, 5, OK)]
+  // Both runs poll the Target once before the relaunch and tick read-free
+  // after it, at different times: every poll read stays in the sequence.
+  const ordinaryRun = (extra: RegionCall[] = [], answers?: Array<string | undefined>, spacing?: Tries) =>
+    [...cliOrdinary(), ...polled(50), ...relaunch(400, '', answers, spacing), tick(9050), ...extra]
+  const handoffRun = (extra: RegionCall[] = [], answers?: Array<string | undefined>, spacing?: Tries) =>
+    [...cliHandoff(), ...polled(300), tick(350), ...relaunch(400, ' --resume-from source_agent', answers, spacing), tick(9950), ...extra]
+  const regionFixture = (runs: RegionCall[][]) => {
+    let pos = 0, pid = 1000
+    const rows: string[] = [], ends: string[] = [], errors: string[] = [], marks = [0]
+    runs.forEach((calls, r) => {
+      const base = BASE_US + r * 100_000000
+      for (const call of [...calls].sort((a, b) => a.at - b.at)) {
+        pos += 1; pid += 1
+        const parent = call.who === 'server' ? 500 : 600 + r
+        const start = base + Math.round(call.at * 1000), end = start + Math.round((call.ms ?? 5) * 1000)
+        const args = call.args ?? `--store-path \\~/state.db ${call.verb} --instance-id ${call.id}`
+        rows.push([pos, usText(start), parent, call.verb, call.id ?? '-', args, pid].join('\t'))
+        ends.push(['end-v1', usText(end), 0, pid, parent, usText(start)].join('\t'))
+        // The shim's answer time: here the call's end.
+        const record = (name: string, answered = usText(end)) => errors.push(['err-v1', name, answered, pid, parent, usText(start)].join('\t'))
+        if (call.err === 'duplicate') { record(BUSY); record(BUSY) } else if (call.err === 'untimed') record(BUSY, '-')
+        else if (call.err === 'untimed-first') { record(BUSY, '-'); record(BUSY) }
+        else if (call.err !== undefined) record(call.err)
+      }
+      marks.push(pos)
+    })
+    writeFileSync(join(home, 'rows'), rows.join('\n') + '\n')
+    writeFileSync(join(home, 'shim.log.ends'), ends.join('\n') + '\n')
+    writeFileSync(join(home, 'shim.log.errors'), errors.map(line => line + '\n').join(''))
+    return marks
+  }
+  const regions = (ordinary: RegionCall[], handoff: RegionCall[]) => {
+    const [, first, second] = regionFixture([ordinary, handoff])
+    const code = `${regionPrelude}
+t72_cli_regions typed 0 "$FIRST" ordinary
+t72_cli_regions typed "$FIRST" "$SECOND" handoff ${SOURCE}
+`
+    const result = spawnSync('bash', ['-c', code], { encoding: 'utf8', timeout: 4000,
+      env: hostSafeChildEnv(home, { tools: ['bash'], extras: { FIXTURE_ROOT: home, FIRST: String(first), SECOND: String(second) } }) })
+    expect(result.error).toBeUndefined(); expect(result.signal).toBeNull()
+    return result
+  }
+  const busyThen = (n: number) => [...Array<string>(n).fill(BUSY), OK]
+  test.each([
+    ['different poll and read-free tick timing in each run', [], [], undefined, undefined, 'get,status,get,get', 0, 0],
+    ['a native ErrStoreBusy retry in the ordinary run only', [], [], busyThen(1), undefined, 'get,status,get,get', 1, 0],
+    ['native ErrStoreBusy retries up to the production try count in the handoff only', [], [], undefined, busyThen(AD_CALL_TRIES - 1),
+      'get,status,get,get', 0, AD_CALL_TRIES - 1],
+    ['the same native ErrStoreBusy retry in both runs', [], [], busyThen(1), busyThen(1), 'get,status,get,get', 1, 1],
+    ['a retry exactly the production spacing after the busy answer ended', [], [], undefined, busyThen(1), 'get,status,get,get', 0, 1, { gap: SPACING }],
+    ['a long-running busy get retried the production spacing after its answer', [], [], undefined, busyThen(1), 'get,status,get,get', 0, 1,
+      { ms: [SPACING - 100] }],
+    ['one more visible poll read in each run', polled(9500), polled(9700), undefined, undefined, 'get,status,get,get,get', 0, 0],
+    ['a read-free tick-only window tail', [tick(10050), tick(11050)], [tick(10400), tick(11400), tick(12400)], undefined, undefined, 'get,status,get,get', 0, 0],
+  ] as Array<[string, RegionCall[], RegionCall[], string[] | undefined, string[] | undefined, string, number, number, Tries?]>)(
+    'CLI region observer accepts %s', (_label, ordinaryExtra, handoffExtra, ordinaryAnswers, handoffAnswers, sequence, ordinaryRetries, handoffRetries, spacing: Tries | undefined = undefined) => {
+      // A default keeps the arity at the 8-value rows', so Bun sees no done callback.
+      const result = regions(ordinaryRun(ordinaryExtra, ordinaryAnswers), handoffRun(handoffExtra, handoffAnswers, spacing))
+      expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: '' })
+      const lines = result.stdout.trim().split('\n')
+      expect(lines).toHaveLength(2)
+      expect(lines[0]).toMatch(new RegExp(`^recorded: Handoff call regions kind=ordinary original_gets=2 source_gets=0 .* relaunch=${sequence} server_retries=${ordinaryRetries} `))
+      expect(lines[1]).toMatch(new RegExp(`^recorded: Handoff call regions kind=handoff original_gets=3 source_gets=1 .* relaunch=${sequence} server_retries=${handoffRetries} `))
+    })
+  test('CLI region observer folds a native ErrStoreBusy teardown retry and keeps the healthy counts', () => {
+    const result = regions([...cliOrdinary([BUSY, OK]), ...polled(50), ...relaunch(2400), tick(9050)], handoffRun())
+    expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: '' })
+    expect(result.stdout).toContain('kind=ordinary original_gets=2 source_gets=0 precheck_probes=1 pauses=1 final_gets=0 cli_retries=1 ')
+  })
+  // Same-spacing controls: each pair differs from an accepted busy retry only
+  // in the first get's native answer (success, another error, no record or a
+  // duplicate record), on the ordinary side, the handoff side and the CLI teardown.
+  const notBusy: Array<[string, string | undefined]> = [['success', OK], ['another AD error', OTHER], ['no error record', NONE], ['a duplicate record', 'duplicate'],
+    ['a busy record without an answer time', 'untimed'], ['an untimed busy record then a timed one', 'untimed-first']]
+  test.each(notBusy)('CLI region observer counts a same-spacing server get after %s on either side', (_label, answer) => {
+    const handoff = regions(ordinaryRun([], busyThen(1)), handoffRun([], [answer, OK]))
+    expect({ status: handoff.status, stderr: handoff.stderr }).toEqual({ status: 1, stderr: 'handoff added a server read or wait\n' })
+    const ordinary = regions(ordinaryRun([], [answer, OK]), handoffRun([], busyThen(1)))
+    expect({ status: ordinary.status, stderr: ordinary.stderr }).toEqual({ status: 1, stderr: 'handoff added a server read or wait\n' })
+  })
+  test.each(notBusy)('CLI region observer counts a same-spacing teardown get after %s', (_label, answer) => {
+    const result = regions([...cliOrdinary([answer, OK]), ...polled(50), ...relaunch(2400), tick(9050)], handoffRun())
+    expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 1, stderr: 'extra/out-of-order CLI get\n' })
+  })
+  test.each([
+    ['a server Source get', ordinaryRun(), handoffRun([srv('get', 600, 5, SOURCE)]), 'server looked up the Source'],
+    ['an extra server Target pane probe', ordinaryRun(), handoffRun([srv('read-pane', 600)]), 'handoff added a server read or wait'],
+    ['an extra server Target get', ordinaryRun(), handoffRun([get(1200)]), 'handoff added a server read or wait'],
+    ['an extra get just after a read-free tick', ordinaryRun(), handoffRun([tick(5000), get(5009)]), 'handoff added a server read or wait'],
+    ['an extra get interleaved between relaunch calls', ordinaryRun(), handoffRun([tick(403, 2), get(407)]), 'handoff added a server read or wait'],
+    ['an extra get after a tick with a delayed end bound', ordinaryRun(), handoffRun([tick(5000, 900), get(5910)]), 'handoff added a server read or wait'],
+    ['an extra get after a dispatch gap', ordinaryRun(), handoffRun([tick(5000), get(5600)]), 'handoff added a server read or wait'],
+    ['an extra Target status adjacent to a peer status', ordinaryRun(), handoffRun([srv('status', 5000), srv('status', 5040, 5, PEER)]),
+      'handoff added a server read or wait'],
+    ['a lone extra Target status', ordinaryRun(), handoffRun([srv('status', 5000)]), 'handoff added a server read or wait'],
+    ['a busy get retried 1 ms before the production spacing after its answer', ordinaryRun(), handoffRun([], busyThen(1), { gap: SPACING - 1 }),
+      'handoff added a server read or wait'],
+    // Start-to-start spacing is met here, but the pause after the busy answer is 105 ms.
+    ['a long-running busy get retried too soon after its answer', ordinaryRun(), handoffRun([], busyThen(1), { ms: [SPACING - 100], gap: 105 }),
+      'handoff added a server read or wait'],
+    ['one physical get past the production try count', ordinaryRun(), handoffRun([], busyThen(AD_CALL_TRIES)), 'handoff added a server read or wait'],
+    ['an extra id-less server call', ordinaryRun(), handoffRun([{ who: 'server', verb: 'version', args: 'version --json', at: 600 }]), 'handoff added a server read or wait'],
+    ['a second CLI version check', ordinaryRun([version(105)]), handoffRun(), 'CLI made an id-less call other than its one startup version check'],
+    ['an id-less CLI list', ordinaryRun([{ who: 'cli', verb: 'list', args: '--store-path \\~/state.db list --label service=cscb', at: 1000 }]), handoffRun(),
+      'CLI made an id-less call other than its one startup version check'],
+    ['a busy teardown get retried 1 ms before the production spacing after its answer', [...cliOrdinary([BUSY, OK], { gap: SPACING - 1 }), ...polled(50), ...relaunch(2400)],
+      handoffRun(), 'extra/out-of-order CLI get'],
+    ['a long-running busy teardown get retried too soon after its answer', [...cliOrdinary([BUSY, OK], { ms: [SPACING - 100], gap: 105 }), ...polled(50), ...relaunch(2400)],
+      handoffRun(), 'extra/out-of-order CLI get'],
+    ['a CLI Source reread after the teardown', ordinaryRun(), handoffRun([cli('get', 1000, SOURCE)]), 'Source was reread or changed by CSCB'],
+  ] as Array<[string, RegionCall[], RegionCall[], string]>)('CLI region observer rejects %s', (_label, ordinary, handoff, message) => {
+    const result = regions(ordinary, handoff)
+    expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 1, stderr: `${message}\n` })
+  })
+
+  // The shim's opt-in native-answer record, run from a scratch copy over a
+  // fake AD that answers with the given stderr and exit status. Readiness and
+  // absence need no wait: spawnSync returns only after the child's stdout and
+  // stderr close, and the shim's forwarder holds that stderr until it has
+  // appended its record; without the opt-in, or for another verb, the shim
+  // starts no forwarder before its exec. A run takes about 15 ms on this host;
+  // the child limit ends a stuck run well inside Bun's default 5 s test timeout.
+  const SHIM_CHILD_TIMEOUT_MS = 2000
+  const shimText = readFileSync(join(import.meta.dir, 'integration/fixtures/agent-director-shim.sh'), 'utf8')
+  const runShim = (stderr: string, status: number, verb: string, optIn: boolean) => {
+    const bin = join(home, 'bin'), shim = join(bin, 'agent-director'), log = join(bin, 'agent-director-shim.log')
+    mkdirSync(bin, { recursive: true })
+    writeFileSync(shim, shimText, { mode: 0o700 })
+    writeFileSync(join(bin, 'stderr.txt'), stderr)
+    writeFileSync(`${shim}.real`, `#!/bin/bash\nprintf '{"ok":1}\\n'\ncat "$(dirname "$0")/stderr.txt" >&2\nexit ${status}\n`, { mode: 0o700 })
+    if (optIn) writeFileSync(`${log}.errors`, '', { mode: 0o600 })
+    const result = spawnSync('bash', ['-p', shim, '--store-path', '~/state.db', verb, '--instance-id', 'cscb_own'], { encoding: 'utf8',
+      timeout: SHIM_CHILD_TIMEOUT_MS, env: hostSafeChildEnv(home, { tools: ['bash', 'cat', 'dirname'] }) })
+    // Date.now() drops the return time's fraction of a millisecond, so the
+    // return happened before the end of that millisecond.
+    const returnedBefore = (Date.now() + 1) * 1000
+    expect(result.error).toBeUndefined(); expect(result.signal).toBeNull()
+    return { result, log, returnedBefore }
+  }
+  const microseconds = (text: string) => Number(text.split('.')[0]) * 1e6 + Number(text.split('.')[1])
+  test.each([
+    ['a native ErrStoreBusy answer', '{"err_name":"ErrStoreBusy","err_description":"store locked by secret-ish-holder"}\n', 1, BUSY],
+    ['another native error', '{"err_name":"ErrSpawnNotFound","err_description":"secret-ish detail"}\n', 1, OTHER],
+    ['a successful answer', '', 0, OK],
+    ['a non-AD failure', 'plain failure text\n', 2, OK],
+  ] as Array<[string, string, number, string]>)('AD shim records only the native error name and answer time of an opted-in get: %s', (_label, stderr, status, name) => {
+    const { result, log, returnedBefore } = runShim(stderr, status, 'get', true)
+    expect({ status: result.status, stdout: result.stdout, stderr: result.stderr }).toEqual({ status, stdout: '{"ok":1}\n', stderr })
+    const call = readFileSync(log, 'utf8').split('\n').find(line => line.startsWith('call\t'))!.split('\t')
+    const text = readFileSync(`${log}.errors`, 'utf8')
+    expect(text).not.toContain('secret-ish')
+    expect(text.endsWith('\n') && text.split('\n')).toHaveLength(2)
+    const [kind, recorded, answered, pid, ppid, start] = text.trimEnd().split('\t')
+    expect([kind, recorded, pid, ppid, start]).toEqual(['err-v1', name, call[2], call[3], call[1]])
+    // The answer ended after the call started and before the caller saw it.
+    expect(answered).toMatch(/^\d{1,12}\.\d{6}$/)
+    expect(microseconds(answered!)).toBeGreaterThanOrEqual(microseconds(call[1]!))
+    expect(microseconds(answered!)).toBeLessThan(returnedBefore)
+  })
+  test.each([
+    ['a get without the opt-in record', 'get', false],
+    ['an opted-in status', 'status', true],
+  ] as Array<[string, string, boolean]>)('AD shim records no native answer for %s', (_label, verb, optIn) => {
+    const stderr = '{"err_name":"ErrStoreBusy","err_description":"x"}\n'
+    const { result, log } = runShim(stderr, 1, verb, optIn)
+    expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 1, stderr })
+    expect(existsSync(`${log}.errors`) ? readFileSync(`${log}.errors`, 'utf8') : null).toBe(optIn ? '' : null)
+  })
+
+  // The AD move check over a synthetic trail window and one successful resume.
+  const resumeStart = BASE_US + 430_000, resumeEnd = resumeStart + 50_000, SESSION = 'reported-in-session'
+  const iso = (us: number) => new Date(Math.floor(us / 1000)).toISOString()
+  const moveEvent = (at: number, fields: Record<string, unknown> = {}) =>
+    ({ event: 'ad.resume.moved_to_pending', instance_id: TARGET, session_id: SESSION, source: 'ad_resume', ts: iso(at), ...fields })
+  test.each([
+    ['one move inside the resume', [moveEvent(resumeStart + 20_000)], ''],
+    ['a move stamped in the resume start millisecond', [moveEvent(resumeStart + 500)], ''],
+    ['an extra Target move to a different session', [moveEvent(resumeStart + 20_000), moveEvent(resumeStart + 30_000, { session_id: 'other' })],
+      'missing unique AD move to the reported-in session'],
+    ['a move on the Source', [moveEvent(resumeStart + 20_000), moveEvent(resumeStart + 30_000, { instance_id: SOURCE })],
+      'missing unique AD move to the reported-in session'],
+    ['a Target restore', [moveEvent(resumeStart + 20_000), { event: 'ad.resume.restored', instance_id: TARGET, ts: iso(resumeStart) }],
+      'missing unique AD move to the reported-in session'],
+    ['no move', [], 'missing unique AD move to the reported-in session'],
+    ['the one move to another session', [moveEvent(resumeStart + 20_000, { session_id: 'other' })], 'AD move names another session or origin'],
+    ['the one move from another origin', [moveEvent(resumeStart + 20_000, { source: 'ad_recovery' })], 'AD move names another session or origin'],
+    ['a move before the ordinary fallback', [moveEvent(resumeStart - 2_000)], 'AD move precedes the successful resume'],
+    ['a move after the resume ended', [moveEvent(resumeEnd + 2_000)], 'AD move follows the successful resume'],
+  ] as Array<[string, unknown[], string]>)('AD move check: %s', (_label, events, message) => {
+    writeFileSync(join(home, 'trail.jsonl'), events.map(event => JSON.stringify(event) + '\n').join(''))
+    const code = `${regionPrelude}
+t72_move_check ${TARGET} ${SOURCE} ${SESSION} "$FIXTURE_ROOT/trail.jsonl" ${usText(resumeStart)} ${resumeEnd}
+`
+    const result = spawnSync('bash', ['-c', code], { encoding: 'utf8', timeout: 4000,
+      env: hostSafeChildEnv(home, { tools: ['bash', 'jq', 'date'], extras: { FIXTURE_ROOT: home } }) })
+    expect(result.error).toBeUndefined(); expect(result.signal).toBeNull()
+    expect({ status: result.status, stderr: result.stderr }).toEqual(message ? { status: 1, stderr: `${message}\n` } : { status: 0, stderr: '' })
   })
 })
 

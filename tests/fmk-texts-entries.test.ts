@@ -87,6 +87,7 @@ import * as crontable from '../src/crontable.ts'
 import * as config from '../src/config.ts'
 import * as cleanRestartIntent from '../src/clean-restart-intent.ts'
 import * as coveredDelivery from '../src/covered-delivery.ts'
+import * as adCallTries from '../src/ad-call-tries.ts'
 import * as conflictLatch from '../src/conflict-latch.ts'
 import * as deliveryDecision from '../src/delivery-decision.ts'
 import * as deliveryConstants from '../src/delivery-constants.ts'
@@ -400,6 +401,7 @@ const MODULES: Readonly<Record<string, Readonly<Record<string, unknown>>>> = {
   'ad-version-gate.ts': adVersionGate,
   'clean-restart-intent.ts': cleanRestartIntent,
   'covered-delivery.ts': coveredDelivery,
+  'ad-call-tries.ts': adCallTries,
   'retired-keys.ts': retiredKeys,
   'handoff-outcome.ts': handoffOutcome,
   'cli-teardown.ts': cliTeardown,
@@ -1135,6 +1137,77 @@ test('Test 72 observes production-written binding/retirement facts without openi
   } finally { rmSync(state, { recursive: true, force: true }) }
 }))
 
+test('Test 72 handoff evidence needs the native holder refusal and one server record with the clean payload', () => sharedPrinterControl(async ({ scratch }) => {
+  const key = 'target', name = 'Target', agent = 'source', request = '01234567-89ab-4cde-8fab-0123456789ab'
+  const original = 'original-session', successor = 'successor-session', stamp = '[2026-12-21T10:00:00.000Z] '
+  const binding = { requestId: request, fromAgent: agent, acknowledgedAt: '', windowMs: 0 }
+  // The printer reads HOME, so it runs in a child launched with a scratch
+  // HOME under its SCENARIO_ROOT; this process's environment stays as it was.
+  const home = join(scratch, 'home')
+  mkdirSync(home)
+  let files = 0
+  const write = (file: string, lines: string[]) => { const path = join(scratch, `${files++}-${file}`); writeFileSync(path, lines.join('\n') + '\n'); return path }
+  // One case: the clean and server records, final row and CLI line the
+  // shell would hand over for this outcome. `server` replaces the server log.
+  const caseArgs = (kind: 'accepted' | 'failed', description: string, server?: (payload: string) => string[]) => {
+    const payload = kind === 'accepted'
+      ? handoffOutcome.handoffAcceptedLine(key, binding)
+      : handoffOutcome.handoffFailedLine(key, binding, description, 'adoption-refusal')
+    const outcome = handoffOutcome.parseHandoffOutcomeLine(stamp + payload, request)
+    expect(outcome?.kind).toBe(kind)
+    const row = { state: 'waiting', session_id: kind === 'accepted' ? successor : original }
+    const result = cliTeardown.handoffResultOf({ key, name }, { originalSessionId: original, sourceSessionId: successor, seenLive: true, final: { row }, outcome })
+    expect(handoffOutcome.parseHandoffOutcomeLine(stamp + result.line, request)).toBeUndefined()
+    return [kind, key, name, agent, original, successor,
+      write('final-row.json', [JSON.stringify(row)]),
+      write('clean.log', [stamp + payload, stamp + result.line]),
+      write('server.log', server ? server(payload) : [stamp + payload]),
+      write('cli.out', [result.line])]
+  }
+  const holder = 'ErrSessionInUse message="session is held by a live agent"'
+  const accepted = stamp + handoffOutcome.handoffAcceptedLine(key, binding)
+  // A different refusal, a holder name without its rendered reason, and
+  // the two server predicates met by two different records all fail.
+  const rejected = [
+    ['ErrResumeFromMismatch message="session is held by a live agent"', undefined],
+    ['ErrSessionInUse', undefined],
+    ['ErrSessionInUse message=" "', undefined],
+    [holder, (payload: string) => [accepted, 'junk ' + payload]],
+    [holder, (payload: string) => [stamp + payload, stamp + payload]],
+  ] as Array<[string, ((payload: string) => string[]) | undefined]>
+  for (const [description, server] of rejected) {
+    if (server) expect(handoffOutcome.parseHandoffOutcomeLine('junk ' + handoffOutcome.handoffFailedLine(key, binding, description, 'adoption-refusal'), request)).toBeUndefined()
+  }
+  const cases = [caseArgs('failed', holder), caseArgs('accepted', ''), ...rejected.map(([description, server]) => caseArgs('failed', description, server))]
+  const control = join(scratch, 'handoff-control.ts')
+  writeFileSync(control, [
+    `const { entryValue } = await import(${JSON.stringify(join(scratch, 'printer.ts'))})`,
+    `const cases = ${JSON.stringify(cases)}`,
+    'const verdicts = []',
+    'for (const args of cases) {',
+    "  try { verdicts.push({ value: await entryValue('handoffScenarioEvidence', args) }) }",
+    '  catch (error) { verdicts.push({ exitCode: error?.exitCode, message: error?.message }) }',
+    '}',
+    'console.log(JSON.stringify(verdicts))',
+  ].join('\n'))
+  // The whole test, child included, takes about 0.1 s on this host; the child
+  // limit ends a stuck child inside Bun's default 5 s test timeout, with room
+  // for the printer build above.
+  const HANDOFF_CHILD_TIMEOUT_MS = 3000
+  const result = spawnSync(process.execPath, ['--preload', join(REPO_ROOT, 'tests/test-helpers/host-safety-preload.ts'), control], {
+    env: hostSafeChildEnv(home, { tools: [], extras: { TMPDIR: scratch, SCENARIO_ROOT: scratch } }),
+    encoding: 'utf8', timeout: HANDOFF_CHILD_TIMEOUT_MS,
+  })
+  assertNoLeak({ stdout: result.stdout, stderr: result.stderr, error: result.error })
+  expect(result.error).toBeUndefined(); expect(result.signal).toBeNull()
+  expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: '' })
+  const verdicts = JSON.parse(result.stdout) as Array<{ value?: string; exitCode?: number; message?: string }>
+  expect(verdicts).toHaveLength(cases.length)
+  expect(JSON.parse(verdicts[0]!.value!)).toEqual({ request, kind: 'failed', completed: false, logs: 2 })
+  expect(JSON.parse(verdicts[1]!.value!)).toEqual({ request, kind: 'accepted', completed: true, logs: 2 })
+  for (const verdict of verdicts.slice(2)) expect(verdict).toEqual({ exitCode: 1, message: 'handoff scenario evidence mismatch' })
+}))
+
 test('SR-8 printer entries print the current package exports', () => sharedPrinterControl(async ({ printer, scratch }) => {
   const path = join(scratch, 'configured state', testMeasurements.TEST_MEASUREMENTS_FILE_NAME)
   const rows: Array<[string, string[], string | number]> = [
@@ -1144,6 +1217,8 @@ test('SR-8 printer entries print the current package exports', () => sharedPrint
     ['DELIVERY_MAX_AD_CALLS_PER_S', [], deliveryConstants.DELIVERY_MAX_AD_CALLS_PER_S],
     ['NAME_LOOKUP_TIMEOUT_MS', [], tagWrapper.NAME_LOOKUP_TIMEOUT_MS],
     ['QUEUE_COMPACT_INTERVAL_MS', [], deliveryQueue.QUEUE_COMPACT_INTERVAL_MS],
+    ['AD_CALL_TRIES', [], adCallTries.AD_CALL_TRIES],
+    ['AD_CALL_TRY_SPACING_MS', [], adCallTries.AD_CALL_TRY_SPACING_MS],
     ['buildTestMeasurementsStartLine', [path], testMeasurements.buildTestMeasurementsStartLine(path)],
   ]
   for (const [name, args, expected] of rows) expect(await printer.entryValue(name, args)).toBe(String(expected))

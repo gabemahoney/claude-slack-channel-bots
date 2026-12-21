@@ -211,7 +211,8 @@ ACK_ROUTE="$(bun "${PRINTER}" NAMED_RESTART_ROUTE)"
 ACK_WAIT_MS="$(bun "${PRINTER}" NAMED_RESTART_WAIT_MS)"
 RETIRED_RECORD="$(bun "${PRINTER}" retiredKeysPath "${SLACK_STATE_DIR}")"
 RUNTIME_VERSION="$(jq -er .version "${SCENARIO_INSTALLED_AD_RECORD}")"
-RUNTIME_CANDIDATE="$(jq -r '.candidate_overlay // false' "${SCENARIO_INSTALLED_AD_RECORD}")"
+# Only a JSON true marks the candidate; a string "true" or any other value does not.
+RUNTIME_CANDIDATE="$(jq -r '.candidate_overlay == true' "${SCENARIO_INSTALLED_AD_RECORD}")"
 CLIENT_VERSION="$(jq -er .client_version "${SCENARIO_INSTALLED_AD_RECORD}")"
 HANDOFF_SUPPORTED="$(bun "${PRINTER}" resumeFromSupported "${RUNTIME_VERSION}")"
 [[ "${RUNTIME_CANDIDATE}" != true || "${HANDOFF_SUPPORTED}" == true ]] \
@@ -427,28 +428,141 @@ t72_source_spawn() {
 
 # Attribute calls through the existing process-start-aware shim projection.
 # No total-call ceiling is widened for the CLI-owned final observation.
+#
+# The shim records each call's start. In its opt-in `.errors` sidecar it also
+# records, for each get, the native AD error name that get answered (`-` for
+# none) and when its answer ended (after AD closed its standard error, before
+# the caller could read it). No call carries the CSCB operation that made it,
+# so no call is set aside by timing.
+# - Source: only a non-empty Source is compared. The server never names it;
+#   the CLI reads it once, between its precheck probe and its teardown.
+# - Id-less calls: the CLI may make one `version` (its startup gate) before
+#   its precheck; any other id-less CLI call fails. A server
+#   `list --label service=cscb` names no row (the permission poll's
+#   whole-store list) and is counted apart. Any other id-less server call
+#   joins the relaunch sequence below.
+# - Retries: a get is a retry only when its caller's previous counted Target
+#   call was a get that answered native ErrStoreBusy, it starts at least
+#   AD_CALL_TRY_SPACING_MS after that busy answer ended, and the read has made
+#   fewer than AD_CALL_TRIES physical tries. A get with no error record, or
+#   with another answer, licenses no retry. The CLI folds only its precheck
+#   and teardown gets, which retry ErrStoreBusy.
+# Every other server Target call, poll reads and statuses included, joins the
+# relaunch sequence, except the launches t72_check pins (spawn, resume). The
+# handoff must repeat the ordinary restart's sequence exactly.
+T72_CALL_TRIES="$(bun "${PRINTER}" AD_CALL_TRIES)"
+T72_RETRY_SPACING_MS="$(bun "${PRINTER}" AD_CALL_TRY_SPACING_MS)"
+[[ "${T72_CALL_TRIES}" =~ ^[1-9][0-9]?$ && "${T72_RETRY_SPACING_MS}" =~ ^[1-9][0-9]{0,6}$ ]] \
+    || fail 'unreadable production AD call retry policy'
+T72_RETRY_SPACING_US=$(( T72_RETRY_SPACING_MS * 1000 ))
+declare -A T72_END=() T72_ERR=() T72_ANSWERED=()
+# Exit upper bounds (microseconds) keyed <pid>:<parent>:<call start>. A
+# duplicate end is no proof; a call without an end stays unproven.
+t72_call_ends() {
+    local kind end pid ppid start key
+    T72_END=()
+    [[ -f "${SCENARIO_AD_SHIM_LOG}.ends" ]] || return 0
+    # read skips an unterminated last line, which may still be being written.
+    while IFS=$'\t' read -r kind end _ pid ppid start; do
+        [[ "${kind}" == end-v1 && "${end}" =~ ^[0-9]{1,12}[.][0-9]{6}$ ]] || continue
+        key="${pid}:${ppid}:${start}"
+        if [[ -n "${T72_END[${key}]:-}" ]]; then T72_END[${key}]=duplicate; continue; fi
+        T72_END[${key}]=$(( 10#${end%.*} * 1000000 + 10#${end#*.} ))
+    done < "${SCENARIO_AD_SHIM_LOG}.ends"
+}
+# Native answers of gets keyed <pid>:<parent>:<call start>: an AD error name,
+# or `-` for none, and when that answer ended (microseconds). A duplicate
+# or untimed record proves nothing.
+t72_call_errors() {
+    local kind name answered pid ppid start key
+    T72_ERR=(); T72_ANSWERED=()
+    [[ -f "${SCENARIO_AD_SHIM_LOG}.errors" ]] || return 0
+    while IFS=$'\t' read -r kind name answered pid ppid start; do
+        [[ "${kind}" == err-v1 && "${name}" =~ ^(-|Err[A-Za-z][A-Za-z0-9]*)$ ]] || continue
+        key="${pid}:${ppid}:${start}"
+        if [[ -n "${T72_ERR[${key}]:-}" ]]; then T72_ERR[${key}]=duplicate; continue; fi
+        if [[ ! "${answered}" =~ ^[0-9]{1,12}[.][0-9]{6}$ ]]; then T72_ERR[${key}]=untimed; continue; fi
+        T72_ERR[${key}]="${name}"
+        T72_ANSWERED[${key}]=$(( 10#${answered%.*} * 1000000 + 10#${answered#*.} ))
+    done < "${SCENARIO_AD_SHIM_LOG}.errors"
+}
+t72_carries_id() {
+    case " $1 " in
+        *' --instance-id '* | *' --instance-id='*) return 0 ;;
+    esac
+    return 1
+}
+# t72_retry <previous get's native answer, or empty> <when it ended, or empty> <start> <physical tries so far>
+t72_retry() {
+    [[ "$1" == ErrStoreBusy && "$2" =~ ^[0-9]+$ ]] && (( $4 < T72_CALL_TRIES && $3 - $2 >= T72_RETRY_SPACING_US ))
+}
 t72_cli_regions() {
-    local choice="$1" from="$2" to="$3" kind="$4" source="${5:--}"
-    local pos at parent verb id argv calls cli='' gets=0 panes=0 pauses=0 statuses=0 source_gets=0 last='' stage=precheck reads=''
-    calls="$(_scenario_cscb_ad_rows t72_cli_regions '' '' "${from}" "${to}")"
-    while IFS=$'\t' read -r pos at parent verb id argv; do
+    local choice="$1" from="$2" to="$3" kind="$4" source="${5:-}"
+    local target="${ID[${choice}]}" rows n=0 i key pos at parent verb id argv pid row
+    local -a r_pos=() r_us=() r_parent=() r_verb=() r_id=() r_argv=() r_err=() r_answered=() r_idless=() idless=()
+    t72_call_errors
+    rows="$(_scenario_cscb_ad_rows t72_cli_regions '' '' "${from}" "${to}" with-pid)"
+    while IFS=$'\t' read -r pos at parent verb id argv pid; do
         [[ -n "${pos}" ]] || continue
-        if [[ "${parent}" == "${SERVER_PID}" ]]; then
-            [[ "${id}" != "${source}" ]] || fail 'server looked up the Source'
-            if [[ "${id}" == "${ID[${choice}]}" && ( "${verb}" == get || "${verb}" == status ) ]]; then reads+="${verb} "; fi
+        [[ "${pid}" =~ ^[1-9][0-9]*$ && "${at}" =~ ^[0-9]{1,12}[.][0-9]{6}$ ]] || fail 'unreadable AD call row'
+        r_pos[n]="${pos}"; r_parent[n]="${parent}"; r_verb[n]="${verb}"; r_id[n]="${id}"; r_argv[n]="${argv}"
+        r_us[n]=$(( 10#${at%.*} * 1000000 + 10#${at#*.} ))
+        key="${pid}:${parent}:${at}"; r_err[n]="${T72_ERR[${key}]:-}"; r_answered[n]="${T72_ANSWERED[${key}]:-}"
+        r_idless[n]=0
+        if [[ "${id}" == - ]] && ! t72_carries_id "${argv}"; then r_idless[n]=1; fi
+        n=$(( n + 1 ))
+    done <<< "${rows}"
+    local cli='' cli_first='' gets=0 panes=0 pauses=0 statuses=0 source_gets=0 last='' stage=precheck
+    local relaunch='' ticks=0 server_retries=0 cli_retries=0 versions=0 is_source
+    local server_err='' server_answered='' server_tries=0 cli_err='' cli_answered='' cli_tries=0
+    for (( i = 0; i < n; i++ )); do
+        _scenario_in_window "${r_pos[i]}" "${from}" "${to}" || continue
+        verb="${r_verb[i]}"; id="${r_id[i]}"
+        if [[ "${r_parent[i]}" == "${SERVER_PID}" ]]; then
+            if (( r_idless[i] )); then
+                if [[ "${verb}" == list && "${r_argv[i]}" == *' list --label service=cscb' ]]; then
+                    ticks=$(( ticks + 1 ))
+                else
+                    relaunch+="id-less-${verb} "
+                fi
+                continue
+            fi
+            [[ -z "${source}" || "${id}" != "${source}" ]] || fail 'server looked up the Source'
+            [[ "${id}" == "${target}" ]] || continue # another persona's row
+            case "${verb}" in
+                spawn | resume) server_err=''; continue ;;
+                get)
+                    if t72_retry "${server_err}" "${server_answered}" "${r_us[i]}" "${server_tries}"; then
+                        server_retries=$(( server_retries + 1 )); server_tries=$(( server_tries + 1 ))
+                        server_err="${r_err[i]}"; server_answered="${r_answered[i]}"
+                        continue
+                    fi
+                    server_err="${r_err[i]}"; server_answered="${r_answered[i]}"; server_tries=1 ;;
+                *) server_err='' ;;
+            esac
+            relaunch+="${verb} "
             continue
         fi
-        [[ "${id}" == "${ID[${choice}]}" || "${id}" == "${source}" ]] || continue
-        [[ -z "${cli}" || "${cli}" == "${parent}" ]] || fail 'ambiguous CLI call provenance'
-        cli="${parent}"
-        if [[ "${id}" == "${source}" ]]; then
+        if (( r_idless[i] )); then idless+=("${r_parent[i]} ${verb} ${i}"); continue; fi
+        if [[ -n "${source}" && "${id}" == "${source}" ]]; then is_source=1
+        elif [[ "${id}" == "${target}" ]]; then is_source=0
+        else continue; fi
+        [[ -z "${cli}" || "${cli}" == "${r_parent[i]}" ]] || fail 'ambiguous CLI call provenance'
+        [[ -n "${cli}" ]] || cli_first="${i}"
+        cli="${r_parent[i]}"
+        if (( is_source )); then
             [[ "${kind}" == handoff && "${stage}" == source && "${verb}" == get ]] || fail 'Source was reread or changed by CSCB'
-            source_gets=$(( source_gets + 1 )); stage=teardown
+            source_gets=$(( source_gets + 1 )); stage=teardown; cli_err=''
             continue
         fi
         case "${verb}" in
             get)
-                gets=$(( gets + 1 ))
+                if [[ "${stage}" == pane || "${stage}" == pause ]] && t72_retry "${cli_err}" "${cli_answered}" "${r_us[i]}" "${cli_tries}"; then
+                    cli_retries=$(( cli_retries + 1 )); cli_tries=$(( cli_tries + 1 ))
+                    cli_err="${r_err[i]}"; cli_answered="${r_answered[i]}"
+                    continue
+                fi
+                gets=$(( gets + 1 )); cli_err="${r_err[i]}"; cli_answered="${r_answered[i]}"; cli_tries=1
                 case "${stage}" in
                     precheck) stage=pane ;;
                     teardown) stage=pause ;;
@@ -457,32 +571,65 @@ t72_cli_regions() {
                 esac ;;
             read-pane)
                 [[ "${stage}" == pane ]] || fail 'extra/out-of-order CLI precheck probe'
-                panes=$(( panes + 1 )); stage=teardown
+                panes=$(( panes + 1 )); stage=teardown; cli_err=''
                 [[ "${kind}" != handoff ]] || stage=source ;;
             pause)
                 [[ "${stage}" == pause ]] || fail 'extra/out-of-order CLI pause'
-                pauses=$(( pauses + 1 )); stage=waiting ;;
+                pauses=$(( pauses + 1 )); stage=waiting; cli_err='' ;;
             status)
                 [[ "${stage}" == waiting ]] || fail 'CLI added a post-observation wait'
-                statuses=$(( statuses + 1 )) ;;
+                statuses=$(( statuses + 1 )); cli_err='' ;;
             *) fail 'unexpected CLI operation in successful ordinary teardown' ;;
         esac
         last="${verb}"
-    done <<< "${calls}"
+    done
+    for row in "${idless[@]}"; do
+        read -r parent verb i <<< "${row}"
+        [[ "${parent}" == "${cli}" ]] || continue # another CSCB process
+        [[ "${verb}" == version && "${versions}" == 0 && -n "${cli_first}" ]] && (( i < cli_first )) \
+            || fail 'CLI made an id-less call other than its one startup version check'
+        versions=1
+    done
     [[ "${panes}" == 1 && "${pauses}" == 1 && "${statuses}" -gt 0 ]] || fail 'missing ordinary precheck/teardown/wait'
+    relaunch="${relaunch% }"; relaunch="${relaunch// /,}"
     if [[ "${kind}" == handoff ]]; then
         [[ "${gets}" == 3 && "${source_gets}" == 1 && "${last}" == get && "${stage}" == final ]] || fail 'missing separate single final Original get'
-        [[ "${reads}" == "${ORDINARY_SERVER_READS[${choice}]}" ]] || fail 'handoff added a server read or wait'
+        [[ -n "${ORDINARY_SERVER_READS[${choice}]+set}" && "${relaunch}" == "${ORDINARY_SERVER_READS[${choice}]}" ]] \
+            || fail 'handoff added a server read or wait'
     else
         [[ "${gets}" == 2 && "${source_gets}" == 0 && "${last}" == status ]] || fail 'ordinary restart changed CLI reads'
-        ORDINARY_SERVER_READS[${choice}]="${reads}"
+        ORDINARY_SERVER_READS[${choice}]="${relaunch}"
     fi
-    printf 'recorded: Handoff call regions kind=%s original_gets=%s source_gets=%s precheck_probes=%s pauses=%s final_gets=%s\n' \
-        "${kind}" "${gets}" "${source_gets}" "${panes}" "${pauses}" "$(if [[ "${kind}" == handoff ]]; then echo 1; else echo 0; fi)"
+    printf 'recorded: Handoff call regions kind=%s original_gets=%s source_gets=%s precheck_probes=%s pauses=%s final_gets=%s cli_retries=%s relaunch=%s server_retries=%s poll_ticks=%s\n' \
+        "${kind}" "${gets}" "${source_gets}" "${panes}" "${pauses}" "$(if [[ "${kind}" == handoff ]]; then echo 1; else echo 0; fi)" \
+        "${cli_retries}" "${relaunch:--}" "${server_retries}" "${ticks}"
+}
+# t72_move_check <target> <source> <session> <trail-window> <resume-start> <resume-end-us or ->:
+# select every Target move first and require exactly one, none on the Source
+# and no restore; then that move's session, origin and time. The trail stamps
+# whole milliseconds, so the move's true time lies in [ts, ts + 1 ms); it must
+# fall inside the successful resume call. A refusal therefore has no move
+# before its ordinary fallback.
+t72_move_check() {
+    local target="$1" source="$2" sid="$3" trail="$4" start="$5" end_us="$6" move move_sid move_origin move_ts move_us start_us
+    move="$(jq -ers --arg target "${target}" --arg source "${source}" '
+        [.[] | select(.event == "ad.resume.moved_to_pending")] as $moves
+        | [$moves[] | select(.instance_id == $target)] as $own
+        | if ($own | length) == 1 and ([$moves[] | select(.instance_id == $source)] | length) == 0
+            and ([.[] | select(.instance_id == $target and .event == "ad.resume.restored")] | length) == 0
+          then [$own[0].session_id, $own[0].source, $own[0].ts] | map(tostring) | @tsv else empty end' \
+        "${trail}")" || fail 'missing unique AD move to the reported-in session'
+    IFS=$'\t' read -r move_sid move_origin move_ts <<< "${move}"
+    [[ "${move_sid}" == "${sid}" && "${move_origin}" == ad_resume ]] || fail 'AD move names another session or origin'
+    move_us="$(date -u -d "${move_ts}" +%s%6N 2> /dev/null)" && [[ "${move_us}" =~ ^[0-9]+$ ]] || fail 'AD move time unreadable'
+    [[ "${start}" =~ ^[0-9]{1,12}[.][0-9]{6}$ ]] || fail 'successful resume time unreadable'
+    start_us=$(( 10#${start%.*} * 1000000 + 10#${start#*.} ))
+    (( move_us + 1000 > start_us )) || fail 'AD move precedes the successful resume'
+    [[ ! "${end_us}" =~ ^[0-9]+$ ]] || (( move_us <= end_us )) || fail 'AD move follows the successful resume'
 }
 t72_handoff() {
     local leg="$1" kind="$2" old_sid="${SID[typed]}" peer_count peer_mcp clean_mark server_mark end rc
-    local mcp worker mcp_pid stat rest state parent calls pos at caller verb id argv call_pid successful_at='' trail_mark
+    local mcp worker mcp_pid stat rest state parent calls pos at caller verb id argv call_pid successful_at='' successful_pid='' trail_mark
     peer_count="$(t72_count busy_send)"; peer_mcp="$(t72_peer_mcp busy_send)"
     clean_mark="$(wc -l < "${SLACK_STATE_DIR}/clean_restart.log")"
     server_mark="$(wc -l < "${SLACK_STATE_DIR}/server.log")"
@@ -520,15 +667,13 @@ t72_handoff() {
         [[ "${caller}" == "${SERVER_PID}" && "${verb}" == resume ]] || continue
         if [[ "${kind}" == failed && " ${argv} " == *' --resume-from '* ]]; then continue; fi
         [[ -z "${successful_at}" ]] || fail 'extra successful resume candidate'
-        successful_at="${at}"
+        successful_at="${at}"; successful_pid="${call_pid}"
     done <<< "${calls}"
     [[ -n "${successful_at}" ]] || fail 'missing server resume invocation'
     tail -n "+$(( trail_mark + 1 ))" "${SCENARIO_AD_ROOT}/ad-trail.jsonl" > "${HANDOFF_ROOT}/${leg}.trail-input"
-    jq -es --arg sid "${SID[typed]}" --arg target "${ID[typed]}" \
-        '[.[]|select(.instance_id==$target)] as $events |
-        ([$events[]|select(.event=="ad.resume.moved_to_pending" and .source=="ad_resume" and .session_id==$sid)]|length)==1
-        and ([$events[]|select(.event=="ad.resume.restored")]|length)==0' \
-        "${HANDOFF_ROOT}/${leg}.trail-input" >/dev/null || fail 'missing unique AD move to the reported-in session'
+    t72_call_ends
+    t72_move_check "${ID[typed]}" "${SOURCE_ID}" "${SID[typed]}" "${HANDOFF_ROOT}/${leg}.trail-input" \
+        "${successful_at}" "${T72_END[${successful_pid}:${SERVER_PID}:${successful_at}]:--}"
     # t72_check bound the actual resumed argv and fresh MCP connection to
     # this AD session. Its peer check also retains the original worker PID.
     t72_peer_unchanged busy_send "${peer_count}" "${peer_mcp}"
@@ -545,6 +690,8 @@ t72_handoff() {
 }
 
 t72_mark
+# Opt in to the shim's private native-answer record for gets (t72_retry).
+( umask 077; : > "${SCENARIO_AD_SHIM_LOG}.errors" ) || fail 'could not create the AD shim error record'
 start_server --live
 t72_pair fresh fresh
 # Boot Template calls lie outside every delivery window and never enlarge N3.

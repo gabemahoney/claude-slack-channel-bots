@@ -1445,7 +1445,8 @@
  * Test 72 HTTP acknowledgement entries:
  *   NAMED_RESTART_ROUTE, NAMED_RESTART_WAIT_MS and HANDOFF_RESTART_*_REASON
  *     (INVALID_SOURCE, VERSION, RESUME_DISABLED, RETIRED_KEY) come from
- *     clean-restart-intent.ts; RESUME_FROM_MIN_VERSION from covered-delivery.ts.
+ *     clean-restart-intent.ts; RESUME_FROM_MIN_VERSION from covered-delivery.ts;
+ *     AD_CALL_TRIES and AD_CALL_TRY_SPACING_MS from ad-call-tries.ts.
  *   resumeFromSupported <runtime-version>: the installed feature comparator.
  *   namedRestartRequest <ordinary|handoff|malformed-agent|missing-key|invalid-json> <key> <from-agent>
  *   namedRestartAnswerPredicate <ordinary|handoff|refused>: exact jq wire check.
@@ -1456,8 +1457,10 @@
  *     for the disabled-resume setup's replacement Launches.
  *   handoffScenarioEvidence <accepted|failed> <key> <name> <source> <old-session>
  *     <source-session> <final-row> <clean-log-window> <server-log-window> <cli-output>:
- *     require the real request's builder/parser event in both logs and the
- *     result builder's line/status. Only fixed verdicts/request ID are printed.
+ *     require the real request's builder/parser event in both logs (one parsed
+ *     server record with the clean log's kind and payload; a refusal names
+ *     ErrSessionInUse with a rendered reason) and the result builder's
+ *     line/status. Only fixed verdicts/request ID are printed.
  *
  * An entry is one `Entry` in `ENTRIES`: its argument synopsis, the export it
  * prints and a `print` function from its arguments to the value. Constants
@@ -1714,7 +1717,10 @@ const namedRestartBindingPredicate: Entry = {
 // Read only private observations. This never calls the completion predicate
 // to select a verdict: the shell independently requires session/report-in,
 // worker/call evidence and exit 0 for acceptance, or the unchanged Original
-// session, real live Source, two calls and exit 1 for refusal.
+// session, real live Source, two calls and exit 1 for refusal. A refusal's
+// description must be ErrSessionInUse with a rendered reason, and the one
+// server record the parser finds for the request must carry the same kind
+// and the clean log's whole payload.
 const handoffScenarioEvidence: Entry = {
   synopsis: '<accepted|failed> <key> <name> <source> <old-session> <source-session> <final-row> <clean-log-window> <server-log-window> <cli-output>',
   async print(args, context) {
@@ -1760,9 +1766,20 @@ const handoffScenarioEvidence: Entry = {
       need(head && tail && payload.startsWith(head) && payload.endsWith(tail))
       const description = payload.slice(head.length, -tail.length)
       need(description.length > 0 && payload === failed(key, binding, description, 'adoption-refusal'))
+      // The compatible live Source's refusal: AD's native holder error name
+      // and a non-empty rendered reason, as describeAgentDirectorFailure
+      // writes them. Any other error, ErrResumeFromMismatch included, fails.
+      const reason = /^ErrSessionInUse message=(".*")$/.exec(description)?.[1]
+      let rendered: unknown
+      try { rendered = reason === undefined ? undefined : JSON.parse(reason) } catch { rendered = undefined }
+      need(typeof rendered === 'string' && rendered.trim().length > 0 && reason === JSON.stringify(rendered))
     }
-    need(server.filter(record => parse(record, outcome.requestId) !== undefined).length === 1)
-    need(server.filter(record => record.endsWith(payload)).length === 1)
+    // One server record parses for this request; that same record has this
+    // kind and the clean log's whole payload.
+    const serverOutcomes = server.flatMap(record => { const parsed = parse(record, outcome.requestId); return parsed ? [{ record, parsed }] : [] })
+    need(serverOutcomes.length === 1)
+    const [{ record: serverRecord, parsed: serverOutcome }] = serverOutcomes as [{ record: string; parsed: typeof outcome }]
+    need(serverOutcome.kind === kind && serverRecord.includes(prefix) && serverRecord.slice(serverRecord.indexOf(prefix)) === payload)
     const row = JSON.parse(read(args[6]))
     need(row.state === 'waiting' && sourceSessionId && sourceSessionId !== originalSessionId)
     need(row.session_id === (kind === 'accepted' ? sourceSessionId : originalSessionId))
@@ -6467,6 +6484,8 @@ const ENTRIES: Readonly<Record<string, Entry>> = joinEntryTables({
   NAMED_RESTART_ROUTE: constantEntry('clean-restart-intent.ts', 'NAMED_RESTART_ROUTE'),
   NAMED_RESTART_WAIT_MS: constantEntry('clean-restart-intent.ts', 'NAMED_RESTART_WAIT_MS'),
   RESUME_FROM_MIN_VERSION: constantEntry('covered-delivery.ts', 'RESUME_FROM_MIN_VERSION'),
+  AD_CALL_TRIES: constantEntry('ad-call-tries.ts', 'AD_CALL_TRIES'),
+  AD_CALL_TRY_SPACING_MS: constantEntry('ad-call-tries.ts', 'AD_CALL_TRY_SPACING_MS'),
   HANDOFF_RESTART_INVALID_SOURCE_REASON: constantEntry('clean-restart-intent.ts', 'HANDOFF_RESTART_INVALID_SOURCE_REASON'),
   HANDOFF_RESTART_VERSION_REASON: constantEntry('clean-restart-intent.ts', 'HANDOFF_RESTART_VERSION_REASON'),
   HANDOFF_RESTART_RESUME_DISABLED_REASON: constantEntry('clean-restart-intent.ts', 'HANDOFF_RESTART_RESUME_DISABLED_REASON'),

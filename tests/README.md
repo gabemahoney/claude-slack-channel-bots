@@ -748,7 +748,9 @@ tests/
                                    # and rejects peer spawn/resume/pause/kill/send-keys; zero-AD-call ACK cuts remain
                                    # at most one refused plain collision probe is separate from the actual worker Launch; reuse flags are rejected
                                    # test-1 prerequisite, Scheduler Lane 1, no model: stopped-Source adoption, ordinary/no-replay/own-ID controls,
-                                   # genuine live-Source refusal with one ordinary fallback; independent session/worker/MCP/log/CLI evidence
+                                   # genuine live-Source refusal (ErrSessionInUse) with one ordinary fallback; independent session/worker/MCP/log/CLI evidence;
+                                   # handoff server calls, poll reads and statuses included, match the ordinary restart; only poll ticks and
+                                   # retries after a shim-recorded native ErrStoreBusy are set aside; one unique AD move inside the successful resume
     test-73-fmk-busy-kill-resume.sh # AD-only covered busy kill/resume: 20 delays over 0–500 ms (legacy watch registration / matcher first poll), fixed 200 ms kill; 10 ms wake stat, 30 s of verbatim lookup evidence;
                                    # one force probe plus 20 s of lookups if non-final; fails missing delivery before force; no model/CSCB server, Leg B deferred
     test-74-fmk-agent-delivery-switch.sh # one real AD/stub-worker conversation across Busy Send -> Typed -> Busy Send;
@@ -4060,6 +4062,9 @@ The agent-director shim (`fixtures/agent-director-shim.sh`):
   `stop` (reserved for `stub-claude.sh`). Every verb reaching the normal exec
   path is eligible for asynchronous exit observation, including input and
   reconnect calls; optional end records use the separate `.ends` sidecar.
+  A scenario that creates the opt-in `.errors` sidecar (Test 72) also gets
+  each `get`'s native AD error name there, never its description, and when
+  that answer ended.
   Every install, re-shim, swap, hide and
   restore moves only the shim and the binary, so the log keeps every line;
 - carries a marker line. `check_ad_shim` fails unless the standard path holds
@@ -5551,9 +5556,10 @@ the printed line afterwards. Accepted alone supplies no report-in proof.
 
 | Entry | Installed exports used |
 |---|---|
-| `handoffScenarioEvidence` | `src/handoff-outcome.ts` prefixes, `handoffAcceptedLine`, `handoffFailedLine` and `parseHandoffOutcomeLine` correlate the actual request in both logs; `src/cli-teardown.ts`'s `handoffResultOf` checks CLI result text. Only validated request/kind/completed/log-count facts are printed. |
+| `handoffScenarioEvidence` | `src/handoff-outcome.ts` prefixes, `handoffAcceptedLine`, `handoffFailedLine` and `parseHandoffOutcomeLine` correlate the actual request in both logs: the one server record the parser finds for the request must carry the clean log's kind and whole payload, and a refusal must name `ErrSessionInUse` with a non-empty rendered reason; `src/cli-teardown.ts`'s `handoffResultOf` checks CLI result text. Only validated request/kind/completed/log-count facts are printed. |
 | `namedHandoffCommandBoundS` | `src/config.ts`'s `agentDirectorCallTimeoutMsOf`, `src/cli-teardown.ts` precheck/teardown/relaunch/final-get bound exports and `src/clean-restart-intent.ts`'s `NAMED_RESTART_WAIT_MS` derive the outer harness deadline; this adds no production wait. |
 | `resumeFromSupported`, `RESUME_FROM_MIN_VERSION` | Existing feature qualification uses the floor from `src/covered-delivery.ts` and `meetsAdFeatureVersion` from `src/ad-version-gate.ts`; ordinary serving floors remain separate. |
+| `AD_CALL_TRIES`, `AD_CALL_TRY_SPACING_MS` | `src/ad-call-tries.ts`'s try count and spacing bound the `ErrStoreBusy` retries Test 72's call-region check folds. |
 
 Existing namedRestart request/answer/store predicates and the immutable runtime
 record are reused. The image-marker-before-import and scratch-HOME guards

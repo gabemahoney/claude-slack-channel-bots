@@ -564,8 +564,8 @@ under [Integration scripts run only in docker CI](#integration-scripts-run-only-
 | `src/row-read-rules.ts`, `src/conflict-latch.ts`, `src/session-manager.ts` | `test-27-fmk-unusable-name.sh` | After the unusable-name latch, server calls naming that row are status-only rounds at the recheck cadence; separately checks driver calls and that the unrelated row receives no CSCB call. |
 | `src/delivery-engine.ts`, `src/session-manager.ts`, `src/conflict-latch.ts`, `src/live-row-sequence.ts` | `test-28-fmk-provenance.sh` | Typed provenance windows forbid resume/kill/delete and allow at most the restart's one refused plain spawn; healthy sibling windows permit only their scheduled reads. |
 | `src/agent-director-template.ts`, `src/server.ts` (boot) | Tests 16/17/18/20/22/23/26/27/28/32, the current displayed-state helper (42), and `test-72-fmk-agent-delivery.sh` | The separate `assert_paired_boot_templates` oracle requires each recorded server lifetime (PID plus start identity, with matching state binding) to have a boot pair in `busy_send` then `typed` order; later applied-refresh pairs use `typed` then `busy_send`, with exact names/deliveries and no incomplete or extra calls. Version-only refusals have no install. Both boot calls are outside Test 32's measured delivery windows and enlarge no sliding-window, turn-end-get, empty-queue, receipt/FIFO or sample-population limit. |
-| `src/session-manager.ts` Launch wiring and reconnect; `src/agent-director-template.ts`; `src/clean-restart-intent.ts` / `src/server.ts` acknowledgement | `test-72-fmk-agent-delivery.sh` | HTTP-only ACK windows require zero AD calls across all verbs/personas and unchanged target/peer/server identities; [runtime, handoff and disabled/restored-start coverage](#busy-send-integration-and-candidate-ad) below. Own-Bot calls retain explicit current delivery, matching spawn Template, authoritative coverage and exact worker Launch counts, separate from refused probes. Ordinary resume keeps its Conversation; Typed reconnect has zero Launches. A binding adds only `resume_from` at the first eligible actual resume, spends it there and permits at most one guarded ordinary fallback after a genuine Adoption Refusal. Server own-row get/status sequences match the ordinary baseline; no Source lookup or added handoff read/poll/wait. Named restarts retain peer MCP count/latest session/PID and zero peer spawn/resume/pause/kill/send-keys calls. Retain Test 32 and the mapped companions above. |
-| `src/cli.ts`, `src/cli-teardown.ts`; named and whole-server restart consumers | Tests 13/21/49/72/74 and `lib/covered-regressions.sh` | Ordinary named consumers retain precheck, checked teardown and the stopped-subset status wait; whole-server paths retain their existing budgets. Test 72 separately observes a distinct-source CLI's one Source get before teardown and one logical final Original get after that wait; a successful read is one physical call, with only the existing UNAVAILABLE retry policy. Its healthy-service legs require exactly three Original gets (precheck, teardown, final), one Source get and no Source reread or post-final status. Ordinary/no-replay/own-ID controls require two Original gets and no handoff final read. Harness calls are separate; no server or total-call ceiling is widened. |
+| `src/session-manager.ts` Launch wiring and reconnect; `src/agent-director-template.ts`; `src/clean-restart-intent.ts` / `src/server.ts` acknowledgement | `test-72-fmk-agent-delivery.sh` | HTTP-only ACK windows require zero AD calls across all verbs/personas and unchanged target/peer/server identities; [runtime, handoff and disabled/restored-start coverage](#busy-send-integration-and-candidate-ad) below. Own-Bot calls retain explicit current delivery, matching spawn Template, authoritative coverage and exact worker Launch counts, separate from refused probes. Ordinary resume keeps its Conversation; Typed reconnect has zero Launches. A binding adds only `resume_from` at the first eligible actual resume, spends it there and permits at most one guarded ordinary fallback after a genuine Adoption Refusal. Server own-row get/status sequences, poll reads and statuses included, match the ordinary baseline; only poll ticks and `ErrStoreBusy` retries proven by a recorded native answer are set aside by the [stated rules](#busy-send-integration-and-candidate-ad), any server call naming the Source fails, and no handoff read/poll/wait is added. Named restarts retain peer MCP count/latest session/PID and zero peer spawn/resume/pause/kill/send-keys calls. Retain Test 32 and the mapped companions above. |
+| `src/cli.ts`, `src/cli-teardown.ts`; named and whole-server restart consumers | Tests 13/21/49/72/74 and `lib/covered-regressions.sh` | Ordinary named consumers retain precheck, checked teardown and the stopped-subset status wait; whole-server paths retain their existing budgets. Test 72 separately observes a distinct-source CLI's one Source get before teardown and one logical final Original get after that wait; a successful read is one physical call, with only the existing UNAVAILABLE retry policy. Its healthy-service legs require exactly three Original gets (precheck, teardown, final), one Source get and no Source reread or post-final status. Ordinary/no-replay/own-ID controls require two Original gets and no handoff final read. The CLI's only id-less call is its one startup `version --json` before its first counted call, and a Source call counts only for a non-empty Source; precheck and teardown gets may add a retry only after a recorded native `ErrStoreBusy` answer, by the same rule as the server. Harness calls are separate; no server or total-call ceiling is widened. |
 | `src/session-manager.ts`, `src/covered-delivery.ts`, `src/conflict-latch.ts`; CLI teardown | Tests 15/18/21/23/28, separate covered legs | Test 15 requires exactly one successful conditional pause and explicit Busy Send resume, same native Conversation and one replacement worker, beside an untouched prefix neighbor. Test 18's covered restore cycle requires one plain collision probe, conditional pause, explicit Busy Send resume and one replacement in the same native Conversation; its independent wedge leg requires exactly spawn/conditional-pause/failed-resume before unwedge, then spawn/resume after it, with two collision diagnostics and existing retry-1 evidence, no reuse/extra pause and one replacement. Tests 21/23/28 retain checked teardown failure, read-only latch cadence/authority and external-rename safety, then the documented covered recovery where admitted. No raw-key/destructive fallback or successful-pause survivor window is substituted. |
 
 Test 26 starts with `fixtures/settle-window.ts`, a contained, no-model production-module composition using real AD and registered SessionStart barriers. At settle 1500 and 0, fresh launch and ended-row resume must produce no transient latch or notice, and one exact transcript receipt plus a durable engine delivered event per queued item.
@@ -965,23 +965,80 @@ Independent final authoritative Original `get`, waiting/coverage/session,
 exactly one replacement worker with native `--resume` argv, its child MCP
 connection and one unique AD pending-move trail event without restoration
 must establish report-in in the saved Source session, beside CLI
-completed/exit 0. An accepted diagnostic alone proves no report-in.
+completed/exit 0.
+
+The move check selects every `ad.resume.moved_to_pending` event first:
+exactly one names the Target, none names the Source instance and none
+restores the Target. That move must name the saved Source session with origin
+`ad_resume` and fall inside the successful resume call, from its shim start
+less 1 ms (the trail keeps milliseconds) to its recorded end bound. An
+accepted diagnostic alone proves no report-in.
 
 A later ordinary restart and an explicit own-ID request keep the adopted
 Conversation without replay or a final handoff lookup. A second compatible
 owned Source stays live for a genuine marked Adoption Refusal: one bound
 call, one ordinary fallback, a spent binding, one replacement Original worker
 in its prior session, a failed ordinary-fallback continuation in both logs
-and CLI not-completed/exit 1. The Source stays uninterrupted until checked
-cleanup proves its process/session exit. The [call-budget map](#agent-director-call-budget-checks)
+and CLI not-completed/exit 1.
+
+The failed line must name AD's native holder error,
+`ErrSessionInUse message="<rendered reason>"` with a non-empty reason; any
+other error fails. The installed parser must find exactly one server record
+for the request, and that record must carry the same kind and the clean log's
+whole payload.
+
+No Target move precedes the ordinary fallback, and no Source-instance move
+appears. The Source stays uninterrupted until checked cleanup proves its
+process/session exit. The [call-budget map](#agent-director-call-budget-checks)
 separates CLI, server and harness regions without widening ordinary budgets.
+
+Test 72's call-region check compares the server's Target calls in a handoff
+window with the same persona's ordinary named restart. No call carries the
+CSCB operation that made it: a permission-poll read and a relaunch read of the
+Target have the same argv from the same server process. So no Target call is
+set aside by its timing; every poll read and status stays in the compared
+sequence.
+
+The test shim keeps a private `.errors` sidecar, which Test 72 creates before
+its first server start. For each `get` it records the native AD error name the
+call answered, or `-` for none but never the error's description, and when
+that answer ended, before its caller could read it. Two kinds of call are set
+aside by rule:
+
+- Poll ticks: each id-less server `list --label service=cscb`, which names no
+  row, is counted apart.
+- `ErrStoreBusy` retries: a `get` is a retry only when its caller's previous
+  counted Target call was a `get` recorded as answering `ErrStoreBusy`. It
+  must start at least `AD_CALL_TRY_SPACING_MS` after that busy answer ended,
+  and the read may make at most `AD_CALL_TRIES` physical gets; Test 72 reads
+  both values from the production exports through the printer. A `get` with
+  no record, a duplicate record, no answer time or another answer licenses no
+  retry, and for the CLI the rule applies only to the precheck and teardown
+  gets.
+
+Spawn and resume are checked by Test 72's Launch checks. Any other server
+Target call or id-less server call stays in the compared sequence, so it must
+match the ordinary run; a server call naming the Source fails. The CLI may
+make one id-less call, its startup `version --json`, before its first counted
+call.
+
+These rules have limits. Because poll reads and statuses stay in the
+sequence, the two runs must make the same number of them in the same order,
+and those counts follow the poll interval and the relaunch's own status
+waits; telling them apart needs an operation tag from production. A busy
+answer that its caller did not retry can license a later `get` of another
+operation, which then passes as that retry.
 
 The installed printer's `resumeFromSupported` uses `RESUME_FROM_MIN_VERSION`
 (`0.22.0`, `src/covered-delivery.ts`) and the production feature comparator;
 same-base rc versions qualify independently of ordinary serving floors.
 Supported ordinary runs execute adoption and its nearby controls even
-without `--ad-candidate-dist`. Explicit candidate runs fail on a low runtime,
-missing validated identity or missing evidence, rather than skip these legs.
+without `--ad-candidate-dist`.
+
+Explicit candidate runs fail on a low runtime, missing validated identity or
+missing evidence, rather than skip these legs. Test 72 treats a run as a
+candidate run only when the installed release record has boolean
+`candidate_overlay: true`; a string `"true"` does not count.
 
 Use paired runtime/client artifacts from the same recorded AD source
 revision through the existing [Candidate agent-director dist procedure](../docker/README.md#candidate-agent-director-dist),
@@ -999,15 +1056,19 @@ references retain those behavior contracts.
 
 Safe output uses `recorded: Handoff runtime`, `recorded: Handoff call regions`
 and `recorded: Handoff Restart`, with validated request/kind/completed/log-count
-facts. Private `handoff/{adopted,refused}.{source-row,final-row,original.life,trail-input,clean.log,server.log,out,evidence}`
+facts. The call-regions line also prints the retries and poll ticks the
+[call-budget rules](#agent-director-call-budget-checks) set aside.
+
+Private `handoff/{adopted,refused}.{source-row,final-row,original.life,trail-input,clean.log,server.log,out,evidence}`
 and `handoff/{source,adopted}.life` files are scratch inputs removed by
 scenario cleanup, never raw published artifacts. Once these legs begin,
 generic raw log tails are withheld; failures emit only the checked
-`recorded: Handoff failure evidence` projection. Output leak scans,
-provenance, ownership cleanup and all three fmk closing assertions remain.
-The [value-printer reference](../tests/README.md#the-value-printer) describes
-the installed exports; no new script, fixture path, lane/kit registration
-or duration estimate is introduced.
+`recorded: Handoff failure evidence` projection.
+
+Output leak scans, provenance, ownership cleanup and all three fmk closing
+assertions remain. The [value-printer reference](../tests/README.md#the-value-printer)
+describes the installed exports; no new script, fixture path, lane/kit
+registration or duration estimate is introduced.
 
 Test 20's actual-old-runtime leg acquires and verifies the real 0.18.8 release
 binary/admin/installer into a separate fresh contained HOME/store, retaining
@@ -1396,7 +1457,7 @@ force cannot start early or repair the original classification.
 - Test-23 probes shim call PIDs before the relabel events and widens its physical bound to the line before the earliest possibly live call. Only ESRCH proves a call absent; zombies, reused PIDs and other probe errors are retained.
 - The shim and probe share the container PID namespace. A tick, when present, was emitted by its original AD process, so a prefix proven finished before either worker ends cannot have emitted the later attributed tick. Its missing-tick timestamp bound stays at the relabel events.
 - The separate PN clearing assertion retains the complete shim prefix (`PN_END_MARK=0`), with no event-time lower cutoff; only exact paired ends strictly before the tick exclude otherwise matching candidates. Preserve its independent R4 status exclusion, tick/status order, sole-status alternative and no-intervening-state-write proof. Test 16's absent-pair exception does not change this unswept assertion.
-- The main shim log retains only `call`, `fault` and stub `stop` records; optional process completions live separately in `<shim log>.ends` (schema in the shim header). Match an end to the original call's byte offset after its newline, PID, PPID and start.
+- The main shim log retains only `call`, `fault` and stub `stop` records; optional process completions live separately in `<shim log>.ends` (schema in the shim header), and an opted-in scenario's `get` error names in `<shim log>.errors`. Match an end to the original call's byte offset after its newline, PID, PPID and start.
 - Remove an attribution candidate only when its valid end upper bound is strictly before the start of the evidence millisecond: the tick's `ts`, or `confirmations.state.confirmed_at` on the confirmation paths in Tests 0, 14 and 16. Equality, same-millisecond, later, missing or unusable ends retain it; read complete snapshots without waiting for an observer.
 - Separately, Tests 0, 14 and 16 must establish that every possible producer has finished before classifying their recovery records as unavailable. An exact end pair or a read-only CLI process probe proving ESRCH or zombie can do so. An absent optional end record alone proves nothing.
 - Keep physical `<from-mark>` and start-time `<by>` bounds, verb/source/list fit and the non-CSCB ambiguity check. These comparisons assume one continuous shared kernel `CLOCK_REALTIME`, with no scenario clock steps.

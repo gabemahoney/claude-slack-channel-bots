@@ -153,6 +153,62 @@ except (OSError, ValueError, AttributeError):
     ) < /dev/null > /dev/null 2>&1 &
 }
 
+# CALL ERRORS (separate opt-in file; never a new main-log line kind)
+# -----------
+# Only when <log>.errors already exists as a regular file (scenario.sh never
+# creates it; a scenario that needs native error names does) and only for
+# `get` calls. The real binary keeps this PID, argv, stdin, stdout and exit
+# status. Its standard error passes, byte for byte, through one forwarding
+# child, which after end of input appends under the file's exclusive lock:
+#   err-v1 TAB <err_name, or -> TAB <answered> TAB <pid> TAB <ppid> TAB <call-start>
+# The name is the err_name of AD's own stderr error envelope; `-` means
+# standard error held no envelope. <answered> (epoch seconds, 6 decimals) is
+# when the child saw that end of input, after AD closed its standard error:
+# AD's caller gets the answer only after the record is written, since the
+# child holds the caller's standard error until then. No description or other
+# byte is kept. A missing record means unknown. If the forwarding child dies early, AD's
+# later stderr writes fail, so only opt-in scenarios pay that risk.
+observe_call_error() {
+    local target="$$" caller="${PPID}" forward
+    exec {forward}>&2 || return 1
+    if ! exec 2> >(
+        for descriptor in /proc/self/fd/*; do
+            descriptor="${descriptor##*/}"
+            [[ "${descriptor}" =~ ^[0-9]+$ ]] || continue
+            (( descriptor <= 2 || descriptor == forward )) || exec {descriptor}>&-
+        done
+        exec /usr/bin/python3 -I -S -c '
+import fcntl, os, re, sys, time
+try:
+    path, target, parent, started = sys.argv[1:]
+    seen = bytearray()
+    while True:
+        chunk = os.read(0, 65536)
+        if not chunk:
+            break
+        view = memoryview(chunk)
+        while view:
+            view = view[os.write(1, view):]
+        if len(seen) < 65536:
+            seen += chunk[:65536 - len(seen)]
+    ended = time.time_ns() // 1000
+    answered = "%d.%06d" % divmod(ended, 1000000)
+    found = re.search(rb"\"err_name\"\s*:\s*\"(Err[A-Za-z][A-Za-z0-9]{0,63})\"", bytes(seen))
+    name = found.group(1).decode("ascii") if found else "-"
+    record = "\t".join(("err-v1", name, answered, target, parent, started)) + "\n"
+    errors = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+    fcntl.flock(errors, fcntl.LOCK_EX)
+    os.write(errors, record.encode("ascii"))
+except (OSError, ValueError):
+    pass
+' "${log}.errors" "${target}" "${caller}" "${call_start}" >&"${forward}" 2> /dev/null {forward}>&-
+    ); then
+        exec {forward}>&-
+        return 1
+    fi
+    exec {forward}>&-
+}
+
 self="$0"
 [[ "${self}" == /* ]] || self="$(pwd -P)/${self}"
 dir="${self%/*}"
@@ -376,5 +432,8 @@ if [[ "${action}" == unknown-typed || "${action}" == unknown-untyped ]]; then
 fi
 if call_needs_end "$@" && [[ "${call_offset}" =~ ^[1-9][0-9]{0,17}$ ]]; then
     observe_call_end 2> /dev/null || true
+fi
+if [[ "${call_verb}" == get && -f "${log}.errors" && ! -L "${log}.errors" ]]; then
+    observe_call_error || true
 fi
 exec -a "$0" "${real}" "$@"
