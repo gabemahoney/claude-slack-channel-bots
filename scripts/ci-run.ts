@@ -16692,33 +16692,50 @@ async function refuseUnlessStopped(seq: RunSequence, refusal: Refusal): Promise<
   return { kind: 'refused', exitStatus: await recordRunRefusal(seq, refusal) }
 }
 
-function failCodex(seq: RunSequence): void {
+export type CodexFailureSite =
+  | 'collect' | 'log-certify' | 'postcheck' | 'retirement' | 'track-close' | 'track' | 'shard-start'
+  | 'bridge-connect' | 'seal-precondition' | 'seal-exec' | 'seal-unfinished-consumers' | 'bridge-close'
+  | 'handoff-summary' | 'handoff-evidence' | 'end-shard' | 'final-evidence' | 'final-scan'
+
+export const CODEX_FAILURE_SITE_PREFIX = 'codex-failure-site: '
+
+export function codexFailureSiteLine(site: CodexFailureSite): string {
+  return `${CODEX_FAILURE_SITE_PREFIX}${site}`
+}
+
+function failCodex(seq: RunSequence, site: CodexFailureSite): void {
   if (seq.codexFailed) return
   seq.codexFailed = true
   if (!seq.codexLoginReleased) {
     try { seq.codexLogin?.fail() } catch { /* terminal, including for later bridge requests */ }
   }
   seq.internalErrorLine = internalErrorFailureLine(CODEX_LOGIN_RECOVERY)
+  seq.say(codexFailureSiteLine(site))
   seq.say(seq.internalErrorLine)
 }
 
 function certifyDockerLogs(seq: RunSequence, shard: number, text: string): boolean {
   if (!seq.codexLogin) return true
   const dedicated = shardRunOf(seq, shard)?.assignment.assigned.some(isCodexScript)
+  if (seq.codexFailed && dedicated) return false
   try {
-    if (seq.codexFailed && dedicated) return false
     if (!seq.codexClosing && !seq.codexLoginReleased && !seq.codexFailed) seq.codexLogin.collect()
+  } catch {
+    failCodex(seq, 'collect')
+    return false
+  }
+  try {
     for (const token of seq.codexSecrets) if (text.includes(token)) throw new Error()
     return true
   } catch {
-    failCodex(seq)
+    failCodex(seq, 'log-certify')
     return false
   }
 }
 
 function postcheckCodex(seq: RunSequence): void {
   if (!seq.codexLogin || seq.codexLoginReleased || seq.codexFailed) return
-  try { seq.codexLogin.postcheck() } catch { failCodex(seq) }
+  try { seq.codexLogin.postcheck() } catch { failCodex(seq, 'postcheck') }
 }
 
 /** A login postcheck is not evidence of container removal. Verify separately,
@@ -16743,7 +16760,7 @@ async function verifyCodexRetirement(seq: RunSequence): Promise<void> {
     seq.codexRetired = true
   } catch {
     seq.say('Codex container retirement unresolved; login lease held until runner exit; subsequent admission refuses surviving login containers')
-    failCodex(seq)
+    failCodex(seq, 'retirement')
   }
 }
 
@@ -16942,7 +16959,7 @@ async function finishCodexTrack(seq: RunSequence): Promise<void> {
       async scan() { return cleanCodexEvidence(seq) },
     })
     seq.codexLoginReleased = true
-  } catch { failCodex(seq) }
+  } catch { failCodex(seq, 'track-close') }
 }
 
 /** Verify this checkout's checker before running it, with no network or login.
@@ -17008,12 +17025,12 @@ async function runCodexTrack(seq: RunSequence, pinnedId: string, tarballPath: st
     for (const shard of shards) {
       if (runStopRecorded(seq)) break
       await startOneShard(seq, shard, pinnedId, tarballPath, secrets)
-      if (shard.start?.start.kind !== 'started') { failCodex(seq); break }
+      if (shard.start?.start.kind !== 'started') { failCodex(seq, 'shard-start'); break }
       while (!shard.ended && !runStopRecorded(seq)) await new Promise<void>(resolve => seq.waiters.push(resolve))
       if (seq.codexFailed) break
     }
   } catch (error) {
-    if (seq.codexLogin && !seq.codexRetired) failCodex(seq)
+    if (seq.codexLogin && !seq.codexRetired) failCodex(seq, 'track')
     else if (!runStopRecorded(seq)) {
       seq.internalErrorLine = internalErrorFailureLine(dependencyErrorText(error))
       seq.say(seq.internalErrorLine)
@@ -17244,18 +17261,20 @@ async function connectCodexShard(seq: RunSequence, shard: ShardRun, target: Shar
 async function sealCodexShard(seq: RunSequence, shard: ShardRun, target: ShardStartResult): Promise<void> {
   let bridge: LoginBridge | undefined
   try {
-    bridge = await shard.bridge
-    if (!bridge || !target.containerId) throw new Error()
-    seq.codexLogin!.collect()
+    try { bridge = await shard.bridge } catch { return failCodex(seq, 'bridge-connect') }
+    if (!bridge || !target.containerId) return failCodex(seq, 'seal-precondition')
+    try { seq.codexLogin!.collect() } catch { return failCodex(seq, 'collect') }
     const result = shard.resultFileAtFinalReading
-    if (!result || !resultFileHoldsEndMarker(result) || shard.finalReading?.running !== true) throw new Error()
-    await codexControl(seq, ['docker', 'exec', '--user', 'testuser', target.containerId,
-      'bun', '/ci-live/lib/codex-login-bridge.ts', 'seal', '/tmp'])
+    if (!result || !resultFileHoldsEndMarker(result) || shard.finalReading?.running !== true) return failCodex(seq, 'seal-precondition')
+    try {
+      await codexControl(seq, ['docker', 'exec', '--user', 'testuser', target.containerId,
+        'bun', '/ci-live/lib/codex-login-bridge.ts', 'seal', '/tmp'])
+    } catch { return failCodex(seq, 'seal-exec') }
     if (result.kind === 'events' && result.events.some(row => row.kind === 'end' && row.result === 'pass' &&
-        isCodexScript(row.fileName)) && !shard.consumers!.complete()) throw new Error()
-  } catch { failCodex(seq) }
+        isCodexScript(row.fileName)) && !shard.consumers!.complete()) failCodex(seq, 'seal-unfinished-consumers')
+  } catch { failCodex(seq, 'seal-precondition') }
   finally {
-    try { await bridge?.close() } catch { failCodex(seq) }
+    try { await bridge?.close() } catch { failCodex(seq, 'bridge-close') }
   }
 }
 
@@ -17267,9 +17286,10 @@ async function checkCodexHandoff(seq: RunSequence, shard: ShardRun): Promise<voi
   // discarded by the private scan. No untrusted failure line is retained.
   const summary = protectedShardStatus(dir, shard.assignment.assigned, shard.resultFileAtFinalReading ?? { kind: 'missing' })
   try {
-    if (!summary.safe || !seq.codexRetired || seq.codexFailed || !cleanCodexEvidence(seq)) throw new Error()
-  } catch {
-    failCodex(seq)
+    if (!summary.safe || !seq.codexRetired || seq.codexFailed) failCodex(seq, 'handoff-summary')
+    else if (!cleanCodexEvidence(seq)) failCodex(seq, 'handoff-evidence')
+  } catch { failCodex(seq, 'handoff-evidence') }
+  if (seq.codexFailed) {
     shard.withheld = { kind: 'readable', endMarker: false, inProgress: null, scripts: summary.scripts }
     shard.resultFileAtFinalReading = { kind: 'missing' }
     withholdBatch(dir, seq.run.runDir)
@@ -17324,7 +17344,12 @@ async function startOneShard(seq: RunSequence, shard: ShardRun, pinnedId: string
     })
   }
   wakeRunSequence(seq)
-  if (shard.bridge) await shard.bridge
+  if (shard.bridge) {
+    try { await shard.bridge } catch (error) {
+      failCodex(seq, 'bridge-connect')
+      throw error
+    }
+  }
 }
 
 /** The shard record of shard k; undefined for none. */
@@ -17382,7 +17407,7 @@ function endShard(seq: RunSequence, shard: ShardRun, requested: RetirementReason
     seq.say(`${SHARD_DIR_PREFIX}${k}: retired (${shard.retirement.reason.kind})`)
   })()
     .catch((err: unknown) => {
-      if (shard.assignment.assigned.some(isCodexScript)) failCodex(seq)
+      if (shard.assignment.assigned.some(isCodexScript)) failCodex(seq, 'end-shard')
       else sayError(seq, err, `ending ${SHARD_DIR_PREFIX}${k}`)
     })
     .finally(() => {
@@ -17923,7 +17948,7 @@ async function endOfRun(seq: RunSequence): Promise<number> {
   if (seq.codexSecrets.size) {
     try { protectedFailures = scanBatch(run.runDir, seq.codexSecrets, state.tarballPath, run.log, true) }
     catch { protectedFailures = null }
-    if (!protectedFailures || protectedFailures.length) failCodex(seq)
+    if (!protectedFailures || protectedFailures.length) failCodex(seq, 'final-evidence')
   }
   const withheld = protectedFailures === null
   const checked = withheld ? { failures: [], skippedChecks: [] } : runEndOfRunIntegrity(seq, firingRecords, values)
@@ -17962,7 +17987,7 @@ async function endOfRun(seq: RunSequence): Promise<number> {
   }
   const lateLeaks = scanBatch(run.runDir, values, state.tarballPath, run.log, seq.codexSecrets.size > 0)
   if (withheld || (!lateLeaks && seq.codexSecrets.size)) {
-    failCodex(seq)
+    failCodex(seq, 'final-scan')
     files = { verdict: refusal(), results: null }
   } else if (!lateLeaks || lateLeaks.length) {
     const failures = lateLeaks ?? [integrityFailure('secret-scan', UNSAFE_ENTRY_REASON, null)]

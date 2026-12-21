@@ -7277,6 +7277,109 @@ describe('the run lifecycle: the composed run (to)', () => {
       lifecycleCredentials.assertNoLeak({ calls: host.recorder.spawns(), output: lifecycleOutputs(host, run) })
     })
 
+    test('Codex failure site line keeps its fixed format', () => {
+      const line = e13.codexFailureSiteLine('seal-exec')
+      expect(line).toBe('codex-failure-site: seal-exec')
+      lifecycleCredentials.assertNoLeak(line)
+    })
+
+    test.each(['track', 'shard-start', 'bridge-connect', 'seal-precondition', 'seal-exec', 'seal-unfinished-consumers',
+      'bridge-close', 'collect', 'log-certify', 'retirement', 'postcheck', 'handoff-summary', 'handoff-evidence', 'track-close'] as const)(
+      'Codex failure site %s precedes the unchanged failure without private details', async site => {
+        const host = lifecycleHost()
+        const privateError = lifecycleCredentials.fakeToken('', 'failure-site')
+        let retiredReads = 0
+        const { run, login } = codexRun(host, {
+          shard: k => k !== 2 ? {} : {
+            failsToStart: site === 'shard-start',
+            writer: site === 'seal-exec' ? 'unsealed' : site === 'seal-unfinished-consumers' ? 'missing'
+              : site === 'seal-precondition' ? 'exited' : undefined,
+            finished: assigned => lifecyclePassEvents(assigned).filter(event => site !== 'handoff-summary' ||
+              !('fileName' in event) || event.fileName !== codexScript),
+            observe(step) {
+              if ((site === 'bridge-connect' && step === 'prepare') || (site === 'bridge-close' && step === 'close')) {
+                throw new Error(privateError)
+              }
+              if (site === 'collect' && step === 'seal') login.deps.readLogin = () => { throw new Error(privateError) }
+            },
+          },
+          onEvent(event) {
+            if (site === 'postcheck' && event.what === 'container-list' && run.assigned.has(2) &&
+                !host.docker.container(e13.shardContainerName(run.owner, 2))) {
+              login.deps.readLogin = () => { throw new Error(privateError) }
+            }
+          },
+        }, file => site === 'handoff-evidence' && file === codexScript ? 'safe output\n' : gateLog(file))
+        if (site === 'track') host.docker.fail('container-list', { when: argv => argv.includes('label=cscb.codex-login=true') })
+        if (site === 'retirement') host.docker.fail('container-remove', {
+          times: 'always', when: argv => argv.some(arg => host.docker.container(arg)?.name === e13.shardContainerName(run.owner, 2)),
+        })
+        if (site === 'log-certify') host.recorder.answerWhen(request => request.argv.includes('logs') &&
+          host.docker.container(request.argv.at(-1)!)?.name === e13.shardContainerName(run.owner, 2),
+          () => ({ stdout: fakeCodexGrant().json.tokens.access_token }))
+        if (site === 'track-close') {
+          const read = login.deps.readLogin
+          login.deps.readLogin = path => {
+            if (run.assigned.has(2) && !host.docker.container(e13.shardContainerName(run.owner, 2)) && ++retiredReads === 2) {
+              throw new Error(privateError)
+            }
+            return read(path)
+          }
+        }
+        await lifecycleRunToEnd(host, run)
+        const lines = run.logLines(), siteLine = e13.codexFailureSiteLine(site)
+        const failure = e13.internalErrorFailureLine(CODEX_LOGIN_RECOVERY)
+        expect(lines.filter(line => line.startsWith(e13.CODEX_FAILURE_SITE_PREFIX))).toEqual([siteLine])
+        expect(lines.filter(line => line === failure)).toEqual([failure])
+        expect(lines.indexOf(siteLine) + 1).toBe(lines.indexOf(failure))
+        expect(run.verdict()).toBe(failure)
+        expect(login.held()).toBe(true)
+        expect(login.releases()).toBe(0)
+        lifecycleCredentials.assertNoLeak({ output: lifecycleOutputs(host, run), argv: host.recorder.spawns().map(call => call.argv) })
+      })
+
+    test.each(['end-shard', 'final-evidence', 'final-scan'] as const)(
+      'Codex failure site %s preserves final cleanup and evidence withholding', async site => {
+        const host = lifecycleHost(), { run, login } = codexRun(host)
+        const attempted: string[] = []
+        const pending = run.sequence({
+          onSequenceStart(seq) {
+            // Observe the fixed calls even when an unsafe batch must erase and seal its log.
+            const say = seq.say
+            Object.assign(seq, { say(line: string) { attempted.push(line); say(line) } })
+            if (site === 'end-shard') {
+              const retire = seq.retirer.retire
+              seq.retirer.retire = async (target, reason) => {
+                if (target.containerName === e13.shardContainerName(run.owner, 2)) {
+                  throw new Error(lifecycleCredentials.fakeToken('', 'ending-shard'))
+                }
+                return retire(target, reason)
+              }
+            }
+          },
+          onEndOfRunStep(_seq, step) {
+            if ((site === 'final-evidence' && step === 'integrity') || (site === 'final-scan' && step === 'verdict')) {
+              const raw = join(run.runDir, 'late-artifact')
+              writeFileSync(raw, fakeCodexGrant().json.tokens.access_token)
+              if (site === 'final-scan') linkSync(raw, raw + '.alias')
+            }
+          },
+        })
+        await lifecycleSettle(host, [run], [pending])
+        const siteLine = e13.codexFailureSiteLine(site), failure = e13.internalErrorFailureLine(CODEX_LOGIN_RECOVERY)
+        expect(attempted.filter(line => line.startsWith(e13.CODEX_FAILURE_SITE_PREFIX))).toEqual([siteLine])
+        expect(attempted.filter(line => line === failure)).toEqual([failure])
+        expect(attempted.indexOf(siteLine) + 1).toBe(attempted.indexOf(failure))
+        expect(run.verdict()).toBe(failure)
+        if (site === 'final-scan') {
+          expect(readdirSync(run.runDir)).toEqual([e13.VERDICT_FILE_NAME])
+          expect(run.results()).toBeNull()
+        } else expect(run.logLines()).toContain(siteLine)
+        expect(login.releases()).toBe(site === 'end-shard' ? 0 : 1)
+        expect(lifecycleLeftovers(host, run)).toEqual({ containers: [], images: [], reservations: [] })
+        lifecycleCredentials.assertNoLeak({ attempted, output: lifecycleOutputs(host, run) })
+      })
+
     test.each(['missing', 'unstopped', 'invalid', 'cleanup', 'exited', 'unsealed', 'startup', 'timeout', 'unsafe-script', 'unsafe-runner',
       'no-tmpfs', 'extra-tmpfs', 'readonly', 'core', 'secret-name', 'secret-directory'] as const)(
       'Codex %s is terminal despite keep-going and a later cleanup', async fault => {

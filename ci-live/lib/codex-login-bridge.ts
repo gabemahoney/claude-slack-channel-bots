@@ -228,7 +228,8 @@ async function listen(login: LoginControl, volume: ReturnType<typeof pin>, root:
       if (closed) return login.fail()
       closed = true
       try {
-        if (!sealed || clients.size) abort()
+        // A finished reply can precede the socket's close callback.
+        if (!sealed || [...clients].some(socket => !socket.readableEnded || !socket.writableFinished)) abort()
         for (const socket of clients) socket.destroy()
         await new Promise<void>((resolve, reject) => server.close(err => err ? reject(refusal()) : resolve()))
       } catch { abort() }

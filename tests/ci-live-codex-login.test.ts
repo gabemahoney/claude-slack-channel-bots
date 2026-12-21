@@ -918,6 +918,9 @@ describe('live Codex login containment', () => {
   class InertSocket extends EventEmitter {
     peer!: InertSocket
     destroyed = false
+    closeHeld = false
+    finishHeld = false
+    closed = false
     readableEnded = false
     writableFinished = false
     encoded = false
@@ -935,23 +938,26 @@ describe('live Codex login containment', () => {
     }
     end(text?: string) {
       if (text) this.write(text)
-      this.writableFinished = true
+      if (!this.finishHeld) this.writableFinished = true
       queueMicrotask(() => {
         if (this.destroyed || this.peer.destroyed) return
         this.peer.readableEnded = true
         this.peer.emit('end')
-        if (this.peer.writableFinished) queueMicrotask(() => {
-          this.emit('close')
-          this.peer.emit('close')
-        })
+        if (this.peer.writableFinished) queueMicrotask(() => this.closePair())
       })
       return this
     }
     destroy() {
       if (this.destroyed) return this
       this.destroyed = this.peer.destroyed = true
-      queueMicrotask(() => { this.emit('close'); this.peer.emit('close') })
+      queueMicrotask(() => this.closePair())
       return this
+    }
+    closePair() {
+      if (this.closeHeld || this.peer.closeHeld || this.closed) return
+      this.closed = this.peer.closed = true
+      this.emit('close')
+      this.peer.emit('close')
     }
   }
 
@@ -979,6 +985,62 @@ describe('live Codex login containment', () => {
     const traffic = () => transport.pairs.flatMap(p => [p.client.output, p.server.output])
     return { ...f, ...transport, bridgeRoot, login, lease, bridge, request, tick, traffic }
   }
+
+  test('a completed seal does not remain open traffic while its socket close event is pending', async () => {
+    const f = await connectedBridge()
+    const seal = f.request(f.bridgeRoot, 'seal', f.bridgeRoot)
+    const socket = f.pairs[0]!.server
+    socket.closeHeld = true
+    await seal
+    expect(socket.readableEnded).toBe(true)
+    expect(socket.writableFinished).toBe(true)
+    expect(socket.closed).toBe(false)
+    const error = await f.bridge.close().then(() => null, error => error)
+    // Deliver the delayed close before checking lease release or failure.
+    socket.closeHeld = false
+    socket.closePair()
+    expect(socket.destroyed).toBe(true)
+    expect(error).toBeNull()
+    await f.lease.finish(f.close)
+    expect(f.events.filter(event => event === 'dispose' || event === 'release')).toEqual(['dispose', 'release'])
+    expect(f.bridge.handoffs!()).toEqual({ active: undefined, finished: [] })
+    assertNoLeak({ error, events: f.events, traffic: f.traffic() })
+  })
+
+  test.each(['mid-request', 'unfinished activation'] as const)('bridge close still aborts a connection with %s', async kind => {
+    const f = await connectedBridge()
+    if (kind === 'unfinished activation') await f.request(f.bridgeRoot, 'activate', f.wizard)
+    else {
+      f.connect('inert-socket').write('observe\n')
+      await f.tick()
+      // A different connection can seal; the partial request must still fail close.
+      await f.request(f.bridgeRoot, 'seal', f.bridgeRoot)
+    }
+    checkRefusal(await expectRejection(f.bridge.close()), CODEX_LOGIN_RECOVERY)
+    await f.tick()
+    refused(() => f.bridge.handoffs!())
+    checkRefusal(await expectRejection(f.lease.finish(f.close)), CODEX_LOGIN_RECOVERY)
+    expect(f.events).not.toContain('release')
+    expect(f.pairs.every(pair => pair.server.closed || pair.server.destroyed)).toBe(true)
+    assertNoLeak({ events: f.events, traffic: f.traffic() })
+  })
+
+  test('bridge close still aborts before the seal reply finishes', async () => {
+    const f = await connectedBridge()
+    const seal = f.request(f.bridgeRoot, 'seal', f.bridgeRoot)
+    const socket = f.pairs[0]!.server
+    socket.closeHeld = socket.finishHeld = true
+    await seal
+    expect(socket.readableEnded).toBe(true)
+    expect(socket.writableFinished).toBe(false)
+    checkRefusal(await expectRejection(f.bridge.close()), CODEX_LOGIN_RECOVERY)
+    socket.closeHeld = false
+    socket.closePair()
+    refused(() => f.bridge.handoffs!())
+    checkRefusal(await expectRejection(f.lease.finish(f.close)), CODEX_LOGIN_RECOVERY)
+    expect(f.events).not.toContain('release')
+    assertNoLeak({ events: f.events, traffic: f.traffic() })
+  })
 
   test.each(['claude', 'codex'] as const)('T3 public bridge records the complete %s wizard-to-Bot history', async agent => {
     const f = await connectedBridge()
