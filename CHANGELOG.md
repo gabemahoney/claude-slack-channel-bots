@@ -6,6 +6,8 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ## Unreleased
 
+- Restart/recovery and startup own-row reads now retry brief agent-director store contention within the same logical read, so a transient `ErrStoreBusy` no longer defers recovery by a full retry round or skips startup row reconciliation (b.kgd).
+
 - Development only: integration Tests 0, 14 and 16 verify recovery marks through confirmed agent-director store evidence, with strict caller checks and recovery trail records corroborating when retained. Failed scenarios retain bounded, masked AD trail and original shim/completion evidence before scenario-root deletion (b.3mw).
 
 - Permission verdicts and notices now retain each message copy's original tool and input section, including its truncation or short payload-rejection summary, replacing only the buttons or previous status. Requests first seen after relay fallback or a recorded decision include their request section without buttons; rejected posts retry with the short section plus notice. Messages whose request text was already erased by an earlier version are not repaired (b.v34).

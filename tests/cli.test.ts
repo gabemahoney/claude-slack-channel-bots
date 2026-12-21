@@ -129,7 +129,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, join, relative, resolve } from 'node:path'
+import { basename, dirname, join, relative, resolve } from 'node:path'
 import {
   AD_ERROR_CLASS_CONFIG,
   AD_ERROR_CLASS_CONFLICT,
@@ -391,6 +391,7 @@ import {
   callArguments,
   callsOf,
   importedSpecifiers,
+  importSource,
   indicesOf,
   objectProperties,
   onlyCallArguments,
@@ -6132,15 +6133,27 @@ describe('callWithCliTries', () => {
 
   test('static (comments stripped): callWithCliTries waits only through the sleep it is given, PRECHECK_TRY_SPACING_MS at a time, bounded by PRECHECK_TRIES; the precheck\'s, the pause\'s and the answer check\'s tries each go through it with deps.sleep', () => {
     const code = stripComments(readFileSync(CLI_SOURCE, 'utf-8'))
-    const bodyOf = (name: string): string => {
-      const at = indicesOf(new RegExp(`\\bfunction\\s+${name}\\b`, 'g'), code)
+    const bodyOf = (name: string, source = code): string => {
+      const at = indicesOf(new RegExp(`\\bfunction\\s+${name}\\b`, 'g'), source)
       expect([name, at.length]).toEqual([name, 1])
-      return code.slice(...balancedAfter(code, at[0]!, '{', '}'))
+      const [, argsEnd] = balancedAfter(source, at[0]!, '(', ')')
+      return source.slice(...balancedAfter(source, argsEnd + 1, '{', '}'))
     }
     const helper = bodyOf('callWithCliTries')
-    expect(helper).toMatch(/\bsleep\(\s*PRECHECK_TRY_SPACING_MS\s*\)/)
-    expect(helper).toMatch(/\bPRECHECK_TRIES\b/)
-    expect(/\bDate\.now\b|\bsetTimeout\b|\bsetInterval\b|\bdeps\./.test(helper)).toBe(false)
+    const sharedImport = importSource(code, 'callWithAdTries')
+    expect(sharedImport).toBe('./ad-call-tries.ts')
+    expect(splitTopLevel(onlyCallArguments(helper, 'callWithAdTries'))).toEqual(['call', 'retry', 'sleep', 'waitBeforeRetry'])
+    const shared = stripComments(readFileSync(resolve(dirname(CLI_SOURCE), sharedImport!), 'utf8'))
+    const sharedHelper = bodyOf('callWithAdTries', shared)
+    expect(sharedHelper).toMatch(/\bsleep\(\s*AD_CALL_TRY_SPACING_MS\s*\)/)
+    expect(sharedHelper).toMatch(/\btries\s*<\s*AD_CALL_TRIES\b/)
+    const policy = stripComments(readFileSync(resolve(dirname(CLI_SOURCE), 'cli-teardown.ts'), 'utf8'))
+    expect(policy).toMatch(/\bPRECHECK_TRIES\s*=\s*AD_CALL_TRIES\b/)
+    expect(policy).toMatch(/\bPRECHECK_TRY_SPACING_MS\s*=\s*AD_CALL_TRY_SPACING_MS\b/)
+    expect(importSource(policy, 'AD_CALL_TRIES')).toBe(sharedImport)
+    expect(importSource(policy, 'AD_CALL_TRY_SPACING_MS')).toBe(sharedImport)
+    expect(importedSpecifiers(shared)).toEqual([])
+    expect(/\bDate\.now\b|\bsetTimeout\b|\bsetInterval\b|\bdeps\./.test(helper + sharedHelper)).toBe(false)
     for (const name of ['precheckTries', 'pauseTries', 'agentDirectorAnswers']) {
       const body = bodyOf(name)
       expect([name, /\bcallWithCliTries\([^]*\bdeps\.sleep\b/.test(body)]).toEqual([name, true])

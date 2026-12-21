@@ -4650,7 +4650,7 @@ describe('main() binds the latch\'s holds before its CONFLICT notice, installs t
     expect(onlyCallProps('startPermissionPoller').get(POLLER_LATCHED)).toMatch(query)
     // the reconnect adapter asks it right before typing /mcp reconnect.
     const [lookup, adapterQuery, ...extra] = reconnectAdapterArgs()
-    expect([lookup, extra]).toEqual(['getAppliedPersona', []])
+    expect([lookup, extra]).toEqual(['getAppliedPersona', ['getAppliedPersona', '{ retryStoreBusy: true }']])
     expect(adapterQuery).toMatch(query)
 
     // the persona routing, built at module scope before the
@@ -9765,6 +9765,26 @@ describe('Memory Hold server wiring', () => {
 })
 
 describe('reply reminders use authoritative rows and the durable delivery path', () => {
+  test('b.kgd turn-end engine reads and reply-reminder wiring keep their default single-call path', () => {
+    const engine = stripComments(readFileSync(new URL('../src/delivery-engine.ts', import.meta.url), 'utf8'))
+    const at = engine.indexOf('async function readRow(')
+    expect(at).toBeGreaterThanOrEqual(0)
+    const readRow = engine.slice(...balancedAfter(engine, at, '{', '}'))
+    const native = readRow.slice(...balancedAfter(readRow, readRow.indexOf('const read = async () =>'), '{', '}'))
+    const gets = indicesOf(/\breadClient\.get\s*\(/g, native)
+    expect(gets).toHaveLength(1)
+    expect(callArguments(native, gets[0]!)).toBe('{ instance_id: deps.instanceId(key) }')
+    expect(indicesOf(/\bad\s*\(/g, native)).toHaveLength(1)
+    expect(native).not.toMatch(/\b(?:catch|for|while)\b/)
+    const engineCall = onlyCallProps('createDeliveryEngines').get('call')!
+    expect(indicesOf(/\bwithOutageDetection\s*\(/g, engineCall)).toHaveLength(1)
+    const reminder = onlyCallProps('createReplyReminders').get('getRow')!
+    for (const path of [readRow, engineCall, reminder]) {
+      expect(path).not.toMatch(/\b(?:retryStoreBusyRead|callWithAdTries|readPersonaOwnRow)\s*\(/)
+      expect(path).not.toMatch(/\bretryStoreBusy\s*:\s*true\b/)
+    }
+  })
+
   test('independent polling starts unconditionally before the start bring-up, including when health checks are disabled', () => {
     const starts = indicesOf(/\breplyReminders\.start\s*\(/g, SERVER_CODE)
     expect(starts).toHaveLength(1)

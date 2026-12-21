@@ -67,7 +67,7 @@ function seedHistory(authority: ReturnType<typeof createSharedChannelAuthority>,
 }
 
 export async function makeAuthorityCostRig(extra: number, keepImages = false) {
-  const h = makeReloadHarness()
+  const h = makeReloadHarness({ realFsync: true })
   const operatorFiles = [h.paths.config]
   const leakFailures: AuthorityLeakFailure[] = []
   function checkLeak(value: unknown, label: string) {
