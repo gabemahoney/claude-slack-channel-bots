@@ -540,7 +540,10 @@ Each fmk release install verifies the image binary's version, commit and
 SHA-256, checks the admin and installer hashes, and verifies the installed
 binary and admin again. `check_ad_runtime` prints passing observations and
 retains them in `SCENARIO_ROOT/ad-runtime.jsonl`; a missing or malformed input
-fails setup, and an identity mismatch is a rejection. Tests 42 and 43 also
+fails setup, and an identity mismatch is a rejection. The release record's
+`version` must be an exact `X.Y.Z` or strict `X.Y.Z-rc.N` release, the same
+form `ad-client-check.sh` accepts at build time; only a record with boolean
+`candidate_overlay: true` may carry another prerelease or build suffix. Tests 42 and 43 also
 verify that the default image runtime remains current; see
 [version-specific displayed-state coverage](../tests/README.md#version-specific-displayed-state-coverage-biy3).
 
@@ -2387,7 +2390,8 @@ incomplete reference run never becomes a pass.
 - **`prepare.sh`** packs the CSCB release from npm at its exact version and
   checks the package's version; takes `tests`, `testplans`,
   `docker/entrypoint.sh` and `docker/ad-client-check.sh` from the CSCB
-  checkout's tag; and requires an exact AD client pin. A candidate's files
+  checkout's tag; and requires an exact AD client pin (`X.Y.Z` or strict
+  `X.Y.Z-rc.N`). A candidate's files
   must match its `SHA256SUMS` when it has one. A reference release's assets
   come from its public GitHub download and must match the release's
   `SHA256SUMS`, with `install.sh` from the AD checkout at the tag. The

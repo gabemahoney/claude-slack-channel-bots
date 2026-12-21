@@ -44,9 +44,10 @@ const root = mkdtempSync(join(tmpdir(), 'cscb-candidate-controls-'))
 try {
   for (const [label, version, candidate, mutation, expected] of [
     ['candidate prerelease', '0.19.0-rc.1+build.2', true, '', 0],
-    ['ordinary prerelease', '0.19.0-rc.1', false, '', 91],
+    ['ordinary published rc pin', '0.19.0-rc.1', false, '', 0],
+    ['ordinary non-rc prerelease', '0.19.0-beta.1', false, '', 91],
     ['ordinary release', '0.18.6', false, '', 0],
-    ['string opt-in is not authority', '0.19.0-rc.1', 'true', '', 91],
+    ['string opt-in is not authority', '0.19.0-rc.1+build.2', 'true', '', 91],
     ['malformed version', '0.19.0-rc.1/invalid', true, '', 91],
     ['malformed commit', '0.19.0-rc.1', true, 'bad-commit', 91],
     ['mismatched version', '0.19.0-rc.1', true, 'version', 1],

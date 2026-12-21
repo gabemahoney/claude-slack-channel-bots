@@ -107,7 +107,9 @@ CSCB_COMMIT="$(git -C "${CSCB_REPO}" rev-parse "v${CSCB_VERSION}^{commit}")"
 PKG_VERSION="$(tar -xOzf "${CSCB_TGZ}" package/package.json | jq -r .version)"
 [[ "${PKG_VERSION}" == "${CSCB_VERSION}" ]] || die "the packed CSCB is ${PKG_VERSION}, not ${CSCB_VERSION}"
 AD_PIN="$(tar -xOzf "${CSCB_TGZ}" package/package.json | jq -r '.dependencies["agent-director"]')"
-[[ "${AD_PIN}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "CSCB ${CSCB_VERSION} pins agent-director '${AD_PIN}', not an exact version"
+# An exact pin: X.Y.Z or a published X.Y.Z-rc.N, as docker/ad-client-check.sh accepts.
+[[ "${AD_PIN}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] \
+    || die "CSCB ${CSCB_VERSION} pins agent-director '${AD_PIN}', not an exact version"
 
 # The tag's burst-driver shards (b.ya4). A tag whose docker/entrypoint.sh
 # splits a burst-driver shard's CPU (split_driver_cpu, v0.19.0 on) declares

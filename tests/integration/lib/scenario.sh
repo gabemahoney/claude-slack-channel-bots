@@ -3043,7 +3043,10 @@ check_ad_runtime() {
         | if (all(.[]; type == "string" and length > 0)) then @tsv else error("identity fields missing") end' "${record}") \
         || fail "${step}: runtime record is missing or invalid"
     IFS=$'\t' read -r version commit digest <<< "${expected}"
-    local version_re='^[0-9]+\.[0-9]+\.[0-9]+$'
+    # Ordinary records take the same exact release form as the image-build
+    # check (docker/ad-client-check.sh): X.Y.Z or a published X.Y.Z-rc.N pin.
+    # Only a boolean candidate_overlay widens this to any prerelease/build.
+    local version_re='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$'
     if jq -e '.candidate_overlay == true' "${record}" > /dev/null; then
         version_re='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
     fi
