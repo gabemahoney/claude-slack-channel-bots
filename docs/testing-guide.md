@@ -941,6 +941,15 @@ windows, the disabled start requires one collision probe followed by one reuse
 Launch per delivery into a new Conversation, without native `--resume`; the
 restored start must resume those new Conversations.
 
+Each ACK fixture configuration change (resume disabled, resume restored, Typed
+removal, and the Typed re-add with an unavailable directory) prints a
+`recorded: ACK fixture step` line before it is confirmed, and a failed confirm
+names that step. The two `resume_enabled` changes and the Typed removal wait
+until the record's applied configuration equals `config.json`. The re-add is a
+new life, and production gives it no inherited channel choice, so its confirm
+waits for the exact reviewed bytes, that new life with no choice, and the Busy
+Send Bot's choices still equal to its `config.json` channels.
+
 Count an actual worker Launch separately from a refused collision probe:
 ordinary retention legs permit at most one plain probe before the Launch, with
 explicit delivery/Template and one additional exact own-persona collision

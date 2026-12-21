@@ -335,11 +335,33 @@ t72_applied() {
     [[ ! -e "${SLACK_STATE_DIR}/config.json.apply" ]] && \
         configuration_record_matches "${SLACK_STATE_DIR}/config.json" "${SLACK_STATE_DIR}/config.json.last-applied" applied
 }
+# A key re-added with a changed declaration is a new life, and production gives
+# a replacement life no inherited channel choice. Its applied channel list stays
+# empty while the input still lists the channel, so `applied` cannot match.
+# Require the exact reviewed bytes, whose production read also ties every
+# applied list to its life's choices and every other field to the input; then
+# the new life with no choice, and the peer's choices equal to its input.
+t72_reset_applied() {
+    local reset="$1" old="$2" peer="$3" facts
+    [[ ! -e "${SLACK_STATE_DIR}/config.json.apply" ]] || return 1
+    configuration_record_matches "${SLACK_STATE_DIR}/config.json" "${SLACK_STATE_DIR}/config.json.last-applied" reviewed || return 1
+    facts="$(shared_persona_facts "${KEY[${reset}]}")" || return 1
+    jq -e --arg old "${old}" '.assignments == {} and .incarnation != $old' <<< "${facts}" > /dev/null || return 1
+    facts="$(shared_persona_facts "${KEY[${peer}]}")" || return 1
+    jq -e --slurpfile input "${SLACK_STATE_DIR}/config.json" --arg name "${NAME[${peer}]}" \
+        '(.assignments | map_values(.delivery)) == ($input[0].personas[] | select(.name == $name) | .channels | map({key: .id, value: .delivery}) | from_entries)' \
+        <<< "${facts}" > /dev/null
+}
+# t72_confirm <step> <observer...>: name the step before it runs, so a
+# truncated log still shows it, and in every failure.
 t72_confirm() {
-    wait_for_file "${SLACK_STATE_DIR}/config.json.pending" 30 'ACK fixture preview missing'
-    confirm_reload_with_marks 'ACK fixture apply' "${SLACK_STATE_DIR}/config.json" \
-        wait_until 30 'ACK fixture did not apply' t72_applied
-    wait_until 30 'ACK fixture preview not cleared' test ! -e "${SLACK_STATE_DIR}/config.json.pending"
+    local step="$1"
+    shift
+    printf 'recorded: ACK fixture step %s\n' "${step}"
+    wait_for_file "${SLACK_STATE_DIR}/config.json.pending" 30 "ACK fixture ${step}: preview missing"
+    confirm_reload_with_marks "ACK fixture ${step}" "${SLACK_STATE_DIR}/config.json" \
+        wait_until 30 "ACK fixture ${step}: did not apply" "$@"
+    wait_until 30 "ACK fixture ${step}: preview not cleared" test ! -e "${SLACK_STATE_DIR}/config.json.pending"
 }
 
 # The source is always a newly created, harness-owned row, never a Persona.
@@ -775,11 +797,12 @@ stop_server
 start_server --live
 t72_pair server-restart reconnect
 if [[ "${HANDOFF_SUPPORTED}" == true ]]; then
-    # resume_enabled is a start-time setting. Confirm its saved value, then
-    # start a new server with ended workers so both deliveries prove the
-    # disabled-resume replacement path. All baselines precede the ACK cuts.
+    # resume_enabled is a start-time setting: the apply records it in the
+    # applied configuration at once, and only the next start runs it. Confirm
+    # that, then start a new server with ended workers so both deliveries prove
+    # the disabled-resume replacement path. All baselines precede the ACK cuts.
     jq '.resume_enabled=false' "${SLACK_STATE_DIR}/config.json" | write_config
-    t72_confirm
+    t72_confirm resume-disabled t72_applied
     t72_mark
     stop_server --stop-bots
     start_server --live
@@ -789,7 +812,7 @@ if [[ "${HANDOFF_SUPPORTED}" == true ]]; then
         t72_ack "disabled-ordinary-${choice}" "${choice}" ordinary ordinary 200
     done
     jq '.resume_enabled=true' "${SLACK_STATE_DIR}/config.json" | write_config
-    t72_confirm
+    t72_confirm resume-restored t72_applied
     t72_mark
     stop_server --stop-bots
     start_server --live
@@ -798,11 +821,12 @@ if [[ "${HANDOFF_SUPPORTED}" == true ]]; then
     # same key with an unavailable directory so no new life clears retirement.
     # Never write the installed store behind the running server.
     cp "${SLACK_STATE_DIR}/config.json" "${ACK_ROOT}/both-personas.json"
+    TYPED_LIFE="$(shared_persona_facts "${KEY[typed]}" | jq -er .incarnation)" || fail 'typed life unreadable before removal'
     jq '.personas |= .[1:]' "${SLACK_STATE_DIR}/config.json" | write_config
-    t72_confirm
+    t72_confirm remove-typed t72_applied
     jq --arg missing "${SCENARIO_ROOT}/unavailable-typed-work" '.personas[0].working_directory=$missing' \
         "${ACK_ROOT}/both-personas.json" | write_config
-    t72_confirm
+    t72_confirm readd-typed t72_reset_applied typed "${TYPED_LIFE}" busy_send
     t72_binding retired typed "${ID[busy_send]}"
     t72_ack retired-key typed handoff refused 409 "${ACK_RETIRED}"
 fi
