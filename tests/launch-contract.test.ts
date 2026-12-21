@@ -810,7 +810,7 @@ describe('Test 19 session-in-use proof', () => {
   describe('jq 1.6 predicate', () => {
     const sid = 'target-conversation', holder = 'live-holder'
     const valid = {
-      calls: 1, baseEnvelope: true,
+      calls: 1, nativeDecode: true, baseEnvelope: false,
       details: { session_id: sid, holder_instance_id: holder, holder_state: 'waiting' },
       outcome: { called: true, counted: false, latched: false,
         result: { action: 'retrying' }, error: { name: 'ErrSessionInUse', errorClass: 'STATE' } },
@@ -834,7 +834,7 @@ describe('Test 19 session-in-use proof', () => {
       expect(result.error).toBeUndefined(); expect(result.signal).toBeNull(); expect(result.stderr).toBe('')
       expect(result.status).toBe(passes ? 0 : 1); expect(result.stdout.trim()).toBe(String(passes))
     }
-    test('accepts a valid base-envelope refusal proof', () => { run(valid, true) })
+    test('accepts a valid native pinned-client refusal proof', () => { run(valid, true) })
     test.each([
       ['wrong session', { ...valid, details: { ...valid.details, session_id: 'other-session' } }],
       ['missing session', { ...valid, details: { holder_instance_id: holder, holder_state: 'waiting' } }],
@@ -843,7 +843,9 @@ describe('Test 19 session-in-use proof', () => {
       ['wrong holder state', { ...valid, details: { ...valid.details, holder_state: 'ended' } }],
       ['missing holder state', { ...valid, details: { session_id: sid, holder_instance_id: holder } }],
       ['missing details', { ...valid, details: null }],
-      ['non-base envelope', { ...valid, baseEnvelope: false }],
+      ['base envelope fallback', { ...valid, nativeDecode: false, baseEnvelope: true }],
+      ['missing native decode', { ...valid, nativeDecode: undefined }],
+      ['impostor native decode', { ...valid, nativeDecode: false }],
       ['counted refusal', { ...valid, outcome: { ...valid.outcome, counted: true } }],
       ['latched refusal', { ...valid, outcome: { ...valid.outcome, latched: true } }],
       ['uncalled resume', { ...valid, outcome: { ...valid.outcome, called: false } }],

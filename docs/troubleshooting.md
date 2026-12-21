@@ -14,7 +14,7 @@ Run `/debug-slack-channel-bots` in Claude Code for guided diagnosis, or follow a
 
 **Installation fails or launches stay pending** Check Bun, the global package trust, the supported host, and the worker's Claude Code version and launcher. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-installation-fails-or-launches-stay-pending).
 
-**The server refuses agent-director with `ad-below-agent-delivery-floor`** Install this CSCB release and agent-director 0.21.1 together, following [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery). This is fatal at start or runtime re-check. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-the-server-refuses-agent-director-with-ad-below-agent-delivery-floor).
+**The server refuses agent-director with `ad-below-agent-delivery-floor`** Install this CSCB release and agent-director 0.22.0-rc.2 together, following [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery). This is fatal at start or runtime re-check. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-the-server-refuses-agent-director-with-ad-below-agent-delivery-floor).
 
 **config.json not found** Check that `SLACK_STATE_DIR` points to the directory you populated. To create a skeleton, run `bun src/postinstall.ts` from the installed package directory. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-configjson-not-found).
 
@@ -86,7 +86,7 @@ Run `/debug-slack-channel-bots` in Claude Code for guided diagnosis, or follow a
 
 **Bot alive but silently unresponsive (MCP disconnected)** Accepted messages remain queued. Allow automatic recovery; if it is disabled or unsupported, a human follows the [reconnect or restart steps](../skills/debug-slack-channel-bots/SKILL.md#symptom-bot-alive-but-silently-unresponsive-mcp-disconnected).
 
-**Delivery is blocked or its hand-over is unconfirmed** Keep the queue, do not resend uncertain work, and read the persona's `server.log` lines. A client without covered-delivery support also holds delivery; the pinned 0.21.1 client supports it. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-delivery-is-blocked-or-its-hand-over-is-unconfirmed).
+**Delivery is blocked or its hand-over is unconfirmed** Keep the queue, do not resend uncertain work, and read the persona's `server.log` lines. A client without covered-delivery support also holds delivery; the pinned 0.22.0-rc.2 client supports it. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-delivery-is-blocked-or-its-hand-over-is-unconfirmed).
 
 **Recovery is unconfirmed** Automatic reconnect checks have stopped after an uncertain resume. The persona may already be connected; keep the queue and check `server.log` before restarting it. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-recovery-is-unconfirmed).
 

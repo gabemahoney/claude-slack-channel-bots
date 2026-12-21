@@ -365,6 +365,8 @@ const resumeSessionInUse: ForcedCall = async (args, context) => {
   const getClient = await packageFunction<() => { resume: (...args: unknown[]) => Promise<unknown> }>(context, 'agent-director-client.ts', 'getClient')
   const decode = await packageFunction<(error: unknown) => unknown>(context, 'ad-error-class.ts', 'sessionInUseDetailsOf')
   const base = await packageValue(context, 'agent-director-errors.ts', 'AgentDirectorError') as { prototype: object }
+  const native = await packageValue(context, 'agent-director-errors.ts', 'ErrSessionInUse') as { prototype: object }
+  if (typeof native !== 'function') driverFail('session-in-use proof requires the native pinned-client constructor')
   // The copied package has no private candidate dependency; require the
   // published client identified by its unchanged dependency pin.
   const pkg = JSON.parse(readFileSync(join(PKG_DIR, 'package.json'), 'utf8'))
@@ -382,6 +384,7 @@ const resumeSessionInUse: ForcedCall = async (args, context) => {
     console.log(forcedLaunchLine('resume', outcome))
     console.log('DRIVER: SESSION_IN_USE_PROOF ' + JSON.stringify({
       clientVersion: installed.version, calls,
+      nativeDecode: caught !== undefined && Object.getPrototypeOf(caught) === native.prototype,
       baseEnvelope: caught !== undefined && Object.getPrototypeOf(caught) === base.prototype,
       details: decode(caught), outcome,
     }))
