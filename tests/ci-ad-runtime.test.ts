@@ -512,24 +512,32 @@ exit "$status"
   })
 
   test('a malformed package floor still refuses an otherwise matching rc client', () => {
-    const result = clientProvenance(CI_AD_CLIENT_VERSION, CI_AD_CLIENT_VERSION, `${PHASE1_FLOOR_VERSION}-rc.1`)
+    const result = packageFloorCheck(CI_AD_RUNTIME_VERSION, false, '--package', {
+      PHASE1_FLOOR_VERSION: `${PHASE1_FLOOR_VERSION}-rc.1`,
+      AGENT_DELIVERY_FLOOR_VERSION, CODEX_BOTS_FLOOR_VERSION,
+    }, CLIENT_MIN_VERSION, CI_AD_CLIENT_VERSION, CI_AD_CLIENT_VERSION)
     expect(result.status).toBe(1)
-    expect(result.stderr).toContain('invalid package Phase 1 floor')
+    expect(result.stderr).toContain('2 (version)')
+    expect(result.stderr).toContain('cannot read CSCB runtime floors')
   })
 
   test.each([
     ['client floor', CI_AD_RUNTIME_VERSION, PHASE1_FLOOR_VERSION, CI_AD_RUNTIME_VERSION.split('-')[0]!, 0],
     ['below client floor', OLD_AD_VERSION, PHASE1_FLOOR_VERSION, '', 1],
     ['below CSCB floor', PHASE1_FLOOR_VERSION, PHASE1_FLOOR_VERSION, CI_AD_RUNTIME_VERSION.split('-')[0]!, 1],
-  ] as const)('numeric floor comparison is retained: %s', (_label, binaryVersion, clientFloor, packageFloor, exitCode) => {
+  ] as const)('numeric floor comparison is retained: %s', (label, binaryVersion, clientFloor, packageFloor, exitCode) => {
     const check = source('docker/ad-client-check.sh')
     const result = shell(`
 fail() { printf '%s: %s\\n' "$1" "$2" >&2; exit 1; }
+CSCB_FLOORS=()
+CSCB_FLOOR_NAMES=('Phase 1')
+if [[ -n "$PACKAGE_FLOOR" ]]; then CSCB_FLOORS=("$PACKAGE_FLOOR"); fi
 ${block(check, "CORE_RE=", '# --- 7 client-create')}
-`, { BIN_VERSION: binaryVersion, FLOOR: clientFloor, P1: packageFloor, FLOOR_FILE: '/fixture/version-floor.json' })
+`, { BIN_VERSION: binaryVersion, FLOOR: clientFloor, PACKAGE_FLOOR: packageFloor, FLOOR_FILE: '/fixture/version-floor.json' })
     expect(result.status).toBe(exitCode)
     if (exitCode === 0) expect(result.stderr).toBe('')
     else expect(result.stderr).toContain('6 (floor)')
+    if (label === 'below CSCB floor') expect(result.stderr).toContain('runtime below CSCB Phase 1 floor')
   })
 
   test.each([
@@ -561,7 +569,8 @@ ${block(check, 'if [ "${BIN_VERSION}"', '# --- 6 floor')}
 function packageFloorCheck(version: string, candidate: boolean, mode = '--package',
   floorExports: Record<string, unknown> = {
     PHASE1_FLOOR_VERSION, AGENT_DELIVERY_FLOOR_VERSION, CODEX_BOTS_FLOOR_VERSION,
-  }, nativeFloor = CLIENT_MIN_VERSION, pin = PRE_CODEX_BOTS_AD_VERSION) {
+  }, nativeFloor = CLIENT_MIN_VERSION, pin = PRE_CODEX_BOTS_AD_VERSION,
+  clientVersion = candidate ? version : CODEX_BOTS_VERSION) {
   const check = source('docker/ad-client-check.sh')
   return shell(`
 SCRATCH="$HOME"
@@ -575,9 +584,9 @@ ${block(check, '# --- 2 version', '# --- 3 content')}
 ${block(check, '# --- 6 floor', '# --- 7 client-create')}
 printf 'accepted\\n'
 `, { MODE: mode, CANDIDATE: String(candidate), BIN_VERSION: version, AD_VERSION: version,
-    AD_CLIENT_VERSION: candidate ? version : CODEX_BOTS_VERSION }, {
+    AD_CLIENT_VERSION: clientVersion }, {
     'package.json': JSON.stringify({ dependencies: { 'agent-director': pin } }),
-    'client/package.json': JSON.stringify({ version: candidate ? version : CODEX_BOTS_VERSION }),
+    'client/package.json': JSON.stringify({ version: clientVersion }),
     'client/dist/version-floor.json': JSON.stringify({ min_binary_version: nativeFloor }),
     'floors.mjs': Object.entries(floorExports).map(([name, value]) => `export const ${name} = ${JSON.stringify(value)};`).join('\n'),
   })
