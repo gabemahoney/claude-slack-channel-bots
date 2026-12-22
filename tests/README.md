@@ -805,6 +805,8 @@ tests/
                                    # reuse flag into one the release does not define, and hands every other call to the image's release binary; refuses without
                                    # the image marker or its settings file (see Scenario helper)
       driver.ts                    # AD row/refusal and lifecycle recovery scenario; startup dialogs receive no CSCB answer
+      ad-read-retry.ts              # shared bounded ErrStoreBusy retries for fixture get/get-many/list/status reads
+      driver-read-retry.ts          # injected row-read and state-wait helpers used by driver.ts; reject late observations
       stub-claude.sh               # fake `claude` (Tests 4, 10, 12, 29 and 50, and ordinary fmk scripts): runs the mode its working directory selects (the
                                    # at-once default, explicitly selected startup-trust or dev-channels dialog, silent, an unrecognised dialog, the trust-aware folder-trust prompt, startup-trust with the
                                    # transcript written only at the first message, at once and lingering after `pause`'s `/exit`, at once and exiting on it), reports in by firing every SessionStart
@@ -4183,10 +4185,17 @@ Harness agent-director calls and store helpers:
   path, so every harness call goes through the shim to the scenario's binary,
   from the scenario's own shell: run as a plain command, the shim logs the
   script's shell (`$$`) as the call's parent. `ad_capture` sets `AD_RC`,
-  `AD_OUT` and `AD_ERR` and never fails on the call's status. `ad_admin` and
-  `ad_admin_capture` do the same for agent-director-admin at the admin path,
+  `AD_OUT`, `AD_ERR` and the final attempt's epoch-microsecond `AD_STARTED_US` /
+  `AD_FINISHED_US`; it never fails on the native call's status. `ad_admin` and
+  `ad_admin_capture` run agent-director-admin at the admin path,
   through its shim; a scenario makes its `kill-finished` and `delete` only
   through `ad_kill_include_finished` and `ad_delete_unusable_row`.
+- `ad_capture_retry [--deadline-ms <absolute-monotonic-ms> --] <arg>...` and
+  `with_ad_read_retry <function> [args...]` opt direct captures or one invocation
+  of a tolerant helper into bounded read retries through the same shim. Outside
+  an explicit retry scope, `ad_capture` makes one attempt. The error, deadline
+  and per-attempt evidence behavior is in
+  [Asynchronous AD recovery assertions](../docs/testing-guide.md#asynchronous-ad-recovery-assertions).
 - `ad_store_edit <statement>` runs exactly one `sqlite3` statement on the
   scenario's `state.db` under `SCENARIO_AD_ROOT` and fails with sqlite3's error;
   `ad_store_id` opens the store read-only and prints its store id, failing,

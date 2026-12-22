@@ -479,7 +479,8 @@ test('b.3mw stable test0 pre-0.18 NOLS setup retains original settings and stop-
 // alone are fixtures; new predicates added to either shell file are selected
 // recursively, so the test cannot silently keep exercising an old copy.
 const pendingSource = readFileSync(join(integration, 'test-16-fmk-conflict.sh'), 'utf8')
-const pendingBoundaries = new Set(['require_ci_image', 'require_scenario_home', 'ad_capture', 'ad_store_peek',
+const pendingBoundaries = new Set(['require_ci_image', 'require_scenario_home', 'ad_capture', 'ad_capture_retry',
+  'with_ad_read_retry', '_scenario_monotonic_ms', 'ad_store_peek',
   '_scenario_query_prep', '_scenario_cscb_after', '_scenario_poll_until', 'now_ms', 'sleep', 'pid_alive',
   '_scenario_pid_gone', '_scenario_tmux', 'ad_mark_producer_gone', 'latch_lines_of', 'ad_release_at_least'])
 const pendingFunctions = new Map([scenario, pendingSource].flatMap(source =>
@@ -520,6 +521,7 @@ interface PendingOptions {
   seed?: PendingRecord
   at?: number
   observedAt?: number
+  readCompletedAt?: number
   launchToken?: string
   callers?: PendingCaller[]
   caller?: 'foreign' | 'ambiguous' | 'none'
@@ -583,6 +585,8 @@ function pendingMark(options: PendingOptions = {}) {
   }).join('')
   const result = run([
     pendingDeclarations(),
+    declaration(scenario, 'ad_capture_retry'),
+    declaration(scenario, 'with_ad_read_retry'),
     'require_ci_image() { :; }; require_scenario_home() { :; }; ad_release_at_least() { return 0; }',
     'latch_lines_of() { :; }',
     'TEST_NAME=fixture PEND_KEY=pendleft SCAN_KEY=scanleft LIFE2_MARK=0 SCENARIO_FMK=1 SCENARIO_POLL_S=0',
@@ -612,6 +616,7 @@ function pendingMark(options: PendingOptions = {}) {
       printf '%s' ${quote(`call\t${((pendingLaunch + observedAt) / 1000).toFixed(6)}\t888001\t99\tbash verifier\tget --instance-id ${pendingId}\n`)} >> "$SCENARIO_AD_SHIM_LOG"
       printf 'verifier-get\\n'
       AD_RC=0; AD_OUT="$SCENARIO_ROOT/row.json"; AD_ERR="$SCENARIO_ROOT/err"; : > "$AD_ERR"
+      printf '%s' ${pendingLaunch + (options.readCompletedAt ?? observedAt)} > "$SCENARIO_ROOT/clock"
     }`,
     `pid_alive() { ${options.running || options.sequence ? 'return 0' : 'return 1'}; }`,
     '_scenario_pid_gone() { ! pid_alive "$1"; }',
@@ -637,6 +642,7 @@ function pendingMark(options: PendingOptions = {}) {
     'timeout() { [[ "$1" == 3 && "$2" == fixture_tmux ]] || fail "unexpected timeout command: $*"; shift 2; fixture_tmux "$@"; }',
     `printf '%s' ${pendingLaunch + observedAt} > "$SCENARIO_ROOT/clock"`,
     'now_ms() { read -r fixture_now < "$SCENARIO_ROOT/clock" || :; printf \'%s\\n\' "$fixture_now"; }',
+    '_scenario_monotonic_ms() { local fixture_clock; read -r fixture_clock < "$SCENARIO_ROOT/clock" || :; printf \'%s\\n\' "$(( fixture_clock - PEND_LAUNCH_MS ))"; }',
     `fixture_advance() {
       read -r fixture_stage < "$SCENARIO_ROOT/stage" || :
       fixture_stage=$(( fixture_stage + 1 )); printf '%s\\n' "$fixture_stage" > "$SCENARIO_ROOT/stage"
@@ -862,7 +868,8 @@ test.each([
 })
 
 test.each([pendingGrace, pendingBound + pendingSettle])('b.3mw test-16 accepts confirmation exactly at the inclusive %s ms endpoint', at => {
-  const result = pendingMark({ at })
+  // Admit the verifier before the boundary; keep its completion exactly on it.
+  const result = pendingMark({ at, observedAt: at - 1, readCompletedAt: at })
   expect(result.status, result.stderr).toBe(0)
 })
 

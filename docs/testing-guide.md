@@ -1434,19 +1434,40 @@ test-37/38 with the matching candidate runtime and client establish acceptance.
 
 ### Asynchronous AD recovery assertions
 
-Ordinary `ad_capture` makes one attempt, including dynamic argv and timed
-snapshot/readiness reads. `ad_capture_retry` explicitly opts into at most five
-attempts for `get`/`list`/`status`. Callers include Test 19's untimed
-`t19_row_get` snapshots; `shared-stub-permission.ts` receipt, registered-hook,
-notice, reconnect and binding reads; `displayed-states.ts` fixture observations;
-`stub-submission-audit.ts` worker evidence; and `busy-send-driver.ts` assertion
-reads. Fixture retries use their existing observation windows or per-call
-allowances; receipt and registered-hook observations retain their 20 s windows.
+Ordinary `ad_capture` makes one attempt outside an explicit retry scope,
+including Test 0's dynamic-argv check of exactly one call. `ad_capture_retry`
+explicitly opts into at most five attempts for `get`/`get-many`/`list`/`status`.
+
+`with_ad_read_retry <function> [args...]` scopes that policy around one invocation
+of an existing tolerant helper; it retries only the nested AD reads, never the
+helper or a successful wrong-state answer. Those helpers' polled uses stay
+single-attempt.
+
+Shell callers include Lane 1 row snapshots and readiness assertions, Test 14's
+`get-many`, list assertions, covered-worker checks and rollback verification.
+Timed reads include Test 13's leg B status observations and Test 16's pending
+verifier.
+
+TypeScript callers of `fixtures/ad-read-retry.ts` include
+`shared-stub-permission.ts` receipt, registered-hook, notice, reconnect and
+binding reads; `displayed-states.ts` fixture observations, including `get-many`;
+`stub-submission-audit.ts` worker evidence; `busy-send-driver.ts` assertion reads;
+and `driver.ts` row observations through `fixtures/driver-read-retry.ts`.
+Fixture retries use their existing observation windows or per-call allowances;
+receipt and registered-hook observations retain their 20 s windows.
 
 The opt-in retries only a nonzero exit with one valid stderr JSON envelope naming
 `ErrStoreBusy`, with 250 ms between attempts. Each attempt keeps separate
-`ad.N.out`/`ad.N.err` evidence; `AD_RC`, `AD_OUT` and `AD_ERR` describe the final
-attempt. Other verbs and errors are not retried.
+`ad.N.out`/`ad.N.err` evidence; `AD_RC`, `AD_OUT`, `AD_ERR`, `AD_STARTED_US` and
+`AD_FINISHED_US` describe the final physical attempt, with timestamps in epoch
+microseconds. Other verbs and errors are not retried.
+
+The shell form `ad_capture_retry --deadline-ms <absolute-monotonic-ms> -- <AD argv...>`
+uses the supplied deadline for attempt admission and retry sleeps. Expiry before
+the first attempt returns shell status 1 with `AD_RC=124`, empty capture paths
+and timestamps, and no AD command; expiry after an attempt retains its result.
+An in-flight call can finish late; the wrapper preserves its result and timestamps
+for the caller's existing completion-window check.
 
 Test 73's `fixtures/busy-kill-resume-driver.ts` uses the same read/error/attempt
 limits and records every verbatim reply with a `late` flag. Timed callers supply

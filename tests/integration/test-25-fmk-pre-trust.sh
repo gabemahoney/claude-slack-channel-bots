@@ -138,7 +138,7 @@ write_credentials() {
 # Deliberate pre-0.12 result contract: this reader straddles the install migration.
 poll_row_of() {
     local id="$1" fields
-    ad_capture get "${SCENARIO_AD_ID_FLAG}" "${id}"
+    ad_capture_retry get "${SCENARIO_AD_ID_FLAG}" "${id}"
     if (( AD_RC != 0 )); then
         if grep -qF ErrSpawnNotFound "${AD_OUT}" "${AD_ERR}"; then
             ROW_STATE=absent ROW_SID="" ROW_SESSION="" ROW_LABELS=""

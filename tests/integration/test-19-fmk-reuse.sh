@@ -1010,7 +1010,7 @@ t19_leg_missing_row() {
     elapsed="$(awk -v a="${EPOCHREALTIME/,/.}" -v b="${launch_s}" 'BEGIN { printf "%.3f", a - b }')"
     awk -v e="${elapsed}" -v g="${GRACE_S}" 'BEGIN { exit !(e + 0 < g + 0) }' \
         || fail "${step}: the leftover was seeded ${elapsed} s after ${id}'s launch start, not before G (${GRACE_S} s)"
-    t19_row_is "${id}" pending || fail "${step}: ${id} reads '$(t19_row_state "${id}")' after the leftover was seeded, not pending"
+    with_ad_read_retry t19_row_is "${id}" pending || fail "${step}: ${id} reads '$(t19_row_state "${id}")' after the leftover was seeded, not pending"
     stub_mode "${work}" "${STUB_MODE_AT_ONCE}"
     echo "${TEST_NAME}: ${step}: the silent worker ended and the leftover ${leftover_sid} (pane ${SEEDED_PANE_ID}, token ${SEEDED_TOKEN}, store ${SEEDED_STORE_ID}) seeded ${elapsed} s after ${id}'s launch start (G ${GRACE_S} s)"
 
@@ -1358,7 +1358,7 @@ t19_leg_removed_readded() {
     wait_until "${ENDED_WAIT_S}" "${step}: ${session} is still there after the removal's apply" t19_no_session "${session}"
     cause="$(t19_retired_cause "${J_KEY}")"
     [[ "${cause}" == "${CAUSE_REMOVED}" ]] || fail "${step}: the retired-key record gives ${J_KEY} the cause '${cause}' after the removal, not ${CAUSE_REMOVED}"
-    state="$(t19_row_state "${id}")"
+    state="$(with_ad_read_retry t19_row_state "${id}")"
     if [[ -z "${state}" ]]; then
         if ad_release_at_least 0.18.0; then
             fail "${step}: the store has no row ${id} after the removal"
@@ -1529,7 +1529,7 @@ t19_session_in_use() {
     after="$(t19_refusal_row_snapshot "${R_ID}")"
     [[ "${after}" == "${before}" ]] || fail "${step}: refused target changed"
     [[ "$(t19_refusal_row_snapshot "${S_ID}")" == "${holder_before}" ]] || fail "${step}: refusal changed the holder"
-    [[ "$(t19_row_state "${R_ID}")" == ended ]] || fail "${step}: target left ended"
+    [[ "$(with_ad_read_retry t19_row_state "${R_ID}")" == ended ]] || fail "${step}: target left ended"
     t19_no_session "${R_SESSION}" || fail "${step}: refusal created a target session"
     t19_has_session "${S_SESSION}" || fail "${step}: holder was stopped"
     # Restore the holder's original session, then follow the documented retry.

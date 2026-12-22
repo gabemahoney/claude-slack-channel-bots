@@ -208,7 +208,7 @@ both_rows_read() {
 # reads <state>.
 expect_status() {
     local step="$1" id="$2" want="$3" got
-    ad_capture status --instance-id "${id}"
+    ad_capture_retry status --instance-id "${id}"
     (( AD_RC == 0 )) || fail "${step}: the harness status read of ${id} exited ${AD_RC}: $(tr '\n' ' ' < "${AD_ERR}")"
     got="$(jq -r '.state // empty' "${AD_OUT}")"
     [[ "${got}" == "${want}" ]] || fail "${step}: row ${id} reads '${got}', not ${want}"

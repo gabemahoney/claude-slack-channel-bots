@@ -528,7 +528,7 @@ row_state_is() {
 # expect_finished <step>: a harness `get` reads P's row `ended` or `missing`.
 expect_finished() {
     local state
-    state="$(row_state "${P_ID}")"
+    state="$(with_ad_read_retry row_state "${P_ID}")"
     [[ "${state}" == ended || "${state}" == missing ]] \
         || fail "$1: P's row reads '${state}', not finished (ended or missing)"
 }
@@ -656,7 +656,9 @@ start_slack_stub() {
 # harness `get` then reads it finished.
 finish_p() {
     local step="$1" session pid t0
-    session="$(jq -r '.tmux_session_name // empty' <<< "$(ad get --instance-id "${P_ID}")")"
+    ad_capture_retry get --instance-id "${P_ID}"
+    (( AD_RC == 0 )) || fail "${step}: cannot read P's row"
+    session="$(jq -r '.tmux_session_name // empty' "${AD_OUT}")"
     [[ -n "${session}" ]] || fail "${step}: P's row names no tmux session"
     t0="${SECONDS}"
     wait_until $(( FINISH_AGE_S + 30 )) "${step}: P's session ${session} never got ${FINISH_AGE_S}s old" \
@@ -900,7 +902,8 @@ start_server --live
 wait_server_probe "${n_version}" "${GATE_WAIT_S}" "8b: the startup gate's probe"
 T_GATE="${CALL_T}"
 wait_until "${REPORT_WAIT_S}" "8b: P (${P_ID}) never reported in (waiting)" row_state_is "${P_ID}" waiting
-ad_capture get --instance-id "${P_ID}"
+ad_capture_retry get --instance-id "${P_ID}"
+(( AD_RC == 0 )) || fail "8b: cannot read P's row"
 P_SESSION="$(jq -r '.tmux_session_name // empty' "${AD_OUT}")"
 [[ -n "${P_SESSION}" ]] && has_session "${P_SESSION}" || fail "8b: P's row names no running tmux session ('${P_SESSION}')"
 P_ROW0="$(row_snapshot)"
@@ -974,7 +977,7 @@ pid_alive "${P_PID0}" || fail "8c: P's worker ${P_PID0} is gone after the stop"
 has_session "${P_SESSION}" || fail "8c: P's session ${P_SESSION} is gone after the stop"
 row_now="$(row_snapshot)"
 [[ "${row_now}" == "${P_ROW0}" ]] || fail "8c: P's row reads ${row_now}, not ${P_ROW0} as recorded in 8b"
-[[ "$(row_state "${P_ID}")" == "$(jq -r '.state' <<< "${P_ROW0}")" ]] || fail "8c: a harness get of P's row reads another state"
+[[ "$(with_ad_read_retry row_state "${P_ID}")" == "$(jq -r '.state' <<< "${P_ROW0}")" ]] || fail "8c: a harness get of P's row reads another state"
 
 # ---------------------------------------------------------------------------
 # 8d: a passing wrapper that rejects the reuse holds P

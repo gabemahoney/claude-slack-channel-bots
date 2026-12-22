@@ -360,7 +360,7 @@ t49_row_is() {
 
 # t49_row_field <id> <field> <step>: a field of the row's harness `get`.
 t49_row_field() {
-    ad_capture get --instance-id "$1"
+    ad_capture_retry get --instance-id "$1"
     [[ "${AD_RC}" == 0 ]] || fail "$3: harness get of $1 exited ${AD_RC}: $(tr '\n' ' ' < "${AD_ERR}")"
     jq -r --arg f "$2" '.[$f] // empty' "${AD_OUT}" || fail "$3: could not read $2 from $1's row"
 }
@@ -709,7 +709,7 @@ t49_applied_logged() {
 # persona has a new launch record.
 t49_untouched() {
     local sid
-    t49_row_is "${P2_ID}" waiting || fail "$1: ${P2_ID} no longer reads waiting"
+    with_ad_read_retry t49_row_is "${P2_ID}" waiting || fail "$1: ${P2_ID} no longer reads waiting"
     sid="$(t49_row_field "${P2_ID}" session_id "$1")" || exit 1
     [[ "${sid}" == "$2" ]] || fail "$1: ${P2_ID}'s session is now ${sid}, not $2"
     t49_check_counts "$1"
@@ -773,7 +773,7 @@ t49_change_leg() {
         t49_prompt_bytes "${step}: ${p}" "${SLACK_STATE_DIR}/bot-system-prompt.${!key_var}.md" "${T49_DEFAULT}"
         sid="$(t49_row_field "${!id_var}" session_id "${step}")" || exit 1
         [[ "${sid}" == "${SID[${p}]}" ]] || fail "${step}: ${!id_var}'s session is ${sid}, not ${SID[${p}]}"
-        t49_row_is "${!id_var}" waiting || fail "${step}: ${!id_var} no longer reads waiting"
+        with_ad_read_retry t49_row_is "${!id_var}" waiting || fail "${step}: ${!id_var} no longer reads waiting"
         t49_check_no_lifecycle_calls "${step}" "${p}"
     done
     echo "${TEST_NAME}: ${step}: P2 started a fresh conversation ${SID[P2]}; its old transcript ${old_jsonl} is kept"

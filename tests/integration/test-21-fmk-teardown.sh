@@ -233,7 +233,7 @@ t21_row_pending_launched() {
 # t21_row_get <id> <step>: a harness `get` of the row (AD_OUT holds it); fail
 # when it fails.
 t21_row_get() {
-    ad_capture get --instance-id "$1"
+    ad_capture_retry get --instance-id "$1"
     [[ "${AD_RC}" == 0 ]] || fail "$2: harness get of $1 exited ${AD_RC}: $(tr '\n' ' ' < "${AD_ERR}")"
 }
 
@@ -1031,7 +1031,7 @@ t21_pending_leg() {
     awk -v a="$(jq -r '.epoch' <<< "${launches}")" -v b="${tick_t}" 'BEGIN { exit !(a + 0 >= b + 0) }' \
         || fail "${step}: ${D_ID}'s launch ($(jq -r '.epoch' <<< "${launches}")) came before its row was marked missing (${tick_t})"
     echo "${TEST_NAME}: ${step}: ${D_ID} brought up once ($(jq -r '.event' <<< "${launches}"))"
-    t21_row_is "${D_ID}" waiting || fail "${step}: ${D_ID} reads '$(t21_row_state "${D_ID}")', not waiting"
+    with_ad_read_retry t21_row_is "${D_ID}" waiting || fail "${step}: ${D_ID} reads '$(t21_row_state "${D_ID}")', not waiting"
     t21_note_calls "${mark}" "${D_ID}" "${step}"
 }
 

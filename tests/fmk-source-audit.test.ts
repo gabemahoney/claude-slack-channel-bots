@@ -3057,13 +3057,17 @@ describe('deliberate pre-0.12 integration contracts', () => {
   let home: string
   beforeEach(() => { home = mkdtempSync(join(tmpdir(), 'cscb-old-release-contract-')) })
   afterEach(() => { rmSync(home, { recursive: true, force: true }) })
+  // Effects remain inert; use the real policies over each control's fake capture.
+  const readPolicies = ['ad_capture_retry', 'with_ad_read_retry'].map(name => helper(name)).join('\n')
   const shell = (code: string, tools: string[] = []): string => {
-    const result = spawnSync('/bin/bash', ['--noprofile', '--norc', '-c', code], {
+    const result = spawnSync('/bin/bash', ['--noprofile', '--norc', '-c',
+      'require_ci_image() { :; }; require_scenario_home() { :; }\n' + readPolicies + '\n' + code], {
       encoding: 'utf8', timeout: 5000,
       env: hostSafeChildEnv(home, { tools }),
     })
     expect(result.stderr).toBe('')
     expect(result.status).toBe(0)
+    expect(result.stdout).not.toMatch(/(?:ad_capture_retry|with_ad_read_retry|_scenario_monotonic_ms): command not found/)
     return result.stdout.trim()
   }
 
@@ -3729,7 +3733,8 @@ fixture_tmux() {
 (t18_reconnect_identity cscb_fixture fixture) 2>&1
 printf 'RESULT=%s' "$?"`, ['jq'])
     expect(output).toContain(mode === 'complete' ? '["conversation","fixture","/fixture/socket","/fixture/transcript","$4 %3 123"]\nRESULT=0' : 'RESULT=1')
-    if (mode === 'undefined-helper') expect(output).toContain('command not found')
+    if (mode === 'undefined-helper') expect(output).toContain('tmux_session_value: command not found')
+    else expect(output).not.toContain('command not found')
   })
 
   test.each([
@@ -3794,6 +3799,8 @@ cscb_calls_between() { [[ "$*" == '10 20 send-keys --instance-id cscb_fixture' ]
 (hooks_brought_up fixture t1 10)
 printf 'RESULT=%s' "$?"`, ['jq'])
     expect(output).toContain(mode === 'matching-session' ? 'RESULT=0' : 'RESULT=1')
+    if (mode !== 'matching-session') expect(output).toContain(mode === 'automatic-keys'
+      ? 'required 1 automatic startup key call(s)' : 'no applied SessionStart for the recovered session')
   })
   test.each([
     ['opaque sentinel', 'unrecorded', 'S', true],
@@ -8379,6 +8386,8 @@ ${launchBody}
     if (passes) expect(result.stderr).toBe('')
   })
 
+  const peerRetry = readFileSync(join(import.meta.dir, 'integration/lib/scenario.sh'), 'utf8')
+    .match(/^ad_capture_retry\(\) \{[\s\S]*?^\}/m)![0]
   const peerHelpers = helper('t72_peer_mcp') + '\n' + helper('t72_peer_unchanged')
   test.each(['unchanged', 'peer-send-keys', 'peer-new-connection', 'peer-reconnect'])('complete peer observer: %s', mode => {
     writeFileSync(join(home, 'row.json'), JSON.stringify(row))
@@ -8392,6 +8401,8 @@ declare -A ID=([typed]=peer-id) SID=([typed]=native-peer) COVERAGE=([typed]=not_
 MARK=100
 AD_OUT="$FIXTURE_ROOT/row.json"; AD_RC=0
 fail() { printf '%s\\n' "$*" >&2; exit 1; }
+require_ci_image() { :; }; require_scenario_home() { :; }
+${peerRetry}
 ad_capture() { [[ "$*" == 'get --instance-id peer-id' ]]; }
 t72_count() { printf '3\\n'; }
 stub_session_sessions() { cat "$FIXTURE_ROOT/sessions.jsonl"; }

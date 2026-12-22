@@ -296,7 +296,7 @@ row_state_is() {
 
 # row_field <step> <instance-id> <field>: one field of a harness `get` (empty when absent).
 row_field() {
-    ad_capture get --instance-id "$2"
+    ad_capture_retry get --instance-id "$2"
     (( AD_RC == 0 )) || fail "$1: the harness get of $2 exited ${AD_RC}: $(head -c 300 "${AD_ERR}")"
     jq -r --arg f "$3" '.[$f] // empty' "${AD_OUT}"
 }
@@ -305,7 +305,7 @@ row_field() {
 # harness `get` of a `pending` row, as agent-director wrote it.
 launch_start_raw() {
     local raw
-    ad_capture get --instance-id "$2"
+    ad_capture_retry get --instance-id "$2"
     (( AD_RC == 0 )) || fail "$1: the harness get of $2 exited ${AD_RC}: $(head -c 300 "${AD_ERR}")"
     [[ "$(jq -r '.state // empty' "${AD_OUT}")" == pending ]] \
         || fail "$1: $2 reads '$(jq -r '.state // empty' "${AD_OUT}")', not pending"
@@ -1515,7 +1515,7 @@ call_timeout_fresh_launch() {
 hooks_brought_up() {
     local step="$1" x="$2" n session events report_wait="${REPORT_WAIT_S}"
     wait_until "${report_wait}" "${step}: ${SCENARIO_TAG}_${x} never reported in after its launch timeout" row_state_is "${ID[${x}]}" waiting
-    ad_capture get --instance-id "${ID[${x}]}"
+    ad_capture_retry get --instance-id "${ID[${x}]}"
     (( AD_RC == 0 )) || fail "${step}: cannot read the recovered row"
     session="$(jq -er '.session_id | select(type == "string" and length > 0)' "${AD_OUT}")" \
         || fail "${step}: the recovered row has no session identity"

@@ -4,31 +4,31 @@ import { join } from 'node:path'
 import { homedir } from 'node:os'
 import { captureLiveLife, sessionPresent, waitForLifeExit, type EndedLife } from './ended-life.ts'
 if (!existsSync('/etc/cscb-ci-image')) throw new Error('CI image required')
+const { readDriverRow, waitForDriverState } = await import('./driver-read-retry.ts')
+const { isStoreBusyEnvelope } = await import('./ad-read-retry.ts')
 const PKG = process.env.CSCB_PKG_DIR ?? '/test-repo/node_modules/claude-slack-channel-bots'
+const { AgentDirectorError } = await import(import.meta.resolve('agent-director', join(PKG, 'src/agent-director-client.ts')))
 const { runAgentDirectorStartupGate } = await import(`${PKG}/src/agent-director-startup.ts`)
 const { initOutageState } = await import(`${PKG}/src/outage-state.ts`)
 const { installSlackChannelBotTemplate } = await import(`${PKG}/src/agent-director-template.ts`)
 const { spawnForPersona, setCscbServerLabelValue, setSystemPromptPreparer, setDeliveryPersonaLookup } = await import(`${PKG}/src/session-manager.ts`)
 const { cscbServerLabelValue, personaInstanceId, personaKey } = await import(`${PKG}/src/persona-identity.ts`)
-const { resolvePersonaConfig, resolveServerStateDir, isSupportedPersona } = await import(`${PKG}/src/config.ts`)
+const { resolvePersonaConfig, resolveServerStateDir, isSupportedPersona, DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS } = await import(`${PKG}/src/config.ts`)
 const { preparePersonaSystemPrompts } = await import(`${PKG}/src/bot-system-prompt.ts`)
 const { getClient } = await import(`${PKG}/src/agent-director-client.ts`)
 const PERSONA_NAME = process.env.DRIVER_PERSONA ?? 'resume_test'
 const PERSONA_CHANNEL = process.env.DRIVER_PERSONA_CHANNEL ?? 'C0RESUME1'
 const WORKING_DIRECTORY = process.env.DRIVER_WORKING_DIRECTORY ?? '/tmp/test-repo-resume'
 const UNUSED_CREDENTIALS_FILE = '/tmp/test-4-unused-credentials.json'
+const readClock = { now: () => performance.now(), sleep: (ms: number) => Bun.sleep(ms) }
+const isBusy = (error: unknown) => isStoreBusyEnvelope(error, AgentDirectorError)
 function driverFail(reason: string): never { console.log(`DRIVER_FAIL: ${reason}`); process.exit(1) }
 function expectAction(phase: string, action: string, expected: string) {
   if (action !== expected) driverFail(`${phase} unexpected launch action`)
 }
 async function waitState(instance: string, allowed: string[]) {
-  const deadline = Date.now() + 90000
-  while (Date.now() < deadline) {
-    const row = await getClient().get({ instance_id: instance })
-    if (allowed.includes(row.state)) return row
-    await Bun.sleep(250)
-  }
-  driverFail('AD row never reached the expected state')
+  return waitForDriverState(() => getClient().get({ instance_id: instance }), allowed,
+    readClock.now() + 90000, isBusy, readClock)
 }
 // Barrier failures name their cause (tmux exit and diagnostic label, process
 // probe, or the exit deadline), never one generic message.
@@ -124,7 +124,8 @@ async function main() {
   if (pending.session_id !== first.session_id) driverFail('phase3 changed AD session identity')
   // No startup handler should type or read UI, including after its former first poll.
   await Bun.sleep(2000)
-  const row = await getClient().get({ instance_id: instanceId })
+  const row = await readDriverRow(() => getClient().get({ instance_id: instanceId }),
+    readClock.now() + DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS, isBusy, readClock)
   if (row.state !== 'pending') driverFail('unanswered startup hold unexpectedly reported in')
   const calls = readFileSync(trailPath, 'utf8').split('\n').slice(before - 1).filter(Boolean).map(line => JSON.parse(line))
   if (calls.some(r => r.instance_id === instanceId && ['ad.send_keys.called', 'ad.read_pane.called'].includes(r.event)))

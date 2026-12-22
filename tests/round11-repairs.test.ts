@@ -226,6 +226,7 @@ test.each(['owned', 'no-record', 'foreign-session', 'foreign-name', 'wrong-start
       const result = spawnSync('bash', ['-c', `set -euo pipefail
 ${guards}
 _scenario_tmux_check() { :; }; _scenario_check_instance_id() { :; }
+${declaration(script('lib/scenario.sh'), 'ad_capture_retry')}
 ad_capture() { AD_RC=0; AD_OUT="$HOME/row"; }
 _scenario_store_read() { cat "$HOME/store"; }
 covered_lifecycle_process_matches() { [[ "$1" == 420 && "$2" == 10 && '${mode}' != foreign-process ]]; }
@@ -238,11 +239,15 @@ _scenario_tmux() {
     esac
 }
 ${declaration(script('lib/scenario.sh'), 'covered_lifecycle_row_snapshot')}
-covered_lifecycle_row_snapshot cscb_own "$HOME/snapshot"`], {
+rc=0; covered_lifecycle_row_snapshot cscb_own "$HOME/snapshot" || rc=$?
+printf '%s' "$COVERED_LIFECYCLE_FAILURE" > "$HOME/failure"
+exit "$rc"`], {
         encoding: 'utf8', timeout: 2000, env: hostSafeChildEnv(home, { tools: ['bash', 'jq', 'cat'] }),
       })
       expect(result.error).toBeUndefined(); expect(result.stderr).toBe('')
       expect(result.status).toBe(mode === 'owned' ? 0 : 1)
+      if (mode !== 'owned') expect(readFileSync(join(home, 'failure'), 'utf8')).toContain(mode === 'dead'
+        ? 'malformed or foreign authoritative row' : 'recorded identity or process/pane ownership mismatch')
       if (mode === 'owned') {
         const captured = JSON.parse(readFileSync(join(home, 'snapshot'), 'utf8'))
         expect(captured).not.toHaveProperty('pid'); expect(captured.fixture_process_identity).toEqual(identity)

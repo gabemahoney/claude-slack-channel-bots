@@ -335,6 +335,9 @@ describe('CI round 3: test-26 recovery observation deadline', () => {
       `B_CT_MS=${options.boundMs ?? boundMs}`, `OVR_RETRY_BASE_S=${base}`, `OVR_RETRY_CEILING_S=${ceiling}`,
       ...['LOG_WAIT_S', 'LAUNCH_WAIT_S', 'REPORT_WAIT_S'].map(name => `${name}=${input(name)}`),
       'fail() { echo "$*" >&2; exit 1; }',
+      'require_ci_image() { :; }; require_scenario_home() { :; }',
+      readFileSync(join(import.meta.dir, 'integration/lib/scenario.sh'), 'utf8')
+        .match(/^ad_capture_retry\(\) \{[\s\S]*?^\}/m)![0],
       // Match the printer contract, calculating every returned due time with
       // production backoff arithmetic in the parent, over the supplied set.
       `printed() { [[ "$1 $3 $4" == "unavailableRetryDueS unavailable_retry_base_s=${base} unavailable_retry_ceiling_s=${ceiling}" ]] || exit 9; case "$2" in ${retryCases} *) exit 9;; esac; }`,

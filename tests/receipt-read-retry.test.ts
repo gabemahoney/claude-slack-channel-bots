@@ -49,7 +49,7 @@ test('receipt retry clamps sleep and starts no read at the deadline', async () =
   expect(calls).toBe(1)
 })
 
-test.each(['get', 'list', 'status', 'pause'])('%s only retries native busy envelopes on permitted reads', async verb => {
+test.each(['get', 'get-many', 'list', 'status', 'pause'])('%s only retries native busy envelopes on permitted reads', async verb => {
   for (const error of [errStoreBusy(verb), errCallTimeout(verb), errInternal(), { errName: 'ErrStoreBusy' }]) {
     let calls = 0
     const time = clock()
@@ -61,7 +61,7 @@ test.each(['get', 'list', 'status', 'pause'])('%s only retries native busy envel
   }
 })
 
-test.each(['get', 'list', 'status'])('general fixture %s recovers without changing the answer', async verb => {
+test.each(['get', 'get-many', 'list', 'status'])('general fixture %s recovers without changing the answer', async verb => {
   const time = clock(), answer = { state: 'waiting' }
   let calls = 0
   const result = await readAdFixture(verb, async () => {

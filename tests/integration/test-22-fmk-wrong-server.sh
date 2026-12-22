@@ -133,7 +133,7 @@ row_reads() {
 # reads <state>.
 expect_status() {
     local step="$1" want="$2" got
-    ad_capture status --instance-id "${INSTANCE_ID}"
+    ad_capture_retry status --instance-id "${INSTANCE_ID}"
     (( AD_RC == 0 )) || fail "${step}: the harness status read exited ${AD_RC}: $(tr '\n' ' ' < "${AD_ERR}")"
     got="$(jq -r '.state // empty' "${AD_OUT}")"
     [[ "${got}" == "${want}" ]] || fail "${step}: the row reads '${got}', not ${want}"
@@ -415,7 +415,7 @@ fi
 
 # The human's one store statement (the harness's only sqlite3 write here).
 ENDED_AT="$(ad_store_mark_finished "${INSTANCE_ID}" missing)"
-ad_capture status --instance-id "${INSTANCE_ID}"
+ad_capture_retry status --instance-id "${INSTANCE_ID}"
 if (( AD_RC != 0 )) || ! jq -e '.state == "missing" and (has("launch_started_at") | not)' "${AD_OUT}" > /dev/null; then
     fail "${STEP}: after the statement the harness status read answered $(tr '\n' ' ' < "${AD_OUT}") (exit ${AD_RC})"
 fi

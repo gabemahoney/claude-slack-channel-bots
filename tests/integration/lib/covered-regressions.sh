@@ -69,7 +69,7 @@ covered_regression_release_worker() {
 covered_regression_suspend_worker() {
     require_ci_image covered_regression_suspend_worker
     require_scenario_home covered_regression_suspend_worker
-    ad_capture get --instance-id "${COV_ID}"
+    ad_capture_retry get --instance-id "${COV_ID}"
     (( AD_RC == 0 )) || fail 'covered fixture cannot read its worker identity'
     jq -e --arg id "${COV_ID}" --arg sid "${COV_SESSION}" \
         '.instance_id==$id and .session_id==$sid and .state=="waiting" and .busy_send=="covered" and
@@ -395,7 +395,7 @@ covered_regression_teardown() {
         else
             wait_until "${SERVER_GONE_S}" 'failed covered stop restarted or left its daemon' t21_server_down
             [[ ! -e "${SLACK_STATE_DIR}/server.pid" && "$(t21_servers_since "${MARK_TIME}")" == 0 ]] || fail 'covered stop incorrectly restarted its server'
-            ad_capture get --instance-id "${COV_PEER_ID}"
+            ad_capture_retry get --instance-id "${COV_PEER_ID}"
             (( AD_RC == 0 )) && jq -e '.state=="ended" or .state=="missing"' "${AD_OUT}" > /dev/null || fail 'healthy covered teardown did not finish/preserve its row'
         fi
     done
@@ -415,7 +415,7 @@ covered_regression_latch() {
     ad_owner_global_set > /dev/null
     ad_capture find-missing
     (( AD_RC == 0 )) || fail 'covered note fixture could not judge ownership'
-    covered_regression_row
+    with_ad_read_retry covered_regression_row
     jq -e '.busy_send=="covered" and .state=="waiting" and .liveness_note=="provenance_conflict"' "${COV_DIR}/row.json" > /dev/null || fail 'covered note fixture did not produce its native conflict'
     covered_regression_start
     latch_head="$(fmk_text conflictLatchSetLineHead "${COV_KEY}" latched)"
@@ -479,7 +479,7 @@ covered_regression_rename() {
             || ! covered_regression_rename_latched "${latch_head}" "${relatch_head}" "${clear_head}"; then
             covered_regression_rename_recovered
         else
-            covered_regression_row
+            with_ad_read_retry covered_regression_row
             jq -e --arg id "${COV_ID}" --arg sid "${COV_SESSION}" '.instance_id==$id and .busy_send=="covered" and .session_id==$sid' \
                 "${COV_DIR}/row.json" > /dev/null || fail 'covered rename refusal lost its authoritative row/history'
             # Re-check through the final authoritative observation as well.
@@ -647,7 +647,7 @@ covered_regression_held_idle() {
         printf 'recorded: FAIL covered idle %s: missing covered-held stuck log and/or Slack notice (logs=%s notices=%s)\n' \
             "${timing}" "$(count_log "${COV_IDLE_STUCK_CLASS}")" "$(covered_regression_idle_notice_count)"
     fi
-    covered_regression_ready || fail 'covered idle row lost waiting/covered'
+    with_ad_read_retry covered_regression_ready || fail 'covered idle row lost waiting/covered'
     wait_until 15 'covered idle successor not held' jq -e '.message_count==2' "${control}"
     jq -es --argjson seq "${seq}" --slurpfile successor "${COV_DIR}/idle-next.json" '
         ([.[]|select(.seq==$seq and .kind=="submitted")]|length)==1 and
@@ -760,14 +760,14 @@ covered_regression_abandon() {
     wait_until 60 'covered successor/reminder work did not become quiescent' covered_regression_quiet "${successor_seq}"
     printf '%s\n' "${seq}" > "${COV_DIR}/seq"
     cp -- "${SCENARIO_BIN}/stub-claude-hooks.${COV_SESSION}.jsonl" "${COV_DIR}/takes.jsonl"
-    covered_regression_row
+    with_ad_read_retry covered_regression_row
     covered_regression_proof abandoned
     # The CLI success was durable before reply; a real server restart must
     # retain the same abandoned bytes/history and never resubmit that item.
     wait_until 30 'covered abandonment worker did not finish its native batch' covered_regression_ready
     covered_regression_reconnect
     cp -- "${SCENARIO_BIN}/stub-claude-hooks.${COV_SESSION}.jsonl" "${COV_DIR}/takes.jsonl"
-    covered_regression_row
+    with_ad_read_retry covered_regression_row
     covered_regression_proof abandoned
     jq -es --arg ts "${ts}" --arg ch "${COV_CHANNEL}" '
         ([.[]|select(.event=="api" and .method=="reactions.add" and .timestamp==$ts and .channel==$ch and .name=="c8_queued")]|length)==1 and
@@ -779,7 +779,7 @@ covered_regression_abandon() {
     check_cli 1 "${COV_KEY}" "${ts}" 409 '{"reason":"already-abandoned"}'
     stop_server --stop-bots
     cp -- "${SCENARIO_BIN}/stub-claude-hooks.${COV_SESSION}.jsonl" "${COV_DIR}/takes.jsonl"
-    covered_regression_row
+    with_ad_read_retry covered_regression_row
     covered_regression_proof abandoned
 }
 

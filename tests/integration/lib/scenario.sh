@@ -589,9 +589,16 @@
 #                                      its parent is the scenario's own shell ($$), as the shim logs
 #   ad_capture <arg>...                the same, as a direct child of the shell; set AD_RC, AD_OUT
 #                                      (stdout file) and AD_ERR (stderr file); never fails on the
-#                                      call's status. One attempt, including dynamic argv.
-#   ad_capture_retry <arg>...          opt-in captured get/list/status ErrStoreBusy retry, at most five
-#                                      attempts, retaining each reply. Not for timed/counting consumers.
+#                                      call's status. One attempt by default, including dynamic argv.
+#   ad_capture_retry [--deadline-ms <monotonic-ms> --] <arg>...
+#                                      opt-in get/get-many/list/status ErrStoreBusy retry, at most five
+#                                      attempts, retaining each reply and final AD_STARTED_US/AD_FINISHED_US.
+#                                      Timed callers supply the deadline and reject late replies themselves.
+#                                      An expired deadline before the first call returns 1 with AD_RC=124,
+#                                      empty capture paths/timestamps and no AD call. Not for exact-call counts.
+#   with_ad_read_retry <function> [<arg>...]
+#                                      invoke a shell predicate once with bounded AD read retries inside;
+#                                      no retry of a successful wrong-state answer or of the assertion itself
 #   ad_admin <arg>...                  `ad` for agent-director-admin at the admin path (its shim):
 #   ad_admin_capture <arg>...          and `ad_capture` for it. agent-director-admin is the
 #                                      operator tool that holds `kill-finished` and `delete`; a
@@ -3365,32 +3372,83 @@ ad() {
 }
 
 # Deliberate pre-0.12 contract: captured harness calls use the installed old path before migration.
+# AD_* describes the final physical attempt; timestamps use the shim's epoch
+# microsecond clock. A deadline stops new attempts, never an in-flight command.
 ad_capture() {
     require_ci_image "ad_capture $*"
     require_scenario_home "ad_capture $*"
-    local attempt=1 max_attempts="${_SCENARIO_AD_CAPTURE_ATTEMPTS:-1}"
+    local attempt=1 max_attempts="${_SCENARIO_AD_CAPTURE_ATTEMPTS:-1}" now remaining delay stamp
+    local deadline="${_SCENARIO_AD_CAPTURE_DEADLINE_MS:-}"
+    AD_RC=124 AD_OUT="" AD_ERR="" AD_STARTED_US="" AD_FINISHED_US=""
     while :; do
+        if [[ -n "${deadline}" ]]; then
+            now="$(_scenario_monotonic_ms)" || return 1
+            if (( now >= deadline )); then
+                [[ -n "${AD_OUT}" ]] && break
+                return 1
+            fi
+        fi
         _SCENARIO_AD_COUNT=$(( _SCENARIO_AD_COUNT + 1 ))
         AD_OUT="${SCENARIO_ROOT}/ad.${_SCENARIO_AD_COUNT}.out"
         AD_ERR="${SCENARIO_ROOT}/ad.${_SCENARIO_AD_COUNT}.err"
         AD_RC=0
+        stamp="${EPOCHREALTIME/,/.}"
+        AD_STARTED_US=$(( 10#${stamp%.*} * 1000000 + 10#${stamp#*.} ))
         "${SCENARIO_AD_ROOT}/bin/agent-director" "$@" > "${AD_OUT}" 2> "${AD_ERR}" || AD_RC=$?
+        stamp="${EPOCHREALTIME/,/.}"
+        AD_FINISHED_US=$(( 10#${stamp%.*} * 1000000 + 10#${stamp#*.} ))
         (( AD_RC != 0 && attempt < max_attempts )) || break
-        case "${1:-}" in get | list | status) ;; *) break ;; esac
+        case "${1:-}" in get | get-many | list | status) ;; *) break ;; esac
         # AD caller-contract.md, active row checks: a read may return
         # ErrStoreBusy on contention/allowance expiry. Never retry CSCB calls,
         # lifecycle/input verbs, malformed errors or another error class.
         jq -es 'length==1 and .[0].err_name=="ErrStoreBusy"' "${AD_ERR}" > /dev/null 2>&1 || break
         attempt=$(( attempt + 1 ))
-        sleep 0.25
+        if [[ -n "${deadline}" ]]; then
+            now="$(_scenario_monotonic_ms)" || return 1
+            remaining=$(( deadline - now ))
+            (( remaining > 0 )) || break
+            (( remaining > 250 )) && remaining=250
+            printf -v delay '0.%03d' "${remaining}"
+            sleep "${delay}"
+        else
+            sleep 0.25
+        fi
     done
 }
 
+# Integer monotonic milliseconds, separate from the epoch timestamps above.
+# Offline controls override this function and sleep; no real clock is required.
+_scenario_monotonic_ms() {
+    require_ci_image _scenario_monotonic_ms
+    require_scenario_home _scenario_monotonic_ms
+    python3 -c 'import time; print(time.monotonic_ns() // 1000000)'
+}
+
+# Wrapper options never reach AD. No deadline means the existing untimed API.
+# Only an expiry before the first call (or a clock failure) returns nonzero;
+# after an AD answer, inspect AD_RC and enforce the caller's completion bound.
 ad_capture_retry() {
     require_ci_image "ad_capture_retry $*"
     require_scenario_home "ad_capture_retry $*"
-    local _SCENARIO_AD_CAPTURE_ATTEMPTS=5
+    local _SCENARIO_AD_CAPTURE_ATTEMPTS=5 _SCENARIO_AD_CAPTURE_DEADLINE_MS=""
+    if [[ "${1:-}" == --deadline-ms ]]; then
+        (( $# >= 4 )) && [[ "$2" =~ ^(0|[1-9][0-9]{0,14})$ && "$3" == -- ]] \
+            || fail 'ad_capture_retry: expected --deadline-ms <absolute monotonic integer ms> -- <AD argv>'
+        _SCENARIO_AD_CAPTURE_DEADLINE_MS="$2"
+        shift 3
+    fi
     ad_capture "$@"
+}
+
+# Scope retries to one assertion's reads; default/polled calls stay single-try.
+with_ad_read_retry() {
+    require_ci_image "with_ad_read_retry $*"
+    require_scenario_home "with_ad_read_retry $*"
+    declare -F -- "${1:-}" > /dev/null || fail 'with_ad_read_retry: expected a shell function'
+    local _SCENARIO_AD_CAPTURE_ATTEMPTS=5 predicate="$1"
+    shift
+    "${predicate}" "$@"
 }
 
 ad_admin() {
@@ -3539,7 +3597,7 @@ ad_store_pending_no_launch() {
     # From 0.18.0 every read checks the rows it selects, and a pending row with
     # no launch start is past its grace: a harness read would mark it missing.
     ad_release_at_least 0.18.0 && return 0
-    ad_capture status --instance-id "${id}"
+    ad_capture_retry status --instance-id "${id}"
     [[ "${AD_RC}" == 0 ]] \
         || fail "${step}: the harness status read exited ${AD_RC}: $(tr '\n' ' ' < "${AD_ERR}")"
     jq -e 'type == "object" and .state == "pending" and (has("launch_started_at") | not)' "${AD_OUT}" > /dev/null 2>&1 \
@@ -4584,7 +4642,7 @@ ad_store_seed_pending() {
     after="$(_scenario_row_json "${step}" "${id}")" || exit 1
     _scenario_row_diff_check "${step}" "${before}" "${after}" \
         "{\"state\": \"pending\", \"launch_started_at\": ${started}, \"launch_token\": \"${token}\", \"ended_at\": null, \"pid\": null, \"proc_starttime\": null, \"tmux_server_pid\": null, \"tmux_server_started\": null, \"tmux_server_starttime\": null, \"pane_id\": null, \"pane_pid\": null, \"pane_starttime\": null, \"row_version\": $(( rv + 1 ))}"
-    ad_capture status --instance-id "${id}"
+    ad_capture_retry status --instance-id "${id}"
     [[ "${AD_RC}" == 0 ]] \
         || fail "${step}: the harness status read exited ${AD_RC}: $(tr '\n' ' ' < "${AD_ERR}")"
     jq -e 'type == "object" and .state == "pending" and has("launch_started_at")' "${AD_OUT}" > /dev/null 2>&1 \
@@ -4831,7 +4889,7 @@ ad_delete_unusable_row() {
         || fail "${step}: refused: the row's recorded session name '${name}' holds no '.'; this step removes only the row scenario 25 made unusable"
     _scenario_tmux_check "${step}"
     check_ad_admin_shim "${step}"
-    ad_capture get --instance-id "${id}"
+    ad_capture_retry get --instance-id "${id}"
     (( AD_RC == 0 )) || fail "${step}: could not read AD's reported coverage"
     coverage="$(jq -er '.busy_send // "not_covered" | select(. == "covered" or . == "not_covered")' "${AD_OUT}")" \
         || fail "${step}: AD reported invalid coverage"
@@ -8358,7 +8416,7 @@ covered_lifecycle_row_snapshot() {
     # production deadline or adopting an unverified process identity.
     for (( attempt=1; attempt<=40; attempt++ )); do
         COVERED_LIFECYCLE_FAILURE="${id}: authoritative get failed"
-        ad_capture get --instance-id "${id}"
+        ad_capture_retry get --instance-id "${id}"
         (( AD_RC == 0 )) || return 1
         COVERED_LIFECYCLE_FAILURE="${id}: malformed or foreign authoritative row"
         liveness="$(jq -er --arg id "${id}" 'select(.instance_id==$id) | .process_liveness |

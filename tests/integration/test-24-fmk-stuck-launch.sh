@@ -178,8 +178,8 @@ write_credentials() {
 }
 
 # poll_row_of <id> <step>: a passive store read from 0.18.0, else a harness
-# `get` of row <id>. Sets ROW_READ_AT (the
-# time just before the call), ROW_STATE (`absent` for ErrSpawnNotFound),
+# `get` of row <id>. Sets ROW_READ_AT (the time just before the passive
+# store read, or the final native attempt's start), ROW_STATE (`absent` for ErrSpawnNotFound),
 # ROW_SID (session_id), ROW_LAUNCH (launch_started_at as printed) and
 # ROW_SESSION (tmux_session_name) and ROW_SOCKET (tmux_socket), each empty when absent.
 poll_row_of() {
@@ -196,7 +196,8 @@ poll_row_of() {
         IFS=$'\x1f' read -r ROW_STATE ROW_SID ROW_LAUNCH ROW_SESSION ROW_SOCKET <<< "${fields}"
         return 0
     fi
-    ad_capture get --instance-id "${id}"
+    ad_capture_retry get --instance-id "${id}"
+    ROW_READ_AT="$(_scenario_us_text "${AD_STARTED_US}")"
     if (( AD_RC != 0 )); then
         if grep -qF ErrSpawnNotFound "${AD_OUT}" "${AD_ERR}"; then
             ROW_STATE=absent ROW_SID="" ROW_LAUNCH="" ROW_SESSION="" ROW_SOCKET=""

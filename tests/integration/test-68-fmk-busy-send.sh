@@ -49,7 +49,8 @@ wait_until 30 'fixture did not report waiting' waiting
 control="${SCENARIO_AD_ROOT}/bin/agent-director-busy-send.json"
 # E2 candidates really cover fresh launches; do not pretend they are the
 # old runtime. The absent leg belongs to the ordinary legacy run only.
-ad_capture get --instance-id "${instance}"
+ad_capture_retry get --instance-id "${instance}"
+(( AD_RC == 0 )) || fail 'cannot read fixture coverage'
 coverage=$(jq -r '.busy_send // "absent"' "${AD_OUT}")
 if [[ "${coverage}" == absent ]]; then
     cscb_run bun "${SCENARIO_FIXTURES}/busy-send-driver.ts" "${SCENARIO_ROOT}" "${instance}" "${work}" absent \

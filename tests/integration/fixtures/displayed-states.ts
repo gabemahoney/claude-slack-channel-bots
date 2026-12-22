@@ -233,7 +233,7 @@ async function listedDetails(rows: any[]): Promise<Map<string, any>> {
   const out = new Map<string, any>()
   const ids = rows.map(row => row.instance_id)
   for (let i = 0; i < ids.length; i += 20) {
-    const many = capture(await raw.getMany({ instance_ids: ids.slice(i, i + 20) }))
+    const many = capture(await fixtureRead('get-many', () => raw.getMany({ instance_ids: ids.slice(i, i + 20) })))
     assert.deepEqual(many.not_found, [], 'a listed row has no get-many record')
     for (const row of many.spawns) out.set(row.instance_id, row)
   }
