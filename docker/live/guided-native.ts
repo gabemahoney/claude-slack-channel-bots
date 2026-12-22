@@ -12,11 +12,11 @@ import { createScratchCodexLifecycle, under } from '../../ci-live/lib/codex-scra
 import { checkCodexScratchConfigKeys } from '../../ci-live/lib/codex-config-keys.ts'
 
 import { createGuidedLogin, retireGuidedWriter } from '../../ci-live/lib/guided-login.ts'
-import { callGuidedSession, serveGuidedSession } from '../../ci-live/lib/guided-session.ts'
+import { callGuidedSession, guidedClientExitCode, serveGuidedSession } from '../../ci-live/lib/guided-session.ts'
 import { requestCodexLogin } from '../../ci-live/lib/codex-login-bridge.ts'
 import { guidedAgent, spawnGuidedWizard, GuidedWaitingDeadline, type GuidedRow as Row, type GuidedBotLaunch } from '../../ci-live/lib/guided-agent.ts'
 import { privateText, scanGuidedFiles, rawViolations } from '../../ci-live/lib/guided-files.ts'
-import { guidedDiagnosticExport, GUIDED_PHASES, GUIDED_READINESS, type GuidedStep, type GuidedPhase } from '../../ci-live/lib/guided-diagnostics.ts'
+import { guidedDiagnosticExport, GUIDED_PHASES, GUIDED_READINESS, type GuidedStep, type GuidedPhase, type GuidedNativeSite } from '../../ci-live/lib/guided-diagnostics.ts'
 type NativeState = { spec: GuidedSpec; baseline: string; wizard?: Row; bot?: Row; wizardReady?: boolean; skillTargetCorrect?: boolean;
   codex?: GuidedCodexLaunch[]; auth: GuidedAuthProof[];
   phase: GuidedPhase; step: GuidedStep; turn: number; turnLimit: number;
@@ -139,7 +139,7 @@ function scan(s: GuidedSpec, secrets: readonly string[]) {
 type NativeInput = { spec: GuidedSpec; secrets: string[]; verifierSha256?: string; replies?: GuidedReply[] }
 type Login = ReturnType<typeof createGuidedLogin>
 
-function createScenario(spec: GuidedSpec, login: Login, checkOpen: () => void) {
+function createScenario(spec: GuidedSpec, login: Login, checkOpen: { (): void; exportFailed(): boolean }) {
   const now = new Date().toISOString()
   const state: NativeState = { spec, auth: [], baseline: '', phase: 'prepare', step: 'prepare', turn: 0, turnLimit: GUIDED_TURN_LIMIT,
     readiness: Object.fromEntries(GUIDED_READINESS.map(key => [key, false])) as NativeState['readiness'], startedAt: now, updatedAt: now }
@@ -212,7 +212,10 @@ function createScenario(spec: GuidedSpec, login: Login, checkOpen: () => void) {
     mkdirSync(join(dirname(spec.home), `guard-${tag}`), { mode: 0o700 })
     if (tag === 'bot') login.prepare(botLogin)
     else if (spec.agent === 'codex') login.prepare(wizardLogin)
-    else wizardLogin.guard.check('prepare')
+    else {
+      try { wizardLogin.guard.check('prepare') }
+      catch (error) { login.recordFailure('scratch-guard'); throw error }
+    }
   }
 
   const { checkVerifier, checkSelector, verifyGuidedInstall, codexLaunches } = guidedCodexChecks({
@@ -357,10 +360,12 @@ function createScenario(spec: GuidedSpec, login: Login, checkOpen: () => void) {
     if (!validGuidedCodex(s, state.codex)) throw safeFailure()
     const codex = codexLaunches(s, state, secrets)
     const facts = inspect(s, state, secrets)
+    if (facts.violations) login.recordFailure('conversation-policy')
     const configText = privateText(dirname(s.home), join(s.state, 'config.json')), instructionText = privateText(dirname(s.home), s.instructions, GUIDED_INSTRUCTIONS_MAX_BYTES)
     const generated = inspectGeneratedSetup(JSON.parse(configText), instructionText, s, installedTemplate(s))
     const botText = transcript(s, state.bot!)
     const botFacts = inspectGuidedConversation(botText, s, secrets, installedSkill(s))
+    if (botFacts.violations) login.recordFailure('conversation-policy')
     for (const reply of replies) {
       reply.instance = state.bot!.instance_id
       reply.session = state.bot!.session_id ?? ''
@@ -374,7 +379,10 @@ function createScenario(spec: GuidedSpec, login: Login, checkOpen: () => void) {
     }
     // Never export a contaminated reply, even on a failed row. The original
     // bytes have already failed the raw scan above.
-    if (scans.violations) for (const reply of replies) reply.text = ''
+    if (scans.violations) {
+      login.recordFailure('scan-finding')
+      for (const reply of replies) reply.text = ''
+    }
     const instructionsReview = safeInstructionsReview(instructionText, scans, secrets)
     return { run: s.run, agent: s.agent, nonce: s.nonce, codex, auth: state.auth,
       wizard: { instance: state.wizard!.instance_id, session: state.wizard!.session_id ?? '', skillTargetCorrect: state.skillTargetCorrect === true, facts },
@@ -383,18 +391,22 @@ function createScenario(spec: GuidedSpec, login: Login, checkOpen: () => void) {
   }
 
   function checkedScan(secrets: readonly string[]) {
+    let site: GuidedNativeSite = 'raw-scan'
     try {
       if (unsafe || login.failed || login.active || attempted || baseline() !== state.baseline) throw safeFailure()
+      site = 'scratch-guard'
       botLogin.guard.check('cleanup')
       wizardLogin.guard.check('cleanup')
+      site = 'raw-scan'
       const scans = scan(spec, secrets)
       for (const output of commands) {
         scans.sources++
         scans.violations += rawViolations(output, secrets)
       }
+      site = 'scan-finding'
       if (scans.violations) throw safeFailure()
       return scans
-    } catch { unsafe = true; throw safeFailure() }
+    } catch { login.recordFailure(site); unsafe = true; throw safeFailure() }
   }
 
   async function cleanup() {
@@ -432,7 +444,26 @@ function createScenario(spec: GuidedSpec, login: Login, checkOpen: () => void) {
     throw safeFailure()
   }
 
-  return { state, run, cleanup, get finished() { return finished }, get unsafe() { return unsafe || login.failed } }
+  // Capture the phase failure before the independent cleanup pass. The
+  // token-boundary checkpoint is set only by the conversation policy. A
+  // scan records its own site above, leaving writer stops as the other
+  // unsafe path. Ordinary failures keep their existing checked evidence.
+  async function observed<T>(phase: GuidedPhase, operation: () => Promise<T>) {
+    // A failed export enters cleanup without a scenario exception. Capture
+    // it before retirement or a second scan can supply a different cause.
+    if (phase === 'cleanup' && checkOpen.exportFailed()) login.recordFailure('export')
+    try { return await operation() }
+    catch (error) {
+      if (state.step === 'token-boundary') login.recordFailure('conversation-policy')
+      else if (unsafe || phase === 'cleanup') login.recordFailure('writer-retirement')
+      else login.recordFailure(phase)
+      throw error
+    }
+  }
+  return { state,
+    run: (phase: GuidedPhase, input: NativeInput) => observed(phase, () => run(phase, input)),
+    cleanup: () => observed('cleanup', cleanup),
+    get finished() { return finished }, get unsafe() { return unsafe || login.failed } }
 }
 
 /** No state file or secret transport between commands. The one driver stays
@@ -441,6 +472,7 @@ export function createGuidedNative(login = createGuidedLogin()) {
   const scenarios = new Map<string, ReturnType<typeof createScenario>>()
   let stopping = false, failed = false, uncertified = false
   function checkOpen() { if (stopping || failed || uncertified || login.failed) throw safeFailure() }
+  checkOpen.exportFailed = () => uncertified
   const withhold = () => new Response(null, { status: 500 })
   async function exported(value: unknown, status: number) {
     const secrets = await login.refresh()
@@ -493,7 +525,21 @@ export function createGuidedNative(login = createGuidedLogin()) {
       return withhold()
     }
   }
-  return { run, stop: () => { stopping = true } }
+  async function respond(phase: string, raw: unknown) {
+    let response: Response
+    try { response = await run(phase, raw) }
+    catch {
+      if (phase === 'prepare') login.recordFailure('prepare')
+      response = withhold()
+    }
+    if (!response.ok) {
+      login.recordFailure(phase === 'seal' ? 'seal' : 'export')
+      const status = login.failureStatus()
+      if (status) response.headers.set('x-guided-failure', status)
+    }
+    return response
+  }
+  return { run: respond, stop: () => { stopping = true } }
 }
 
 if (import.meta.main) {
@@ -506,8 +552,8 @@ if (import.meta.main) {
     } else {
       if (![...GUIDED_PHASES, 'diagnostics', 'seal'].includes(phase)) throw safeFailure()
       const result = await callGuidedSession(phase, await Bun.stdin.text())
-      console.log(result.text)
-      if (!result.ok) process.exitCode = 1
+      if (result.text) console.log(result.text)
+      process.exitCode = guidedClientExitCode(result)
     }
   } catch { process.exitCode = 1 }
 }

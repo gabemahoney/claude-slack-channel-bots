@@ -3,6 +3,88 @@
 import { GUIDED_TURN_LIMIT, validGuidedAuth, validGuidedCodex, type GuidedSpec, type GuidedProjection } from './guided-setup.ts'
 import { rawViolations } from './guided-files.ts'
 import { Redactor } from './redact.ts'
+import { CODEX_LOGIN_FAILURE_SITES } from './codex-auth.ts'
+import { CODEX_BRIDGE_FAILURE_SITES } from './codex-login-bridge.ts'
+
+// These are also the contained client's failure exit codes. A withheld
+// response carries only the code, never an evidence or error payload.
+const NATIVE_STATUS = {
+  80: 'conversation-policy', 81: 'scan-finding', 82: 'writer-retirement',
+  83: 'scratch-guard', 84: 'raw-scan', 85: 'export', 86: 'prepare',
+  87: 'wizard', 88: 'finish', 89: 'seal', 90: 'login-bridge',
+} as const
+export type GuidedNativeSite = typeof NATIVE_STATUS[keyof typeof NATIVE_STATUS]
+
+export function nativeFailureSite(code: unknown): GuidedNativeSite | undefined {
+  if (typeof code === 'number' && Number.isInteger(code) && Object.hasOwn(NATIVE_STATUS, code)) {
+    return NATIVE_STATUS[code as keyof typeof NATIVE_STATUS]
+  }
+}
+
+export function nativeFailureStatus(site: GuidedNativeSite, secrets: readonly string[]): string | undefined {
+  const code = Object.keys(NATIVE_STATUS).find(code => nativeFailureSite(Number(code)) === site)
+  return code && !rawViolations(site, secrets) ? code : undefined
+}
+
+export const GUIDED_FAILURE_SITES = {
+  login: CODEX_LOGIN_FAILURE_SITES,
+  bridge: CODEX_BRIDGE_FAILURE_SITES,
+  native: Object.values(NATIVE_STATUS),
+  phase: [
+    'login-missing', 'refresh', 'input-scan', 'output-scan', 'handoff', 'bootstrap', 'install',
+    'prepare', 'wizard', 'finish', 'prepare-auth', 'wizard-auth', 'finish-auth', 'reply-scan',
+    'finish-scan', 'state-name', 'instructions-name', 'host-operation', 'evidence', 'restore',
+  ],
+  cleanup: ['cleanup-transport', 'cleanup-output', 'cleanup-timeout', 'cleanup-exit', 'cleanup-incomplete', 'cleanup-sources', 'cleanup-findings'],
+  seal: ['seal', 'seal-driver', 'seal-bridge', 'seal-cancelled'],
+} as const
+type Layer = keyof typeof GUIDED_FAILURE_SITES
+type Site<L extends Layer> = typeof GUIDED_FAILURE_SITES[L][number]
+export type GuidedHostSite = Site<'phase'>
+
+/** These are secondary details on an already failed check. A broken log
+ * sink must not replace that refusal or interrupt retirement. */
+export function appendGuidedDetails(lines: readonly string[], log?: { detail(line: string): void }, row?: { notes?: string[] }) {
+  for (const line of lines) {
+    if (row) (row.notes ??= []).push(line)
+    try { log?.detail(line) } catch { /* keep the original failure */ }
+  }
+}
+
+/** One record per run, shared from admission through retirement. Drain the
+ * new facts on the failed row that owns them. A later unsealed close is a
+ * consequence, and must not be presented as the cause of a failed phase. */
+export class GuidedFailures {
+  private readonly first = new Map<Layer, string>()
+  private readonly reported = new Set<Layer>()
+
+  private record<L extends Layer>(layer: L, site: Site<L>) {
+    const allowed: readonly string[] = GUIDED_FAILURE_SITES[layer]
+    if (!this.first.has(layer) && allowed.includes(site)) this.first.set(layer, site)
+  }
+  login = (site: Site<'login'>) => this.record('login', site)
+  bridge = (site: Site<'bridge'>) => this.record('bridge', site)
+  phase = (site: GuidedHostSite) => this.record('phase', site)
+  cleanup = (site: Site<'cleanup'>) => this.record('cleanup', site)
+  seal = (site: Site<'seal'>) => this.record('seal', site)
+  native = (result: { code: number; timedOut?: boolean }) => {
+    const site = !result.timedOut && nativeFailureSite(result.code)
+    if (site) this.record('native', site)
+  }
+
+  takeDetails(secrets: readonly string[]): string[] {
+    const fields: string[] = [], details: string[] = []
+    for (const [layer, site] of this.first) {
+      if (this.reported.has(layer)) continue
+      this.reported.add(layer)
+      if (site === 'bridge-close-unsealed') details.push('bridge-close: bridge-close-unsealed')
+      else if (layer === 'cleanup' || (layer === 'seal' && this.first.has('phase'))) details.push(`${layer}: ${site}`)
+      else fields.push(`${layer === 'seal' ? 'phase' : layer}=${rawViolations(site, secrets) ? 'unknown' : site}`)
+    }
+    if (fields.length) details.unshift('first-failure: ' + fields.join(', '))
+    return details.filter(line => !rawViolations(line, secrets))
+  }
+}
 
 export const GUIDED_STEPS = [
   'prepare', 'prepare-install', 'prepare-trust', 'skill', 'wizard-spawn',

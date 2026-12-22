@@ -1,7 +1,7 @@
 import type { ContainerExec } from './container.ts'
 import type { CheckContext } from '../checks/context.ts'
 import { guidedSpec, guidedPrompt, guidedProblems, safeInstructionsReview, validGuidedAuth, validGuidedCodex, GUIDED_NATIVE_ROOT, GUIDED_TIMEOUT_MS, type GuidedProjection, type GuidedReply, type SetupAgent } from './guided-setup.ts'
-import { guidedFailureReason, readGuidedState, type GuidedPhase } from './guided-diagnostics.ts'
+import { GuidedFailures, guidedFailureReason, readGuidedState, type GuidedHostSite, type GuidedPhase } from './guided-diagnostics.ts'
 import { CODEX_LOGIN_RECOVERY, type LoginBridge } from './codex-login.ts'
 import { rawViolations } from './guided-files.ts'
 import { GUIDED_DRIVER_FILES } from './docker.ts'
@@ -23,13 +23,14 @@ export function guidedStateSink(resultsDir: string) {
   }
 }
 class DriverFailure extends Error {
-  constructor(readonly phase: GuidedPhase, readonly skillUnavailable = false) { super('Guided Setup native phase failed') }
+  constructor(readonly phase: Exclude<GuidedPhase, 'cleanup'>, readonly skillUnavailable = false) { super('Guided Setup native phase failed') }
 }
 
 export interface GuidedService {
   run(agent: SetupAgent, ctx: CheckContext): Promise<{ problems: string[]; evidence: string[] }>
   complete(run?: string): boolean
   close(signal?: AbortSignal): Promise<boolean>
+  failureDetails?(): string[]
 }
 
 /** Sealing follows the contained driver's stopped-writer handoff. A timeout
@@ -38,16 +39,19 @@ export async function sealGuidedDriver(io: {
   seal(): Promise<{ code: number; timedOut?: boolean; stdout: string; stderr: string }>
   driver: Promise<boolean>
   dispose(): Promise<void>
+  failures?: GuidedFailures
 }): Promise<{ ok: true } | { ok: false; reason: 'seal' | 'driver' | 'bridge' }> {
   let reason: 'seal' | 'driver' | 'bridge' | undefined = 'seal'
   try {
     const r = await io.seal()
+    io.failures?.native(r)
     if (r.code === 0 && !r.timedOut && r.stdout.replace(/\n$/, '') === '{"sealed":true}' && !r.stderr) {
       reason = 'driver'
       if (await io.driver === true) reason = undefined
     }
   } catch { /* retain the failing step only */ }
-  try { await io.dispose() } catch { reason = 'bridge' }
+  if (reason) io.failures?.seal(reason === 'seal' ? 'seal' : 'seal-driver')
+  try { await io.dispose() } catch { io.failures?.seal('seal-bridge'); reason = 'bridge' }
   return reason ? { ok: false, reason } : { ok: true }
 }
 
@@ -69,6 +73,7 @@ export async function runGuidedPhase(phase: Exclude<GuidedPhase, 'cleanup'>, io:
   input(): string
   checkOutput(stdout: string, stderr: string): void
   snapshot(value: unknown): void
+  failures?: GuidedFailures
 }) {
   io.checkOpen()
   io.snapshot(undefined)
@@ -79,6 +84,7 @@ export async function runGuidedPhase(phase: Exclude<GuidedPhase, 'cleanup'>, io:
     })
   } catch { io.checkOpen(); throw new DriverFailure(phase) }
   io.checkOpen()
+  io.failures?.native(result)
   io.checkOutput(result.stdout, result.stderr)
   const value = parseDriverRecord(result.stdout)
   if (!result.timedOut) io.snapshot(value)
@@ -93,6 +99,7 @@ export async function runGuidedPhase(phase: Exclude<GuidedPhase, 'cleanup'>, io:
 export function createGuidedService(options: {
   model: string
   secrets(): readonly string[]
+  failures?: GuidedFailures
   clock?: CollectorClock
   login?: {
     connect(cancelled: () => boolean, allowActivation: (home: string) => boolean): Promise<LoginBridge>
@@ -105,6 +112,7 @@ export function createGuidedService(options: {
   retainInstructions(name: string, text: string): void
   retainState(name: string, text: string): void
 }): GuidedService {
+  const failures = options.failures ?? new GuidedFailures()
   const passed = new Map<SetupAgent, string>()
   const verifierSha256 = createHash('sha256').update(options.source('install-real-codex.sh')).digest('hex')
   let bridge: LoginBridge | undefined
@@ -116,10 +124,14 @@ export function createGuidedService(options: {
   const entry = DRIVER_ENTRY
   const bridgeEntry = `${GUIDED_DRIVER_DIR}/codex-login-bridge.ts`
   const dispose = () => bridge ? disposed ??= bridge.close() : Promise.resolve()
-  function refuse(): never { unsafe = true; throw new Error(CODEX_LOGIN_RECOVERY) }
+  function refuse(site?: GuidedHostSite): never {
+    if (site) failures.phase(site)
+    unsafe = true
+    throw new Error(CODEX_LOGIN_RECOVERY)
+  }
   function refresh() {
-    try { if (!options.login) return refuse(); options.login.refresh() }
-    catch { refuse() }
+    try { if (!options.login) return refuse('login-missing'); options.login.refresh() }
+    catch { refuse('refresh') }
   }
   function input(spec: Parameters<typeof guidedPrompt>[0], replies?: GuidedReply[]) {
     refresh()
@@ -129,14 +141,15 @@ export function createGuidedService(options: {
       [value, value.trim()].flatMap(secretForms)))
     const secrets = options.secrets().filter(value => !privateForms.has(value))
     const text = JSON.stringify({ spec, secrets, verifierSha256, replies })
-    if ([...privateForms].some(value => value && text.includes(value))) refuse()
+    if ([...privateForms].some(value => value && text.includes(value))) refuse('input-scan')
     return text
   }
   function checkOutput(stdout: string, stderr: string) {
     refresh()
-    if (rawViolations(stdout, options.secrets()) || rawViolations(stderr, options.secrets())) refuse()
+    if (rawViolations(stdout, options.secrets()) || rawViolations(stderr, options.secrets())) refuse('output-scan')
   }
   let running = false
+  let sealing = false
   let closing: Promise<boolean> | undefined
   let cancelled = false
   let installed = false
@@ -155,7 +168,7 @@ export function createGuidedService(options: {
       if (observed && observed.active === active && observed.finished.length >= minimum
         && observed.finished.length <= finished.length && observed.finished.every((home, i) => finished[i] === home)) return
     } catch { /* a failed bridge cannot certify output */ }
-    refuse()
+    refuse('handoff')
   }
   const checkOpen = () => { if (cancelled) throw new Error('Guided Setup cleanup cancelled further operations') }
   async function install(target: ContainerExec) {
@@ -171,13 +184,13 @@ export function createGuidedService(options: {
       checkOpen()
     }
     checkOpen()
-    if (!options.login) return refuse()
+    if (!options.login) return refuse('login-missing')
     const wait = container.exec(['bun', bridgeEntry, 'wait', GUIDED_NATIVE_ROOT], { timeoutMs: 35_000 })
     const [bootstrap, connected] = await Promise.allSettled([wait, options.login.connect(() => cancelled, allowActivation)])
     if (connected.status === 'fulfilled') bridge = connected.value
     if (cancelled) { await dispose(); checkOpen() }
     if (!bridge || bootstrap.status !== 'fulfilled' || bootstrap.value.code !== 0 || bootstrap.value.timedOut
-      || bootstrap.value.stdout || bootstrap.value.stderr) return refuse()
+      || bootstrap.value.stdout || bootstrap.value.stderr) return refuse('bootstrap')
     driver = container.exec(['bun', entry, 'serve'], { timeoutMs: 2 * 60 * 60_000 })
       .then(r => r.code === 0 && !r.timedOut && !r.stdout && !r.stderr, () => false)
     installed = true
@@ -193,17 +206,23 @@ export function createGuidedService(options: {
       return false
     }
     if (!driver) return !interrupted && !unsafe && !bridge
-    const result = await sealGuidedDriver({
-      seal: () => container!.exec(['bun', entry, 'seal'], { stdin: '{}', timeoutMs: 60_000 }),
-      driver, dispose,
-    })
-    if (!result.ok) unsafe = true
-    return !interrupted && !unsafe && !cancelled
+    sealing = true
+    try {
+      const result = await sealGuidedDriver({
+        seal: () => container!.exec(['bun', entry, 'seal'], { stdin: '{}', timeoutMs: 60_000 }),
+        driver, dispose, failures,
+      })
+      if (!result.ok) unsafe = true
+      return !interrupted && !unsafe && !cancelled
+    } finally { sealing = false }
   }
   return {
+    failureDetails: () => failures.takeDetails(options.secrets()),
     complete: (run = passed.get('claude')) => !failed && !unsafe && !cancelled && !!run && passed.get('claude') === run && passed.get('codex') === run,
     close(signal) {
       const abort = () => {
+        // The same signal can abort later log collection after a clean seal.
+        if (sealing) failures.seal('seal-cancelled')
         cancelled = true
         unsafe = true
         void dispose().catch(() => undefined)
@@ -221,7 +240,7 @@ export function createGuidedService(options: {
       return closing = Promise.race([close(), expired]).finally(() => clock.clearTimeout(timer))
     },
     async run(agent, ctx) {
-      if (unsafe || failed) refuse()
+      if (unsafe || failed) refuse('host-operation')
       if (closing || running) {
         failed = true
         throw new Error('Guided Setup cannot overlap or run after cleanup')
@@ -247,7 +266,7 @@ export function createGuidedService(options: {
             const claimed = JSON.parse(text).auth?.filter((row: { checkpoint: string }) => row.checkpoint === 'activation').length ?? 0
             requireHandoffs(afterBot, undefined, completedHomes.length + claimed)
           }
-          if (rawViolations(stateName, options.secrets())) refuse()
+          if (rawViolations(stateName, options.secrets())) refuse('state-name')
           try { options.retainState(stateName, text); stateNotice = `retained state file: ${stateName}` }
           catch { stateNotice = 'Guided Setup state projection withheld: write failed' }
         }
@@ -260,26 +279,35 @@ export function createGuidedService(options: {
             stdin: input(spec), timeoutMs: 15_000,
           })
           checkOpen()
+          failures.native(r)
           checkOutput(r.stdout, r.stderr)
           if (r.code === 0 && !r.timedOut) snapshot = parseDriverRecord(r.stdout)
         } catch { /* no raw transport or native error leaves this boundary */ }
       }
       const cleanup = async () => {
         if (cancelled || !installed) return false
+        let refused: 'cleanup-transport' | 'cleanup-output' = 'cleanup-transport'
         try {
           // Cleanup must be obtainable even when the last refresh/read failed.
           const r = await ctx.container.exec(['bun', entry, 'cleanup'], {
             stdin: JSON.stringify({ spec, secrets: [] }), timeoutMs: 60_000,
           })
           checkOpen()
+          failures.native(r)
+          refused = 'cleanup-output'
           checkOutput(r.stdout, r.stderr)
           const scan = parseDriverRecord(r.stdout)
-          return !r.timedOut && r.code === 0 && scan?.complete === true && Number.isSafeInteger(scan.sources)
-            && scan.sources > 0 && scan.violations === 0
-        } catch { return false }
+          if (r.timedOut) failures.cleanup('cleanup-timeout')
+          else if (r.code !== 0) failures.cleanup('cleanup-exit')
+          else if (scan?.complete !== true) failures.cleanup('cleanup-incomplete')
+          else if (!Number.isSafeInteger(scan.sources) || scan.sources <= 0) failures.cleanup('cleanup-sources')
+          else if (scan.violations !== 0) failures.cleanup('cleanup-findings')
+          else return true
+        } catch { failures.cleanup(refused) }
+        return false
       }
       const native = (phase: Exclude<GuidedPhase, 'cleanup'>, replies?: GuidedReply[]) => runGuidedPhase(phase, {
-        container: ctx.container, checkOpen, checkOutput,
+        container: ctx.container, checkOpen, checkOutput, failures,
         input: () => input(spec, replies), snapshot: value => { snapshot = value },
       })
       running = true
@@ -288,14 +316,14 @@ export function createGuidedService(options: {
         checkOpen()
         ctx.creds.moveDIntoMount()
         const prepared = await native('prepare')
-        if (!validGuidedAuth(spec, prepared.auth, 'prepare')) refuse()
+        if (!validGuidedAuth(spec, prepared.auth, 'prepare')) refuse('prepare-auth')
         if (prepared.prepared !== true) throw new DriverFailure('prepare')
         checkOpen()
         expectedHomes = [...homes]
         const bot = await native('wizard').finally(() => { expectedHomes = [] })
         checkOpen()
         requireHandoffs(beforeBot, spec.folder)
-        if (!validGuidedAuth(spec, bot.auth, 'wizard')) refuse()
+        if (!validGuidedAuth(spec, bot.auth, 'wizard')) refuse('wizard-auth')
         if (bot.instance !== `cscb_${spec.name}` || typeof bot.session !== 'string' || !validGuidedCodex(spec, bot.codex)) throw new DriverFailure('wizard')
         const replies: GuidedReply[] = []
         for (const channel of spec.channels) {
@@ -308,7 +336,7 @@ export function createGuidedService(options: {
           checkOpen()
           if (!reply) throw new Error('Guided Setup Bot reply deadline exceeded')
           refresh()
-          if (rawViolations(JSON.stringify(reply), options.secrets())) refuse()
+          if (rawViolations(JSON.stringify(reply), options.secrets())) refuse('reply-scan')
           replies.push({ channel, inputTs, replyTs: reply.ts, threadTs: reply.thread_ts, user: reply.user, botId: reply.bot_id,
             text: reply.text, instance: bot.instance, session: bot.session, receivedInput: false })
         }
@@ -318,22 +346,22 @@ export function createGuidedService(options: {
         requireHandoffs(afterBot)
         // Recheck the bounded export before any host write or evidence text.
         // Refreshed secrets were checked inside containment before export.
-        if (!validGuidedAuth(spec, projection.auth)) refuse()
+        if (!validGuidedAuth(spec, projection.auth)) refuse('finish-auth')
         projection.instructionsReview = safeInstructionsReview(projection.instructionsReview?.text, projection.scans, options.secrets())
         if (projection.scans?.complete !== true || projection.scans.violations !== 0
-          || !Number.isSafeInteger(projection.scans.sources) || projection.scans.sources < 4) refuse()
+          || !Number.isSafeInteger(projection.scans.sources) || projection.scans.sources < 4) refuse('finish-scan')
         const problems = guidedProblems(spec, projection)
         if (bot.session && projection.bot.session !== bot.session) problems.push('Guided Setup Bot session changed')
         const stateEvidence = retainState(projection)
         if (!stateEvidence.startsWith('retained state file:')) problems.push(stateEvidence)
         const review = stateEvidence.startsWith('retained state file:') ? projection.instructionsReview : undefined
         const retainedName = `guided-${agent}-${spec.nonce}-instructions.md`
-        if (rawViolations(retainedName, options.secrets())) refuse()
+        if (rawViolations(retainedName, options.secrets())) refuse('instructions-name')
         if (review) options.retainInstructions(retainedName, review.text)
         if (problems.length === 0) {
           completedHomes.push(...homes)
           passed.set(agent, spec.run)
-        } else failed = true
+        } else { failures.phase('evidence'); failed = true }
         return { problems, evidence: [
           `Guided Setup ${agent}: run=${spec.run}; nonce=${spec.nonce}`,
           stateEvidence,
@@ -353,6 +381,7 @@ export function createGuidedService(options: {
         ] }
       } catch (error) {
         failed = true
+        failures.phase(!installed ? 'install' : error instanceof DriverFailure ? error.phase : 'host-operation')
         checkOpen()
         // Cleanup first, retaining the failed phase in memory. A later
         // apparently clean response cannot cure a previous safety failure.
@@ -372,7 +401,7 @@ export function createGuidedService(options: {
         throw new Error(`Guided Setup host operation failed; raw output withheld; ${notice}`)
       } finally {
         try { options.restoreCredentials() }
-        catch { refuse() }
+        catch { refuse('restore') }
         finally { running = false }
       }
     },

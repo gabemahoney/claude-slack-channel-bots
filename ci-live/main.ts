@@ -96,7 +96,8 @@ import {
   type LogOutcome,
   type PersonaCapture,
 } from './lib/container-logs.ts'
-import { assertLiveBuildInputs, claudeEnvProblem, CONTAINER_CREDENTIALS_DIR, describeContainerEnd, readGuidedSources, type ContainerEnd, type ContainerStats } from './lib/docker.ts'
+import { assertLiveBuildInputs, claudeEnvProblem, CONTAINER_CREDENTIALS_DIR, describeContainerEnd, LiveLoginInputError, readGuidedSources, type ContainerEnd, type ContainerStats } from './lib/docker.ts'
+import { appendGuidedDetails, GuidedFailures } from './lib/guided-diagnostics.ts'
 import { describeError, EXIT_FAIL, EXIT_NOT_RUNNABLE, EXIT_PASS } from './lib/errors.ts'
 import { describeSnapshot, procListener, snapshotHost, type HostSnapshot } from './lib/host-state.ts'
 import { HumanSession } from './lib/human-session.ts'
@@ -1258,6 +1259,7 @@ async function runFull(env: RunEnv, signals: SignalControl): Promise<number> {
   assertLiveBuildInputs(loginHome, [REPO_ROOT])
   const guidedSource = withGuided ? readGuidedSources(REPO_ROOT, loginHome) : undefined
   const container = new ContainerRun(bunSpawn, env.log, env.runId, REPO_ROOT, env.options.agentDirectorBinary, loginHome)
+  const failures = container.guidedFailures
   const state: RunState = {
     results: [],
     runNotes: [],
@@ -1270,6 +1272,9 @@ async function runFull(env: RunEnv, signals: SignalControl): Promise<number> {
     promptGuard: null,
   }
   const record = (r: RecordedResult): void => {
+    if (withGuided && (r.id === 'container' || r.id === 'codex-cleanup') && r.status === 'FAIL') {
+      appendGuidedDetails(failures.takeDetails(env.redactor.knownSecrets()), env.log, r)
+    }
     state.results.push(r)
   }
 
@@ -1468,7 +1473,7 @@ async function runFull(env: RunEnv, signals: SignalControl): Promise<number> {
         await container.buildImage()
         if (withGuided) {
           const retainSecrets = (values: readonly string[]) => { for (const value of values) env.redactor.addSecret(value) }
-          admission = acquireCodexLogin({ env: { CODEX_HOME: loginHome }, retainSecrets,
+          admission = acquireCodexLogin({ env: { CODEX_HOME: loginHome }, retainSecrets, onFailure: failures.login,
             uid: process.getuid?.() ?? -1, deps: realCodexLoginDeps(openCodexLock), cancelled: () => Boolean(state.interrupted) }).then(login => {
               codex = new LiveCodexLease(login, retainSecrets)
               return login
@@ -1480,6 +1485,7 @@ async function runFull(env: RunEnv, signals: SignalControl): Promise<number> {
         await watchdog.sample()
       } catch (err) {
         if (err instanceof NotRunnableError) throw err
+        if (err instanceof LiveLoginInputError) failures.login(err.site)
         record(runnerRow('container', 'The live image and the test container', `container setup failed: ${describeError(err)}`, tc))
         if (!withGuided) state.containerLog = await container.logs().catch(() => '')
         await collectLogs()
@@ -1499,7 +1505,7 @@ async function runFull(env: RunEnv, signals: SignalControl): Promise<number> {
         containerPromptGuardDeps(guardTarget, { redact: (text) => env.redactor.redact(text), log: (line) => env.log.info(line), note: (line) => state.runNotes.push(line) }),
       )
       state.promptGuard = promptGuard
-      guided = codex ? createGuidedService({ model: codex.login.model, secrets: () => env.redactor.knownSecrets(),
+      guided = codex ? createGuidedService({ model: codex.login.model, secrets: () => env.redactor.knownSecrets(), failures,
           login: {
             connect: (cancelled, allowActivation) => container.connectGuided(cancelled, allowActivation),
             refresh: () => codex!.refreshScanInputs(),
@@ -1701,6 +1707,13 @@ export async function main(argv: string[]): Promise<number> {
     return await runFull(env, signals)
   } catch (err) {
     await signals.waitIfStopping()
+    // A build-input refusal can precede even the creation of the plan.
+    // As before, this path writes a log and verdict only.
+    if (err instanceof LiveLoginInputError && needsGuidedSetup(options.dryRun, options.only)) {
+      const failures = new GuidedFailures()
+      failures.login(err.site)
+      appendGuidedDetails(failures.takeDetails(redactor.knownSecrets()), log)
+    }
     if (err instanceof NotRunnableError) {
       log.error(`not runnable: ${err.message}`)
       writeVerdict(env, `NOT RUNNABLE: ${err.message}`)

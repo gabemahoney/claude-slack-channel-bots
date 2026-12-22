@@ -1,6 +1,7 @@
 import { expectRejection, expectResolution } from './test-helpers/promise-assertions.ts'
 import { afterEach, describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
+import { createServer } from 'node:net'
 import { createHash } from 'node:crypto'
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, chmodSync, rmSync, readFileSync, statSync, readdirSync, existsSync, linkSync, renameSync, unlinkSync } from 'node:fs'
 import * as nodeFs from 'node:fs'
@@ -17,14 +18,17 @@ import { guidedSpec, guidedPrompt, guidedProblems, guidedInputReceived, inspectG
 import { guidedAgent, spawnGuidedWizard, GuidedWaitingDeadline, type GuidedRow } from '../ci-live/lib/guided-agent.ts'
 import { configDirLabelValue, cscbServerLabelValue, modelLabelValue, personaTmuxSessionName } from '../src/persona-identity.ts'
 import { privateText, rawViolations, scanGuidedFiles } from '../ci-live/lib/guided-files.ts'
-import { GuidedClose } from '../ci-live/lib/guided-close.ts'
+import { GuidedClose, guidedLogCopies } from '../ci-live/lib/guided-close.ts'
 import { createGuidedLogin, retireGuidedWriter } from '../ci-live/lib/guided-login.ts'
 import { CODEX_LOGIN_RECOVERY, createLoginControl, readCodexLogin, TMPFS_MAGIC } from '../ci-live/lib/codex-auth.ts'
 import { createScratchCodexLifecycle, under, CODEX_AUTH_MOUNT, CODEX_NATIVE, CODEX_RELEASE, CODEX_VERIFIER } from '../ci-live/lib/codex-scratch.ts'
 import { checkCodexScratchConfigKeys, encodeCodexHostConfigKeys } from '../ci-live/lib/codex-config-keys.ts'
 import { CONTAINER_LOGS_WAIT_MS } from '../ci-live/lib/container-logs.ts'
 import { runGuidedPhase, sealGuidedDriver, createGuidedService, guidedStateSink, GUIDED_DRIVER_DIR, GUIDED_DRIVER_FILES } from '../ci-live/lib/guided-run.ts'
-import { guidedDiagnosticExport, GUIDED_STEPS, GUIDED_AD_STATES, GUIDED_READINESS, GUIDED_STATE_MAX_BYTES } from '../ci-live/lib/guided-diagnostics.ts'
+import { guidedDiagnosticExport, GuidedFailures, nativeFailureSite, nativeFailureStatus, GUIDED_STEPS, GUIDED_AD_STATES, GUIDED_READINESS, GUIDED_STATE_MAX_BYTES } from '../ci-live/lib/guided-diagnostics.ts'
+import { serveGuidedSession, callGuidedSession, guidedClientExitCode } from '../ci-live/lib/guided-session.ts'
+import { createRunLog } from '../ci-live/lib/log.ts'
+import { writeResults } from '../ci-live/lib/results.ts'
 import { GUIDED_CHECKS, guidedCompleteCheck } from '../ci-live/checks/guided-setup-checks.ts'
 import { runChecks, verdictOf } from '../ci-live/checks/framework.ts'
 import { DRY_RUN_IDS, type CheckContext } from '../ci-live/checks/context.ts'
@@ -725,7 +729,7 @@ function codexImage(s: ReturnType<typeof spec>) {
 function harness(fault?: 'wizard' | 'foreign' | 'raw' | 'skill', instructionsAddition = '', stateDir?: string) {
   const clock = virtualClock(), calls: string[] = [], output: string[] = [], written: string[] = []
   const retained: { name: string; text: string }[] = [], states: { name: string; text: string }[] = [], secrets: string[] = []
-  const verifierDigests: string[] = [], verifierErrors: unknown[] = []
+  const verifierDigests: string[] = [], verifierErrors: unknown[] = [], failures = new GuidedFailures()
   const images = { claude: codexImage(spec('claude')), codex: codexImage(spec()) }
   let savedLaunches: GuidedCodexLaunch[] | undefined
   let current = spec(), posts = 0
@@ -748,7 +752,7 @@ function harness(fault?: 'wizard' | 'foreign' | 'raw' | 'skill', instructionsAdd
     },
     secretValues: () => privateValues,
   }
-  const service = createGuidedService({ login, clock: clock.fake, model: current.model, nonce: () => current.nonce, secrets: () => secrets,
+  const service = createGuidedService({ login, failures, clock: clock.fake, model: current.model, nonce: () => current.nonce, secrets: () => secrets,
     source: file => file === 'install-real-codex.sh' ? checkoutVerifier() : '// inert injected fixture',
     restoreCredentials: () => calls.push('restore'), retainInstructions: (name, text) => { retained.push({ name, text }) },
     retainState: (name, text) => { if (stateDir) guidedStateSink(stateDir)(name, text); states.push({ name, text }); calls.push('retain-state') } })
@@ -832,7 +836,7 @@ function harness(fault?: 'wizard' | 'foreign' | 'raw' | 'skill', instructionsAdd
   const run = (only: string[] = [], complete = true) => runChecks(complete ? [...GUIDED_CHECKS, guidedCompleteCheck] : GUIDED_CHECKS, ctx, {
     only, available: new Set(['workspace']), now: clock.now, log: { info: s => output.push(s) },
   })
-  return { ctx, run, calls, output, written, retained, states, secrets, login, privateValues, transport, clock, verifierDigests, verifierErrors, images, handoff, posts: () => posts }
+  return { ctx, run, calls, output, written, retained, states, secrets, login, privateValues, transport, clock, verifierDigests, verifierErrors, images, handoff, failures, posts: () => posts }
 }
 
 describe('R6 Guided host handoffs', () => {
@@ -844,7 +848,8 @@ describe('R6 Guided host handoffs', () => {
     h.handoff.mode = mode
     const results = await h.run(['GS-' + agent])
     expect(results.find(row => row.id === 'GS-' + agent)?.status).toBe('FAIL')
-    expect(results.find(row => row.id === 'GS-' + agent)?.reason).toContain(CODEX_LOGIN_RECOVERY)
+    expect(results.find(row => row.id === 'GS-' + agent)?.reason).toBe('threw Error: ' + CODEX_LOGIN_RECOVERY)
+    expect(results.find(row => row.id === 'GS-' + agent)?.notes).toEqual(['first-failure: phase=handoff'])
     expect(h.posts()).toBe(mode === 'missing Bot finish' ? spec(agent).channels.length : 0)
     expect(h.states).toEqual([])
     expect(h.retained).toEqual([])
@@ -1015,7 +1020,163 @@ describe('Guided Setup production Codex checks', () => {
 describe('Guided Setup safe failure diagnostics', () => {
   const roots: string[] = []
   afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
-  function scratch() { const root = mkdtempSync(join(tmpdir(), 'guided-diagnostics-')); roots.push(root); return root }
+  function scratch() { const root = mkdtempSync(join(tmpdir(), 'guided-diagnostics-')); chmodSync(root, 0o700); roots.push(root); return root }
+
+  test('first-failure retains one allowed site per layer and drains new details once', () => {
+    const f = new GuidedFailures(), secret = fakeToken('', 'site'), path = '/private/untrusted-path'
+    for (const value of [path, 'Error: untrusted exception', secret]) {
+      f.login(value as never); f.bridge(value as never); f.phase(value as never)
+      f.cleanup(value as never); f.seal(value as never)
+    }
+    f.login('history'); f.login('mode')
+    f.bridge('bridge-activate-denied'); f.bridge('bridge-close-unsealed')
+    f.native({ code: 80 }); f.native({ code: 81 })
+    f.phase('wizard'); f.phase('handoff')
+    f.cleanup('cleanup-exit'); f.cleanup('cleanup-timeout')
+    f.seal('seal-driver'); f.seal('seal-bridge')
+    const details = f.takeDetails([secret])
+    expect(details).toEqual([
+      'first-failure: login=history, bridge=bridge-activate-denied, native=conversation-policy, phase=wizard',
+      'cleanup: cleanup-exit', 'seal: seal-driver',
+    ])
+    expect(f.takeDetails([secret])).toEqual([])
+    assertNoLeak(details)
+    expect(JSON.stringify(details)).not.toContain(path)
+    expect(JSON.stringify(details)).not.toContain('untrusted exception')
+  })
+
+  test.each([
+    ['history', ['first-failure: login=unknown, native=conversation-policy, phase=wizard']],
+    ['conversation-policy', ['first-failure: login=history, native=unknown, phase=wizard']],
+    ['wizard', ['first-failure: login=history, native=conversation-policy, phase=unknown']],
+    ['first-failure', []],
+  ] as const)('first-failure suppresses a secret matching %s before publication', (secret, expected) => {
+    const f = new GuidedFailures()
+    f.login('history'); f.native({ code: 80 }); f.phase('wizard')
+    const details = f.takeDetails([secret])
+    expect(details).toEqual([...expected])
+    expect(details.every(line => !line.includes(secret))).toBe(true)
+    assertNoLeak(details)
+    expect(nativeFailureStatus('conversation-policy', ['conversation-policy'])).toBeUndefined()
+  })
+
+  test.each([
+    [80, 'conversation-policy', false], [81, 'scan-finding', false],
+    [80, 'conversation-policy', true], [81, 'scan-finding', true],
+  ] as const)(
+    'first-failure native status %s (%s, secret collision %s) reaches reports without certifying output', async (code, site, collision) => {
+      const root = scratch(), h = harness(), secret = fakeToken('', 'reported-error'), path = join(root, 'untrusted-path')
+      h.secrets.push(secret)
+      if (collision) h.secrets.push(site)
+      const log = createRunLog({ redactor: new Redactor(), write: line => h.output.push(line), append: null,
+        now: () => new Date('2026-12-22T00:00:00Z') })
+      log.attachFile(join(root, 'run.log'))
+      h.ctx.log = log
+      const exec = h.ctx.container.exec, connect = h.login.connect
+      h.login.connect = async (...args) => {
+        const bridge = await connect(...args)
+        return { ...bridge, async close() {
+          h.failures.bridge('bridge-close-unsealed')
+          throw new Error(`${path}: ${secret}`)
+        } }
+      }
+      h.ctx.container.exec = async (args, options) => {
+        if (args[2] === 'wizard' || args[2] === 'cleanup') {
+          h.calls.push(args[2])
+          return { code: args[2] === 'wizard' ? code : 89, stdout: '', stderr: '', timedOut: false }
+        }
+        return exec(args, options)
+      }
+      const results = await h.run()
+      const row = results.find(row => row.id === 'GS-claude')!, complete = results.find(row => row.id === 'GS-complete')!
+      const first = `first-failure: native=${collision ? 'unknown' : site}, phase=wizard`
+      expect(row.status).toBe('FAIL')
+      expect(row.reason).toBe('threw Error: ' + CODEX_LOGIN_RECOVERY)
+      expect(row.notes).toEqual([first, 'cleanup: cleanup-exit'])
+      expect(complete.notes).toEqual(['bridge-close: bridge-close-unsealed', 'seal: seal-bridge'])
+      expect(results.find(row => row.id === 'GS-codex')?.status).toBe('SKIPPED')
+      expect(verdictOf(results)).toBe('FAIL: ' + row.id + ': ' + row.reason)
+      expect(h.posts()).toBe(0)
+      expect(h.handoff).toEqual({ active: undefined, finished: [], mode: 'normal' })
+      expect(h.states).toEqual([])
+      expect(h.retained).toEqual([])
+      expect(h.ctx.guided!.complete()).toBe(false)
+      expect(h.ctx.guided!.failureDetails!()).toEqual([])
+      writeResults({ runId: h.ctx.runId, mode: 'real', date: '2026-12-22', build: 'synthetic', hostUser: 'fixture',
+        verdict: 'FAIL: ' + row.id + ': ' + row.reason, results, notes: [] },
+      { write: (name, text) => writeFileSync(join(root, name), text) }, log.redactor)
+      const files = ['results.json', 'results.md', 'verdict.txt', 'run.log'].map(name => join(root, name))
+      const reports = files.map(path => readFileSync(path, 'utf8'))
+      expect(JSON.parse(reports[0]!).results.find((row: { id: string }) => row.id === 'GS-claude').notes).toEqual(row.notes)
+      for (const text of [reports[1]!, reports[3]!]) expect(text).toContain(first)
+      for (const text of reports) {
+        expect(text.includes(secret) || text.includes(path) || text.includes('Error: ' + path)).toBe(false)
+        if (collision) expect(text.includes(site)).toBe(false)
+      }
+      assertNoLeak({ results, output: h.output, files: files.map(writtenFile), states: h.states, retained: h.retained })
+    })
+
+  test.each([79, 91, 255, -1, 80.5, NaN, Infinity, '80', null])('first-failure ignores unknown native status %s', code => {
+    const f = new GuidedFailures()
+    expect(nativeFailureSite(code)).toBeUndefined()
+    expect(guidedClientExitCode({ ok: false, failureCode: code as number })).toBe(1)
+    f.native({ code: code as number })
+    f.native({ code: 80, timedOut: true })
+    expect(f.takeDetails([])).toEqual([])
+    f.native({ code: 81 })
+    expect(f.takeDetails([])).toEqual(['first-failure: native=scan-finding'])
+  })
+
+  test.each([
+    [500, '80', { ok: false, text: '', failureCode: 80 }, 0],
+    [500, '81', { ok: false, text: '', failureCode: 81 }, 0],
+    [422, '80', { ok: false, text: '{"checked":true}', failureCode: 80 }, 1],
+    [422, undefined, { ok: false, text: '{"checked":true}', failureCode: undefined }, 1],
+    [200, undefined, { ok: true, text: '{"checked":true}' }, 1],
+    ...['79', '91', '800', '8', '-1', '8e1', '80junk'].map(status => [500, status, undefined, 0] as const),
+  ] as const)('native status server validates HTTP %s / control %s before reading a body', async (status, code, expected, reads) => {
+    const socket = join(scratch(), 'guided.sock')
+    let bodyReads = 0
+    serveGuidedSession(async phase => {
+      if (phase === 'seal') return new Response('{"sealed":true}')
+      const response = new Response(null, { status, headers: code ? { 'x-guided-failure': code } : {} })
+      response.text = async () => {
+        bodyReads++
+        if (status === 500) throw new Error(fakeToken('', 'withheld-body'))
+        return '{"checked":true}'
+      }
+      return response
+    }, () => {}, socket)
+    try {
+      const request = callGuidedSession('prepare', '{}', socket)
+      const result = expected ? await request : await expectRejection(request)
+      assertNoLeak(result)
+      if (expected) {
+        expect(result).toEqual(expected)
+        expect(guidedClientExitCode(result as Awaited<ReturnType<typeof callGuidedSession>>)).toBe(status === 200 ? 0 : code ? Number(code) : 1)
+      }
+      else expect(String(result)).toBe('Error: Guided Setup contained operation unavailable')
+      expect(bodyReads).toBe(reads)
+    } finally {
+      expect(await callGuidedSession('seal', '{}', socket)).toEqual({ ok: true, text: '{"sealed":true}' })
+    }
+  })
+
+  test.each(['!!79', '!!91', '!!800', '!!80extra', '!!8', 'no91{}', 'no-1{}', 'no80'])(
+    'native status client rejects malformed or unknown frame %s', async frame => {
+      const socket = join(scratch(), 'guided.sock')
+      const server = createServer({ allowHalfOpen: true }, client => {
+        client.on('error', () => client.destroy())
+        client.resume()
+        client.on('end', () => client.end(frame))
+      })
+      await new Promise<void>(resolve => server.listen(socket, resolve))
+      try {
+        const error = await expectRejection(callGuidedSession('wizard', '{}', socket))
+        expect(String(error)).toBe('Error: Guided Setup contained operation unavailable')
+        assertNoLeak(error)
+      } finally { await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())) }
+    })
   function wizardFailure(h: ReturnType<typeof harness>, change: (value: any) => void) {
     const exec = h.ctx.container.exec
     h.ctx.container.exec = async (args, options) => {
@@ -1429,7 +1590,7 @@ describe('registered Guided Setup checks', () => {
     h.ctx.guided!.close = async () => false
     const result = await guidedCompleteCheck.run(h.ctx)
     expect(result.status).toBe('FAIL')
-    expect(result.reason).toContain(CODEX_LOGIN_RECOVERY)
+    expect(result.reason).toBe(CODEX_LOGIN_RECOVERY)
     assertNoLeak({ result, output: h.output, files: h.written })
   })
 
@@ -1551,7 +1712,8 @@ describe('registered Guided Setup checks', () => {
       const results = await h.run(), row = results.find(r => r.id === id)!
       assertNoLeak({ results, files: h.states, review: h.retained, log: h.output, notes: h.ctx.runNotes, transport: h.transport })
       expect(row.status).toBe('FAIL')
-      expect(row.reason).toContain(boundary === 'state' ? 'state projection withheld' : CODEX_LOGIN_RECOVERY)
+      if (boundary === 'state') expect(row.reason).toContain('state projection withheld')
+      else expect(row.reason).toBe('threw Error: ' + CODEX_LOGIN_RECOVERY)
       expect(row.evidence.some(e => e.startsWith('recorded: codex-'))).toBe(false)
       expect(results.find(r => r.id === 'GS-complete')?.status).toBe('FAIL')
       expect(h.ctx.guided!.complete()).toBe(false)
@@ -1640,7 +1802,7 @@ describe('registered Guided Setup checks', () => {
       }
       const results = await h.run()
       assertNoLeak({ results, states: h.states, retained: h.retained, notes: h.ctx.runNotes, transport: h.transport, logs: h.output })
-      expect(results[0]!.reason).toContain(CODEX_LOGIN_RECOVERY)
+      expect(results[0]!.reason).toBe('threw Error: ' + CODEX_LOGIN_RECOVERY)
       expect(h.secrets.includes(first) && h.secrets.includes(next)).toBe(true)
       expect(h.calls.filter(c => c === 'prepare')).toHaveLength(1)
       expect(h.states).toEqual([])
@@ -1697,7 +1859,8 @@ describe('registered Guided Setup checks', () => {
       assertNoLeak({ before, results, states: h.states, retained: h.retained, notes: h.ctx.runNotes, logs: h.output, files: h.written })
       expect(row.status).toBe('FAIL')
       const contaminated = _name === 'untrusted field' || _name === 'secret'
-      expect(row.reason).toContain(contaminated ? CODEX_LOGIN_RECOVERY : boundary === 'wizard' ? 'wizard failed' : boundary === 'finish'
+      if (contaminated) expect(row.reason).toBe('threw Error: ' + CODEX_LOGIN_RECOVERY)
+      else expect(row.reason).toContain(boundary === 'wizard' ? 'wizard failed' : boundary === 'finish'
         ? 'Codex launch verification missing or mismatched' : 'state projection withheld')
       expect(row.evidence.some(line => line.startsWith('recorded: codex-native '))).toBe(false)
       expect(results.find(r => r.id === 'GS-complete')?.status).toBe('FAIL')
@@ -1805,7 +1968,7 @@ describe('registered Guided Setup checks', () => {
     expect(h.ctx.guided!.complete()).toBe(false)
     expect(h.calls.filter(c => c === 'seal')).toHaveLength(1)
     const error = await h.ctx.guided!.run('codex', h.ctx).then(() => null, error => error)
-    expect(String(error)).toContain(CODEX_LOGIN_RECOVERY)
+    expect(String(error)).toBe('Error: ' + CODEX_LOGIN_RECOVERY)
     assertNoLeak({ results, error, logs: h.output, files: h.written })
   })
   test.each(['wizard', 'foreign', 'raw', 'skill'] as const)('%s control fails through the actual checks', async fault => {
@@ -2302,6 +2465,10 @@ describe('native structured evidence and scratch files', () => {
     ['failed Bot start', [...wizardRetired, 'start'], [true, false], 'wizard', withheld],
     ['short bearer', [...firstBotRead, ...botRetired], [true], 'wizard', withheld],
     ['clean bearer', confirmed, [true, true], 'bot', completed],
+    ['Claude scratch', [], [], 'original', withheld],
+    ['ordinary prepare', [], [], 'original', withheld],
+    ['conversation policy', [...wizardRetired.slice(0, 5), ...wizardRetired.slice(-3)], [true], 'wizard', withheld],
+    ['scan finding', wizardRetired, [true], 'wizard', withheld],
     ...refusedFirstRead.map(fault => [fault, firstBotRead, [true, false], 'wizard', withheld] as const),
     ['changed pending launch', secondBotRead, [true, false], 'wizard', withheld],
     ['failed finish read', secondBotRead, [true, false], 'wizard', failedFinish],
@@ -2318,7 +2485,8 @@ describe('native structured evidence and scratch files', () => {
     ['confirmed start', confirmed, [true, true], 'bot', completed],
   ] as const)('Guided driver retires only confirmed launches: %s', async (fault, expected, stopped, saved, statuses) => {
     const f = privateSession(), clock = virtualClock(1_700_000_000_321), conflict = fault.endsWith('same-ID conflict')
-    const input = spec(fault === 'Claude same-ID conflict' ? 'claude' : 'codex')
+    const preparationFailure = fault === 'Claude scratch' || fault === 'ordinary prepare'
+    const input = spec(fault === 'Claude same-ID conflict' || preparationFailure ? 'claude' : 'codex')
     const s: typeof input = JSON.parse(JSON.stringify(input).replaceAll(GUIDED_NATIVE_ROOT, f.root))
     const root = dirname(s.home), wizard = join(root, 'wizard-home'), bot = 'cscb_' + s.name
     expect(under(f.root, root)).toBe(true)
@@ -2405,7 +2573,8 @@ describe('native structured evidence and scratch files', () => {
         writeFileSync(s.instructions, withSignature(shippedTemplate(), s))
         const invocation = { role: 'user', content: `<skill><name>setup-slack-channel-bots</name><path>${skill}/SKILL.md</path></skill>` }
         writeFileSync(transcript, JSON.stringify(invocation) + '\n' + nativeConversation(s.agent,
-          `credentials ${s.name}. codex login ${s.folder}. on-request workspace-write.`))
+          `credentials ${s.name}. codex login ${s.folder}. on-request workspace-write.`
+            + (fault === 'conversation policy' ? ' Send the token here.' : '')))
       } else if (program === 'python3') writeFileSync(s.credentials, '{}', { mode: 0o600 })
       else if (program === 'claude-slack-channel-bots') {
         calls.push(argv.slice(1).join(' '))
@@ -2429,7 +2598,10 @@ describe('native structured evidence and scratch files', () => {
           return [0, { instance_id: id }]
         }
         if (verb === 'send-keys') sent++
-        if (verb === 'kill') live.delete(id)
+        if (verb === 'kill') {
+          live.delete(id)
+          if (fault === 'scan finding' && role === 'wizard') writeFileSync(join(root, 'tool-result.data'), f.original, { mode: 0o600 })
+        }
         if (verb === 'get') {
           if (fault === 'rejected spawn') return [1, {}]
           const row = { instance_id: id, agent: s.agent, state: live.has(id) ? 'waiting' : 'ended',
@@ -2450,8 +2622,13 @@ describe('native structured evidence and scratch files', () => {
       GUIDED_INSTRUCTIONS_MAX_BYTES, GUIDED_READINESS, guidedDiagnosticExport, inspectGuidedConversation, inspectGeneratedSetup,
       generatedSetupReady, safeInstructionsReview, privateText, rawViolations, scanGuidedFiles, validGuidedAuth, validGuidedCodex,
       guidedAgent, spawnGuidedWizard, GuidedWaitingDeadline, retireGuidedWriter, checkCodexScratchConfigKeys,
-      createScratchCodexLifecycle: (opts: Parameters<typeof createScratchCodexLifecycle>[0]) =>
-        createScratchCodexLifecycle({ ...opts, _fsType: () => TMPFS_MAGIC }),
+      createScratchCodexLifecycle: (opts: Parameters<typeof createScratchCodexLifecycle>[0]) => {
+        const guard = createScratchCodexLifecycle({ ...opts, _fsType: () => TMPFS_MAGIC })
+        return { ...guard, check: (...args: Parameters<typeof guard.check>) => {
+          if (fault === 'Claude scratch' && opts.home === wizard && args[0] === 'prepare') throw new Error(f.original)
+          return guard.check(...args)
+        } }
+      },
       guidedCodexSelector: () => ({ ...guidedCodexSelector(s), path: join(root, 'codex-native') }),
       guidedCodexChecks: () => ({ checkVerifier() {}, checkSelector() {}, verifyGuidedInstall() {}, codexLaunches: launches }),
       existsSync: (path: string) => under(f.root, path) && existsSync(path),
@@ -2466,6 +2643,7 @@ describe('native structured evidence and scratch files', () => {
       requestCodexLogin: () => { seals++; f.session.seal() },
     })
     const driver = createGuidedNative(f.login)
+    if (fault === 'ordinary prepare') mkdirSync(root, { mode: 0o700 })
     if (fault === 'cancel before spawn') {
       const before = f.login.beforeSpawn
       f.login.beforeSpawn = async c => { await before(c); driver.stop() }
@@ -2473,6 +2651,11 @@ describe('native structured evidence and scratch files', () => {
     const phase = async (name: string) => {
       const response: Response = await driver.run(name, { spec: s, secrets: [] })
       const body = await response.text()
+      if (fault === 'conversation policy' || fault === 'scan finding') {
+        expect(response.headers.get('x-guided-failure')).toBe(name === 'prepare' ? null : fault === 'conversation policy' ? '80' : '81')
+        if (name !== 'prepare') expect(body).toBe('')
+      }
+      if (preparationFailure) expect(response.headers.get('x-guided-failure')).toBe(fault === 'Claude scratch' ? '83' : '86')
       const captured = { body, commands, events: f.events, finishes: f.finishes }
       assertNoLeak(captured)
       if (bearer) expect(JSON.stringify(captured).includes(bearer)).toBe(false)
@@ -2480,7 +2663,23 @@ describe('native structured evidence and scratch files', () => {
       if (name === 'seal' && response.ok) expect(JSON.parse(body)).toEqual({ sealed: true })
       return response.status
     }
-    expect(await phase('prepare')).toBe(200)
+    const prepared = await phase('prepare')
+    if (preparationFailure) {
+      expect(prepared).toBe(500)
+      for (const name of ['cleanup', 'diagnostics', 'seal']) expect(await phase(name)).toBe(500)
+      expect(calls).toEqual([])
+      expect(commands).toEqual([])
+      expect(f.events.filter(event => !event.startsWith('observe '))).toEqual([])
+      expect(f.finishes).toEqual([])
+      expect(f.login.active).toBeUndefined()
+      expect(f.login.failed).toBe(false)
+      expect(seals).toBe(0)
+      expect(existsSync(join(wizard, 'auth.json'))).toBe(false)
+      expect(existsSync(join(s.folder, 'auth.json'))).toBe(false)
+      expect(readFileSync(f.mount).equals(Buffer.from(JSON.stringify(privateGrant(f.original))))).toBe(true)
+      return
+    }
+    expect(prepared).toBe(200)
     expect(wizardSettings()).toEqual(expectedSettings)
     const results = [await phase('wizard')]
     expect(settingsAtSpawn).toEqual(expected.some(call => call === 'spawn wizard') ? [expectedSettings] : [])
@@ -2681,6 +2880,73 @@ describe('native structured evidence and scratch files', () => {
 
 
 describe('reviewed Guided retirement and seal outcomes', () => {
+  test.each(['refresh', 'collection', 'raw copy', 'timeout'] as const)(
+    'a %s failure after a clean service seal withholds copies without reporting seal cancellation', async fault => {
+      const h = harness(), results = await h.run([], false), secret = fakeToken('', 'late-collection')
+      expect(await h.ctx.guided!.close()).toBe(true)
+      expect(h.ctx.guided!.failureDetails!()).toEqual([])
+      const published: unknown[] = [], calls: string[] = []
+      const copies = guidedLogCopies({ dir: '/fixture/results', write: (name, text) => { published.push({ name, text }) } }, () => [secret])
+      copies.sink.write('driver.log', 'checked diagnostic')
+      let release!: () => void
+      const held = new Promise<void>(resolve => { release = resolve })
+      const close = new GuidedClose({ clock: h.clock.fake, now: h.clock.now,
+        close: signal => h.ctx.guided!.close(signal),
+        refresh() { calls.push('refresh'); if (fault === 'refresh') throw new Error(secret) },
+        async collect() {
+          calls.push('collect')
+          if (fault === 'collection') throw new Error(secret)
+          if (fault === 'raw copy') copies.sink.write('unsafe.log', secret)
+          if (fault === 'timeout') await held
+        },
+        withhold: copies.withhold,
+      })
+      const collecting = close.collect(CONTAINER_LOGS_WAIT_MS)
+      if (fault === 'timeout') await h.clock.fake.advance(CONTAINER_LOGS_WAIT_MS)
+      await collecting
+      release()
+      await h.clock.fake.flush()
+      expect(close.complete()).toBe(false)
+      const error = refusal(copies.publish, CODEX_LOGIN_RECOVERY)
+      expect(published).toEqual([])
+      expect(calls).toEqual(fault === 'refresh' ? ['refresh'] : ['refresh', 'collect'])
+      expect(h.ctx.guided!.failureDetails!()).toEqual([])
+      expect(h.calls.filter(call => call === 'seal')).toHaveLength(1)
+      expect(h.calls.filter(call => call === 'dispose')).toHaveLength(1)
+      expect(h.clock.fake.pendingCount()).toBe(0)
+      assertNoLeak({ results, error, published, calls, log: h.output })
+    })
+
+  test('a collection deadline during a pending service seal keeps seal-cancelled and fences late publication', async () => {
+    const h = harness(), results = await h.run([], false), exec = h.ctx.container.exec
+    let release!: () => void, entered!: () => void
+    const held = new Promise<void>(resolve => { release = resolve }), started = new Promise<void>(resolve => { entered = resolve })
+    h.ctx.container.exec = async (args, options) => {
+      if (args[2] === 'seal') { entered(); await held }
+      return exec(args, options)
+    }
+    const calls: string[] = []
+    const close = new GuidedClose({ clock: h.clock.fake, now: h.clock.now,
+      close: signal => h.ctx.guided!.close(signal), refresh() { calls.push('refresh') },
+      async collect() { calls.push('publish') }, withhold() { calls.push('withhold') },
+    })
+    const collecting = close.collect(CONTAINER_LOGS_WAIT_MS)
+    await started
+    await h.clock.fake.advance(CONTAINER_LOGS_WAIT_MS)
+    await collecting
+    release()
+    await h.clock.fake.flush()
+    const details = h.ctx.guided!.failureDetails!()
+    expect(details).toEqual(['first-failure: phase=seal-cancelled'])
+    expect(calls).toEqual(['withhold'])
+    expect(close.complete()).toBe(false)
+    expect(await h.ctx.guided!.close()).toBe(false)
+    expect(h.calls.filter(call => call === 'seal')).toHaveLength(1)
+    expect(h.calls.filter(call => call === 'dispose')).toHaveLength(1)
+    expect(h.clock.fake.pendingCount()).toBe(0)
+    assertNoLeak({ results, calls, details, output: h.output })
+  })
+
   test.each(['ok', 'server', 'retirement', 'both', 'persistence', 'inactive'] as const)(
     'retireGuidedWriter reports %s and only a confirmed retirement can finish positively', async fault => {
       const calls: unknown[] = [], secret = fakeToken('', 'retirement-error')

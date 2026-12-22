@@ -168,6 +168,7 @@ import { hostAgentDirectorBinary, selectAgentDirectorBinary, type BinaryProbe } 
 import { AGENT_DIRECTOR_BINARY_OPTION } from '../ci-live/lib/args.ts'
 import { CODEX_LOGIN_RECOVERY, CODEX_LOGIN_TARGET, assertLiveCodexMounts } from '../ci-live/lib/codex-login.ts'
 import { GUIDED_NATIVE_ROOT } from '../ci-live/lib/guided-setup.ts'
+import { GuidedFailures } from '../ci-live/lib/guided-diagnostics.ts'
 import { CODEX_NATIVE, CODEX_RELEASE, CODEX_VERIFIER } from '../ci-live/lib/codex-scratch.ts'
 import { BOOT_DONE_FILE, bootProblem, bootReached, parseBootDone, type BootRecord } from '../ci-live/lib/container-boot.ts'
 import { HELPERS_PATH, TestContainer } from '../ci-live/lib/container.ts'
@@ -179,6 +180,7 @@ import {
   GUIDED_DRIVER_FILES,
   assertSafeRunArgs,
   assertGuidedContainer,
+  GuidedContainerError,
   BASE_IMAGE,
   buildExecArgs,
   buildImageArgs,
@@ -291,7 +293,7 @@ function expectRefusal(run: () => unknown, message: string) {
 // Compile just these public methods. Importing the runtime would load the browser.
 function containerMethods(home: string, overrides: Record<string, unknown> = {}) {
   const source = code('runtime/container-run.ts')
-  const methods = ['pack', 'start', 'restart'].map(name => {
+  const methods = ['pack', 'start', 'restart', 'verifyGuided'].map(name => {
     const at = source.indexOf('async ' + name + '(')
     const body = source.slice(...balancedAfter(source, name === 'start' ? source.indexOf('Promise<TestContainer>', at) : at, '{', '}'))
     return 'async function ' + name + '(options) {' + body + '}'
@@ -299,11 +301,11 @@ function containerMethods(home: string, overrides: Record<string, unknown> = {})
   const bindings = { homedir: () => home, tmpdir: () => home, join, mkdtempSync, rmSync, chmodSync, NotRunnableError,
     packDirectory, packedTarballName, withPackedTarball, assertLiveBuildInputs, assertLiveCredentials, TestContainer,
     CONTAINER_CREDENTIALS_DIR, CONTAINER_TARBALL, CONTAINER_OWNER_LABEL_KEY, CONTAINER_MEMORY, CONTAINER_PIDS_LIMIT,
-    CODEX_LOGIN_TARGET, assertLiveCodexMounts, buildRunArgs, assertSafeRunArgs,
+    CODEX_LOGIN_TARGET, CODEX_LOGIN_RECOVERY, GuidedContainerError, assertGuidedContainer, assertLiveCodexMounts, buildRunArgs, assertSafeRunArgs,
     assertSeparateLiveInputs: (selected: string, paths: string[]) => assertSeparateLiveInputs(selected, paths, join(home, '.codex')),
     ...overrides }
   const js = new Bun.Transpiler({ loader: 'ts' }).transformSync(methods.join('\n'))
-  return new Function(...Object.keys(bindings), js + '; return { pack, start, restart }')(...Object.values(bindings))
+  return new Function(...Object.keys(bindings), js + '; return { pack, start, restart, verifyGuided }')(...Object.values(bindings))
 }
 
 describe('F8 explicit live build inputs', () => {
@@ -665,6 +667,25 @@ describe('live non-login mounts', () => {
         expect(f.logs).toEqual([])
       }
     })
+
+  test.each(['invalid ID', 'timeout'] as const)('a post-admission %s poisons the login with a verification site before inspection', async fault => {
+    const f = livePack(), { tarball } = await f.allowed(f.pack()), failures = new GuidedFailures()
+    let poisoned = 0, verified = 0
+    const context = Object.assign(f.context, { guidedFailures: failures })
+    context.verifyGuided = async () => { verified++ }
+    context.docker.run = async () => ({ code: 0, stdout: fault === 'invalid ID' ? fakeToken('', 'bad-container-ID') : 'a'.repeat(64),
+      stderr: '', timedOut: fault === 'timeout' })
+    const login = { source: f.source, model: 'fixture', hostConfigKeys: '[]', fail() { poisoned++; throw new Error(CODEX_LOGIN_RECOVERY) } }
+    const error = await expectRejection(containerMethods(root).start.call(context,
+      { tarball, credentialsDir: f.credentialsDir, withClaude: false, codex: login }))
+    expect(String(error)).toBe('Error: ' + CODEX_LOGIN_RECOVERY)
+    expect(poisoned).toBe(1)
+    expect(verified).toBe(0)
+    expect('guided' in context).toBe(false)
+    const details = failures.takeDetails([])
+    expect(details).toEqual(['first-failure: login=container-verification'])
+    assertNoLeak({ error, details, logs: f.logs, calls: f.calls })
+  })
 })
 
 describe('buildRunArgs and assertSafeRunArgs', () => {
@@ -674,6 +695,45 @@ describe('buildRunArgs and assertSafeRunArgs', () => {
   const options = `rw,nosuid,nodev,exec,mode=0700,uid=${process.getuid!()},gid=${process.getgid!()}`
   const labels = { 'cscb-live': '1', 'cscb-live-owner': '4242', 'cscb.codex-login': 'true' }
   const guided = () => buildRunArgs(runSpec({ codex: true, mounts, labels: { ...runSpec().labels, 'cscb.codex-login': 'true' } }))
+
+  test.each(['clean', 'wrapper refusal', 'timeout', 'stderr', 'transport', 'malformed', 'mount mismatch', 'postcheck'] as const)(
+    'post-admission verification retains the first safe site after %s', async fault => {
+      const id = 'a'.repeat(64), secret = fakeToken('', 'verification-error'), failures = new GuidedFailures()
+      const calls: unknown[] = [], events: string[] = []
+      const inspection = [{ Id: id, Config: { Labels: { ...labels, 'cscb-live-owner': String(process.pid) } }, State: { Running: true },
+        Mounts: mounts.map(m => ({ Type: 'bind', Source: m.source, Destination: m.target, RW: !m.readOnly })),
+        HostConfig: { Tmpfs: { [scratch]: options } } }]
+      if (fault === 'mount mismatch') inspection[0]!.Mounts[2]!.Source = '/private/' + secret
+      const login = {
+        postcheck() {
+          events.push('postcheck')
+          if (fault === 'postcheck') { failures.login('host-identity-or-bytes'); throw new Error(secret) }
+        },
+        fail() { events.push('poison'); throw new Error(CODEX_LOGIN_RECOVERY) },
+      }
+      const context = { guided: { id, mounts, login }, guidedFailures: failures, repoRoot: '/fixture/repo',
+        async host(...args: unknown[]) {
+          calls.push(args)
+          if (fault === 'transport') throw new Error(secret)
+          return { code: fault === 'wrapper refusal' ? 1 : 0, timedOut: fault === 'timeout',
+            stderr: fault === 'stderr' ? secret : '', stdout: fault === 'malformed' ? secret : JSON.stringify(inspection) }
+        } }
+      const operation = containerMethods('/fixture').verifyGuided.call(context)
+      const result = fault === 'clean' ? await operation : await expectRejection(operation)
+      const details = failures.takeDetails([])
+      if (fault === 'clean') {
+        expect(result).toBe(context.guided)
+        expect(events).toEqual(['postcheck'])
+        expect(details).toEqual([])
+      } else {
+        expect(String(result)).toBe('Error: ' + CODEX_LOGIN_RECOVERY)
+        expect(events).toEqual(fault === 'postcheck' ? ['postcheck', 'poison'] : ['poison'])
+        expect(details).toEqual([`first-failure: login=${fault === 'mount mismatch' ? 'mount' : fault === 'postcheck' ? 'host-identity-or-bytes' : 'container-verification'}`])
+        expect(JSON.stringify({ details, error: String(result) }).includes(secret)).toBe(false)
+      }
+      expect(calls).toEqual([[['bun', 'scripts/safe-docker-inspect.ts', 'docker', 'container', 'inspect', id], 30_000, context.repoRoot]])
+      assertNoLeak({ details, calls, events, error: fault === 'clean' ? undefined : result })
+    })
 
   test('Guided Setup adds only the leased login, private executable tmpfs, core limit and survivor label', () => {
     const args = guided(), ordinary = buildRunArgs(runSpec())
@@ -1980,14 +2040,20 @@ function guidedInspectionProblems(source: string) {
   if (start < 0) return ['Guided inspection']
   const body = text.slice(...balancedAfter(text, start, '{', '}')).replace(/\s+/g, ' ').trim()
   const expected = `const g = this.guided
-    if (!g) throw new Error(CODEX_LOGIN_RECOVERY)
+    if (!g) {
+      this.guidedFailures.login('container-verification')
+      throw new Error(CODEX_LOGIN_RECOVERY)
+    }
     try {
       const r = await this.host(['bun', 'scripts/safe-docker-inspect.ts', 'docker', 'container', 'inspect', g.id], 30_000, this.repoRoot)
       if (r.timedOut || r.code !== 0 || r.stderr) throw new Error()
       assertGuidedContainer(r.stdout, g.id, g.mounts)
       g.login.postcheck()
       return g
-    } catch { return g.login.fail() }`.replace(/\s+/g, ' ').trim()
+    } catch (error) {
+      this.guidedFailures.login(error instanceof GuidedContainerError ? error.site : 'container-verification')
+      return g.login.fail()
+    }`.replace(/\s+/g, ' ').trim()
   return body === expected ? [] : ['Guided inspection']
 }
 
@@ -2125,7 +2191,7 @@ function guidedNativeDiagnosticProblems(source: string): string[] {
   sequence('executable dispatch', entryTry?.tryBlock, [
     "const phase = process.argv[2] ?? ''", "phase === 'serve'", 'const driver = createGuidedNative()',
     'serveGuidedSession(driver.run, driver.stop)', "if (![...GUIDED_PHASES, 'diagnostics', 'seal'].includes(phase)) throw safeFailure()",
-    'const result = await callGuidedSession(phase, await Bun.stdin.text())', 'console.log(result.text)', 'if (!result.ok) process.exitCode = 1',
+    'const result = await callGuidedSession(phase, await Bun.stdin.text())', 'console.log(result.text)', 'process.exitCode = guidedClientExitCode(result)',
   ])
   const control = body('control')?.statements.find(ts.isReturnStatement)?.expression
   const controlOptions = control && ts.isCallExpression(control) && text(control.expression) === 'guidedAgent' ? control.arguments[0] : undefined
@@ -2165,7 +2231,10 @@ function guidedNativeDiagnosticProblems(source: string): string[] {
     mkdirSync(join(dirname(spec.home), \`guard-\${tag}\`), { mode: 0o700 })
     if (tag === 'bot') login.prepare(botLogin)
     else if (spec.agent === 'codex') login.prepare(wizardLogin)
-    else wizardLogin.guard.check('prepare')
+    else {
+      try { wizardLogin.guard.check('prepare') }
+      catch (error) { login.recordFailure('scratch-guard'); throw error }
+    }
   }`)
   exact('cleanup dispatch checkpoint', body('cleanup'), `{
     await stopWriter('bot')
@@ -2366,7 +2435,7 @@ describe('runner wiring (source audit of ci-live/)', () => {
     ['fresh proof response', 'nonce: s.nonce, codex,', 'nonce: s.nonce, codex: state.codex,', 'fresh Codex response'],
     ['finish response', 'await finish(spec, state, input.replies ?? [])', 'state', 'finish dispatch checkpoint'],
     ['executable evidence forwarding', 'console.log(result.text)', '', 'executable dispatch'],
-    ['executable error code forwarding', 'if (!result.ok) process.exitCode = 1', '', 'executable dispatch'],
+    ['executable error code forwarding', 'process.exitCode = guidedClientExitCode(result)', 'process.exitCode = 1', 'executable dispatch'],
     ['failure envelope evidence', "'operation_failed', ...evidence", "'operation_failed'", 'native failure envelope'],
     ['failure envelope skill code', "? 'skill_unavailable' : 'operation_failed'", "? 'operation_failed' : 'operation_failed'", 'native failure envelope'],
     ['failure before cleanup', 'await scenario.cleanup()\n        if (!uncertified', 'if (!uncertified', 'native failure envelope'],
@@ -2562,7 +2631,8 @@ describe('runner wiring (source audit of ci-live/)', () => {
     expectInOrder(text.slice(text.indexOf('private async verifyGuided(')), [
       "['bun', 'scripts/safe-docker-inspect.ts', 'docker', 'container', 'inspect', g.id], 30_000, this.repoRoot)",
       'if (r.timedOut || r.code !== 0 || r.stderr) throw new Error()', 'assertGuidedContainer(r.stdout, g.id, g.mounts)', 'g.login.postcheck()',
-      'catch { return g.login.fail() }', 'async connectGuided(', 'const { login, id } = await this.verifyGuided()',
+      "this.guidedFailures.login(error instanceof GuidedContainerError ? error.site : 'container-verification')",
+      'return g.login.fail()', 'async connectGuided(', 'const { login, id } = await this.verifyGuided()',
       'return serveCodexLogin(login, GUIDED_NATIVE_ROOT, {', "['top', id, '-eo', 'pid,uid,comm']",
       'if (r.timedOut || r.code !== 0) throw new Error(CODEX_LOGIN_RECOVERY)', 'return codexLoginPids(r.stdout)',
       "['logs', this.guided?.id ?? this.name]", 'if (this.guided && (r.code !== 0 || r.timedOut)) throw new Error(CODEX_LOGIN_RECOVERY)',
@@ -3069,7 +3139,9 @@ describe('runner wiring (source audit of ci-live/)', () => {
       'buildRunArgs({', 'assertSafeRunArgs(args, homedir())', 'this.starting.start(preflight,',
     ])
     expect(spec).toContain('codex: options.codex !== undefined')
-    expectInOrder(text.slice(run), ['if (options.codex) {', 'const id = r.stdout.trim()', 'if (r.timedOut || !/^[0-9a-f]{64}$/.test(id)) options.codex.fail()', 'this.guided = { id, mounts, login: options.codex }', 'await this.verifyGuided()'])
+    expectInOrder(text.slice(run), ['if (options.codex) {', 'const id = r.stdout.trim()',
+      'if (r.timedOut || !/^[0-9a-f]{64}$/.test(id)) {', "this.guidedFailures.login('container-verification')",
+      'options.codex.fail()', 'this.guided = { id, mounts, login: options.codex }', 'await this.verifyGuided()'])
     expect([spec.includes('mounts,'), spec.includes('/test-results')]).toEqual([true, false])
     expect(text.includes('new DockerCli(spawn, minimalChildEnv(process.env))')).toBe(true)
     expect(runnerSources().filter((p) => /\bbuildRunArgs\(/.test(stripComments(readFileSync(p, 'utf-8')))).map((p) => relative(CI_LIVE, p)).sort()).toEqual([

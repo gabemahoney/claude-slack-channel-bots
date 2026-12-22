@@ -11,6 +11,30 @@ const MIN_CODEX_TOKEN_LENGTH = 16
 const PRIVATE_OPEN = constants.O_NOFOLLOW | constants.O_NONBLOCK | 0o2000000 // Linux O_CLOEXEC
 export const TMPFS_MAGIC = 0x01021994
 
+// This helper also ships on its own in the integration runner. Keep its
+// part of the diagnostic vocabulary here, with no new runtime dependencies.
+export const CODEX_LOGIN_FAILURE_SITES = [
+  'separation', 'config', 'lock', 'initial-read', 'host-identity-or-bytes',
+  'link-count', 'mode', 'stamp', 'json-or-grant', 'history', 'mount',
+  'write-back', 'scratch-home', 'container-verification',
+] as const
+type LoginSite = typeof CODEX_LOGIN_FAILURE_SITES[number]
+type ReportLoginFailure = (site: LoginSite) => void
+
+function firstLoginFailure(sink?: ReportLoginFailure): ReportLoginFailure {
+  let reported = false
+  return site => {
+    if (reported) return
+    reported = true
+    try { sink?.(site) } catch { /* diagnostics must never replace the refusal */ }
+  }
+}
+
+function atLoginSite<T>(report: ReportLoginFailure | undefined, site: LoginSite, use: () => T): T {
+  try { return use() }
+  catch (error) { report?.(site); throw error }
+}
+
 // The login and staging directories need not exist yet. Resolve through
 // their deepest existing ancestor, refusing dangling links and I/O errors.
 function physicalPath(path: string) {
@@ -33,8 +57,9 @@ function pathForms(path: string) {
   return new Set([lexical, physicalPath(path), physicalPath(lexical)])
 }
 
-export function refuseLoginInBuildInputs(loginHome: string, inputRoots: readonly string[]): { ok: true } | { ok: false; reason: string } {
-  const refused = { ok: false as const, reason: 'Codex login home must be separate from all build inputs.' }
+export function refuseLoginInBuildInputs(loginHome: string, inputRoots: readonly string[]):
+    { ok: true } | { ok: false; reason: string; site: 'separation' | 'link-count' } {
+  const refused = { ok: false, reason: 'Codex login home must be separate from all build inputs.', site: 'separation' } as const
   const contains = (root: string, path: string) => {
     const part = relative(root, path)
     return part !== '..' && !part.startsWith('..' + sep)
@@ -44,7 +69,8 @@ export function refuseLoginInBuildInputs(loginHome: string, inputRoots: readonly
     // This preflight also runs without a lease. Never open a login here.
     for (const home of homes) {
       const leaf = lstatSync(join(home, 'auth.json'), { throwIfNoEntry: false })
-      if (leaf && (!leaf.isFile() || leaf.nlink !== 1)) return refused
+      if (leaf && !leaf.isFile()) return refused
+      if (leaf && leaf.nlink !== 1) return { ...refused, site: 'link-count' }
     }
     for (const root of inputRoots) {
       for (const input of pathForms(root)) {
@@ -64,24 +90,31 @@ export interface LoginRead {
   readonly stamp?: string
 }
 
-function requireSafe(ok: unknown): asserts ok {
-  if (!ok) throw new Error(CODEX_LOGIN_RECOVERY)
+function requireSafe(ok: unknown, report?: ReportLoginFailure, site?: LoginSite): asserts ok {
+  if (!ok) {
+    if (site) report?.(site)
+    throw new Error(CODEX_LOGIN_RECOVERY)
+  }
 }
 
 function sameFile(a: { dev: number; ino: number }, b: { dev: number; ino: number }) {
   return a.dev === b.dev && a.ino === b.ino
 }
 
-function checkFile(st: Stats, uid: number) {
+function checkFile(st: Stats, uid: number, report?: ReportLoginFailure) {
   requireSafe(Number.isSafeInteger(st.dev) && Number.isSafeInteger(st.ino)
-    && st.isFile() && !st.isSymbolicLink() && st.nlink === 1 && st.uid === uid
-    && (st.mode & 0o7777) === 0o600 && st.size <= MAX_LOGIN_BYTES)
+    && st.isFile() && !st.isSymbolicLink())
+  requireSafe(st.nlink === 1, report, 'link-count')
+  requireSafe(st.uid === uid)
+  requireSafe((st.mode & 0o7777) === 0o600, report, 'mode')
+  requireSafe(st.size <= MAX_LOGIN_BYTES)
 }
 
-function checkStable(before: Stats, after: Stats) {
-  checkFile(after, before.uid)
-  requireSafe(sameFile(before, after) && before.size === after.size
-    && before.ctimeMs === after.ctimeMs && before.mtimeMs === after.mtimeMs)
+function checkStable(before: Stats, after: Stats, report?: ReportLoginFailure) {
+  checkFile(after, before.uid, report)
+  requireSafe(sameFile(before, after))
+  requireSafe(before.size === after.size
+    && before.ctimeMs === after.ctimeMs && before.mtimeMs === after.mtimeMs, report, 'stamp')
 }
 
 // JSON.parse validates syntax but discards earlier members and can decode
@@ -182,17 +215,19 @@ type RetainSecrets = (values: readonly string[]) => void
 function loginJson(bytes: Buffer, retainRejected?: RetainSecrets) {
   const json = parseCredentialObject(bytes)
   const values = new Set<string>()
-  // Even a rejected rotation can already have appeared in buffered output.
-  if (!collectTokens(json, values)) {
+  try {
+    requireSafe(collectTokens(json, values))
+    const active = generation(json)
+    if ('other_sessions' in json) {
+      requireSafe(active.mode === 'chatgpt' && Array.isArray(json.other_sessions))
+      for (const other of json.other_sessions) requireSafe(generation(other).mode === 'chatgpt' && !('other_sessions' in other))
+    }
+    return { json, values }
+  } catch (error) {
+    // Even a rejected active or saved grant can match buffered output.
     retainRejected?.([...values])
-    throw new Error(CODEX_LOGIN_RECOVERY)
+    throw error
   }
-  const active = generation(json)
-  if ('other_sessions' in json) {
-    requireSafe(active.mode === 'chatgpt' && Array.isArray(json.other_sessions))
-    for (const other of json.other_sessions) requireSafe(generation(other).mode === 'chatgpt' && !('other_sessions' in other))
-  }
-  return { json, values }
 }
 
 // Compare the actual grants, independently of whitespace, member order,
@@ -219,9 +254,9 @@ function advance(history: Generation[], read: LoginRead) {
 function stampOf(stat: import('node:fs').BigIntStats) {
   return [stat.dev, stat.ino, stat.size, stat.ctimeNs, stat.mtimeNs].join(':')
 }
-function stampAt(path: string, fd: number) {
+function stampAt(path: string, fd: number, report?: ReportLoginFailure) {
   const stamp = stampOf(fstatSync(fd, { bigint: true }))
-  requireSafe(stamp === stampOf(lstatSync(path, { bigint: true })))
+  requireSafe(stamp === stampOf(lstatSync(path, { bigint: true })), report, 'stamp')
   return stamp
 }
 
@@ -255,34 +290,35 @@ export function readCodexConfig(path: string, limit: number): string {
   } catch { throw new Error(CODEX_CONFIG_UNAVAILABLE) }
 }
 
-function readOpened(path: string, fd: number, uid: number, retainRejected?: RetainSecrets) {
+function readOpened(path: string, fd: number, uid: number, retainRejected?: RetainSecrets, report?: ReportLoginFailure) {
   const before = fstatSync(fd)
-  checkFile(before, uid)
-  checkStable(before, lstatSync(path))
-  const stamp = stampAt(path, fd)
+  checkFile(before, uid, report)
+  checkStable(before, lstatSync(path), report)
+  const stamp = stampAt(path, fd, report)
   const bytes = readExactBytes(fd, before.size)
-  checkStable(before, fstatSync(fd))
-  checkStable(before, lstatSync(path))
+  checkStable(before, fstatSync(fd), report)
+  checkStable(before, lstatSync(path), report)
   const identity = { dev: before.dev, ino: before.ino, uid, mode: before.mode & 0o7777 }
-  requireSafe(stampAt(path, fd) === stamp)
-  return { identity, bytes, json: loginJson(bytes, retainRejected).json, stamp }
+  requireSafe(stampAt(path, fd, report) === stamp, report, 'stamp')
+  const json = atLoginSite(report, 'json-or-grant', () => loginJson(bytes, retainRejected).json)
+  return { identity, bytes, json, stamp }
 }
 
-function withLogin<T>(path: string, uid: number, access: number, use: (fd: number) => T) {
+function withLogin<T>(path: string, uid: number, access: number, use: (fd: number) => T, report?: ReportLoginFailure) {
   const entry = lstatSync(path)
-  checkFile(entry, uid)
+  checkFile(entry, uid, report)
   const fd = openSync(path, PRIVATE_OPEN | access)
   try {
-    checkStable(entry, fstatSync(fd))
+    checkStable(entry, fstatSync(fd), report)
     return use(fd)
   } finally { closeSync(fd) }
 }
 
 /** Only for private verification and scans. Enumerating the result must not
  * copy the credential into a report or the text of a failed assertion. */
-export function readCodexLogin(path: string, uid = process.getuid!(), retainRejected?: RetainSecrets): LoginRead {
+export function readCodexLogin(path: string, uid = process.getuid!(), retainRejected?: RetainSecrets, report?: ReportLoginFailure): LoginRead {
   try {
-    const read = withLogin(path, uid, constants.O_RDONLY, fd => readOpened(path, fd, uid, retainRejected))
+    const read = withLogin(path, uid, constants.O_RDONLY, fd => readOpened(path, fd, uid, retainRejected, report), report)
     return privateRead(read)
   } catch { throw new Error(CODEX_LOGIN_RECOVERY) }
 }
@@ -443,27 +479,28 @@ export interface LoginControl {
 
 /** Keep the comparison and the write on a single descriptor, opened without
  * truncation. On an interrupted write the file may need human recovery. */
-function persist(mount: string, current: LoginIdentity, baseline: () => Buffer, replacement: Buffer, io: LoginIO, retain: RetainSecrets) {
+function persist(mount: string, current: LoginIdentity, baseline: () => Buffer, replacement: Buffer,
+    io: LoginIO, retain: RetainSecrets, report: ReportLoginFailure) {
   withLogin(mount, current.uid, constants.O_RDWR, fd => {
-    const before = readOpened(mount, fd, current.uid, retain)
+    const before = readOpened(mount, fd, current.uid, retain, report)
     const expected = baseline()
-    requireSafe(sameFile(current, before.identity) && expected.equals(before.bytes))
+    requireSafe(sameFile(current, before.identity) && expected.equals(before.bytes), report, 'mount')
     if (expected.equals(replacement)) return
     writeAll(io, fd, replacement)
     io.truncate(fd, replacement.length)
     io.sync(fd)
-    const saved = readOpened(mount, fd, current.uid, retain)
+    const saved = readOpened(mount, fd, current.uid, retain, report)
     requireSafe(sameFile(current, saved.identity) && replacement.equals(saved.bytes))
-  })
+  }, report)
 }
 
-function restore(path: string, uid: number, expected: Buffer, io: LoginIO) {
+function restore(path: string, uid: number, expected: Buffer, io: LoginIO, report: ReportLoginFailure) {
   absent(path)
   const fd = openSync(path, PRIVATE_OPEN | constants.O_CREAT | constants.O_EXCL | constants.O_RDWR, 0o600)
   try {
-    checkFile(fstatSync(fd), uid)
+    checkFile(fstatSync(fd), uid, report)
     writeAll(io, fd, expected)
-    requireSafe(readOpened(path, fd, uid).bytes.equals(expected))
+    requireSafe(readOpened(path, fd, uid, undefined, report).bytes.equals(expected))
   } finally { closeSync(fd) }
 }
 
@@ -472,6 +509,7 @@ function createSession(volume: LoginVolume, io: LoginIO, lease: {
   identity: LoginIdentity
   history: Generation[]
   retain: RetainSecrets
+  report: ReportLoginFailure
   baseline(): Buffer
   observe(read: LoginRead): Buffer
   commit(bytes: Buffer): void
@@ -480,25 +518,28 @@ function createSession(volume: LoginVolume, io: LoginIO, lease: {
 }): LoginSession {
   let active: ActiveHome | undefined
   const uid = lease.identity.uid
+  const { report } = lease
   const checkedHome = (dir: string, present: boolean) => checkPinnedHome(dir, present, volume._fsType)
   function verifyMount(stamp?: string) {
-    const read = readCodexLogin(volume.mount, uid, lease.retain)
-    requireSafe(stamp === undefined || stamp === read.stamp)
+    const read = atLoginSite(report, 'mount', () => readCodexLogin(volume.mount, uid, lease.retain, report))
+    requireSafe(stamp === undefined || stamp === read.stamp, report, 'stamp')
     const expected = lease.baseline()
-    requireSafe(sameFile(lease.identity, read.identity) && lease.observe(read).equals(expected))
+    requireSafe(sameFile(lease.identity, read.identity) && lease.observe(read).equals(expected), report, 'mount')
     return expected
   }
   function inHome(name: string, use: (dir: string, path: string) => void) {
-    const { dir, close } = volume.home(name)
-    try { use(dir, join(dir, 'auth.json')) } finally { close() }
+    atLoginSite(report, 'scratch-home', () => {
+      const { dir, close } = volume.home(name)
+      try { use(dir, join(dir, 'auth.json')) } finally { close() }
+    })
   }
   function check(name: string, dir: string, path: string, stamp?: string) {
     requireSafe(active && active.name === name && sameFile(active.identity, checkedHome(dir, true)))
-    const read = readCodexLogin(path, uid, lease.retain)
+    const read = readCodexLogin(path, uid, lease.retain, report)
     requireSafe(read.identity.dev === active.identity.dev && sameFile(active.identity, checkedHome(dir, true)))
-    requireSafe(stamp === undefined || stamp === read.stamp)
+    requireSafe(stamp === undefined || stamp === read.stamp, report, 'stamp')
     const bytes = lease.observe(read)
-    advance(lease.history, read)
+    atLoginSite(report, 'history', () => advance(lease.history, read))
     return bytes
   }
   const session: LoginSession = {
@@ -509,7 +550,7 @@ function createSession(volume: LoginVolume, io: LoginIO, lease: {
         absent(path)
         const expected = verifyMount()
         active = { name, identity }
-        restore(path, uid, expected, io)
+        restore(path, uid, expected, io, report)
         requireSafe(check(name, dir, path).equals(expected))
       }))
     },
@@ -529,7 +570,8 @@ function createSession(volume: LoginVolume, io: LoginIO, lease: {
         requireSafe(stopped() === true)
         inHome(name, (dir, path) => {
           const replacement = check(name, dir, path)
-          persist(volume.mount, lease.identity, lease.baseline, replacement, io, lease.retain)
+          atLoginSite(report, 'write-back', () =>
+            persist(volume.mount, lease.identity, lease.baseline, replacement, io, lease.retain, report))
           lease.commit(replacement)
           verifyMount()
           requireSafe(check(name, dir, path).equals(replacement))
@@ -557,7 +599,9 @@ function createSession(volume: LoginVolume, io: LoginIO, lease: {
 export function createLoginControl(options: {
   uid: number; initial: LoginRead; host(retainRejected: RetainSecrets): LoginRead; unlock(): void
   retain?: RetainSecrets
+  onFailure?: ReportLoginFailure
 }): LoginControl {
+  const report = firstLoginFailure(options.onFailure)
   const values = new Set<string>()
   const identity = { ...options.initial.identity }
   const history: Generation[] = []
@@ -574,16 +618,19 @@ export function createLoginControl(options: {
   }
   function observe(read: LoginRead) {
     const { bytes } = read
-    requireSafe(read.identity.uid === options.uid && read.identity.mode === 0o600
-      && Number.isSafeInteger(read.identity.dev) && Number.isSafeInteger(read.identity.ino) && Buffer.isBuffer(bytes))
-    retain(loginJson(bytes, retain).values)
+    requireSafe(read.identity.uid === options.uid)
+    requireSafe(read.identity.mode === 0o600, report, 'mode')
+    requireSafe(Number.isSafeInteger(read.identity.dev) && Number.isSafeInteger(read.identity.ino) && Buffer.isBuffer(bytes))
+    retain(atLoginSite(report, 'json-or-grant', () => loginJson(bytes, retain).values))
     return bytes
   }
   let expected: Buffer
-  try { expected = Buffer.from(observe(options.initial)) } catch { return fail() }
+  try { expected = Buffer.from(observe(options.initial)) } catch { report('initial-read'); return fail() }
   function checkHost(bytes: Buffer) {
-    const read = options.host(retain)
-    requireSafe(observe(read).equals(bytes) && sameFile(identity, read.identity))
+    atLoginSite(report, 'host-identity-or-bytes', () => {
+      const read = options.host(retain)
+      requireSafe(observe(read).equals(bytes) && sameFile(identity, read.identity))
+    })
   }
   function guard<T>(use: () => T): T {
     if (released) throw new Error('Codex login lease has been released')
@@ -597,7 +644,7 @@ export function createLoginControl(options: {
       checkHost(expected)
       requireSafe(await io.scan() === true && !failed)
       released = true
-      options.unlock()
+      atLoginSite(report, 'lock', () => options.unlock())
     } catch { fail() }
   }
   return {
@@ -615,7 +662,7 @@ export function createLoginControl(options: {
       requireSafe(!current)
       checkHost(expected)
       current = createSession(volume, { ...realIO, ...io }, {
-        identity, history, observe, retain,
+        identity, history, observe, retain, report,
         baseline() { checkHost(expected); return expected },
         commit(bytes) { checkHost(bytes); expected = bytes },
         run: (session, action) => guard(() => { requireSafe(current === session); action() }),
@@ -658,7 +705,7 @@ export interface CodexLock {
 }
 export interface CodexLoginDeps {
   readConfig(path: string): string
-  readLogin(path: string, retainRejected?: RetainSecrets): LoginRead
+  readLogin(path: string, retainRejected?: RetainSecrets, report?: ReportLoginFailure): LoginRead
   resolveLogin(path: string): string
   openLock(path: string): CodexLock
   now(): number
@@ -705,7 +752,7 @@ export function createCodexAdmission(root: string, parser: ConfigParser, unsafe:
 
   function realCodexLoginDeps(openLock: CodexLoginDeps['openLock']): CodexLoginDeps {
     return { readConfig: path => readCodexConfig(path, parser.CODEX_CONFIG_MAX_BYTES),
-      readLogin: (path, retainRejected) => readCodexLogin(path, undefined, retainRejected),
+      readLogin: (path, retainRejected, report) => readCodexLogin(path, undefined, retainRejected, report),
       resolveLogin: realpathSync, openLock, now: Date.now, sleep: ms => Bun.sleep(ms) }
   }
 
@@ -723,41 +770,46 @@ export function createCodexAdmission(root: string, parser: ConfigParser, unsafe:
   async function acquireCodexLogin(options: {
     env: Readonly<Record<string, string | undefined>>; uid: number; deps: CodexLoginDeps; cancelled?: () => boolean
     retainSecrets?: RetainSecrets
+    onFailure?: ReportLoginFailure
   }): Promise<CodexLoginLease> {
     const { env, uid, deps } = options
+    const report = firstLoginFailure(options.onFailure)
     const home = env.CODEX_HOME || (env.HOME ? join(env.HOME, '.codex') : '')
-    if (!home) throw new Error('Codex home missing; set CODEX_HOME or HOME')
+    if (!home) { report('config'); throw new Error('Codex home missing; set CODEX_HOME or HOME') }
     const separate = refuseLoginInBuildInputs(home, [process.cwd(), root])
-    if (!separate.ok) throw new Error(separate.reason)
-    const { model, hostConfigKeys } = configProjection(home, deps)
+    if (!separate.ok) { report(separate.site); throw new Error(separate.reason) }
+    const { model, hostConfigKeys } = atLoginSite(report, 'config', () => configProjection(home, deps))
     const path = resolve(home, 'auth.json')
     let lock: CodexLock
-    try { lock = deps.openLock(resolve(home, 'codex-login.lock')) } catch { throw new Error('Could not take the Codex login lock') }
+    try { lock = deps.openLock(resolve(home, 'codex-login.lock')) }
+    catch { report('lock'); throw new Error('Could not take the Codex login lock') }
     let retained = false
     try {
-      await waitForLoginLock(lock, deps, options.cancelled)
+      try { await waitForLoginLock(lock, deps, options.cancelled) }
+      catch (error) { report('lock'); throw error }
       let source: string, control: LoginControl
       try {
         source = deps.resolveLogin(path)
         if (/[,"\u0000-\u001f\u007f]/.test(source)) throw new Error()
         control = createLoginControl({
-          uid, initial: deps.readLogin(path, options.retainSecrets), retain: options.retainSecrets,
+          uid, initial: deps.readLogin(path, options.retainSecrets, report), retain: options.retainSecrets, onFailure: report,
           host(retainRejected) {
             if (deps.resolveLogin(path) !== source) throw new Error()
-            return deps.readLogin(path, retainRejected)
+            return deps.readLogin(path, retainRejected, report)
           },
           unlock: () => lock.release(),
         })
-      } catch { throw new Error(CODEX_LOGIN_RECOVERY) }
+      } catch { report('initial-read'); throw new Error(CODEX_LOGIN_RECOVERY) }
       const projection = model + hostConfigKeys + source
       if (unsafe(projection, control.secretValues())) {
+        report('config')
         throw new Error('Codex login admission refused. The model, key projection or mount path contains a credential.')
       }
       retained = true
       return { model, source, hostConfigKeys, ...control }
     } finally {
       if (!retained) {
-        try { lock.release() } catch { throw new Error(CODEX_LOGIN_RECOVERY) }
+        try { lock.release() } catch { report('lock'); throw new Error(CODEX_LOGIN_RECOVERY) }
       }
     }
   }

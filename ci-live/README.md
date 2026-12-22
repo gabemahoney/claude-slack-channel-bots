@@ -593,6 +593,9 @@ the other path did not run, so exit 1 is expected. Use the
 any phase, turn/limit, wizard AD state and readiness flags reported.
 
 A safety failure alone may replace those details and the state-file notice.
+Even when state is withheld, check the failed row's notes and `run.log` for
+the optional [`first-failure` detail](../docker/README.md#guided-setup-native-pair).
+
 Allow 15 minutes per wizard and 180 seconds per Slack reply (two per path).
 Provisioning, image builds and login add to the pair's 30–60-minute estimate.
 

@@ -17,13 +17,15 @@ const fdPath = (fd: number) => `/proc/self/fd/${fd}`
 const validRoot = (path: string) => /^\/(?:tmp(?:\/[A-Za-z0-9_-]+)*|home\/testuser\/cscb-live\/guided)$/.test(path)
 type Operation = 'activate' | 'observe' | 'finish' | 'seal' | 'fail'
 
-export type CodexBridgeFailureSite =
-  | 'bridge-discovery-cancelled' | 'bridge-discovery-timeout' | 'bridge-discovery-error' | 'bridge-start-refused'
-  | 'bridge-activate-denied' | 'bridge-activate-refused' | 'bridge-finish-missing' | 'bridge-finish-refused'
-  | 'bridge-finish-not-stopped' | 'bridge-observe-refused' | 'bridge-seal-refused' | 'bridge-client-fail'
-  | 'bridge-request-invalid' | 'bridge-request-oversize' | 'bridge-request-closed' | 'bridge-socket-error'
-  | 'bridge-socket-timeout' | 'bridge-unclean-close' | 'bridge-server-error' | 'bridge-server-close'
-  | 'bridge-close-unsealed' | 'bridge-close-incomplete' | 'bridge-close-repeat' | 'bridge-volume-dispose'
+export const CODEX_BRIDGE_FAILURE_SITES = [
+  'bridge-discovery-cancelled', 'bridge-discovery-timeout', 'bridge-discovery-error', 'bridge-start-refused',
+  'bridge-activate-denied', 'bridge-activate-refused', 'bridge-finish-missing', 'bridge-finish-refused',
+  'bridge-finish-not-stopped', 'bridge-observe-refused', 'bridge-seal-refused', 'bridge-client-fail',
+  'bridge-request-invalid', 'bridge-request-oversize', 'bridge-request-closed', 'bridge-socket-error',
+  'bridge-socket-timeout', 'bridge-unclean-close', 'bridge-server-error', 'bridge-server-close',
+  'bridge-close-unsealed', 'bridge-close-incomplete', 'bridge-close-repeat', 'bridge-volume-dispose',
+] as const
+export type CodexBridgeFailureSite = typeof CODEX_BRIDGE_FAILURE_SITES[number]
 type ReportAbort = (site: CodexBridgeFailureSite) => void
 
 /** Only the paths the runner already admitted in its mount inspection.

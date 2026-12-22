@@ -4044,6 +4044,28 @@ any snapshot and collects fresh secrets. Cancellation, failed installation,
 unsafe cleanup or failed collection can leave only the fixed safety failure,
 without a file or notice.
 
+On failure, look for an optional `first-failure` note in the failed row's
+`notes` in `results.json`, the per-check table in `results.md` and `run.log`.
+It records the first safe site for each affected layer: `login`, `bridge`,
+`native` and `phase`, for example
+`first-failure: native=conversation-policy, phase=wizard`.
+
+Admission may report on the `container` row or only in the log before rows
+exist. Sites include `native=scratch-guard` for a scratch refusal and
+`login=container-verification` for post-admission container verification;
+a known mount mismatch reports `login=mount`, and an earlier, more specific
+login site is preserved.
+
+A secret match can replace a site with `unknown` or suppress the line.
+The note can survive withheld state and diagnostic copies; it never
+certifies evidence or permits publication.
+
+Later `cleanup:`, `seal:` and
+`bridge-close: bridge-close-unsealed` notes are separate consequences.
+`seal-cancelled` identifies cancellation during outstanding seal work,
+not a later collection failure. Follow the same
+[recovery instructions](#refusals-and-recovery).
+
 The diagnostic file `RESULTS_DIR/guided-<agent>-<nonce>-state.json`
 (`claude` or `codex`, mode 600, at most 8 KiB) records phase, step, turn/limit,
 readiness, wizard/Bot identities, AD states, timestamps and launch/login proof.
@@ -4264,7 +4286,7 @@ unchanged, but the closing scan checks all published files.
 For Guided Setup, [GuidedClose](../ci-live/lib/guided-close.ts) shares the
 same 15-second urgent or 60-second ordinary budget between raw-scan
 certification and collection. Incomplete certification or timeout permanently
-fails the check and withholds diagnostics. Retirement proceeds promptly
+fails the check and withholds diagnostic copies. Retirement proceeds promptly
 under the lease.
 
 The runner buffers diagnostic copies privately. After verified removal and

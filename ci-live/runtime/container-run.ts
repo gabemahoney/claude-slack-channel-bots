@@ -34,6 +34,7 @@ import { AGENT_DIRECTOR_BINARY_OPTION } from '../lib/args.ts'
 import { BOOT_DONE_FILE, bootProblem, bootReached, parseBootDone, type BootRecord } from '../lib/container-boot.ts'
 import { TestContainer } from '../lib/container.ts'
 import { ContainerStart } from '../lib/container-start.ts'
+import { GuidedFailures } from '../lib/guided-diagnostics.ts'
 import {
   BASE_IMAGE,
   LIVE_IMAGE,
@@ -55,6 +56,7 @@ import {
   type ContainerEnd,
   INSPECT_OWNER_FORMAT,
   assertGuidedContainer,
+  GuidedContainerError,
   type Mount,
   isLiveContainerName,
   liveBuildErrorLines,
@@ -96,6 +98,7 @@ const BOOT_TIMEOUT_MS = 180_000
 const KEPT_STOP_GRACE_S = 10
 
 export class ContainerRun {
+  readonly guidedFailures = new GuidedFailures()
   readonly docker: DockerCli
   readonly name: string
   container: TestContainer | null = null
@@ -299,7 +302,10 @@ export class ContainerRun {
     if (r.code !== 0) throw new Error(`docker run failed (exit ${r.code})`)
     if (options.codex) {
       const id = r.stdout.trim()
-      if (r.timedOut || !/^[0-9a-f]{64}$/.test(id)) options.codex.fail()
+      if (r.timedOut || !/^[0-9a-f]{64}$/.test(id)) {
+        this.guidedFailures.login('container-verification')
+        options.codex.fail()
+      }
       this.guided = { id, mounts, login: options.codex }
       await this.verifyGuided()
     }
@@ -316,19 +322,27 @@ export class ContainerRun {
 
   private async verifyGuided() {
     const g = this.guided
-    if (!g) throw new Error(CODEX_LOGIN_RECOVERY)
+    if (!g) {
+      this.guidedFailures.login('container-verification')
+      throw new Error(CODEX_LOGIN_RECOVERY)
+    }
     try {
       const r = await this.host(['bun', 'scripts/safe-docker-inspect.ts', 'docker', 'container', 'inspect', g.id], 30_000, this.repoRoot)
       if (r.timedOut || r.code !== 0 || r.stderr) throw new Error()
       assertGuidedContainer(r.stdout, g.id, g.mounts)
       g.login.postcheck()
       return g
-    } catch { return g.login.fail() }
+    } catch (error) {
+      // A more specific postcheck site, if any, was already recorded.
+      this.guidedFailures.login(error instanceof GuidedContainerError ? error.site : 'container-verification')
+      return g.login.fail()
+    }
   }
 
   async connectGuided(cancelled: () => boolean, allowActivation: (home: string) => boolean) {
     const { login, id } = await this.verifyGuided()
     return serveCodexLogin(login, GUIDED_NATIVE_ROOT, {
+      onAbort: this.guidedFailures.bridge,
       now: Date.now, sleep: ms => Bun.sleep(ms), cancelled, allowActivation,
       pids: async () => {
         const r = await this.docker.run(['top', id, '-eo', 'pid,uid,comm'], { timeoutMs: 5_000 })

@@ -26,6 +26,7 @@ import { scanGuidedFiles } from '../ci-live/lib/guided-files.ts'
 import { readHostFile, nodeSecureFs, UNSAFE_HOST_FILE } from '../ci-live/lib/secrets.ts'
 import { RunLock, nodeLockDeps } from '../ci-live/lib/run-lock.ts'
 import { stripComments } from './test-helpers/source-audit.ts'
+import { appendGuidedDetails, GuidedFailures } from '../ci-live/lib/guided-diagnostics.ts'
 
 function checkRefusal(error: unknown, message: string, values: readonly string[] = []) {
   assertNoLeak(error)
@@ -167,7 +168,7 @@ describe('live Codex login containment', () => {
     expect(f.events.includes('refresh')).toBe(false)
     expect(f.events.includes('diagnostics')).toBe(false)
     expect(close.complete()).toBe(false)
-    expect(String(error)).toContain(CODEX_LOGIN_RECOVERY)
+    checkRefusal(error, CODEX_LOGIN_RECOVERY)
     assertNoLeak({ error, events: f.events })
   })
 
@@ -212,7 +213,7 @@ describe('live Codex login containment', () => {
   })
   const roots: string[] = []
   afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
-  function root() { const path = mkdtempSync(join(tmpdir(), 'guided-login-')); roots.push(path); return path }
+  function root() { const path = mkdtempSync(join(tmpdir(), 'guided-login-')); chmodSync(path, 0o700); roots.push(path); return path }
 
   test('the real bounded reader rejects symlinks, malformed and oversized fixture logins without leaking bytes', () => {
     const dir = root(), path = join(dir, 'auth.json'), secret = fakeToken(BOT_TOKEN_PREFIX, 'access-readerz')
@@ -264,7 +265,7 @@ describe('live Codex login containment', () => {
   // host path and compares it with the mounted descriptor on every handoff.
   function files() {
     const dir = root(), host = join(dir, 'auth.json'), wizard = join(dir, 'wizard'), bot = join(dir, 'bot')
-    const events: string[] = [], known = new Set<string>()
+    const events: string[] = [], known = new Set<string>(), failures = new GuidedFailures()
     const original = fakeToken('', 'access-g1z'), refreshed = fakeToken('', 'access-g3z'), interim = fakeToken('', 'access-g2z')
     checkDistinct([original, interim, refreshed].flatMap(t => Object.values(grant(t).tokens)))
     const bytes = (token: string) => Buffer.from(JSON.stringify(grant(token)) + '\n')
@@ -276,7 +277,7 @@ describe('live Codex login containment', () => {
       tryLock: () => ({ kind: 'taken' }), release() { events.push('release') },
     }))
     const read = deps.readLogin
-    deps.readLogin = (path, retainRejected) => { events.push('read'); return read(path, retainRejected) }
+    deps.readLogin = (path, retainRejected, report) => { events.push('read'); return read(path, retainRejected, report) }
     const retain = (values: readonly string[]) => values.forEach(v => known.add(v))
     const volume = { mount: host, home: (dir: string) => ({ dir, close() {} }), _fsType: () => TMPFS_MAGIC }
     const io: LoginIO = {
@@ -302,12 +303,12 @@ describe('live Codex login containment', () => {
       renameSync(path + '.new', path)
     }
     async function acquire(home = dir) {
-      const login = await acquireCodexLogin({ env: { HOME: dir, CODEX_HOME: home }, uid: process.getuid!(), deps, retainSecrets: retain })
+      const login = await acquireCodexLogin({ env: { HOME: dir, CODEX_HOME: home }, uid: process.getuid!(), deps, retainSecrets: retain, onFailure: failures.login })
       const lease = new LiveCodexLease(login, retain)
       assertNoLeak({ publicLease: JSON.stringify(lease), projected: JSON.stringify(readCodexLogin(host)) })
       return { lease, login }
     }
-    return { dir, host, inode, wizard, bot, auth, deps, acquire, volume, io, close, events, known, replace, bytes, original, refreshed, interim }
+    return { dir, host, inode, wizard, bot, auth, deps, acquire, volume, io, close, events, known, replace, bytes, original, refreshed, interim, failures }
   }
 
   function refused(action: () => void, message = CODEX_LOGIN_RECOVERY, values: readonly string[] = []) {
@@ -315,6 +316,38 @@ describe('live Codex login containment', () => {
     try { action() } catch (e) { error = e }
     checkRefusal(error, message, values)
   }
+
+  test.each(['mode', 'link-count'] as const)('first-failure admission %s keeps the bounded reader refusal unchanged', site => {
+    const f = files()
+    if (site === 'mode') chmodSync(f.host, 0o640)
+    else linkSync(f.host, f.host + '.other')
+    refused(() => readCodexLogin(f.host, process.getuid!(), undefined, f.failures.login))
+    const details = f.failures.takeDetails([...f.known])
+    expect(details).toEqual([`first-failure: login=${site}`])
+    expect(f.events).toEqual([])
+    assertNoLeak({ details, events: f.events })
+  })
+
+  test.each((['active', 'saved'] as const).flatMap(scope =>
+    (['whole field', 'label'] as const).map(shape => [scope, shape] as const)))(
+    'rejected %s grant retains its %s collision before emitting admission details', async (scope, shape) => {
+      const f = files(), collision = shape === 'whole field' ? 'login=json-or-grant' : 'json-or-grant'
+      const rejected = { tokens: shape === 'whole field' ? { refresh_token: collision } : { account_id: collision } }
+      const input = scope === 'saved' ? { ...grant(f.original), other_sessions: [rejected] } : rejected
+      writeFileSync(f.host, JSON.stringify(input))
+      const error = await expectRejection(f.acquire())
+      checkRefusal(error, CODEX_LOGIN_RECOVERY)
+      expect(f.events).toEqual(['read', 'release'])
+      expect(f.known.has(collision)).toBe(true)
+      const row = { notes: [] as string[] }, lines: string[] = []
+      appendGuidedDetails(f.failures.takeDetails([...f.known]), { detail: line => lines.push(line) }, row)
+      const expected = shape === 'whole field' ? [] : ['first-failure: login=unknown']
+      expect(row.notes).toEqual(expected)
+      expect(lines).toEqual(expected)
+      expect(JSON.stringify({ row, lines }).includes(collision)).toBe(false)
+      expect(f.failures.takeDetails([...f.known])).toEqual([])
+      assertNoLeak({ error, row, lines, events: f.events })
+    })
 
   const positions = [
     ...(['access_token', 'refresh_token', 'id_token'] as const).flatMap(key =>
@@ -495,9 +528,14 @@ describe('live Codex login containment', () => {
       if (fault === 'too large') writeFileSync(f.host, Buffer.concat([f.bytes(f.original), Buffer.alloc(1024 * 1024, 32)]))
       const error = await expectRejection(f.acquire())
       assertNoLeak({ error, calls: f.events })
-      expect(String(error)).toContain(['link', 'hardlink', 'directory'].includes(fault)
+      checkRefusal(error, ['link', 'hardlink', 'directory'].includes(fault)
         ? 'Codex login home must be separate from all build inputs.' : CODEX_LOGIN_RECOVERY)
       expect(f.events).toEqual(['link', 'hardlink', 'directory'].includes(fault) ? [] : fault === 'uid' ? ['release'] : ['read', 'release'])
+      const details = f.failures.takeDetails([...f.known])
+      if (fault === 'mode' || fault === 'hardlink') {
+        expect(details).toEqual([`first-failure: login=${fault === 'mode' ? 'mode' : 'link-count'}`])
+      }
+      assertNoLeak(details)
     })
 
   // Review F1: preserve ambiguous bytes until the production reader refuses
@@ -820,7 +858,9 @@ describe('live Codex login containment', () => {
       expect(existsSync(f.auth(home))).toBe(true)
       const error = await expectRejection(lease.finish(f.close))
       expect(f.events).not.toContain('release')
-      assertNoLeak({ error, events: f.events })
+      const details = f.failures.takeDetails([...f.known])
+      expect(details).toEqual(['first-failure: login=history'])
+      assertNoLeak({ error, events: f.events, details })
     })
 
   test('F2 allows forward A to B to C and repeated observations without advancing history from the mount', async () => {
@@ -984,6 +1024,7 @@ describe('live Codex login containment', () => {
       allowActivation: home => fault !== 'forbidden activation' && [f.wizard, f.bot].includes(home),
       onAbort(site) {
         f.events.push(site)
+        f.failures.bridge(site)
         if (fault === 'throwing reporter') throw new Error(f.original)
       },
     })
@@ -1210,7 +1251,9 @@ describe('live Codex login containment', () => {
       'missing stop': 'finish-not-stopped', 'unconfirmed stop': 'unclean-close', 'unfinished close': 'close-unsealed',
     }[fault]
     expectBridgeAbort(f.events, 'bridge-' + reason)
-    assertNoLeak({ errors, events: f.events, traffic: f.traffic() })
+    const details = f.failures.takeDetails([...f.known])
+    if (fault === 'forbidden activation') expect(details).toEqual(['first-failure: bridge=bridge-activate-denied'])
+    assertNoLeak({ errors, events: f.events, traffic: f.traffic(), details })
   })
 
   test('T3 the public PID filter accepts only own numeric UID and exact bun command rows', () => {
@@ -1305,7 +1348,9 @@ describe('live Codex login containment', () => {
       refused(() => session.activate(f.bot))
       expect(existsSync(f.auth(f.bot))).toBe(false)
       const error = await expectRejection(lease.finish(f.close))
-      assertNoLeak({ error, events: f.events })
+      const details = f.failures.takeDetails([...f.known])
+      if (fault === 'inode') expect(details).toEqual(['first-failure: login=host-identity-or-bytes'])
+      assertNoLeak({ error, events: f.events, details })
       expect(f.events.filter(e => e !== 'read')).toEqual(['retire'])
     })
 
@@ -1386,7 +1431,7 @@ describe('live Codex login containment', () => {
         return true
       } }))
       assertNoLeak({ error, events: f.events })
-      expect(String(error)).toContain(CODEX_LOGIN_RECOVERY)
+      checkRefusal(error, CODEX_LOGIN_RECOVERY)
       expect(f.events).not.toContain('scan')
       expect(f.events).not.toContain('release')
       refused(() => login.start(f.volume))
@@ -1486,7 +1531,7 @@ describe('live Codex login containment', () => {
         expect(reads).toBe(priorReads)
         expect(f.events.filter(e => e === 'read')).toHaveLength(loginReads)
       } else {
-        expect(String(result)).toContain(CODEX_LOGIN_RECOVERY)
+        checkRefusal(result, CODEX_LOGIN_RECOVERY)
         expect(f.events).not.toContain('release')
         expect(reads).toBe(0)
       }

@@ -132,7 +132,12 @@ export function guidedTmpfsOptions(): string {
   return `rw,nosuid,nodev,exec,mode=0700,uid=${process.getuid!()},gid=${process.getgid!()}`
 }
 
+export class GuidedContainerError extends Error {
+  constructor(readonly site: 'container-verification' | 'mount') { super(CODEX_LOGIN_RECOVERY) }
+}
+
 export function assertGuidedContainer(output: string, id: string, mounts: readonly Mount[], owner = process.pid) {
+  let site: GuidedContainerError['site'] = 'container-verification'
   try {
     // Only the wrapper's sanitized, single-container response is admissible.
     const rows = JSON.parse(output)
@@ -142,6 +147,7 @@ export function assertGuidedContainer(output: string, id: string, mounts: readon
       || Config.Labels[CONTAINER_LABEL_KEY] !== '1' || Config.Labels[CONTAINER_OWNER_LABEL_KEY] !== String(owner)
       || Config.Labels['cscb.codex-login'] !== 'true') throw new Error()
     const storage = HostConfig.Tmpfs
+    site = 'mount'
     if (Object.keys(storage).length !== 1 || storage[GUIDED_NATIVE_ROOT] !== guidedTmpfsOptions()
       || !Array.isArray(listed) || mounts.length !== 3) throw new Error()
     // Docker may expose --tmpfs only in HostConfig.Tmpfs. The bridge
@@ -153,7 +159,7 @@ export function assertGuidedContainer(output: string, id: string, mounts: readon
       const found = listed.filter(e => e.Destination === m.target)
       if (found.length !== 1 || found[0].Type !== 'bind' || found[0].Source !== m.source || found[0].RW !== !m.readOnly) throw new Error()
     }
-  } catch { throw new Error(CODEX_LOGIN_RECOVERY) }
+  } catch { throw new GuidedContainerError(site) }
 }
 
 /** Who owns the container of a name, as `docker inspect --format INSPECT_OWNER_FORMAT` tells. */
@@ -266,9 +272,13 @@ export interface Mount {
   readOnly: boolean
 }
 
+export class LiveLoginInputError extends Error {
+  constructor(message: string, readonly site: 'separation' | 'link-count') { super(message) }
+}
+
 export function assertLiveBuildInputs(loginHome: string, inputs: readonly string[]) {
   const result = refuseLoginInBuildInputs(loginHome, inputs)
-  if (!result.ok) throw new Error(result.reason)
+  if (!result.ok) throw new LiveLoginInputError(result.reason, result.site)
 }
 
 const LIVE_IMAGE_FILES = ['docker/Dockerfile.live', 'docker/install-real-codex.sh', 'docker/live/entrypoint.sh',

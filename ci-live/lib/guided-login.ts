@@ -5,6 +5,7 @@ import { observeCodexLogin, requestCodexLogin } from './codex-login-bridge.ts'
 import type { createScratchCodexLifecycle } from './codex-scratch.ts'
 import { GUIDED_NATIVE_ROOT, type GuidedAuthProof, type GuidedCheckpoint } from './guided-setup.ts'
 import { secretForms } from './redact.ts'
+import { nativeFailureStatus, type GuidedNativeSite } from './guided-diagnostics.ts'
 
 type Guard = ReturnType<typeof createScratchCodexLifecycle>
 type Consumer = { instance: string; home: string; guard: Guard; proof: GuidedAuthProof[] }
@@ -33,12 +34,19 @@ export function createGuidedLogin(request = requestCodexLogin, mount = CODEX_LOG
   let active: Consumer | undefined
   let finishAttempted = false
   let failed = false
+  // Keep the first site alongside the driver's private scan set. A failed
+  // login still forbids collectSecrets(), even for a diagnostic response.
+  let firstFailure: GuidedNativeSite | undefined
+  function recordFailure(site: GuidedNativeSite) { firstFailure ??= site }
+  function failureStatus() {
+    return firstFailure && nativeFailureStatus(firstFailure, [...values])
+  }
 
   function checked(run: () => void) {
-    try { run() } catch { failed = true; throw refusal() }
+    try { run() } catch { recordFailure('scratch-guard'); failed = true; throw refusal() }
   }
   async function send(...args: Parameters<typeof request>) {
-    try { await request(...args) } catch { failed = true; throw refusal() }
+    try { await request(...args) } catch { recordFailure('login-bridge'); failed = true; throw refusal() }
   }
 
   function collectSecrets(known: readonly string[] = []) {
@@ -61,7 +69,7 @@ export function createGuidedLogin(request = requestCodexLogin, mount = CODEX_LOG
       const read = await observeCodexLogin(GUIDED_NATIVE_ROOT, c?.home ?? CODEX_LOGIN_TARGET, request, mount)
       retain(read.json)
       return read
-    } catch { failed = true; throw refusal() }
+    } catch { recordFailure('login-bridge'); failed = true; throw refusal() }
   }
 
   function record(c: Consumer, checkpoint: GuidedCheckpoint) {
@@ -76,7 +84,7 @@ export function createGuidedLogin(request = requestCodexLogin, mount = CODEX_LOG
   }
 
   return {
-    collectSecrets,
+    collectSecrets, recordFailure, failureStatus,
     get active() { return active },
     get failed() { return failed },
     prepare(c: Consumer) {
@@ -114,11 +122,12 @@ export function createGuidedLogin(request = requestCodexLogin, mount = CODEX_LOG
       return collectSecrets()
     },
     async finish(c: Consumer, stopped: boolean) {
+      if (!stopped) recordFailure('writer-retirement')
       if (active !== c || finishAttempted) throw refusal()
       finishAttempted = true
       // A config/receipt failure still permits the independent login
       // protocol to save a valid refresh from a verified stopped writer.
-      let checked = false
+      let verified = false
       try {
         if (stopped) {
           const read = await observe(c)
@@ -126,17 +135,20 @@ export function createGuidedLogin(request = requestCodexLogin, mount = CODEX_LOG
           record(c, 'recovery')
           c.guard.check('before-removal', read)
           record(c, 'before-removal')
-          checked = true
+          verified = true
         }
+      } catch (error) {
+        recordFailure('scratch-guard')
+        throw error
       } finally {
         try {
           await request(GUIDED_NATIVE_ROOT, 'finish', c.home, () => stopped)
-          if (!stopped || !checked) throw refusal()
+          if (!stopped || !verified) throw refusal()
           active = undefined
-          c.guard.check('cleanup')
+          checked(() => c.guard.check('cleanup'))
           await observe()
           record(c, 'cleanup')
-        } catch { failed = true; throw refusal() }
+        } catch { recordFailure('login-bridge'); failed = true; throw refusal() }
       }
     },
   }
