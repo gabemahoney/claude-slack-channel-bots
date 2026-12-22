@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
+import { MAX_AGENT_DIRECTOR_POLL_INTERVAL_MS } from '../src/config.ts'
 import { cannedGetResult } from './test-helpers/agent-director-stub.ts'
 import {
   AGENT_DELIVERY_VERSION, AGENT_DELIVERY_RC_VERSION, AGENT_DELIVERY_LATER_PATCH,
@@ -919,6 +920,87 @@ test.each([
     'leg_stub_lines_not_cscb',
   ].join('\n'))
   expect(result.status).toBe(status)
+})
+
+test('test 23 postpones permission discovery only for the Part 2 latch life', () => {
+  const source = readFileSync(join(integration, 'test-23-fmk-latch-recheck.sh'), 'utf8')
+  // Stop before any server/AD work; execute the real config call in its caller.
+  const configureLatchLife = declaration(source, 'p2_latch_life').split('    n=$(( ')[0] + '}\n'
+  const pollValue = source.match(/^POLL_INTERVAL_MS=.*$/m)
+  expect(pollValue).not.toBeNull()
+  const result = run([
+    'P1_KEYS=(labelnote); P2_KEYS=(nostart); REFUSAL_KEYS=(noadapter goalhelper)',
+    'declare -A PERSONA_NAME=() PERSONA_CREDS=() PERSONA_WORK=() PERSONA_CHANNEL=() POSTS_BEFORE=()',
+    'for key in "${P1_KEYS[@]}" "${P2_KEYS[@]}" "${REFUSAL_KEYS[@]}"; do',
+    '  PERSONA_NAME[$key]="$key"; PERSONA_CREDS[$key]="$SCENARIO_ROOT/$key.json"',
+    '  PERSONA_WORK[$key]="$SCENARIO_ROOT/$key"; PERSONA_CHANNEL[$key]="channel-$key"',
+    'done',
+    'SCENARIO_PORT=12345 TEST_TIMER_BLOCK=\'{"latch_recheck_interval_ms":45000}\'',
+    `fmk_text() { [[ "$*" == MAX_AGENT_DIRECTOR_POLL_INTERVAL_MS ]] || fail 'wrong poll interval export'; echo ${MAX_AGENT_DIRECTOR_POLL_INTERVAL_MS}; }`,
+    declaration(source, 'fmk_value'), pollValue![0],
+    'write_config() { jq -c .; }; post_count() { echo 0; }',
+    'reset_state_dir() { [[ "$1" == latch-life ]]; }',
+    declaration(source, 'write_personas_config'), configureLatchLife,
+    'write_personas_config "${P1_KEYS[@]}"',
+    'p2_latch_life',
+    'write_personas_config "${P1_KEYS[@]}"',
+  ].join('\n'))
+  expect(result.status, result.stderr).toBe(0)
+  const configs = result.stdout.trim().split('\n').map(line => JSON.parse(line))
+  expect(configs).toHaveLength(3)
+  expect(configs[0].agent_director_poll_interval_ms).toBeUndefined()
+  expect(configs[1].agent_director_poll_interval_ms).toBe(MAX_AGENT_DIRECTOR_POLL_INTERVAL_MS)
+  expect(configs[2]).toEqual(configs[0])
+  expect(configs[1].personas.map((persona: { name: string }) => persona.name)).toEqual(['labelnote', 'nostart', 'noadapter', 'goalhelper'])
+  expect(configs[1].health_check_interval).toBe(0)
+  expect(configs[1].test_timer_overrides).toEqual(configs[0].test_timer_overrides)
+})
+
+test.each(['noadapter', 'goalhelper'] as const)('test 23 %s keeps its exact refusal budget on the saved startup order', key => {
+  const source = readFileSync(join(integration, 'test-23-fmk-latch-recheck.sh'), 'utf8')
+  // Projected call order from j20261222115955-23a46c's saved shim, including
+  // the poller list and extra get at 380/359. Keep only relevant argv flags;
+  // no external evidence file or live process is needed to replay the checker.
+  const id = `cscb_${key}`, parent = 14777
+  const calls = key === 'noadapter' ? [
+    [322, '1797941049.075966', 'get', 15017], [336, '1797941049.241983', 'get', 15129],
+    [380, '1797941051.486331', 'get', 15617], [392, '1797941051.650586', 'spawn', 15725],
+    [395, '1797941051.708924', 'get', 15770], [397, '1797941051.733082', 'resume', 15797],
+  ] as const : [
+    [313, '1797941048.962914', 'get', 14864], [337, '1797941049.251347', 'get', 15137],
+    [359, '1797941051.257612', 'get', 15434], [399, '1797941051.737865', 'spawn', 15803],
+    [400, '1797941051.945850', 'get', 15816], [402, '1797941052.280798', 'resume', 15836],
+  ] as const
+  const action = key === 'noadapter' ? 'resume-refuse-adapter' : 'resume-refuse-cleanup'
+  const row = (pos: number, time: string, verb: string, pid: number, target = id, args = `--instance-id ${id}`) =>
+    [pos, time, parent, verb, target, args, pid].join('\t')
+  const lists = [row(309, '1797941048.895643', 'list', 14827, '-', '--label service=cscb'),
+    row(353, '1797941051.122934', 'list', 15364, '-', '--label service=cscb')]
+  const fault = Array.from({ length: calls[5][0] }, () => '').concat([
+    `fault\t1797941052.284375\t${calls[5][3]}\t${parent}\tparent\tresume instance=${id} ${action} 1`,
+  ]).join('\n')
+  for (const mode of ['without-poll-get', 'saved-poll-get', 'batch-read', 'after-refusal'] as const) {
+    const rows = [...lists, ...calls.filter((_, index) => index !== 2 || mode === 'saved-poll-get')
+      .map(([pos, time, verb, pid]) => row(pos, time, verb, pid)),
+      ...(mode === 'batch-read' ? [row(381, '1797941051.495521', 'get-many', 1, '-', id)] : []),
+      ...(mode === 'after-refusal' ? [row(404, '1797941052.949871', 'get', 1)] : []),
+    ].sort((a, b) => Number(a.split('\t')[0]) - Number(b.split('\t')[0])).join('\n')
+    const result = run([
+      'SLACK_STATE_DIR="$SCENARIO_ROOT" SCENARIO_AD_SHIM_LOG="$SCENARIO_ROOT/shim"',
+      'CALL_RESUME=resume CALL_PLAIN_SPAWN=plain-spawn',
+      `declare -A PERSONA_ID=([${key}]=${id}) REFUSAL_ACTION=([${key}]=${action})`,
+      'fmk_value() { echo summary; }; expect_count() { [[ "$2" == 1 ]]; }',
+      '_scenario_scan() { echo "[2026-12-22T12:04:09.086Z] summary"; }',
+      `_scenario_cscb_ad_rows() { printf '%s\n' ${quote(rows)}; }`,
+      `_scenario_complete_log() { printf '%s\n' ${quote(fault)}; }`,
+      ...['us_of', 'log_line_us', 'round_call_is', 'check_refusal_calls'].map(name => declaration(source, name)),
+      `check_refusal_calls ${key} server ${parent} 303 410 1`,
+    ].join('\n'))
+    expect(result.status, `${mode}: ${result.stderr}`).toBe(mode === 'without-poll-get' ? 0 : 1)
+    if (mode === 'saved-poll-get') expect(result.stderr).toContain(`expected plain collision spawn at ${calls[2][0]}`)
+    if (mode === 'batch-read') expect(result.stderr).toContain('unexpected batch read')
+    if (mode === 'after-refusal') expect(result.stderr).toContain('after refused resume')
+  }
 })
 
 test.each(['latched', 'relatched', 'leftover', 'other-persona'] as const)('test 23 launch-start guard detects %s using real latch lines', kind => {

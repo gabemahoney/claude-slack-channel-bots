@@ -353,11 +353,15 @@ prepare_persona() {
         || fail "setup: fmk-texts.ts could not print personaTmuxSessionName ${key}"
 }
 
-# write_personas_config <key>...: the server's config.json, configuring the
+# write_personas_config [--poll-interval-ms <ms>] <key>...: the server's config.json, configuring the
 # given personas (in that order) with `health_check_interval` 0 and the
 # `test_timer_overrides` block (TEST_TIMER_BLOCK, set in the values section).
 write_personas_config() {
-    local key personas="[]"
+    local key personas="[]" poll_interval_ms=null
+    if [[ "${1:-}" == --poll-interval-ms ]]; then
+        poll_interval_ms="$2"
+        shift 2
+    fi
     for key in "$@"; do
         personas="$(jq -c --arg n "${PERSONA_NAME[${key}]}" --arg c "${PERSONA_CREDS[${key}]}" \
             --arg w "${PERSONA_WORK[${key}]}" --arg ch "${PERSONA_CHANNEL[${key}]}" \
@@ -367,8 +371,10 @@ write_personas_config() {
     done
     [[ -n "${TEST_TIMER_BLOCK}" ]] || fail "config: no test_timer_overrides block (the values section sets it)"
     jq -n --argjson p "${personas}" --argjson port "${SCENARIO_PORT}" --argjson overrides "${TEST_TIMER_BLOCK}" \
+        --argjson poll_interval_ms "${poll_interval_ms}" \
         '{personas: $p, bind: "127.0.0.1", port: $port, health_check_interval: 0, exit_timeout: 5,
-          test_timer_overrides: $overrides}' \
+          test_timer_overrides: $overrides} +
+         (if $poll_interval_ms == null then {} else {agent_director_poll_interval_ms: $poll_interval_ms} end)' \
         | write_config
 }
 
@@ -722,6 +728,10 @@ fmk_value() {
     [[ -n "${v}" ]] || fail "setup: fmk-texts.ts printed an empty $*"
     printf '%s' "${v}"
 }
+
+# Keep permission discovery outside Part 2's latch life, whose refusal
+# assertions require exact per-persona call sequences. Other lives keep the default.
+POLL_INTERVAL_MS="$(fmk_value MAX_AGENT_DIRECTOR_POLL_INTERVAL_MS)"
 
 # start_live <step>: start the server (live) and require its one loud TEST
 # TIMER OVERRIDES ACTIVE line.
@@ -2278,7 +2288,7 @@ p2_latch_life() {
     # Fresh last-applied state admits the personas with no row, keeping the
     # same server identity for every surviving row. Part 1 stays configured.
     reset_state_dir latch-life
-    write_personas_config "${P1_KEYS[@]}" "${P2_KEYS[@]}" "${REFUSAL_KEYS[@]}"
+    write_personas_config --poll-interval-ms "${POLL_INTERVAL_MS}" "${P1_KEYS[@]}" "${P2_KEYS[@]}" "${REFUSAL_KEYS[@]}"
     n=$(( ${#P1_KEYS[@]} + ${#P2_KEYS[@]} + ${#REFUSAL_KEYS[@]} ))
     prepare_resume_refusals
     LATCH_LIFE_MARK="$(ad_shim_mark)"
