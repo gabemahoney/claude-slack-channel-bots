@@ -9,13 +9,14 @@ import { join } from 'node:path'
 import { createDeliveryQueue, type AcceptedInput } from '../src/delivery-queue.ts'
 import { createThreadMemorySeal } from '../src/thread-memory-seal.ts'
 import { buildThreadMemoryChangedWhileStoppedLine, buildThreadMemoryChangedWhileStoppedNotice, createThreadMemoryReporting } from '../src/thread-memory-reports.ts'
-import { createPersonaEpisodes } from '../src/persona-episodes.ts'
+import { createPersonaEpisodes, type PersonaEpisodeSinkOptions } from '../src/persona-episodes.ts'
 import { renderPersonaRef } from '../src/persona-identity.ts'
 import { receiptTextMatches } from '../src/delivery-receipt.ts'
 import { profileReceiptAdapters, captureReceiptJournal, jsonLines, receiptJournal, reportUsage } from './integration/fixtures/transcript-receipts.ts'
 import { deliveredRecord, fixedRecord, heldSlackInput, memoryHold, postHold, seedQueue, slackInput, withdrawnRecord } from './test-helpers/delivery-queue.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
+import { makePersona } from './test-helpers/persona-config.ts'
 
 const script = readFileSync(join(import.meta.dir, 'integration/test-40-fmk-real-downgrade.sh'), 'utf8')
 const key = 'downgrade'
@@ -26,8 +27,8 @@ function scratch() {
   cleanups.push(() => rmSync(root, { recursive: true, force: true }))
   return root
 }
-function shellFunction(name: string) {
-  const body = script.match(new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`, 'm'))?.[0]
+function shellFunction(name: string, source = script) {
+  const body = source.match(new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`, 'm'))?.[0]
   if (!body) throw new Error(`Missing Test 40 helper: ${name}`)
   return body
 }
@@ -57,8 +58,8 @@ test.each([true, false])('stopped seal after same-identity refusal=%s selects th
   next.judgeAtStart(facts)
   const finding = { key, case: refused ? 'unclean-stop' : 'queue-changed', wording: refused ? 'unclean' : 'changed' } as const
   expect(next.startupFindings()).toEqual([finding])
-  const logs: string[] = [], posts: string[] = []
-  const episodes = createPersonaEpisodes({ sink: (_key, text) => { posts.push(text) }, log() {} })
+  const logs: string[] = [], posts: { text: string, options?: PersonaEpisodeSinkOptions }[] = []
+  const episodes = createPersonaEpisodes({ sink: (_key, text, options) => { posts.push({ text, options }) }, log() {} })
   cleanups.push(() => episodes.close())
   const reporter = createThreadMemoryReporting({ episodes, persona: () => ({ key, name: key }), log: text => logs.push(text),
     threadHybridChannels: () => [], outage: () => ({ unknown: false, missing: false, unsaved: 0 }) })
@@ -67,10 +68,10 @@ test.each([true, false])('stopped seal after same-identity refusal=%s selects th
   assertNoLeak(logs, 'seal logs')
   assertNoLeak(posts, 'seal notice bodies')
   expect(logs).toEqual([buildThreadMemoryChangedWhileStoppedLine(key, [], finding.case, finding.wording)])
-  expect(posts).toEqual([buildThreadMemoryChangedWhileStoppedNotice(renderPersonaRef(key, key), [], finding.wording)])
+  expect(posts).toEqual([{ text: buildThreadMemoryChangedWhileStoppedNotice(renderPersonaRef(key, key), [], finding.wording),
+    options: refused ? { boxAdmin: true } : undefined }])
   if (refused) {
-    // Run the scenario's actual expected-builder calls. The old script requests
-    // queue-changed/changed even though the real seal above reports unclean.
+    // Run the scenario's actual expected-builder calls against the real finding.
     const calls = script.split('\n').filter(line => /^CHANGED_(LINE|NOTICE)=/.test(line))
     expect(calls).toHaveLength(2)
     const child = spawnSync('bash', ['-eu', '-c', [
@@ -84,6 +85,59 @@ test.each([true, false])('stopped seal after same-identity refusal=%s selects th
       ['formatPersonaNotice', key, 'buildThreadMemoryChangedWhileStoppedNotice', 'ref', '-', finding.wording],
     ])
   }
+})
+
+test.each([false, true])('upgrade checks the configured admin destination and rejects a persona copy=%s', personaCopy => {
+  const root = scratch(), personas = join(root, 'personas.jsonl'), record = join(root, 'slack.jsonl')
+  writeFileSync(personas, JSON.stringify(makePersona({ name: key }, root)) + '\n')
+  const notice = buildThreadMemoryChangedWhileStoppedNotice(renderPersonaRef(key, key), [], 'unclean')
+  const row = { event: 'api', label: key, method: 'chat.postMessage', channel: 'C0DOWNGRADE', text: notice }
+  writeFileSync(record, [
+    { ...row, seq: 7 }, // The same notice before the restart mark is irrelevant.
+    { ...row, seq: 8, text: 'unrelated persona notice' },
+    { ...row, seq: 9, label: 'other' },
+    ...(personaCopy ? [{ ...row, seq: 10 }] : []),
+  ].map(value => JSON.stringify(value) + '\n').join(''))
+  const configStart = script.indexOf('DOWNGRADE_ADMIN_CHANNEL=')
+  const configEnd = script.indexOf('wait_for_file ', configStart)
+  const checkStart = script.indexOf('RECORD_WAIT_S=60 slack_wait_successful_post', script.indexOf('UPGRADE_MARK='))
+  const checkEnd = script.indexOf('expect_count ', checkStart)
+  expect(configStart).toBeGreaterThan(-1); expect(configEnd).toBeGreaterThan(configStart)
+  expect(checkStart).toBeGreaterThan(-1); expect(checkEnd).toBeGreaterThan(checkStart)
+  // The actual ID/config builders and record selector run over scratch files.
+  // Only image admission, config publication and the bounded Slack wait are inert.
+  const scenario = readFileSync(join(import.meta.dir, 'integration/lib/scenario.sh'), 'utf8')
+  const realScenario = readFileSync(join(import.meta.dir, 'integration/lib/real-scenario.sh'), 'utf8')
+  const child = spawnSync('bash', ['-euo', 'pipefail', '-c', [
+    'fail() { printf "%s\\n" "$*" >&2; exit 1; }',
+    'require_ci_image() { :; }',
+    'write_config() { local input; input="$(cat)"; printf "%s\\n" "$input" > "$SLACK_STATE_DIR/config.json"; }',
+    '_scenario_complete_jsonl() { cat "$1"; }',
+    ...['scenario_id', 'slack_stub_records'].map(name => shellFunction(name, scenario)),
+    shellFunction('real_write_config', realScenario),
+    script.slice(configStart, configEnd),
+    'slack_wait_successful_post() {',
+    '  [[ $# == 4 && $1 == "$REAL_LABEL" && $2 == "$(jq -r .box_admin_channel "$SLACK_STATE_DIR/config.json")"',
+    '     && $2 != "$REAL_CHANNEL" && $3 == "$UPGRADE_MARK" && $4 == "$CHANGED_NOTICE" && $RECORD_WAIT_S == 60 ]] || fail "wrong upgrade post query"',
+    '  printf "%s\\n" "$2"',
+    '}',
+    script.slice(checkStart, checkEnd),
+  ].join('\n')], { encoding: 'utf8', timeout: 3000,
+    env: hostSafeChildEnv(root, { tools: ['bash', 'cat', 'jq', 'sha256sum', 'tr'], extras: {
+      TEST_NAME: 'test-40-fmk-real-downgrade', REAL_PERSONAS: personas, SCENARIO_PORT: '12345',
+      SLACK_STATE_DIR: root, REAL_CHANNEL: row.channel, REAL_LABEL: key, EVIDENCE: root,
+      SCENARIO_SLACK_RECORD: record, UPGRADE_MARK: '7', CHANGED_NOTICE: notice,
+    } }),
+  })
+  expect(child.error).toBeUndefined(); expect(child.signal).toBeNull()
+  expect(child.status).toBe(personaCopy ? 1 : 0)
+  expect(child.stderr).toBe(personaCopy ? 'Thread Memory changed while stopped reached the persona channel\n' : '')
+  const config = JSON.parse(readFileSync(join(root, 'config.json'), 'utf8'))
+  expect(config.box_admin_channel).toMatch(/^C[A-F0-9]{20}$/)
+  expect(config.box_admin_channel).not.toBe(row.channel)
+  expect(config.resume_enabled).toBe(false)
+  expect(config.test_mcp_drop_endpoint).toBeUndefined()
+  expect(readFileSync(join(root, 'changed-while-stopped-notice.json'), 'utf8')).toBe(config.box_admin_channel + '\n')
 })
 
 function rewindHarness() {
@@ -101,7 +155,7 @@ function rewindHarness() {
       'bun() { [[ $1 == "$REAL_RECEIPTS" && $2 == capture && $3 == "$SLACK_STATE_DIR" ]] || exit 2; "$BUN_EXEC" "$CAPTURE" "$SLACK_STATE_DIR" "$REAL_KEY"; if [[ "$RACE" == capture ]]; then mutate_once; fi; }',
       'cp() { command cp "$@"; if [[ "$RACE" == history-copy && "${@: -1}" == "$PRE_TIDY_HISTORY" ]]; then mutate_once; fi; }',
       'shared_queue_snapshot() { cp -- "$QUEUE_JOURNAL" "$1"; }',
-      ...['all_delivered_in', 'copy_pre_tidy', 'restore_pre_tidy_queue'].map(shellFunction), body,
+      ...['all_delivered_in', 'copy_pre_tidy', 'restore_pre_tidy_queue'].map(name => shellFunction(name)), body,
     ].join('\n')], {
       encoding: 'utf8', timeout: 3000,
       env: hostSafeChildEnv(root, { tools: ['bash', 'cp', 'cmp', 'mv', 'mkdir', 'chmod', 'rm', 'python3'], extras: {

@@ -530,8 +530,12 @@ echo 'recorded: R55 step 1 restart tidied the queue at start'
 wait_until 180 'received items were not all delivered' queue_all_delivered
 queue_all_delivered || fail 'downgrade requires every received item delivered'
 echo 'recorded: R55 step 1 every received item delivered'
+DOWNGRADE_ADMIN_CHANNEL="$(scenario_id C downgrade-admin)"
+[[ "${DOWNGRADE_ADMIN_CHANNEL}" != "${REAL_CHANNEL}" ]] || fail 'downgrade admin channel equals the persona channel'
 real_write_config '{"resume_enabled":false}'
-jq 'del(.test_mcp_drop_endpoint)' "${SLACK_STATE_DIR}/config.json" | write_config
+# Keep the admin destination in the supported snapshot. The historical leg
+# uses its separate preserved reference, without this current-release setting.
+jq --arg admin "${DOWNGRADE_ADMIN_CHANNEL}" '.box_admin_channel = $admin | del(.test_mcp_drop_endpoint)' "${SLACK_STATE_DIR}/config.json" | write_config
 wait_for_file "${SLACK_STATE_DIR}/config.json.pending" 30 'resume=false preview absent'
 mv "${SLACK_STATE_DIR}/config.json.pending" "${SLACK_STATE_DIR}/config.json.apply"
 wait_until 30 'resume=false was not confirmed' configuration_applied_is "${SLACK_STATE_DIR}/config.json" "${SLACK_STATE_DIR}/config.json.last-applied" resume_enabled false
@@ -723,8 +727,11 @@ UPGRADE_MARK="$(slack_post_mark)"
 start_server --live
 real_wait_launch "${REAL_KEY}"
 wait_for_log "${CHANGED_LINE}" 60 'Thread Memory changed while stopped was not logged on upgrading again'
-RECORD_WAIT_S=60 slack_wait_successful_post "${REAL_LABEL}" "${REAL_CHANNEL}" "${UPGRADE_MARK}" "${CHANGED_NOTICE}" \
+RECORD_WAIT_S=60 slack_wait_successful_post "${REAL_LABEL}" "${DOWNGRADE_ADMIN_CHANNEL}" "${UPGRADE_MARK}" "${CHANGED_NOTICE}" \
     > "${EVIDENCE}/changed-while-stopped-notice.json"
+slack_stub_records api "label=${REAL_LABEL}" method=chat.postMessage "channel=${REAL_CHANNEL}" | jq -se --argjson mark "${UPGRADE_MARK}" --arg notice "${CHANGED_NOTICE}" \
+    '[.[] | select(.seq > $mark and ((.text // "") | contains($notice)))] | length == 0' > /dev/null \
+    || fail 'Thread Memory changed while stopped reached the persona channel'
 expect_count "$(memory_match "${CHANGED}")" 1 'Thread Memory changed while stopped was not logged once'
 echo 'recorded: upgrading again reported Thread Memory changed while stopped once'
 downgrade_upgrade_drain
