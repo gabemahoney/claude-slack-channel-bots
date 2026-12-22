@@ -1,5 +1,6 @@
 /** Synthetic oracle controls and exported fixture integrity; no native launch or login access. */
 import { expectRejection, expectRejectionToThrow, expectResolution } from './test-helpers/promise-assertions.ts'
+import { diagnosticDriverFunction } from './test-helpers/codex-diagnostic-driver.ts'
 import { afterEach, describe, expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, mkdtempSync, rmSync } from 'node:fs'
@@ -137,7 +138,7 @@ describe('Codex driver completion diagnostics (synthetic; no native process)', (
         ${constructWindows ? 'return { first, second };' : ''} };
       return { run, surface: async () => { try { return await run() } catch (error) { ${actualScenarioCatch(source)} } }, stage: () => stage };
     `
-    const actual = new Function('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(program)} }`)({
+    const actual = diagnosticDriverFunction('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(program)} }`)({
       oracle: { ...oracle, assertCodexDuplicateTakeins: (...args: Parameters<typeof oracle.assertCodexDuplicateTakeins>) => {
         const result = oracle.assertCodexDuplicateTakeins(...args)
         duplicateProofs.push(result.map(turn => turn.receipt.offset))
@@ -405,7 +406,7 @@ describe('round 2 Codex multipart through the real engine (synthetic; no native 
         ${callback}
         return { delivered, surface: async seq => { try { await delivered(seq) } catch (error) { ${actualScenarioCatch(source)} } }, engineSend: ${send}, stage: () => stage };
       `
-      d = new Function('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(program)} }`)({
+      d = diagnosticDriverFunction('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(program)} }`)({
         evidence, oracle, queue: h.queue, engines: h.engine, client: h.client(),
         failure, failureSnapshot, ...failure, ...failureSnapshot, transport, isAdErrorInstance, stateDir: privateFailureState(), lastKey: null,
         process: { argv: ['bun', 'driver', 'ai'], env: {}, exitCode: 0 }, console: { error: () => {} },
@@ -488,7 +489,7 @@ describe('AC15 first-input AD publication (synthetic; no native process)', () =>
       return { send: params => { throwFatalOracle(); return multipartSend(params) }, answers,
         stage: () => stage, map: error => failureContext.map(error) };
     `
-    const actual = new Function('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(program)} }`)({
+    const actual = diagnosticDriverFunction('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(program)} }`)({
       client, instance, work, codexHome, nativeRollouts, evidence, oracle, failure, failureSnapshot, transport, isAdErrorInstance,
       join, under, process: { argv: ['bun', 'driver', 'ai'] }, text: window.text,
       sends: options.noSend ? [] : [{ kind: 'sent', part: 1, session_id: options.durableSession ?? '', transcript_size: 0, at: window.sentAt }],
@@ -831,5 +832,183 @@ describe('Codex multipart acknowledgements and reassembly', () => {
     if (kind === 'wrong-ack') c[1]!.answer = '{}'
     if (kind === 'late-ack') c[0]!.completion.offset = c[1]!.receipt.offset + 1
     expect(() => assertCodexMultipart(p, body, c)).toThrow()
+  })
+})
+
+
+// Current native evidence is independent of the historical dataset and of
+// CODEX_PROFILE acceptance. Captures are slices, never one concatenated session.
+describe('current Codex receipt fixture integrity', () => {
+  const folder = join(import.meta.dir, 'fixtures/codex-0.179.0')
+  const fixturePath = join(folder, 'receipt-records.jsonl'), provenancePath = join(folder, 'provenance.json')
+  const fixture = readFileSync(fixturePath), provenance = JSON.parse(readFileSync(provenancePath, 'utf8'))
+  const digest = (value: string | Buffer) => createHash('sha256').update(value).digest('hex')
+  const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
+  // Pins were read from the authenticated a14 export, not inferred from 0.166.
+  const anchors = {"identity":{"commit":"402f8ae86efd6dfeb690e034b36bf2c2ce07f5ec","tree":"a6706afdfcd0a2ff31498c105d4322c32bb19688","archive":{"file":"collab1-upload/commit.tar","bytes":130457600,"sha256":"e954049466663bc59fd80e93f73041280b3ee89f1af2cd0d1f248bf2b10c27d6"},"stagedTreeDigest":"adadc2ed1073cdfd1907027416d98816aa7990ebe4ae13a6ea93068156dcafe2","runId":"20261221t232754z-slcodex1","script":"test-78-fmk-real-codex-bot.sh","trial":0,"model":"gpt-6.1-sol","packageSha256":"501b36627872e1435552a6460ff082993fadee2ed4b58ed984193c9d8f9a02cf","base":{"image":"docker.io/library/cscb-ci-base:v20","digest":"sha256:73e60f0fbcb6bda960a16035530637e393c623c473712557c4d362ec94f7a9e6"},"native":{"lane":{"imageId":"sha256:649ab8134d003cbe72768a51137c1a9d7ed797bb6df144565a169244694592de","install":{"version":"0.179.0","target":"x86_64-unknown-linux-musl","archiveSha256":"415bdd1152999b6d54c36986fb8f0b6fcf0ed6dfd1fdeab6f3137273cf1eb3cf","executable":"/opt/codex/0.179.0/bin/codex"}},"heavy":{"imageId":"sha256:40304ad2781637ae938705d87a3ccfe20e961749d67b0f20426507e1c192af04","install":{"version":"0.179.0","target":"x86_64-unknown-linux-musl","archiveSha256":"415bdd1152999b6d54c36986fb8f0b6fcf0ed6dfd1fdeab6f3137273cf1eb3cf","executable":"/opt/codex/0.179.0/bin/codex"}}},"runtime":{"clientVersion":"0.21.2","clientTarballSha256":"dbf3b181c230b6bfb469f3f4434c52d64c4e227de95c10e761a30dfbdabfc046","version":"0.21.2","commit":"a33647db88aa23f5931b1dd0ce20f88b893396de","binarySha256":"c6b8f7fb48c0bd70bb0bce1d674874bd6464ffafb541e4f8ffaa0a00ee2e4585","clientFloor":"0.12.0"},"firstRun":{"id":"2bf6702726ca58bb0b0d096c","began":1797895704502,"install":{"selected":"/opt/codex/0.179.0/codex","release":{"version":"0.179.0","target":"x86_64-unknown-linux-musl","archiveSha256":"415bdd1152999b6d54c36986fb8f0b6fcf0ed6dfd1fdeab6f3137273cf1eb3cf","executable":"/opt/codex/0.179.0/bin/codex"}}},"firstDeliveries":[{"kind":"spawn","leg":"delivery-strict","verdict":"PASS","run":"2bf6702726ca58bb0b0d096c","version":"0.179.0","instance":"cscb_codex78","calledAt":1797895705722.1328,"selectedAt":1797895708179,"returnedAt":1797895706970,"dispatch":1,"firstSeq":1,"binding":1,"textAt":1797895718969.218,"enterAt":1797895719527.209,"receipt":{"seq":1,"binding":1,"offset":126215,"at":1797895721962,"deliveredAt":1797895722165,"completedAt":1797895728241}},{"kind":"resume","leg":"restart-clean","verdict":"PASS","run":"2bf6702726ca58bb0b0d096c","version":"0.179.0","instance":"cscb_codex78","calledAt":1797896267591.8838,"selectedAt":1797896271088,"returnedAt":1797896269940,"dispatch":1,"firstSeq":37,"binding":3,"textAt":1797896296947.705,"enterAt":1797896297509.738,"receipt":{"seq":37,"binding":3,"offset":210154,"at":1797896297593,"deliveredAt":1797896298569,"completedAt":1797896301926}},{"kind":"reuse","leg":"switch-codex","verdict":"PASS","run":"2bf6702726ca58bb0b0d096c","version":"0.179.0","instance":"cscb_codex78","calledAt":1797896493690.881,"selectedAt":1797896496207,"returnedAt":1797896495011,"dispatch":1,"firstSeq":46,"binding":4,"textAt":1797896500764.481,"enterAt":1797896501671.156,"receipt":{"seq":46,"binding":4,"offset":131317,"at":1797896508623,"deliveredAt":1797896509054,"completedAt":1797896514226}}],"certification":{"privateRegularLogin":true,"cleaned":true,"persistenceVerified":true,"cleanup":{"checkpoint":"cleanup","instance":"cscb_codex78","authPhase":"cleaned","privateRegular":false,"privateHome":true,"scratchConfigPresent":true,"keyNames":["tui.screen_reader_detection_done","tui"],"unknownKeyCount":0,"allowed":true,"nativeSpawnRecorded":true,"persistenceVerified":true},"credentialPatternScan":"PASS","copiedEvidenceReader":"PASS"}},"sourceFiles":[{"file":"collab1/evidence/lane/shard-1/test-78-fmk-real-codex-bot.sh.evidence/receipt-capture/receipts.json","bytes":6993,"sha256":"f71f9b38d7ce768717fc7f9be2f20fa84639165b2c67794eb308f2d91022c828","mode":384},{"file":"collab1/manifest.json","bytes":416,"sha256":"bfb056a37963955ccd623a3fe37df378fc279bd8ee4e726290982e5ea658e12b","mode":384},{"file":"collab1-state.json","bytes":255,"sha256":"d97f99f621c0e29c6b62c35926683a24e6e3e58bd3574da9ed83acbfc291d971","mode":384},{"file":"collab1/evidence/lane/results.json","bytes":9504,"sha256":"94e56aa5278c3c4e316c1ea947c8ef9fe16c060d8cdd95d79d273b4a5a99f90a","mode":384},{"file":"collab1/evidence/lane/status.json","bytes":311,"sha256":"43fea0427228ece6cc0089ec09510d0168a65fc69e1caa9012f95ba507e44477","mode":384},{"file":"collab1/evidence/lane/verdict.txt","bytes":41,"sha256":"05b8686b8f4ff12a5ba3beb35f1b886a0ceac6a6922b95dcabab0f0941a16d46","mode":384},{"file":"collab1/evidence/lane/runner.log","bytes":5397,"sha256":"64193cef302601820267ff0e4b3e95edc5250e05df2cf4c5507886d0883c68e1","mode":384},{"file":"collab1/evidence/lane/shard-1/test-78-fmk-real-codex-bot.sh.log","bytes":496723,"sha256":"34994458ea3256f90dfd8ddf3478a2fcf6b3d1f7274e72320bbbb8265752401b","mode":420},{"file":"collab1/evidence/lane/shard-1/test-1-install-startup.sh.log","bytes":510,"sha256":"1159280e0b0edafa8f717a0a281fb26b2089d70706200f44de643bd65a55c4d0","mode":420},{"file":"collab1/evidence/heavy/job-codex.json","bytes":12332,"sha256":"4df89fb9114d06dc5c783bc8364da5a444da600e9fecc7a283c689256d3d4908","mode":384},{"file":"collab1/evidence/heavy/plan.json","bytes":2456,"sha256":"f68182163418aa9ccf409c577e1a7f86098a8e9bf27b5adae4bc2ccb0e74f8f6","mode":384},{"file":"collab1/evidence/heavy/codex-final.json","bytes":228,"sha256":"27a85e093df1229a5ba85126b5aae2ab29c12bd86e5b330bcac9007b81d6d6e0","mode":384},{"file":"collab1/evidence/heavy/run.log","bytes":628180,"sha256":"e215accc24a093e7634fcc5bde07205143c4cb5bb181cee3b5f1076e4722924f","mode":384},{"file":"collab1/evidence/logs/lane-report.log","bytes":1540,"sha256":"45c902c30f334d0f772cd5be56dd7e24498312e809832b3ed3ca7bdb1d5de74c","mode":384}],"mappings":{"spawn":{"session":"capture-session","projectionVersion":2,"observedAt":1797896646645,"sourceRolloutBytes":574665,"windows":[{"input":0,"sentAt":1797895719527.209,"offset":0,"until":1797895728330}],"source":{"file":"collab1/evidence/lane/shard-1/test-78-fmk-real-codex-bot.sh.evidence/receipt-capture/receipts.json","pointer":"/captures/0"},"records":[{"input":null,"sourceOffset":0,"sourceEnd":22972,"sourceRecord":{"pointer":"/captures/0/projection/records/0/record","line":1,"offset":1758,"end":1855,"sha256":"da39ec665b51771b57fb0cc5ade6b24183f7791138b66723881a4e4e481fbacc"},"classification":"session-metadata-control"},{"input":0,"sourceOffset":126215,"sourceEnd":127260,"sourceRecord":{"pointer":"/captures/0/projection/records/1/record","line":1,"offset":1906,"end":2359,"sha256":"01dc6ca8c91ea17494a694f8418ff930d34bf5cefab83acede09de6e9ee82b2f"},"classification":"candidate-user-receipt"}]},"resume":{"session":"capture-session","projectionVersion":2,"observedAt":1797896646645,"sourceRolloutBytes":320696,"windows":[{"input":0,"sentAt":1797896297509.738,"offset":204083,"until":1797896303341}],"source":{"file":"collab1/evidence/lane/shard-1/test-78-fmk-real-codex-bot.sh.evidence/receipt-capture/receipts.json","pointer":"/captures/1"},"records":[{"input":null,"sourceOffset":0,"sourceEnd":22972,"sourceRecord":{"pointer":"/captures/1/projection/records/0/record","line":1,"offset":4044,"end":4141,"sha256":"3be1669d61ab4e2da70f9f5388137c3d064a031d5730fe8a8ddcd7c4adae9f3f"},"classification":"session-metadata-control"},{"input":0,"sourceOffset":210154,"sourceEnd":211261,"sourceRecord":{"pointer":"/captures/1/projection/records/1/record","line":1,"offset":4192,"end":4704,"sha256":"f9fb3a80a1de77d4bc0ffb5843c0df80600754c1a8fe46bc9fdbaeb34ad59320"},"classification":"candidate-user-receipt"}]},"reuse":{"session":"capture-session","projectionVersion":2,"observedAt":1797896646645,"sourceRolloutBytes":203662,"windows":[{"input":0,"sentAt":1797896501671.156,"offset":0,"until":1797896515431}],"source":{"file":"collab1/evidence/lane/shard-1/test-78-fmk-real-codex-bot.sh.evidence/receipt-capture/receipts.json","pointer":"/captures/2"},"records":[{"input":null,"sourceOffset":0,"sourceEnd":22972,"sourceRecord":{"pointer":"/captures/2/projection/records/0/record","line":1,"offset":6381,"end":6478,"sha256":"54520408f7664ead883c94fcc28467b1f42d8caf84f227e3de2ca2135cdb3819"},"classification":"session-metadata-control"},{"input":0,"sourceOffset":131317,"sourceEnd":132366,"sourceRecord":{"pointer":"/captures/2/projection/records/1/record","line":1,"offset":6529,"end":6986,"sha256":"5b35157b7a0db52bc0f8858c8f6ebd05b28408ce9e3dadd44bfad34056d863cd"},"classification":"candidate-user-receipt"}]}},"dispatch":{"spawn":{"run":"2bf6702726ca58bb0b0d096c","version":"0.179.0","instance":"cscb_codex78","selectedAt":1797895708179,"calledAt":1797895705722.1328,"returnedAt":1797895706970,"dispatch":1,"firstSeq":1,"textAt":1797895718969.218,"enterAt":1797895719527.209,"checkpointAt":1797895760866},"resume":{"run":"2bf6702726ca58bb0b0d096c","version":"0.179.0","instance":"cscb_codex78","selectedAt":1797896271088,"calledAt":1797896267591.8838,"returnedAt":1797896269940,"dispatch":1,"firstSeq":37,"textAt":1797896296947.705,"enterAt":1797896297509.738,"checkpointAt":1797896312063},"reuse":{"run":"2bf6702726ca58bb0b0d096c","version":"0.179.0","instance":"cscb_codex78","selectedAt":1797896496207,"calledAt":1797896493690.881,"returnedAt":1797896495011,"dispatch":1,"firstSeq":46,"textAt":1797896500764.481,"enterAt":1797896501671.156,"checkpointAt":1797896525124}},"transfer":{"method":"existing v2 treeDigest and readCollabEvidence; read-only, no transport","remoteRun":"cscb-sched-lanes/402f8ae86efd6dfeb690e034b36bf2c2ce07f5ec-a6b2bd8b2180aeea","phase":"collected","commit":"402f8ae86efd6dfeb690e034b36bf2c2ce07f5ec","exportHash":"477e678a69b51c3a1e8acfd7ed270214603e5f90c5efadb6805a66b53183a9cc","localV2Digest":"477e678a69b51c3a1e8acfd7ed270214603e5f90c5efadb6805a66b53183a9cc","readerProblems":[],"heavyResultCount":15,"verdict":"PASS"}}
+  const kinds = ['spawn', 'resume', 'reuse']
+  const legs = ['delivery-strict', 'restart-clean', 'switch-codex']
+  type Problem = 'provenance' | 'partition' | 'identity' | 'transfer'
+
+  function validateCurrentDataset(bytes: Buffer, p: any): Problem[] {
+    const problems = new Set<Problem>()
+    const need = (ok: boolean, kind: Problem) => { if (!ok) problems.add(kind) }
+    if (!p?.source || !p.fixture || !p.capture || !p.transferVerification || !Array.isArray(p.captures)) return ['provenance']
+    const s = p.source, transfer = p.transferVerification
+    need(p.schemaVersion === 2 && p.dataset === 'codex-0.179.0-test-78-first-dispatch'
+      && same(p.transformations, [...evidence.CODEX_CAPTURE_TRANSFORMATIONS,
+        'Keep only matching native envelopes at or after the independently observed dispatch EOF and within its closed source-time window.'])
+      && same(s.files, anchors.sourceFiles), 'provenance')
+    for (const [key, value] of Object.entries(anchors.identity)) need(same(s[key], value), 'identity')
+    need(s.manifest?.commit === anchors.identity.commit && s.manifest?.model === anchors.identity.model, 'identity')
+    need(p.transferVerified === true && p.transferIssue === null
+      && same(transfer, anchors.transfer)
+      && s.manifest?.exportHash === anchors.transfer.exportHash
+      && s.manifest?.outcome === 'PASS' && s.manifest?.laneExit === 0 && s.manifest?.reportExit === 3 && s.manifest?.heavyExit === 0, 'transfer')
+    need(p.capture.version === 1 && p.capture.coverage === 'complete'
+      && p.capture.nativeVerdict === 'PASS' && same(p.capture.missing, []), 'provenance')
+    let records: any[]
+    try {
+      need(bytes.at(-1) === 10, 'provenance')
+      records = bytes.toString('utf8').trimEnd().split('\n').map(line => JSON.parse(line))
+    } catch { return ['provenance'] }
+    need(p.fixture.file === 'receipt-records.jsonl' && p.fixture.bytes === bytes.length
+      && p.fixture.sha256 === digest(bytes) && p.fixture.recordCount === records.length
+      && p.fixture.serialization === provenance.fixture.serialization
+      && p.fixture.partitionRule === provenance.fixture.partitionRule, 'provenance')
+    need(p.captures.length === 3 && p.capture.captureCount === 3 && p.fixture.captureCount === 3
+      && same(p.captures.map((c: any) => c.kind), kinds)
+      && new Set(p.captures.map((c: any) => c.partition)).size === p.captures.length, 'partition')
+    const lineBytes = records.map(record => Buffer.from(JSON.stringify(record) + '\n'))
+    const offsets: number[] = []; let cursor = 0
+    for (const line of lineBytes) { offsets.push(cursor); cursor += line.length }
+    const covered: number[] = []
+    for (const [i, c] of p.captures.entries()) {
+      if (!c?.fixture || !Array.isArray(c.records) || !Array.isArray(c.windows) || !Array.isArray(c.inputBindings)) { need(false, 'provenance'); continue }
+      const mapping = anchors.mappings[c.kind as keyof typeof anchors.mappings]
+      const dispatch = anchors.dispatch[c.kind as keyof typeof anchors.dispatch]
+      need(!!mapping && !!dispatch, 'partition')
+      if (!mapping || !dispatch) continue
+      need(c.kind === kinds[i] && c.leg === legs[i] && c.binding === i + 1 && c.partition === 'capture-' + (i + 1)
+        && c.fixture.fromLine === i * 2 + 1 && c.fixture.toLine === i * 2 + 2 && c.records.length === 2, 'partition')
+      for (const [key, value] of Object.entries(dispatch)) need(same(c[key], value), 'identity')
+      const mapped = { session: c.session, projectionVersion: c.projectionVersion, observedAt: c.observedAt,
+        sourceRolloutBytes: c.sourceRolloutBytes, windows: c.windows, source: c.source,
+        records: c.records.map((z: any) => ({ input: z.input, sourceOffset: z.sourceOffset, sourceEnd: z.sourceEnd,
+          sourceRecord: z.sourceRecord, classification: z.classification })) }
+      need(same(mapped, mapping), 'provenance')
+      const slice = bytes.subarray(c.fixture.offset, c.fixture.end)
+      need(c.fixture.offset === offsets[c.fixture.fromLine - 1] && c.fixture.end ===
+        (offsets[c.fixture.toLine - 1] ?? -1) + (lineBytes[c.fixture.toLine - 1]?.length ?? 0), 'partition')
+      need(c.fixture.bytes === slice.length && c.fixture.sha256 === digest(slice), 'provenance')
+      const inputs = new Set<number>(); let previousEnd = 0
+      for (const [j, entry] of c.records.entries()) {
+        covered.push(entry.fixtureLine)
+        const record = records[entry.fixtureLine - 1], line = lineBytes[entry.fixtureLine - 1]
+        need(entry.fixtureLine === c.fixture.fromLine + j && entry.fixtureOffset === offsets[entry.fixtureLine - 1]
+          && entry.fixtureEnd === entry.fixtureOffset + (line?.length ?? 0), 'partition')
+        if (!record || !line) { need(false, 'provenance'); continue }
+        need(entry.fixtureRecordSha256 === digest(line) && entry.sourceRecord.sha256 === digest(JSON.stringify(record))
+          && entry.sourceOffset >= previousEnd && entry.sourceEnd > entry.sourceOffset
+          && entry.sourceEnd <= c.sourceRolloutBytes, 'provenance')
+        previousEnd = entry.sourceEnd
+        const at = typeof record.timestamp === 'number' ? record.timestamp : Date.parse(record.timestamp)
+        need(Number.isFinite(at) && at <= c.observedAt && c.observedAt <= Date.parse(s.manifest.endedAt), 'provenance')
+        if (entry.input === null) {
+          need(j === 0 && entry.classification === 'session-metadata-control'
+            && record.type === 'session_meta' && same(record.payload, { id: c.session }), 'provenance')
+        } else {
+          const window = c.windows[entry.input], binding = c.inputBindings[entry.input]
+          const payload = record.payload
+          need(entry.classification === 'candidate-user-receipt' && record.type === 'response_item'
+            && payload?.type === 'message' && payload.role === 'user' && Array.isArray(payload.content), 'provenance')
+          if (!window || !binding || !Array.isArray(payload?.content)) { need(false, 'provenance'); continue }
+          const text = payload.content.map((block: any) => block.text).join('')
+          need(same(binding, { input: entry.input, bytes: Buffer.byteLength(text), sha256: digest(text) })
+            && entry.sourceOffset >= window.offset && at >= window.sentAt && at <= window.until
+            && window.sentAt === c.enterAt && window.until <= c.checkpointAt
+            && payload.content.every((block: any) => block.type === 'input_text' && typeof block.text === 'string'), 'provenance')
+          inputs.add(entry.input)
+        }
+      }
+      need(same([...inputs], [0]) && c.windows.length === 1 && c.inputBindings.length === 1, 'provenance')
+    }
+    need(same(covered, records.map((_: any, i: number) => i + 1)), 'partition')
+    return [...problems].sort()
+  }
+
+  test('pins current bytes independently and preserves all six native envelopes', () => {
+    expect(digest(fixture)).toBe('825e120e3c4b4ab4aea35d673d4ac2dc6160eedb2db8941ace62b84fc772c1b5')
+    expect(digest(readFileSync(provenancePath))).toBe('9f583b0e4afa22e6c741d731a6adb343b9883e6e982430fbf7f5f8db7e0fdb76')
+    expect(validateCurrentDataset(fixture, provenance)).toEqual([])
+    expect(provenance.fixture).toMatchObject({ bytes: 1719, recordCount: 6, captureCount: 3 })
+    expect(provenance.source.manifest.exportHash).toBe('477e678a69b51c3a1e8acfd7ed270214603e5f90c5efadb6805a66b53183a9cc')
+    // Each metadata record is an observed negative control; each user message
+    // is only a candidate receipt here. wi owns production shape acceptance.
+    expect(provenance.captures.map((c: any) => c.records.map((r: any) => r.classification))).toEqual(
+      Array.from({ length: 3 }, () => ['session-metadata-control', 'candidate-user-receipt']))
+    assertNoLeak({ fixture: writtenFile(fixturePath), provenance: writtenFile(provenancePath) })
+  })
+
+  type Copy = { bytes: Buffer; p: any }
+  const copy = (): Copy => ({ bytes: Buffer.from(fixture), p: structuredClone(provenance) })
+  // Rehash all fixture-local claims after a damage. Remote source pins and
+  // authenticated export fields deliberately remain independent.
+  function rehash(input: Copy) {
+    const { p, bytes } = input
+    const rows = bytes.toString().trimEnd().split('\n').map(s => Buffer.from(s + '\n'))
+    let cursor = 0
+    for (const c of p.captures) {
+      c.fixture.offset = cursor
+      for (const record of c.records) {
+        const row = rows[record.fixtureLine - 1]
+        record.fixtureOffset = cursor; cursor += row.length; record.fixtureEnd = cursor
+        record.fixtureRecordSha256 = digest(row)
+      }
+      c.fixture.end = cursor; c.fixture.bytes = cursor - c.fixture.offset
+      c.fixture.sha256 = digest(bytes.subarray(c.fixture.offset, cursor))
+      const user = JSON.parse(rows[c.records[1].fixtureLine - 1]!.toString()).payload.content.map((x: any) => x.text).join('')
+      c.inputBindings[0] = { input: 0, bytes: Buffer.byteLength(user), sha256: digest(user) }
+    }
+    p.fixture.bytes = bytes.length; p.fixture.sha256 = digest(bytes); p.fixture.recordCount = rows.length
+  }
+  const damaged: { group: Problem; name: string; damage: (input: Copy) => void }[] = [
+    { group: 'provenance', name: 'unrecognized schema', damage: ({ p }) => { p.schemaVersion++ } },
+    { group: 'provenance', name: 'missing transformation', damage: ({ p }) => { p.transformations.pop() } },
+    { group: 'provenance', name: 'source file digest', damage: ({ p }) => { p.source.files[0].sha256 = '0'.repeat(64) } },
+    { group: 'provenance', name: 'source mode changed', damage: ({ p }) => { p.source.files[0].mode ^= 1 } },
+    { group: 'provenance', name: 'source window excludes first receipt', damage: ({ p }) => { p.captures[1].windows[0].offset = p.captures[1].records[1].sourceOffset + 1 } },
+    { group: 'provenance', name: 'record borrowed from another capture', damage: ({ p }) => { p.captures[1].records[1].sourceRecord = structuredClone(p.captures[0].records[1].sourceRecord) } },
+    { group: 'provenance', name: 'input digest', damage: ({ p }) => { p.captures[2].inputBindings[0].sha256 = '0'.repeat(64) } },
+    { group: 'provenance', name: 'recomputed local hashes cannot replace a native record', damage: input => {
+      const rows = input.bytes.toString().trimEnd().split('\n').map(line => JSON.parse(line))
+      rows[1].payload.content[0].text = '<channel>synthetic tamper</channel>'
+      input.bytes = Buffer.from(rows.map(row => JSON.stringify(row) + '\n').join('')); rehash(input)
+    } },
+    { group: 'partition', name: 'missing Start despite relabelled capture count', damage: ({ p }) => { p.captures.pop(); p.capture.captureCount = 2; p.fixture.captureCount = 2 } },
+    { group: 'partition', name: 'merged local identity partitions', damage: ({ p }) => { p.captures[1].partition = p.captures[0].partition } },
+    { group: 'partition', name: 'overlapping fixture byte mapping', damage: ({ p }) => { p.captures[1].records[0].fixtureOffset = 0 } },
+    { group: 'partition', name: 'capture order changed', damage: ({ p }) => { p.captures.reverse() } },
+    { group: 'identity', name: 'historical artifact relabelled current', damage: ({ p }) => { p.source.native.lane.install.version = '0.166.0' } },
+    { group: 'identity', name: 'executable identity', damage: ({ p }) => { p.source.native.lane.install.executable += '-other' } },
+    { group: 'identity', name: 'runtime/client attribution', damage: ({ p }) => { p.source.runtime.clientVersion = '0.0.0' } },
+    { group: 'identity', name: 'different proof', damage: ({ p }) => { p.source.commit = '0'.repeat(40) } },
+    { group: 'identity', name: 'later input substituted', damage: ({ p }) => { p.captures[1].firstSeq++ } },
+    { group: 'identity', name: 'F binding confused with capture-local binding', damage: ({ p }) => { p.source.firstDeliveries[1].binding = p.captures[1].binding } },
+    { group: 'transfer', name: 'unverified export', damage: ({ p }) => { p.transferVerified = false } },
+    { group: 'transfer', name: 'unresolved transfer issue', damage: ({ p }) => { p.transferIssue = 'unconfirmed' } },
+    { group: 'transfer', name: 'rehashing locally cannot authenticate another export', damage: input => {
+      input.p.transferVerification.exportHash = input.p.transferVerification.localV2Digest = input.p.source.manifest.exportHash = '0'.repeat(64); rehash(input)
+    } },
+    { group: 'transfer', name: 'different remote run', damage: ({ p }) => { p.transferVerification.remoteRun += '-other' } },
+    { group: 'transfer', name: 'collection unfinished', damage: ({ p }) => { p.transferVerification.phase = 'started' } },
+    { group: 'transfer', name: 'copied reader refusal', damage: ({ p }) => { p.transferVerification.readerProblems = ['incomplete evidence'] } },
+  ]
+  test.each(damaged)('$group: rejects $name on an independent copy', ({ group, damage }) => {
+    const input = copy()
+    expect(validateCurrentDataset(input.bytes, input.p)).toEqual([])
+    damage(input)
+    expect(validateCurrentDataset(input.bytes, input.p)).toEqual([group])
+    assertNoLeak({ bytes: input.bytes, provenance: input.p })
   })
 })

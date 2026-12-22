@@ -20,10 +20,11 @@ if (!under('/test-repo/node_modules', realpathSync(pkg))) {
   process.exit(2)
 }
 const crashProtocol = await import('./codex-crash-barrier.ts')
-const { projectFailureState, captureFailureEvidence } = await import('./ai-failure-diagnostics.ts')
+const { projectFailureState, captureFailureEvidence, emitCodexFailureSnapshot } = await import('./ai-failure-diagnostics.ts')
 const { requestCodexLogin, observeCodexLogin } = await import('../../ci-live/lib/codex-login-bridge.ts')
 const failure = await import('./codex-failure.ts')
 const failureSnapshot = await import('./codex-failure-snapshot.ts')
+const deliveryDiagnostics = await import('./codex-delivery-diagnostics.ts')
 
 const codexHome = join(paths.home, '.codex'), work = join(paths.root, 'work', 'codex-delivery')
 const stateDir = join(paths.root, 'codex-delivery-state'), key = 'codex_delivery'
@@ -36,7 +37,9 @@ let fatalOracle: { error: unknown; stage: string; diagnostic: import('./codex-fa
   snapshot: import('./codex-failure-snapshot.ts').CodexFailureSnapshot } | undefined
 let lastRow: import('./codex-failure-snapshot.ts').CodexRowSummary | null = null
 let lastRollout: import('./codex-failure-snapshot.ts').CodexRolloutSummary | null = null
-let retainedFailure = false
+let lastObservation: import('./codex-delivery-diagnostics.ts').DeliveryObservation | null = null
+let deliveryContext: import('./codex-delivery-diagnostics.ts').DeliveryContext = { substage: 'other', seq: null, part: null }
+let retainedFailure = false, earlyFailureReported = false
 const liveInstances = new Set<string>()
 const nativeRollouts = new Map<string, import('./codex-evidence.ts').CodexRollout>()
 const userNames = new Map<string, string>(), channelNames = new Map<string, string>()
@@ -45,6 +48,7 @@ let multipartSend: ((params: any) => Promise<any>) | undefined
 const shim = join(paths.home, '.config/agent-director/bin/agent-director')
 const shimLog = join(paths.home, '.config/agent-director/bin/agent-director-shim.log')
 const scan = createCodexScan()
+const deliveryMetadata = deliveryDiagnostics.createDeliveryMetadata(raw => scan.check(raw))
 const pendingOutput: string[] = [], rawRecords: string[] = []
 let completedLogins = 0
 let activeLogin = false, stopUncertain = false
@@ -69,7 +73,11 @@ function crashError(error: unknown) {
 }
 function currentFailureSnapshot(diagnostic: import('./codex-failure.ts').CodexFailure) {
   return failureSnapshot.projectCodexFailureSnapshot({ version: 1, mode: failureSnapshot.codexFailureMode(process.argv[2]),
-    failure: diagnostic, row: lastRow, rollout: lastRollout })
+    failure: diagnostic, row: lastRow, rollout: lastRollout,
+    ...(process.argv[2] === 'gate' ? { version: 7, observation: lastObservation, deliveryContext,
+      leg: null, botReason: null, boundary: 'failure', origin: null, captureCount: null, ownerOp: null,
+      outputCount: null, expectedOutputCount: null, outputBreakdown: null, retentionFailureClass: null,
+      ...failureSnapshot.emptyBotScanFacts(), ...failureSnapshot.emptyBotScanDiagnostics() } : {}) })
 }
 function retainCaughtFailure(error: unknown, cleanupStage?: 'cleanup: engine stop' | 'cleanup: native row kill' | 'cleanup: transport close' | 'cleanup: auth contract') {
   if (retainedFailure) return
@@ -80,6 +88,33 @@ function retainCaughtFailure(error: unknown, cleanupStage?: 'cleanup: engine sto
     failureSnapshot.publishCodexFailureSnapshot(stateDir, latched ? latched.snapshot : currentFailureSnapshot(diagnostic))
   } catch { console.error('recorded: codex failure snapshot unavailable') }
   if (cleanupStage !== undefined) record('failure', { stage: cleanupStage, key: lastKey, ...diagnostic })
+}
+
+function reportEarlyFailure(error?: unknown) {
+  // AI/crash workers keep their existing owner publication contract.
+  if (['ai', 'crash-worker'].includes(process.argv[2] ?? '') || earlyFailureReported) return
+  earlyFailureReported = true
+  try {
+    const mode = failureSnapshot.codexFailureMode(process.argv[2])
+    const saved = failureSnapshot.readCodexFailureSnapshot(join(stateDir, 'failure-evidence', `codex-failure-${mode}.json`))
+    if (saved.status === 'invalid') return
+    const snapshot = saved.status === 'valid' ? saved.value : currentFailureSnapshot(failureContext.map(error))
+    if (snapshot?.version === 7) { emitCodexFailureSnapshot('test-41-fmk-real-codex', snapshot, line => console.log(line)); return }
+    emitCodexFailureSnapshot('test-41-fmk-real-codex', { ...snapshot, version: 5,
+      ...failureSnapshot.emptyBotScanDiagnostics(),
+      scanRefusal: null, scanArtifact: null, scanField: null, scanLength: null, scanLine: null,
+      leg: null, botReason: null, boundary: 'failure', origin: null, captureCount: null,
+      outputCount: null, expectedOutputCount: null, outputBreakdown: null, retentionFailureClass: null }, line => console.log(line))
+  } catch { /* no unsafe event, and never replace the original failure */ }
+}
+
+function requestWithFailureSnapshot(...args: Parameters<typeof requestCodexLogin>) {
+  if (args[1] === 'fail') reportEarlyFailure()
+  return requestCodexLogin(...args)
+}
+
+function observeWithFailureSnapshot(root: string, home: string) {
+  return observeCodexLogin(root, home, requestWithFailureSnapshot)
 }
 
 function entryExists(path: string) { try { lstatSync(path); return true } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return false; throw e } }
@@ -107,7 +142,7 @@ async function finishLogin(stopped: boolean) {
 function certifyRecords() {
   for (const raw of rawRecords) scan.check(raw)
   scan.check(pendingOutput.join('\n'))
-  for (const file of receipts.transcriptFiles(join(codexHome, 'sessions'))) scan.check(readCodexCapture(codexHome, file))
+  for (const file of receipts.transcriptFiles(join(codexHome, 'sessions'))) scan.check(readCodexCapture(codexHome, file, scan.check))
 }
 async function publishOutput() {
   if (borrowed) return // only the owner publishes or finalizes this home
@@ -151,7 +186,7 @@ async function prepare() {
     || !readFileSync(shim, 'utf8').includes('CSCB_CI_AGENT_DIRECTOR_SHIM_MARKER')) throw failure.harnessError('login-or-shim-contract-invalid', {}, 'single login mount and scenario shim are required')
   privateDirectory(codexHome)
   if ((lstatSync(codexHome).mode & 0o777) !== 0o700) throw failure.harnessError('codex-home-mode-invalid', {}, 'Codex home must be 0700')
-  scan.collect(await observeCodexLogin('/tmp', CODEX_AUTH_MOUNT))
+  scan.collect(await observeWithFailureSnapshot('/tmp', CODEX_AUTH_MOUNT))
   if (process.argv[2] === 'crash-worker') instance = 'cscb_codex_gate'
   privateDirectory(work); privateDirectory(stateDir)
   crashCheckpoint('startup')
@@ -159,7 +194,7 @@ async function prepare() {
   const { checkCodexScratchConfigKeys } = await import(join(pkg, 'src/codex-config-keys.ts'))
   scratchLifecycle = createScratchCodexLifecycle({ root: paths.root, home: codexHome, stateDir,
     hostProjection: process.env.CODEX_HOST_CONFIG_KEYS, checkConfigKeys: checkCodexScratchConfigKeys,
-    scan, request: requestCodexLogin, observeLogin: observeCodexLogin,
+    scan, request: requestWithFailureSnapshot, observeLogin: observeWithFailureSnapshot,
     consumer: () => process.argv[2] === 'ai'
       ? `real-agent/test-${100 + Number(process.argv[3])}-fmk-real-codex-ai-ac${Number(process.argv[3])}.sh:${Number(process.env.REAL_AGENT_TRIAL)}:${instance}`
       : `test-41-fmk-real-codex.sh:0:${instance}`,
@@ -181,6 +216,7 @@ async function prepare() {
 }
 
 function startupFailure(error?: unknown): never {
+  reportEarlyFailure(error)
   try { crashCheckpoint(crashProgress.stage, { failed: true, error: 'preparation', errors: 1 }) } catch { /* no private checkpoint available yet */ }
   // Preparation has no native agent/snapshot. This projection contains literals only.
   console.log(`recorded: codex-startup-failure ${JSON.stringify(failureContext.map(error))}`)
@@ -252,6 +288,8 @@ function receivedItem(item: any) {
   log(diagnostics.buildDeliveryDiagnostic(diagnostics.MESSAGE_RECEIVED, identity.renderPersonaRef('codex-delivery', key), diagnostics.deliveryIdentity(item.accepted)))
 }
 function engineEvent(event: any) {
+  deliveryMetadata.observe(queue.items(key))
+  deliveryMetadata.wait(event)
   appendFileSync(join(stateDir, 'engine-events.jsonl'), JSON.stringify({ instance, ...event }) + '\n', { mode: 0o600 })
   if (event.type === 'launch-observed' || event.type === 'launch-first-waiting') {
     log(`[slack] delivery-${event.type}: ${JSON.stringify({ key, session_id: event.sessionId, at: event.at })}`); return
@@ -264,6 +302,15 @@ function engineEvent(event: any) {
   if (event.type === 'retyped') log(diagnostics.buildDeliveryDiagnostic(diagnostics.MESSAGE_RETYPED, ref, who, `retype_count=${event.count}`))
   if (event.type === 'first-unconfirmed-retype') log(diagnostics.buildDeliveryDiagnostic(diagnostics.MESSAGE_NOT_TAKEN_IN, ref, who))
 }
+async function engineRow(params: any) {
+  const r = await failureContext.adCall('get', () => client.get(params))
+  // Observe this exact engine answer without another AD or transcript read.
+  failureContext.observeRow(instance, r)
+  lastRollout = null // This AD read supplies no fresh rollout summary.
+  lastRow = failureSnapshot.projectCodexRowSummary(r, instance, work)
+  lastObservation = { sampledAt: Date.now(), source: 'engine', rolloutSampledAt: null, rolloutSource: null }
+  return r
+}
 async function buildEngine() {
   queue = queueModule.createDeliveryQueue({ stateDir })
   await queue.start()
@@ -275,7 +322,7 @@ async function buildEngine() {
     // D1 injects lookup answers, never a Slack/MCP server or client.
     onReceived: (_key: string, item: any) => receivedItem(item), wake: () => engines.wake(key), onPending: () => engines?.wake(key) })
   engines = engineModule.createDeliveryEngines({ queue, lifecycle, clientFor: async () => ({
-    get: (params: any) => failureContext.adCall('get', () => client.get(params)),
+    get: engineRow,
     sendKeys: async (params: any) => {
       throwFatalOracle()
       if (crashBarrier && params.no_enter && typeof params.text === 'string') crashCheckpoint('text-call-start', { textStarted: true })
@@ -359,11 +406,15 @@ async function poll<T>(step: string, check: () => Promise<T | undefined>, ms = 1
     } catch { /* Retry evidence must not replace the poll's return or rejection. */ }
   }
 }
-async function row() {
-  if (failureContext.observeInstance(instance)) { lastRow = null; lastRollout = null }
+async function row(source: 'helper' | 'cleanup' = 'helper') {
+  if (failureContext.observeInstance(instance)) { lastRow = null; lastRollout = null; lastObservation = null }
   const r = await failureContext.adCall('get', () => client.get({ instance_id: instance }))
   if (failureContext.observeRow(instance, r)) lastRollout = null
   lastRow = failureSnapshot.projectCodexRowSummary(r, instance, work)
+  // A newer AD read does not resample a retained parsed rollout.
+  if (!lastObservation || lastObservation.rolloutSampledAt === null || lastObservation.rolloutSource !== 'helper') lastRollout = null
+  lastObservation = { sampledAt: Date.now(), source,
+    rolloutSampledAt: lastRollout ? lastObservation!.rolloutSampledAt : null, rolloutSource: lastRollout ? 'helper' : null }
   if (r.instance_id !== instance || r.agent !== 'codex' || r.labels?.tag_prompt !== '1' || r.relay_mode !== 'on' || r.cwd !== work) throw failure.harnessError('ad-row-identity-mismatch', {
     fields: failure.IDENTITY_FIELDS.filter(field => !lastRow!.matched[field]),
   }, 'wrong native row identity')
@@ -371,7 +422,10 @@ async function row() {
 }
 async function rollout(r = undefined as any) {
   r ??= await row()
-  if (failureContext.observeRow(instance, r)) lastRollout = null
+  if (failureContext.observeRow(instance, r)) {
+    lastRollout = null
+    if (lastObservation) lastObservation = { ...lastObservation, rolloutSampledAt: null, rolloutSource: null }
+  }
   lastRow = failureSnapshot.projectCodexRowSummary(r, instance, work)
   if (!r.jsonl_path) throw failure.harnessError('rollout-path-unavailable', { condition: 'jsonl-path-missing' }, 'native rollout not yet available')
   if (!r.session_id) throw failure.harnessError('rollout-path-unavailable', { condition: 'session-id-missing' }, 'native rollout not yet available')
@@ -383,6 +437,7 @@ async function rollout(r = undefined as any) {
   try { bytes = readFileSync(r.jsonl_path) }
   catch (error) { throw failure.harnessError('rollout-read-failed', failure.errnoDetail(error)) }
   lastRollout = failureSnapshot.emptyRolloutSummary(bytes.length)
+  lastObservation = { ...lastObservation!, rolloutSampledAt: Date.now(), rolloutSource: 'helper' }
   if (bytes.length > 32 * 1024 * 1024) throw failure.harnessError('rollout-observation-bound-exceeded', {}, 'native rollout exceeded observation bound')
   const data = evidence.projectCodexRollout(bytes, r.session_id, summary => {
     lastRollout = { size: bytes.length, ...summary, lastRecordKind: summary.lastRecordKind === null ? null : failureSnapshot.codexRecordKind(summary.lastRecordKind) }
@@ -437,7 +492,8 @@ async function retired(id: string) {
 async function start(label = 'delivery', instructions = 'For observation probes, answer with OK unless the input asks for another response.') {
   stage = `${label}-spawn`; lastKey = null
   instance = `cscb_codex_${label.replaceAll('-', '_')}`
-  lastRow = null; lastRollout = null
+  lastRow = null; lastRollout = null; lastObservation = null
+  deliveryMetadata.reset()
   writeFileSync(join(work, 'AGENTS.md'), `${tagDescription}\n${instructions}\n`, { mode: 0o600 })
   await scratchLifecycle!.activate()
   activeLogin = true
@@ -464,8 +520,26 @@ async function accept(input: any) {
   return result.seq as number
 }
 async function delivered(seq: number) {
-  await poll('production delivery', async () => { await engines.tick(key); return queue.item(key, seq)?.delivered ? true : undefined }, 180000)
+  deliveryContext = { ...deliveryContext, seq, part: 1 }
+  await poll('production delivery', async () => {
+    const item = queue.item(key, seq)
+    const pending = item?.fixed?.parts.findIndex((_: string, i: number) => !item.records.some((r: any) => r.kind === 'delivered' && r.part === i + 1)) ?? 0
+    deliveryContext = { ...deliveryContext, seq, part: Math.max(1, pending + 1) }
+    await engines.tick(key)
+    return queue.item(key, seq)?.delivered ? true : undefined
+  }, 180000)
   return queue.item(key, seq)
+}
+
+function reportReceiptExportFailure(error: unknown) {
+  // A secondary export error must not replace the already saved scenario verdict.
+  retainCaughtFailure(error)
+  try {
+    record('receipt-export-refusal', deliveryDiagnostics.receiptExportDiagnostic(error))
+    record('delivery-metadata', deliveryMetadata.project())
+  } catch { console.error('recorded: codex delivery metadata unavailable') }
+  console.error('FAIL: codex-delivery: receipt capture unavailable or invalid')
+  process.exitCode = 1
 }
 async function completedItem(seq: number, part?: number, expected?: unknown, noTools = false) {
   const item = queue.item(key, seq)
@@ -507,6 +581,7 @@ async function completedItem(seq: number, part?: number, expected?: unknown, noT
 }
 async function observe(completionResearch = true) {
   await start('delivery'); await buildEngine()
+  deliveryContext = { substage: 'probe', seq: null, part: null }
   stage = 'queued-delivery'
   const seq = await accept({ source: 'interject', sender: 'codex-observation', text: 'Answer only OK. Use no tools.' })
   await delivered(seq)
@@ -526,27 +601,35 @@ async function captureNativeRecords() {
   // A failure before engine construction cannot have supplied test input.
   // No capture record means no evidence; do not probe a native home for it.
   if (!queue) return
+  deliveryMetadata.observe(queue.items(key))
   const r = await row()
   if (!['ended', 'missing'].includes(r.state) || typeof r.session_id !== 'string' || !r.session_id || typeof r.jsonl_path !== 'string' || !r.jsonl_path) {
-    throw new Error('Codex receipt capture identity unavailable')
+    throw deliveryDiagnostics.receiptExportRefusal('missing-identity')
   }
   const fixed = journal().filter(item => item.kind === 'fixed').flatMap(item => item.parts)
-  const calls = receipts.shimSends(receipts.readShimLog(shimLog)).filter(call => call.instanceId === instance && fixed.includes(call.text))
-  const inputs = [...new Set(calls.map(call => call.text))].map(text => ({ text, sentAt: Math.min(...calls.filter(call => call.text === text).map(call => call.at)) }))
-  const bytes = readCodexCapture(codexHome, r.jsonl_path)
+  const calls = receipts.shimSends(receipts.readShimLog(shimLog)).filter(call => call.instanceId === instance)
+  const own = calls.filter(call => fixed.includes(call.text))
+  const inputs = [...new Set(own.map(call => call.text))].map(text => ({ text, sentAt: Math.min(...own.filter(call => call.text === text).map(call => call.at)) }))
+  deliveryMetadata.sent(calls)
+  const bytes = readCodexCapture(codexHome, r.jsonl_path, scan.check)
   await scratchLifecycle!.collect()
   scan.check(bytes)
-  const capture = evidence.projectCodexReceiptCapture(bytes, r.session_id, inputs, Date.now())
+  let exportCounts: import('./codex-delivery-diagnostics.ts').ReceiptExportSummary | null = null
+  const capture = evidence.projectCodexReceiptCapture(bytes, r.session_id, inputs, Date.now(),
+    summary => { exportCounts = summary; deliveryMetadata.receipts(summary) }, (text, at) => deliveryMetadata.receipt(text, at))
   // Bind the same authoritative identity even when the old parser never read
   // this rollout. Projection did its own session_meta ownership validation.
-  const bound = evidence.bindCodexConversation(nativeRollouts, { session: r.session_id, size: bytes.length, incomplete: false, records: [] }, instance, r.jsonl_path)
+  let bound: ReturnType<typeof evidence.bindCodexConversation>
+  try { bound = evidence.bindCodexConversation(nativeRollouts, { session: r.session_id, size: bytes.length, incomplete: false, records: [] }, instance, r.jsonl_path) }
+  catch { throw deliveryDiagnostics.receiptExportRefusal('binding-mismatch', exportCounts) }
   if (!nativeRollouts.has(r.session_id)) nativeRollouts.set(r.session_id, bound)
-  if (!/^cscb_codex_(delivery|gate|ai_[0-9]+(?:_[0-9]+)?)$/.test(instance)) throw new Error('Codex receipt capture case unavailable')
+  if (!/^cscb_codex_(delivery|gate|ai_[0-9]+(?:_[0-9]+)?)$/.test(instance)) throw deliveryDiagnostics.receiptExportRefusal('missing-identity')
   const value = { instance, mode: process.argv[2] === 'ai' ? 'ai' : 'gate', trial: Number(process.env.REAL_AGENT_TRIAL ?? 0),
     native: verifiedInstall.selected, nativeVersion: verifiedInstall.release.version, model: paths.model, ...capture }
   const text = JSON.stringify(value)
-  if (observation.redactRealObservation(text, process.env) !== text) throw new Error('Codex receipt capture redaction refused')
+  if (observation.redactRealObservation(text, process.env) !== text) throw deliveryDiagnostics.receiptExportRefusal('redaction-refused', exportCounts)
   record('receipt-projection', value)
+  record('delivery-metadata', deliveryMetadata.project())
 }
 function fault(match: 'key=Enter' | 'no_enter') {
   writeFileSync(shimLog.replace(/\.log$/, '.faults'), `send-keys ${match} swallow 1\n`, { mode: 0o600 })
@@ -588,6 +671,7 @@ async function gate() {
   await retire('delivery', captureNativeRecords)
   await start('gate')
   await buildEngine()
+  deliveryContext = { substage: 'basic', seq: null, part: null }
   stage = 'gate-ac2'
   const basic = [dm('A direct message from the operator.', 1),
     { ...dm('A channel mention from the operator.', 2), channel: 'C0CODEX', channel_type: 'channel', via: 'mention', key: { chat_id: 'C0CODEX', ts: '1792000100.000002' } },
@@ -596,6 +680,7 @@ async function gate() {
   for (const input of basic) basicSeqs.push(await accept(input))
   for (const seq of basicSeqs) await delivered(seq)
 
+  deliveryContext = { substage: 'burst', seq: null, part: null }
   stage = 'gate-interleaved-faults'
   fault('key=Enter')
   const burst: number[] = []
@@ -633,13 +718,19 @@ async function gate() {
     const typed = beforeKill.find(r => r.kind === 'fixed' && r.seq === crashItem.seq)?.parts[0]
     const calls = codexShimCalls(receipts.readShimLog(shimLog)).filter(c => c.parent === child.pid && c.instance === instance)
     if (!calls.some(c => c.text === typed && c.noEnter) || calls.some(c => c.key === 'Enter')) throw failure.harnessError('crash-boundary-not-before-enter', {}, 'child crash boundary did not precede Enter')
+    // The child's accumulator dies with it; retain the already-read history
+    // privately before the parent's queue startup compacts refused attempts.
+    deliveryMetadata.observeJournal(beforeKill)
     child.kill('SIGKILL')
     await child.exited
     if (child.signalCode !== 'SIGKILL') throw failure.harnessError('crash-sigkill-unconfirmed', {}, 'harness was not actually killed with SIGKILL')
     record('harness-crash', { pid: child.pid, signal: child.signalCode, seq: crashItem.seq, afterText: true, beforeEnter: true })
     await authContract('recovery')
     await buildEngine()
-    for (const item of queue.items(key)) if (!item.delivered) await delivered(item.accepted.seq)
+    for (const item of queue.items(key)) if (!item.delivered) {
+      deliveryContext = { substage: item.accepted.seq === pair.successorSeq ? 'successor' : 'crash-recovery', seq: null, part: null }
+      await delivered(item.accepted.seq)
+    }
     // buildEngine's queue start compacted the open crash item, dropping any
     // refused text attempt's pair; audit with the pairs observed before the kill.
     assertCodexRecovery(withCompactedRefusals(beforeKill, journal(), crashItem.seq), crashItem.seq, 'enter', receipts.readShimLog(shimLog), instance)
@@ -647,6 +738,7 @@ async function gate() {
 
   stage = 'gate-trailing-popup-fidelity'
   for (const [index, suffix] of ['@', '$'].entries()) {
+    deliveryContext = { substage: suffix === '@' ? 'trailing-at' : 'trailing-dollar', seq: null, part: null }
     const seq = await accept(dm(`This body ends in ${suffix}`, 30 + index))
     await delivered(seq)
     assertCodexRecovery(journal(), seq, 'no-retype', receipts.readShimLog(shimLog), instance)
@@ -819,7 +911,7 @@ try {
   const mapped = latched ? latched.diagnostic : failureContext.map(error)
   crashCheckpoint(crashProgress.stage, { failed: true, error: mapped.errorClass, errors: Math.min(1000000, crashProgress.errors + 1) })
   // Do not print arbitrary native errors, arguments or raw session content.
-  record('failure', { stage, key: lastKey, ...mapped })
+  record('failure', { stage, key: lastKey, ...(process.argv[2] === 'gate' ? deliveryDiagnostics.projectDeliveryContext(deliveryContext) : {}), ...mapped })
   console.error('FAIL: codex-delivery: native evidence incomplete; inspect retained safe observations')
   process.exitCode = 1
 } finally {
@@ -830,6 +922,11 @@ try {
   for (const id of liveInstances) {
     try {
       const result = await poll('final AD state', async () => ({ row: await failureContext.adCall('get', () => client.get({ instance_id: id })) }), 10000, 'cleanup', null)
+      if (id === instance && process.argv[2] === 'gate') {
+        lastRow = failureSnapshot.projectCodexRowSummary(result.row, instance, work)
+        lastRollout = null
+        lastObservation = { sampledAt: Date.now(), source: 'cleanup', rolloutSampledAt: null, rolloutSource: null }
+      }
       finalStates.push({ instance: id, ...projectFailureState(result.row) })
     }
     catch { finalStates.push({ instance: id, unavailable: true }) }
@@ -847,7 +944,7 @@ try {
     catch (error) { captureCleanup.nativeRetired = false; retainCaughtFailure(error, 'cleanup: native row kill'); console.error('FAIL: codex-delivery: native row cleanup failed'); process.exitCode = 1 }
     if (retiredForCapture && id === instance && ['gate', 'ai'].includes(process.argv[2] ?? '')) {
       try { await captureNativeRecords() }
-      catch { console.error('FAIL: codex-delivery: receipt capture unavailable or invalid'); process.exitCode = 1 }
+      catch (error) { reportReceiptExportFailure(error) }
     }
   }
   try { await failureContext.adCall('close', () => client.close()); captureCleanup.transportClosed = true }
@@ -861,6 +958,7 @@ try {
   } catch (error) {
     process.exitCode = 1
     try { retainCaughtFailure(error, 'cleanup: auth contract') } catch { /* unsafe output stays private */ }
+    reportEarlyFailure(error)
     try { await scratchLifecycle!.reject() } catch { /* the bridge also fails closed */ }
     console.error('FAIL: codex-delivery: scratch auth/config lifecycle contract failed')
   }

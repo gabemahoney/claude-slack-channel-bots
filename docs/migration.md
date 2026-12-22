@@ -8,6 +8,10 @@ Busy Send bots default to `"busy_send_timing": "next_step"`, including existing 
 
 For current installation, fresh hosts included, follow [Upgrading to per-Bot Agent Delivery](#upgrading-to-per-bot-agent-delivery): this CSCB and agent-director 0.21.2 install together, and CSCB's npm dependency is only the agent-director client. A host already running 0.19.5 skips bridge preparation but keeps the coordinated install checks in [Upgrading to agent selection](#upgrading-to-agent-selection). Only a host needing the 0.18.x schema preparation also follows [Upgrading from 0.18.x](#upgrading-from-018x).
 
+**Existing Codex Bots after upgrading:** give each Bot a fresh spawn to get `--disable=mentions_v2`. Resume keeps its old launch arguments, so restarting alone can leave the flag unapplied.
+
+Use the [documented fresh-Conversation procedure](../skills/debug-slack-channel-bots/SKILL.md#the-personas-own-file): set `resume_enabled` to `false` in `config.json`, confirm and wait for `reload-applied`, then run `claude-slack-channel-bots clean_restart --server` from a terminal. Every persona, including Claude personas, starts a fresh Conversation and loses its old conversation context. Set `resume_enabled` back to `true` and confirm afterward; it takes effect at the following server start, so relaunches before then still start fresh.
+
 - A periodic `agent-director find-missing` sweep is optional for CSCB recovery; [switch-over step 11](#step-11-schedule-the-daily-expire) schedules one where the host has none, as the workers' user on their tmux socket. The host's sweep schedule can be a cron entry, systemd timer or loop script; as a cron entry:
   ```cron
   * * * * * $HOME/.config/agent-director/bin/agent-director find-missing
@@ -310,6 +314,7 @@ Use Bun >=1.4.1 for this CSCB release's installation and server launcher; see [P
 4. **Start and verify the Bots return with their Conversations:** before a first server start, complete [Quick Start](../README.md#quick-start) steps 2–4 once: verify the installed package's two postinstall files exist, configure personas with explicit delivery choices for Claude, explicit supported Agents on all entries, and no Claude delivery fields on Codex, and write credentials only through the operator's terminal command. Then run `claude-slack-channel-bots start`; check every expected Bot's applied choice and actual service, comparing eligible existing Bots' `session_id`/Conversation with the bridge record; this path requires no new Conversation for those Bots.
    - A missing choice refuses only that Bot: add its own choice, read/confirm the preview and follow [restoration](../skills/debug-slack-channel-bots/SKILL.md#persona-agent-refused) and [reload effects](reload.md#what-a-confirmation-applies).
    - A host check alone proves no [covered-delivery compatibility](agent-director.md#delivery-and-reconnect-compatibility); enable intended autostart, launchers and compatible sweep/daily expiry only after choices, service and applicable Conversation continuity are verified.
+   - After this upgrade, give existing Codex Bots the [fresh-spawn rollout](#migration) described in the Migration notes; resume alone retains their old launch arguments.
 
 ### Downgrading to an earlier release
 

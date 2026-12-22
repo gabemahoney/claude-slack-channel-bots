@@ -11,16 +11,17 @@ BOT_DM=D0CODEX78
 BOT_PEER_CHANNEL=C0PEER78
 BOT_FILES_READY=0
 BOT_FAILED_LEG=
+BOT_FAILURE_PHASE=start
 BOT_POLL_SEQUENCE=0
 BOT_POLL_ID=
 bot_assert() {
-    if [[ "$1" == transition || "$1" == switch || ( "$1" == check && "$#" == 3 ) ]]; then
+    if [[ "$1" == transition || "$1" == switch || "$1" == capture || ( "$1" == check && "$#" == 3 ) ]]; then
         # Use the same prefix as the byte/digest check. Keep raw argv out of
         # the retained bot directory and pass only a private path to Bun.
         local from calls mark="$2" verb=resume
         # Switches need the collision, reuse and typed calls in physical order.
         if [[ "$1" == switch ]]; then mark="queued-$2"; verb=''; fi
-        if [[ "$1" == check ]]; then
+        if [[ "$1" == check || "$1" == capture ]]; then
             verb=''
             case "$2" in
                 spawn) mark='' ;; # Whole scenario, including startup.
@@ -37,7 +38,7 @@ bot_assert() {
         cscb_ad_calls_between "${from}" - "${verb}" > "${calls}" 2>/dev/null || return 1
         set -- "$@" "${calls}"
     fi
-    BOT_DIAGNOSTIC_LEG="${BOT_CURRENT_LEG:-exit}" BOT_DIAGNOSTIC_POLL="${BOT_POLL_ID:-}" bun "${BOT_ASSERT}" "$@"
+    BOT_FAILURE_PHASE="${BOT_CURRENT_LEG:-${BOT_FAILURE_PHASE:-start}}" BOT_DIAGNOSTIC_LEG="${BOT_CURRENT_LEG:-exit}" BOT_DIAGNOSTIC_POLL="${BOT_POLL_ID:-}" bun "${BOT_ASSERT}" "$@"
 }
 # Retries share one ID. Sibling subshells can start with the same counter.
 bot_poll() {
@@ -87,7 +88,17 @@ bot_retain_evidence() {
     bun "${SCENARIO_FIXTURES}/../../real-agent/bot-failure-evidence.ts" \
         "${output}/${name}" "${SLACK_STATE_DIR}" "${SCENARIO_AD_SHIM_LOG}" "${@:2}"
 }
-bot_failure_exit() { BOT_ABORT_AFTER_LEG="${BOT_FAILED_LEG:-}" bot_retain_evidence exit; }
+# The owner must already be active (initial watch-launch has armed). Registration
+# waits for both exact persona posts, since start_server only waits for listening.
+bot_start_server() {
+    bot_assert startup-warnings mark
+    start_server "$@"
+    bot_wait startup-warnings register
+}
+bot_failure_exit() {
+    bot_assert failure-snapshot "${BOT_FAILED_LEG:-${BOT_FAILURE_PHASE:-start}}" || :
+    BOT_ABORT_AFTER_LEG="${BOT_FAILED_LEG:-}" bot_retain_evidence exit
+}
 # Reuse the documented bounded live-row sequence, not a second kill policy.
 real_ad() { bot_ad "$@"; }
 real_instance() { printf 'cscb_%s\n' "$1"; }
@@ -189,16 +200,19 @@ SH
     wait_for_file "${BOT_DIR}/launch-armed" 10 'launch guard not armed'
     start_server --live
     wait "${watcher}"
+    bot_wait startup-warnings register
     bot_wait ready
     bot_wait ready cscb_peer78
     wait_membership_complete codex78
     wait_membership_complete peer78
+    bot_assert helper-check startup
 }
 
 # Keep errexit active inside each leg, and do not inherit the global EXIT
 # cleanup into the leg's subshell. A failed predicate cannot become PASS.
 bot_leg() {
     local name="$1" rc started="${EPOCHREALTIME/./}" ended
+    BOT_FAILURE_PHASE="${name}"
     shift
     set +e
     # CI uses the first line beginning FAIL:. Keep speculative diagnostics
@@ -214,10 +228,28 @@ bot_leg() {
                     exit 1
                 fi ;;
         esac
+        bot_assert helper-mark "${name}"
         "$@"
+        bot_assert helper-check "${name}"
     ) 2> >(sed -u 's/^FAIL:/recorded:/' >&2)
     rc=$?
     set -e
+    # Inspect the same raw retention inputs after the strict verdict, including
+    # PASS, while the persistent login owner still holds every observed value.
+    if [[ "${name}" == delivery-strict ]]; then
+        ( BOT_CURRENT_LEG="${name}" bot_assert scan-probe "${started}" "${EPOCHREALTIME/./}" ) 2> >(sed -u 's/^FAIL:/recorded:/' >&2) || rc=1
+    fi
+    # Capture metadata independently of the receipt/answer oracle, before any
+    # failure drain, later workload or cleanup can change its source window.
+    local capture_kind=
+    case "${name}" in
+        delivery-strict) capture_kind=spawn ;;
+        restart-clean) capture_kind=resume ;;
+        switch-codex) capture_kind=reuse ;;
+    esac
+    if [[ -n "${capture_kind}" ]]; then
+        ( BOT_CURRENT_LEG="${name}" bot_assert capture "${capture_kind}" ) 2> >(sed -u 's/^FAIL:/recorded:/' >&2) || printf 'recorded: codex-bot receipt capture unavailable\n' >&2
+    fi
     if (( rc != 0 )); then
         BOT_FAILED_LEG="${name}"
         case "${name}" in instructions-own|instructions-agent) BOT_INSTRUCTIONS_BLOCKED=1 ;; esac
@@ -265,6 +297,7 @@ bot_peer() {
 }
 bot_delivery() {
     local mode="$1" since queued delivered ts route channel answer first=''
+    if [[ "${mode}" == strict ]]; then bot_assert startup-warnings initial; fi
     if [[ "${mode}" == open ]]; then bot_apply '.channel_mode="open"'; fi
     since="$(date +%s%3N)"
     queued="$(bun "${SCENARIO_FIXTURES}/fmk-texts.ts" DEFAULT_QUEUED_ACK_REACTION)"
@@ -448,7 +481,7 @@ bot_instruction() {
         bot_assert row before-instructions.json
         bot_apply '.personas[0].append_system_prompt_file=.append_system_prompt_file | .personas[0].append_system_prompt_file |= sub("shared.txt$";"own.txt") | .resume_enabled=false'
         stop_server --stop-bots
-        start_server --live
+        bot_start_server --live
         bot_wait ready
     fi
     if [[ "${kind}" == agent ]]; then
@@ -456,7 +489,7 @@ bot_instruction() {
         # makes it effective. Bind this restart to the original Agent turn.
         bot_assert transition-mark before-instruction-server.json
         stop_server
-        start_server --live
+        bot_start_server --live
         bot_wait ready
         prompt='Please give the agent-file signature.'
     fi
@@ -485,7 +518,7 @@ bot_instruction_edits() {
     bot_assert row before-edited-fresh.json
     bot_apply '.resume_enabled=false'
     stop_server --stop-bots
-    start_server --live
+    bot_start_server --live
     bot_wait ready
     bot_push codex78 "${BOT_CHANNEL}" 'Please give the operator signature.'
     bot_wait instruction "${BOT_TS}" own-edited
@@ -541,7 +574,7 @@ bot_restart() {
             bot_assert recovery-mark
             stop_server
             bot_assert recovery-stopped
-            start_server --live
+            bot_start_server --live
             bot_assert recovery-restarted
             ;;
         clean) bot_clean_restart > "${BOT_DIR}/clean.out" 2>&1 ;;
@@ -550,12 +583,12 @@ bot_restart() {
             stop_server --stop-bots
             bot_disable_restart
             bot_stopped
-            start_server --live
+            bot_start_server --live
             ;;
         death)
             jq -e '.session_restart_delay == 0' "${SLACK_STATE_DIR}/config.json" > /dev/null
             real_kill_and_reconcile codex78
-            start_server --live
+            bot_start_server --live
             ;;
         *) return 1 ;;
     esac
@@ -598,7 +631,7 @@ bot_switch() {
     bot_disable_restart
     startup="$(completion_match 2)"
     completed="$(count_log "${startup}")"
-    start_server --live
+    bot_start_server --live
     wait_for_count "${startup}" "$((completed + 1))" 150 'switch restart did not complete'
     bot_assert same-row "peer-switch-${agent}.json" cscb_peer78
     bot_assert same-row "before-switch-${agent}.json"
@@ -613,7 +646,7 @@ bot_switch() {
     notice="$(slack_wait_messages_waiting "${BOT_KEY}" "${BOT_CHANNEL}" "${mark}" "${BOT_KEY}" "${BOT_KEY}" 1)"
     stop_server
     bot_assert switch-checkpoint "before-switch-${agent}.json" "${queued_ts}" "${mark}" "${notice}"
-    start_server --live
+    bot_start_server --live
     bot_wait ready
     bot_wait switch "before-switch-${agent}.json" "${agent}" "${queued_ts}"
     if [[ "${agent}" == codex ]]; then

@@ -370,7 +370,7 @@ function expectedCodexSpawn(h: RecoveryHarness, key: string, text: string, disab
       ...(disableAskUser ? [] : ['--config=tools.experimental_request_user_input.enabled=false']),
       '--disable=send_message_to_user_async', '--config=check_for_update_on_startup=false',
       '--config=notice.hide_rate_limit_model_nudge=true', `--config=developer_instructions=${quoteLaunchText(text)}`,
-      '--disable=goals', ...(persona.model === undefined ? [] : [`--model=${persona.model}`]),
+      '--disable=goals', '--disable=mentions_v2', ...(persona.model === undefined ? [] : [`--model=${persona.model}`]),
       ...(persona.effort === undefined ? [] : [`--config=model_reasoning_effort=${quoteLaunchText(persona.effort)}`]),
     ],
   }
@@ -416,7 +416,7 @@ describe('Codex actual launch contracts', () => {
     expect(h.controller.isArmed(p)).toBe(true)
   })
 
-  test.each([...SPAWN_PATHS])('$name: each actual Codex spawn prepares fresh text and settings, with an independent complete payload', async path => {
+  test.each([...SPAWN_PATHS])('SR-17.1 $name: each actual Codex plain/reuse spawn disables MentionsV2 and prepares fresh text and settings', async path => {
     const h = buildWith([{ agent: CODEX_PROFILE.agent }, {}], path.options)
     const p = h.keys[0]!, q = h.keys[1]!
     const codexReactions = { queued_ack_reaction: false, ack_reaction: 'eyes' } as const
@@ -444,6 +444,12 @@ describe('Codex actual launch contracts', () => {
     await h.settle()
     expect(reactionsInForceOf(p, undefined)).toStrictEqual(codexReactions)
     expect(snapshots.map(call => call.verb)).toEqual([...path.calls])
+    for (const call of h.stub.calls.spawnCalls) {
+      const args = call.agent_args!
+      expect(args.filter(arg => arg === '--disable=mentions_v2')).toEqual(['--disable=mentions_v2'])
+      expect(args.slice(args.indexOf('--disable=goals'), args.indexOf('--disable=goals') + 2))
+        .toEqual(['--disable=goals', '--disable=mentions_v2'])
+    }
     expect(h.stub.calls.spawnCalls).toEqual(expected)
     expect(questionReads).toBe(expected.length)
     expect(h.stub.calls.resumeCalls).toEqual(path.calls.filter(call => call === 'resume').map(() => ({ instance_id: personaInstanceId(p) })))

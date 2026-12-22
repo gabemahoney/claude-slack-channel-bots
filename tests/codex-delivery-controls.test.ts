@@ -1,3 +1,4 @@
+import { diagnosticDriverFunction } from './test-helpers/codex-diagnostic-driver.ts'
 /** D1 refusal and evidence controls only. Every rollout below is synthetic;
  * these controls perform no login access, model call or native launch. */
 import { expectRejection, expectRejectionToThrow, expectResolution } from './test-helpers/promise-assertions.ts'
@@ -15,15 +16,18 @@ import { writeAgentDirectorConfig } from './test-helpers/ad-settings.ts'
 import { cannedGetResult, cannedSpawnResult, makeStubClient } from './test-helpers/agent-director-stub.ts'
 import { codexContainment, codexArguments, configureScratchCodex, createScratchCodexLifecycle, scratchCodexContract, codexRetirementCheckpoint, readCodexCapture, under, verifyCodexInstall, CODEX_NATIVE, CODEX_AUTH_MOUNT, CODEX_NO_REPLY } from './real-agent/codex-guards.ts'
 import { createCodexScan, loginSummary, type LoginRequest } from './real-agent/codex-guards.ts'
-import { CODEX_LOGIN_RECOVERY, createLoginControl, readCodexLogin, readObservedLogin, TMPFS_MAGIC } from '../ci-live/lib/codex-auth.ts'
+import { observeCodexLogin as observeBridgeLogin } from '../ci-live/lib/codex-login-bridge.ts'
+import { CODEX_LOGIN_TARGET, CODEX_LOGIN_RECOVERY, createLoginControl, readCodexLogin, readObservedLogin, TMPFS_MAGIC } from '../ci-live/lib/codex-auth.ts'
 import { CODEX_RELEASE, codexAuthEvidence, codexAuthRecords, trackCodexConsumers, hasCodexGateEvidence, shardScriptLogPath } from '../scripts/ci-run.ts'
 import { checkCodexScratchConfigKeys, encodeCodexHostConfigKeys } from '../src/codex-config-keys.ts'
-import { completedCodexTurn, projectCodexRollout, safeCodexEvents, bindCodexConversation, projectCodexReceiptCapture, CODEX_CAPTURE_MAX_BYTES } from './real-agent/codex-evidence.ts'
+import { completedCodexTurn, projectCodexRollout, safeCodexEvents, bindCodexConversation, projectCodexReceiptCapture, projectBoundedCodexReceiptCapture, CODEX_CAPTURE_MAX_BYTES } from './real-agent/codex-evidence.ts'
 import { assertNoLeak, fakeToken, BOT_TOKEN_PREFIX, writtenFile } from './test-helpers/credentials.ts'
 import { projectCrashProgress, publishCrashProgress, readCrashProgress, waitForCrashBoundary, type CrashProgress } from './real-agent/codex-crash-barrier.ts'
 import { shimSends, readShimLog, transcriptFiles } from './integration/fixtures/transcript-receipts.ts'
-import { projectFailureState, captureFailureEvidence } from './real-agent/ai-failure-diagnostics.ts'
+import { projectFailureState, captureFailureEvidence, emitCodexFailureSnapshot } from './real-agent/ai-failure-diagnostics.ts'
 import { redactRealObservation } from './integration/fixtures/real-observations.ts'
+
+type BridgeRequest = NonNullable<Parameters<typeof observeBridgeLogin>[2]>
 
 const pinnedTransport = { ErrDialogMaybeOpen, ErrInvalidFlags, ErrSendKeysWhileRelayed, ErrRelayFallenBack }
 const session = 'synthetic-session', model = 'synthetic/model', text = 'synthetic exact input', sentAt = 1000
@@ -54,7 +58,7 @@ describe('Test 41 and heavy Codex preparation (synthetic verifier only)', () => 
   // package, login or native processes. The caller supplies only the checker reply.
   const tail = source.match(/^  await authContract\('prepare'\)[\s\S]*?(?=^\})/m)![0]
   const summary = source.match(/^async function summary\([\s\S]*?^\}/m)![0]
-  const run = new Function('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(`
+  const run = diagnosticDriverFunction('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(`
     let verifiedInstall
     ${summary}
     return async () => {
@@ -141,7 +145,7 @@ describe('round 3 Codex cleanup after a fatal scenario (synthetic; no native pro
         cleanup: async () => { await client.kill({ instance_id: 'synthetic' }); return retired('synthetic') },
         scenario: () => poll('later scenario step', async () => true) };
     `
-    const d = new Function('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(program)} }`)({
+    const d = diagnosticDriverFunction('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(program)} }`)({
       failure: failureModule, failureSnapshot, ...failureModule, ...failureSnapshot, transport: pinnedTransport, isAdErrorInstance,
       process: { argv: ['bun', 'driver', 'ai'] }, client, codexRetirementCheckpoint, Date: { now: () => at }, Bun: { sleep: async (ms: number) => { at += ms } },
       record: (label: string, value: any) => { assertNoLeak(value); records.push({ label, value }) },
@@ -204,7 +208,7 @@ describe('Codex driver late AD readiness (synthetic; no native process)', () => 
       ${begin}
       return { begin, sessions, sendWaiting };
     `
-    const actual = new Function('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(program)} }`)({
+    const actual = diagnosticDriverFunction('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(program)} }`)({
       failure: failureModule, failureSnapshot, ...failureModule, ...failureSnapshot, transport: pinnedTransport, isAdErrorInstance,
       client, join, codexArguments, verifiedInstall, ErrSubmissionUnconfirmed, Date: { now: () => at }, Bun: { sleep: async (ms: number) => { at += ms } },
       record: (label: string, value: any) => records.push({ label, value, reads }),
@@ -444,10 +448,10 @@ describe('D1 crash-worker checkpoints and durable-pair boundary (synthetic; no n
         'const engineModule = { createDeliveryLifecycle: () => ({}), createDeliveryEngines: options => { captured.options = options; return {}; } };',
         'const intakeModule = { createDeliveryPreparation: () => ({ recover: async () => {} }) };',
         'const receivedItem = () => {}, engineEvent = () => {}, log = text => captured.log.push(text);',
-        extract('throwFatalOracle'), extract('crashCheckpoint'), extract('crashError'), extract('buildEngine'),
+        extract('throwFatalOracle'), extract('crashCheckpoint'), extract('crashError'), extract('engineRow'), extract('buildEngine'),
         'return { buildEngine, stage: () => stage };',
       ].join('\n')
-      const driver = new Function('stateDir', 'crashProtocol', 'join', 'client', 'transport', 'randomBytes', 'captured', 'deps',
+      const driver = diagnosticDriverFunction('stateDir', 'crashProtocol', 'join', 'client', 'transport', 'randomBytes', 'captured', 'deps',
         `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(program)} }`)(
         root, { publishCrashProgress }, join, { sendKeys: () => result }, transport, () => ({ toString: () => 'synthetic' }), captured,
         { failure: failureModule, failureSnapshot, ...failureModule, ...failureSnapshot, transport: pinnedTransport, isAdErrorInstance })
@@ -651,11 +655,12 @@ function result(values: any[]) { const { data, window } = sample(values); return
 // One extracted capture harness for the schema controls and private-rename
 // certification controls; neither imports the guarded native entrypoint.
 function driverCapture(deps: Record<string, unknown>) {
+  deps = { ...deps, queue: { ...(deps.queue as any), items: () => [] } }
   const source = readFileSync(join(import.meta.dir, 'real-agent/codex-delivery.ts'), 'utf8')
   const extract = (name: string) => source.match(new RegExp(`^async function ${name}[\\s\\S]*?^\\}`, 'm'))![0]
   const program = `let lastRow = null, lastRollout = null;
     ${extract('row')}\n${extract('captureNativeRecords')}\nreturn captureNativeRecords();`
-  return new Function('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(program)} }`)(deps) as Promise<void>
+  return diagnosticDriverFunction('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(program)} }`)(deps) as Promise<void>
 }
 
 describe('Native receipt projections (synthetic controls; not native provenance)', () => {
@@ -776,6 +781,27 @@ describe('Native receipt projections (synthetic controls; not native provenance)
     expect(oracle.output).toBeUndefined(); expect(oracle.error).toBeInstanceOf(Error)
     expect((oracle.error as Error).message).toContain('no exact post-send user take-in')
   })
+  test('bounded capture preserves the original projection bytes and block representation inside its window', () => {
+    const values = [rows()[0], native('event_msg', { type: 'user_message', message: text, turn_id: 'private-turn' })]
+    const data = bytes(values), offset = bytes(values.slice(0, 1)).length
+    const out = projectBoundedCodexReceiptCapture(data, session, { text, sentAt, offset, until: sentAt + 5 }, sentAt + 10)
+    expect(out.version).toBe(2)
+    expect(out.records).toEqual(project(values).records)
+    expect(out.records[1]!.record.payload).toEqual({ type: 'user_message', message: text, turn_id: 'capture-id-1' })
+    expect(out.windows).toEqual([{ input: 0, sentAt, offset, until: sentAt + 5 }])
+    expect(project(values).version).toBe(1)
+    assertNoLeak(out)
+  })
+  test.each(['before-eof', 'after-window', 'split-eof', 'past-file', 'negative-eof', 'invalid-until', 'future-until'])(
+    'bounded capture refuses %s without borrowing a matching envelope outside the dispatch', kind => {
+      const data = bytes([rows()[0], native('event_msg', { type: 'user_message', message: text })])
+      const offset = kind === 'before-eof' ? data.length : kind === 'split-eof' ? 1
+        : kind === 'past-file' ? data.length + 1 : kind === 'negative-eof' ? -1 : 0
+      const until = kind === 'after-window' ? sentAt : kind === 'invalid-until' ? sentAt - 1
+        : kind === 'future-until' ? sentAt + 101 : sentAt + 5
+      refused(captured(() => projectBoundedCodexReceiptCapture(data, session, { text, sentAt, offset, until }, sentAt + 100)),
+        'Codex bounded receipt capture unavailable or invalid')
+    })
   test('fractional-millisecond shim time is retained and still rejects pre-send take-in', () => {
     const preciseSend = sentAt + 0.125, values = rows()
     const out = project(values, [{ text, sentAt: preciseSend }])
@@ -822,10 +848,11 @@ describe('Native receipt projections (synthetic controls; not native provenance)
       })
     } catch (caught) { error = caught }
     if (kind === 'valid') {
-      expect(error).toBeUndefined(); expect(records).toHaveLength(1)
+      expect(error).toBeUndefined(); expect(records).toHaveLength(2)
       expect(records[0]).toMatchObject({ label: 'receipt-projection', projection: { instance: own, version: 1,
         native: CODEX_NATIVE, nativeVersion: CODEX_RELEASE.version, model,
         records: [{ input: null }, { input: 0, record: { type: 'event_msg', payload: { type: 'user_message', message: text } } }] } })
+      expect(records[1]).toEqual({ label: 'delivery-metadata', projection: { version: 1, items: [] } })
     } else { expect(error).toBeInstanceOf(Error); expect(records).toEqual([]) }
     expect(error).not.toBeInstanceOf(ReferenceError)
     assertNoLeak({ records, error })
@@ -861,7 +888,7 @@ describe('Native receipt projections (synthetic controls; not native provenance)
         ino: kind === `${phase}-inode` ? base.ino + 1 : base.ino,
         mtimeMs: kind === `${phase}-mtime` ? base.mtimeMs + 1 : base.mtimeMs,
       })
-      const read = new Function('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(declaration)}; return readCodexCapture; }`)({
+      const read = diagnosticDriverFunction('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(declaration)}; return readCodexCapture; }`)({
         join, under, constants, process: { getuid: () => 1000 }, realpathSync: (path: string) => path,
         lstatSync: () => { calls.push('lstat'); return stat(stats++ ? 'after' : 'before') },
         fstatSync: () => { calls.push('fstat'); return stat(fstats++ ? 'final' : 'opened') },
@@ -891,8 +918,9 @@ describe('Native receipt projections (synthetic controls; not native provenance)
     const own = 'cscb_codex_gate'
     const client = makeStubClient({ getFn: () => cannedGetResult({ instance_id: own }),
       killFn: () => { step('kill'); return undefined } })
-    const program = `return (async () => { ${source.slice(boundary)} })();`
-    await new Function('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(program)} }`)({
+    const early = source.match(/^function reportEarlyFailure[\s\S]*?^\}/m)![0]
+    const program = `let earlyFailureReported = false; ${early}\n${source.match(/^function reportReceiptExportFailure[\s\S]*?^\}/m)![0]}\nreturn (async () => { ${source.slice(boundary)} })();`
+    await diagnosticDriverFunction('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(program)} }`)({
       process: proc, queue: {}, instance: own, liveInstances: new Set([own]), stage: 'synthetic-oracle', lastKey: null, fatalOracle: undefined,
       ai: async () => { step('scenario'); throw privateError }, gate: async () => { step('scenario'); throw privateError },
       retainCaughtFailure: (error: unknown) => retained.push(error),
@@ -948,7 +976,7 @@ describe('D1 scratch and model refusal contract', () => {
   })
   test('D1 launch carries model, startup controls and policy with no startup prompt', () => {
     const args = codexArguments(model)
-    expect(args).toEqual(['-c', `model="${model}"`, '-c', 'check_for_update_on_startup=false', '-c', 'cli_auth_credentials_store="file"', '-c', 'tui.show_tooltips=false', '-a', 'never', '-s', 'workspace-write'])
+    expect(args).toEqual(['-c', `model="${model}"`, '-c', 'check_for_update_on_startup=false', '-c', 'cli_auth_credentials_store="file"', '-c', 'tui.show_tooltips=false', '--disable=mentions_v2', '-a', 'never', '-s', 'workspace-write'])
     expect(args.some(arg => arg.startsWith('--home') || arg.startsWith('--store-path'))).toBe(false)
     assertNoLeak(args)
   })
@@ -1003,7 +1031,7 @@ describe('D1 scratch preparation and disposable observation cleanup', () => {
       "let stopUncertain = false; const finishLogin = async stopped => { if (!stopped || stopUncertain) throw scenarioFailure; events.push('persist') };",
       'async function captureNativeRecords() {}', stop, extract('row'), extract('retired'), extract('retire'), gate, 'return gate;',
     ].join('\n')
-    const run = new Function('client', 'codexRetirementCheckpoint', 'liveInstances', 'events', 'records', 'scenarioFailure', 'engines', 'preparation', 'lifecycle', 'queue', 'deps',
+    const run = diagnosticDriverFunction('client', 'codexRetirementCheckpoint', 'liveInstances', 'events', 'records', 'scenarioFailure', 'engines', 'preparation', 'lifecycle', 'queue', 'deps',
       `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(program)} }`)(
       client, codexRetirementCheckpoint, live, events, records, failure,
       stopOwner('engine'), stopOwner('preparation'), stopOwner('lifecycle'), stopOwner('queue'),
@@ -1095,14 +1123,20 @@ describe('private Codex login handoff through the actual driver and runner opera
   const scratch = suiteScratch('codex-handoff-')
   const source = readFileSync(join(import.meta.dir, 'real-agent/codex-delivery.ts'), 'utf8')
   const declaration = (name: string) => source.match(new RegExp(`^(?:async )?function ${name}\\([\\s\\S]*?^\\}`, 'm'))![0]
-  const driver = new Function('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(`
-    let stage, instance = 'cscb_codex_delivery', lastRow, lastRollout, lastKey, activeLogin = false, stopUncertain = false, completedLogins = 0;
+  const initialObservation = source.match(/^  scan.collect\(await observeWithFailureSnapshot[^\n]+/m)![0]
+  const lifecycleAssignment = source.match(/^  scratchLifecycle = createScratchCodexLifecycle\([\s\S]*?^  }\)/m)![0]
+  const driver = diagnosticDriverFunction('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(`
+    let stage, instance = 'cscb_codex_delivery', lastRow = null, lastRollout = null, lastKey, activeLogin = false, stopUncertain = false, completedLogins = 0, scratchLifecycle;
     const liveInstances = new Set(), tagDescription = 'synthetic', borrowed = false, queue = {};
-    let fatalOracle, retainedFailure = false;
+    let fatalOracle, retainedFailure = false, earlyFailureReported = false;
     const waiting = () => authContract('postidle');
     const retired = async () => {}, row = () => ({ state: 'ended' }), rollout = async () => {}, poll = (_, callback) => callback();
-    ${['start', 'retire', 'authContract', 'finishLogin', 'certifyRecords', 'publishOutput', 'record', 'entryExists', 'currentFailureSnapshot', 'retainCaughtFailure'].map(declaration).join('\n')}
+    ${['start', 'retire', 'authContract', 'finishLogin', 'certifyRecords', 'publishOutput', 'record', 'entryExists', 'currentFailureSnapshot', 'retainCaughtFailure', 'reportEarlyFailure', 'requestWithFailureSnapshot', 'observeWithFailureSnapshot', 'startupFailure'].map(declaration).join('\n')}
     return { start, retire, authContract, finishLogin, publishOutput, record, current: () => instance,
+      createLifecycle: () => { ${lifecycleAssignment}; return scratchLifecycle },
+      early: reportEarlyFailure,
+      initial: async () => { try { ${initialObservation} } catch (error) { try { startupFailure(error) } catch (signal) { if (signal !== deps.exitSignal) throw signal } } },
+      startup: error => { try { startupFailure(error) } catch (signal) { if (signal !== deps.exitSignal) throw signal } },
       dispatch: async scenarioError => {
         const gate = async () => { throw scenarioError }, ai = gate;
         ${source.slice(source.lastIndexOf('\ntry {\n  const [command, file]'))}
@@ -1114,7 +1148,7 @@ describe('private Codex login handoff through the actual driver and runner opera
     mkdirSync(home, { mode: 0o700 }); mkdirSync(stateDir, { mode: 0o700 })
     const grants = syntheticGrants('original', 'refreshed', 'intermediate', 'current', 'replacement')
     const original = privateLogin(mount, 'original'), auth = join(home, 'auth.json')
-    const scan = createCodexScan(), events: string[] = [], output: string[] = [], stderr: unknown[][] = [], rawRecords: string[] = [], pendingOutput: string[] = []
+    const scan = createCodexScan(), events: string[] = [], timeline: string[] = [], output: string[] = [], stderr: unknown[][] = [], rawRecords: string[] = [], pendingOutput: string[] = []
     scan.collect(readCodexLogin(mount))
     const control = createLoginControl({ uid: process.getuid!(), initial: readCodexLogin(mount), host: () => readCodexLogin(mount), unlock() { events.push('unlock') } })
     const script = ac ? `real-agent/test-${100 + ac}-fmk-real-codex-ai-ac${ac}.sh` : 'test-41-fmk-real-codex.sh'
@@ -1122,9 +1156,9 @@ describe('private Codex login handoff through the actual driver and runner opera
     const tracker = trackCodexConsumers({ ...control, model, source: mount, hostConfigKeys: hostProjection }, script, trial)
     const bridge = tracker.control.start({ mount, home: dir => ({ dir, close() {} }), _fsType: tmpfs },
       fault === 'interrupted' ? { sync() { throw new Error(original) } } : {})
-    const request: LoginRequest = async (base, op, path, stopped) => {
-      expect(base === '/tmp' && path === home).toBe(true)
-      events.push(op)
+    const request: BridgeRequest = async (base, op, path, stopped, stamp) => {
+      expect(base === '/tmp' && (path === home || path === CODEX_LOGIN_TARGET)).toBe(true)
+      events.push(op); timeline.push(op)
       const label = join(home, '.cscb-consumer')
       if (op === 'activate') {
         const st = lstatSync(label)
@@ -1135,58 +1169,116 @@ describe('private Codex login handoff through the actual driver and runner opera
         if (fault === 'wrong-label-trial') writeFileSync(label, `${script}:${trial + 1}:${d.current()}`)
         if (fault === 'wrong-label-instance') writeFileSync(label, `${script}:${trial}:cscb_codex_gate`)
       }
+      if (op === 'observe') {
+        if (fault === 'before-ack') refresh()
+        bridge.observe(path, stamp)
+        if (fault === 'mid-read') refresh()
+        return
+      }
       if (op === 'finish') {
         bridge.finish(path, stopped!)
         if (fault === 'lost-ack') throw new Error(original)
         if (fault === 'cleanup-link') symlinkSync(join(root, 'missing'), auth)
         if (fault === 'label-removal') { unlinkSync(label); mkdirSync(label) }
       } else if (op === 'fail') control.fail()
-      else bridge[op](path)
+      else if (op === 'activate') bridge.activate(path)
+      else throw new Error('unexpected bridge operation')
     }
-    const lifecycle = createScratchCodexLifecycle({ root, home, stateDir, scan, request, _fsType: tmpfs, hostProjection,
-      consumer: () => `${script}:${trial}:${d.current()}`,
-      observeLogin: async (base, path) => {
-        expect(base === '/tmp' && path === home).toBe(true)
-        events.push('observe')
-        return readObservedLogin(auth, async stamp => {
-          if (fault === 'before-ack') refresh()
-          bridge.observe(path, stamp)
-          if (fault === 'mid-read') refresh()
-        })
-      },
-      checkConfigKeys: checkCodexScratchConfigKeys,
-      onCheck: (checkpoint, check) => pendingOutput.push('recorded: codex-auth-contract ' +
-        JSON.stringify({ checkpoint, instance: d.current(), ...check })) })
-    const processStub = { exitCode: 0, argv: ['bun', 'driver', ac ? 'ai' : 'gate', String(ac)], env: { REAL_AGENT_TRIAL: '2' },
+    const exitSignal = Symbol('guarded startup exit')
+    const processStub = { exit: (code: number): never => { processStub.exitCode = code; throw exitSignal }, exitCode: 0, argv: ['bun', 'driver', ac ? 'ai' : 'gate', String(ac)], env: { REAL_AGENT_TRIAL: '2', CODEX_HOST_CONFIG_KEYS: hostProjection },
       stdout: { write: (text: string) => output.push(text) } }
     const evidenceReads: string[] = []
     const d: any = driver({ join, readFileSync: (path: string) => {
       evidenceReads.push(path)
       return readFileSync(path)
     }, lstatSync, realpathSync, writeFileSync, codexArguments, verifiedInstall,
-      scan, rawRecords, pendingOutput, loginSummary, readCodexCapture, receipts: { transcriptFiles }, failureSnapshot,
+      exitSignal, scan, rawRecords, pendingOutput, loginSummary, readCodexCapture, receipts: { transcriptFiles }, failureSnapshot,
       failure: failureModule, failureContext: failureModule.createCodexFailureContext({}, () => false),
       client: makeStubClient({ spawnFn: params => {
         events.push('spawn')
+        if (fault === 'spawn') writeFileSync(join(home, 'config.toml'), 'unreviewed_key = true\n', { mode: 0o600 })
         if (fault === 'native-config' && !existsSync(join(home, 'config.toml')))
           writeFileSync(join(home, 'config.toml'), nativeConfig, { mode: 0o600 })
         return cannedSpawnResult(params.instance_id)
       },
         killFn: () => { events.push('kill'); if (fault === 'kill') throw new Error('stop unknown'); return undefined } }),
       paths: { root, model }, stateDir, work: root, codexHome: home, process: processStub,
-      scratchLifecycle: lifecycle, projectFailureState,
+      createScratchCodexLifecycle: (options: Parameters<typeof createScratchCodexLifecycle>[0]) => createScratchCodexLifecycle({ ...options, _fsType: tmpfs }),
+      checkCodexScratchConfigKeys, requestCodexLogin: request, observeCodexLogin: (base: string, home: string, request: BridgeRequest) => observeBridgeLogin(base, home, request, mount),
+      CODEX_AUTH_MOUNT: CODEX_LOGIN_TARGET, projectFailureState, emitCodexFailureSnapshot,
       crashCheckpoint: () => {}, crashProgress: { stage: 'synthetic', errors: 0 },
-      console: { error: (...args: unknown[]) => stderr.push(args), log: (...args: unknown[]) => output.push(args.join(' ')) },
+      console: { error: (...args: unknown[]) => stderr.push(args), log: (...args: unknown[]) => { const line = args.join(' '); output.push(line); if (line.startsWith('real-agent-failure-evidence: ')) timeline.push('snapshot') } },
       stopEngine: async () => { events.push('engine-stop') }, captureNativeRecords: async () => {},
       observation: { redactRealObservation: (raw: string) =>
         raw.includes('"cause"') ? '{"withheld":true}' : redactRealObservation(raw, {}) }, captureFailureEvidence })
+    const lifecycle = d.createLifecycle()
     function refresh(generation = 'refreshed') {
       const next = join(home, 'new'), value = privateLogin(next, generation)
       renameSync(next, auth)
       return value
     }
-    return { root, stateDir, home, auth, mount, original, grants, d, events, output, stderr, processStub, pendingOutput, lifecycle, refresh, scan, bridge, control, tracker, script, trial, evidenceReads }
+    return { root, stateDir, home, auth, mount, original, grants, d, events, timeline, output, stderr, processStub, pendingOutput, lifecycle, refresh, scan, bridge, control, tracker, script, trial, evidenceReads }
   }
+  function projectFailure(lines: string[]) {
+    const { codexFailureSnapshotLine } = require(join(import.meta.dir, '../scripts/codex-auth-evidence.ts'))
+    return codexFailureSnapshotLine('test-41-fmk-real-codex.sh', new Set<string>(),
+      (pattern: RegExp, accept: (line: string) => boolean) => lines.filter(line => pattern.test(line)).every(accept))
+  }
+  function expectNoRichOutput(f: ReturnType<typeof fixture>) {
+    expect(f.output).toHaveLength(f.events.includes('fail') ? 1 : 0)
+    if (f.output.length) {
+      expect(f.output[0]).toStartWith('real-agent-failure-evidence: ')
+      expect(projectFailure(f.output)).toContain('mode=gate ')
+      expect(projectFailure(f.output)).not.toMatch(/ (?:missing|invalid)$/)
+    }
+    assertNoLeak(f.output)
+  }
+  test.each(['preparation', 'activation', 'observation', 'spawn', 'finish'])('repair R1 real Test 41 lifecycle/controller %s reports before bridge failure', async stage => {
+    const f = fixture(stage === 'activation' ? 'wrong-label-script' : stage === 'finish' ? 'label-removal' : stage)
+    let rejected = false
+    try {
+      if (stage === 'preparation') {
+        writeFileSync(f.auth, JSON.stringify(f.grants.original), { mode: 0o600 })
+        try { await f.d.authContract('prepare') } catch (error) { f.d.startup(error); throw error }
+      }
+      await f.d.start()
+      if (stage === 'observation') { writeFileSync(f.auth, '{', { mode: 0o600 }); await f.d.authContract('postidle') }
+      await f.d.finishLogin(true)
+    } catch { rejected = true }
+    expect(rejected).toBe(true)
+    if (stage === 'preparation') { try { await f.lifecycle.reject() } catch { /* deferred bridge refusal after synchronous absence check */ } }
+    const lines = f.output.filter(line => line.startsWith('real-agent-failure-evidence: '))
+    expect(lines).toHaveLength(1); expect(projectFailure(lines)).toContain('mode=gate ')
+    expect(f.timeline.indexOf('snapshot')).toBeLessThan(f.timeline.indexOf('fail'))
+    await expectCredentialSafeRefusal(() => f.scan.check('otherwise safe richer output'))
+    await expectCredentialSafeRefusal(f.d.publishOutput(), 'Codex login cleanup unverified')
+    f.d.early(); try { await f.lifecycle.reject() } catch { /* sticky */ }
+    expect(f.output.filter(line => line.startsWith('real-agent-failure-evidence: '))).toEqual(lines)
+    const other = f.output.filter(line => !line.startsWith('real-agent-failure-evidence: '))
+    expect(other.length).toBe(stage === 'preparation' ? 1 : 0)
+    if (other.length) expect(other[0]).toStartWith('recorded: codex-startup-failure ')
+    assertNoLeak({ output: f.output, errors: f.stderr, timeline: f.timeline })
+  })
+  test('repair R1 real Test 41 initial mount observer reports before its own fail request', async () => {
+    const f = fixture()
+    writeFileSync(f.mount, fakeToken(BOT_TOKEN_PREFIX, 'corrupt-initial-mount'), { mode: 0o600 })
+    await f.d.initial()
+    const lines = f.output.filter(line => line.startsWith('real-agent-failure-evidence: '))
+    expect(lines).toHaveLength(1); expect(projectFailure(lines)).toContain('mode=gate ')
+    expect(f.timeline.indexOf('snapshot')).toBeLessThan(f.timeline.indexOf('fail'))
+    expect(f.processStub.exitCode).toBe(1); expect(f.events.filter(x => x === 'activate')).toEqual([])
+    assertNoLeak({ output: f.output, errors: f.stderr })
+  })
+  test('repair R1 real Test 41 lost acknowledgement reports once before the bridge fail', async () => {
+    const f = fixture('lost-ack')
+    await f.d.start()
+    await f.d.dispatch(failureModule.harnessError('oracle-rejected'))
+    expect(f.timeline.filter(x => x === 'snapshot')).toEqual(['snapshot'])
+    expect(f.timeline.indexOf('snapshot')).toBeLessThan(f.timeline.indexOf('fail'))
+    expectNoRichOutput(f); expect(f.processStub.exitCode).toBe(1)
+    await expectCredentialSafeRefusal(() => f.scan.check('late richer output'))
+    assertNoLeak({ output: f.output, errors: f.stderr, events: f.timeline })
+  })
   test.each([0, 11, 12, 15, 20, 106])('criterion %i uses an absent home, ordered activation, recovery and acknowledged cleanup', async ac => {
     const f = fixture('', ac)
     const script = ac ? `real-agent/test-${100 + ac}-fmk-real-codex-ai-ac${ac}.sh` : 'test-41-fmk-real-codex.sh'
@@ -1220,7 +1312,7 @@ describe('private Codex login handoff through the actual driver and runner opera
     }
     if (!ac || !multiple) await f.d.authContract('final')
     await f.d.retire('last', () => f.lifecycle.collect())
-    expect(f.output).toHaveLength(0)
+    expectNoRichOutput(f)
     f.pendingOutput.push('recorded: codex-model ' + model)
     await f.d.publishOutput()
     expect(f.tracker.complete()).toBe(true)
@@ -1289,7 +1381,7 @@ describe('private Codex login handoff through the actual driver and runner opera
     // sync can fail after the in-place write; bytes alone grant no proof.
     expect(readFileSync(f.mount).equals(fresh)).toBe(true)
     if (interrupted) {
-      expect(f.output).toEqual([])
+      expectNoRichOutput(f)
       await expectCredentialSafeRefusal(f.d.start('gate'))
     } else {
       expect(existsSync(f.auth)).toBe(false)
@@ -1337,7 +1429,7 @@ describe('private Codex login handoff through the actual driver and runner opera
       await expectCredentialSafeRefusal(f.control.close({ retire: async () => true, scan: async () => true }), CODEX_LOGIN_RECOVERY)
       expect(f.events.filter(event => event === 'activate')).toHaveLength(1)
       expect(f.events.includes('finish') || f.events.includes('unlock')).toBe(false)
-      expect(f.output).toEqual([])
+      expectNoRichOutput(f)
       await expectCredentialSafeRefusal(() => f.scan.check('late output'))
     }
     assertNoLeak({ stdout: f.output, stderr: f.stderr, records: f.pendingOutput, events: f.events,
@@ -1366,19 +1458,25 @@ describe('private Codex login handoff through the actual driver and runner opera
     } else {
       await expectCredentialSafeRefusal(f.d.publishOutput(), 'unsafe failure record')
       expect(f.evidenceReads).not.toContain(path)
-      expect(f.output).toEqual([])
+      expectNoRichOutput(f)
     }
     expect(readFileSync(f.mount).equals(successor)).toBe(true)
     expect(f.events.filter(event => event === 'unlock')).toHaveLength(1)
     assertNoLeak({ stdout: f.output, stderr: f.stderr, records: f.pendingOutput, events: f.events })
   })
-  test.each(['clean', 'access_token', 'refresh_token', 'id_token'])('receipt raw-read rename requires collection and scan before projection: %s', async field => {
+  test.each(['clean', 'header-account', 'header-token', 'access_token', 'refresh_token', 'id_token'])('receipt raw-read rename requires collection and scan before projection: %s', async field => {
     const f = fixture(), projections: unknown[] = []
     await f.d.start()
     const path = join(f.home, 'sessions', 'rollout.jsonl'), shimLog = join(f.root, 'shim.log')
     mkdirSync(join(f.home, 'sessions'))
     const values = [rows()[0], native('event_msg', { type: 'user_message', message: text,
-      private: field === 'clean' ? 'safe' : f.grants.refreshed!.tokens[field as 'access_token'] })]
+      private: field === 'clean' || field === 'header-account' || field === 'header-token' ? 'safe' : f.grants.refreshed!.tokens[field as 'access_token'] })]
+    const headerAccount = fakeToken('', '72-driver-account'), headerUser = fakeToken('', '72-driver-user')
+    if (field === 'header-account') {
+      Object.assign(values[0].payload, { creator_account_id: headerAccount, creator_user_id: headerUser })
+      f.scan.collect({ json: { tokens: { account_id: headerAccount } } } as any)
+    }
+    if (field === 'header-token') values[0].payload.creator_user_id = f.grants.original!.tokens.access_token
     // The projection would discard the injected private field. Certification
     // must reject the raw read first, with the rename observed only afterward.
     expect(projectCodexReceiptCapture(bytes(values), session, [{ text, sentAt }], sentAt + 100).records).toHaveLength(2)
@@ -1391,26 +1489,49 @@ describe('private Codex login handoff through the actual driver and runner opera
       client: makeStubClient({ getFn: () => cannedGetResult({ instance_id: f.d.current(), agent: 'codex',
         labels: { tag_prompt: '1' }, relay_mode: 'on', cwd: f.root, state: 'ended', session_id: session, jsonl_path: path }) }),
       journal: () => [{ kind: 'fixed', parts: [text] }], receipts: { shimSends, readShimLog },
-      readCodexCapture: (home: string, path: string) => { f.refresh(); return readCodexCapture(home, path) },
+      readCodexCapture: (home: string, path: string, scan: Parameters<typeof readCodexCapture>[2]) => { f.refresh(); return readCodexCapture(home, path, scan) },
       evidence: { bindCodexConversation, projectCodexReceiptCapture: (...args: Parameters<typeof projectCodexReceiptCapture>) => {
         projections.push('projected'); return projectCodexReceiptCapture(...args)
       } }, nativeRollouts: new Map(), Date: { now: () => sentAt + 100 },
       process: { argv: ['bun', 'driver', 'gate'], env: {} }, paths: { model },
       observation: { redactRealObservation }, record: f.d.record,
     })
-    if (field === 'clean') {
+    if (field === 'clean' || field === 'header-account') {
       await capture
       expect(projections).toEqual(['projected'])
       await f.d.retire('gate'); await f.d.publishOutput()
       expect(f.output.join('')).toContain('recorded: codex-receipt-projection ')
+      if (field === 'header-account') {
+        expect(f.scan.diagnostics()).toMatchObject({ headerAccount: 'known-account', headerUser: 'unknown' })
+        expect(f.output.join('')).not.toContain(headerAccount); expect(f.output.join('')).not.toContain(headerUser)
+      }
     } else {
-      await expectCredentialSafeRefusal(capture)
+      await expectCredentialSafeRefusal(capture, field === 'header-token' ? 'Codex receipt capture file unavailable or invalid' : undefined)
       expect(projections).toEqual([])
       expect(f.pendingOutput.some(line => line.startsWith('recorded: codex-receipt-projection '))).toBe(false)
-      expect(f.output).toEqual([])
+      expectNoRichOutput(f)
       await expectCredentialSafeRefusal(f.d.publishOutput(), 'Codex login cleanup unverified')
     }
     assertNoLeak({ stdout: f.output, stderr: f.stderr, records: f.pendingOutput, files: writtenFile(f.stateDir) })
+  })
+
+  test.each(['account', 'access_token', 'refresh_token', 'id_token'] as const)('72 Test 41 certification raw-read header class %s', async kind => {
+    const f = fixture(); await f.d.start()
+    mkdirSync(join(f.home, 'sessions'))
+    const account = fakeToken('', '72-certify-account'), user = fakeToken('', '72-certify-user')
+    f.scan.collect({ json: { tokens: { account_id: account } } } as any)
+    const path = join(f.home, 'sessions/rollout.jsonl')
+    writeFileSync(path, JSON.stringify({ type: 'session_meta', payload: { id: session,
+      creator_account_id: kind === 'account' ? account : f.grants.original!.tokens[kind], creator_user_id: user } }) + '\n')
+    if (kind === 'account') {
+      await f.d.retire('gate'); await f.d.publishOutput()
+      expect(f.scan.diagnostics()).toMatchObject({ headerAccount: 'known-account', headerUser: 'unknown' })
+    } else {
+      await expectCredentialSafeRefusal(f.d.retire('gate'), 'Codex receipt capture file unavailable or invalid')
+      expect(f.scan.refusal()).toMatchObject({ scanArtifact: 'rollout', scanField: ({ access_token: 'access', refresh_token: 'refresh', id_token: 'identity' })[kind] })
+    }
+    for (const line of f.output) { expect(line).not.toContain(account); expect(line).not.toContain(user) }
+    assertNoLeak({ output: f.output, pending: f.pendingOutput, stderr: f.stderr })
   })
   test('original-only scans miss every later field and the refreshed scan detects its own fields', async () => {
     const f = fixture()
@@ -1465,14 +1586,14 @@ describe('private Codex login handoff through the actual driver and runner opera
     expect(f.events.filter(event => event === 'activate')).toHaveLength(1)
     expect(f.events.filter(event => event === 'finish').length).toBeLessThanOrEqual(1)
     expect(f.pendingOutput.some(line => line.includes('persistenceVerified'))).toBe(false)
-    expect(f.output).toHaveLength(0)
+    expectNoRichOutput(f)
     assertNoLeak({ output: f.output, events: f.events, records: f.pendingOutput })
   })
   test.each(['before-ack', 'mid-read'])('rename at %s refuses the start before native spawn', async kind => {
     const f = fixture(kind)
     await expectCredentialSafeRefusal(f.d.start('delivery'))
-    expect(f.events).toEqual(['activate', 'observe', 'fail'])
-    expect(f.output).toHaveLength(0)
+    expect(f.events).toEqual(['activate', 'observe', 'fail', 'fail'])
+    expectNoRichOutput(f)
     assertNoLeak({ events: f.events })
   })
   test.each(['missing-label', 'wrong-label-script', 'wrong-label-trial', 'wrong-label-instance'])('host tracking rejects %s before activation', async kind => {
@@ -1481,7 +1602,7 @@ describe('private Codex login handoff through the actual driver and runner opera
     expect(f.events).toEqual(['activate', 'fail'])
     expect(existsSync(f.auth)).toBe(false)
     expect(f.tracker.completed()).toBe(0)
-    expect(f.output).toEqual([])
+    expectNoRichOutput(f)
     assertNoLeak({ events: f.events, output: f.output })
   })
   test.each(['existing', 'symlink', 'hardlink', 'public', 'changed', 'removed', 'replaced'])('driver refuses a %s consumer label and never admits a successor', async kind => {
@@ -1506,7 +1627,7 @@ describe('private Codex login handoff through the actual driver and runner opera
     await expectCredentialSafeRefusal(f.d.start('gate'))
     expect(f.events.includes('finish')).toBe(false)
     expect(f.pendingOutput.some(line => line.includes('persistenceVerified'))).toBe(false)
-    expect(f.output).toEqual([])
+    expectNoRichOutput(f)
     assertNoLeak({ events: f.events, records: f.pendingOutput, output: f.output })
   })
   test('borrowed observation and same-home relaunch preserve the owner label without a new request', async () => {
@@ -1540,7 +1661,7 @@ describe('private Codex login handoff through the actual driver and runner opera
     await expectCredentialSafeRefusal(f.d.start('gate'))
     expect(f.events.includes('finish')).toBe(false)
     expect(f.pendingOutput.some(line => line.includes('persistenceVerified'))).toBe(false)
-    expect(f.output).toEqual([])
+    expectNoRichOutput(f)
     assertNoLeak({ events: f.events, records: f.pendingOutput, output: f.output })
   })
   test('host retains intermediate B for late output after C becomes current', async () => {
@@ -1555,7 +1676,7 @@ describe('private Codex login handoff through the actual driver and runner opera
     f.d.record('failure', { cause: b })
     await expectCredentialSafeRefusal(f.d.retire('delivery'))
     await expectCredentialSafeRefusal(f.d.start('gate'))
-    expect(f.output).toEqual([])
+    expectNoRichOutput(f)
     assertNoLeak({ output: f.output, records: f.pendingOutput })
   })
   test('lost finish acknowledgement retains the label and forbids a second finish or activation', async () => {
@@ -1568,7 +1689,7 @@ describe('private Codex login handoff through the actual driver and runner opera
     await expectCredentialSafeRefusal(f.d.start('gate'))
     expect(f.events.filter(op => op === 'finish')).toHaveLength(1)
     expect(f.events.filter(op => op === 'activate')).toHaveLength(1)
-    expect(f.output).toEqual([])
+    expectNoRichOutput(f)
     await expectCredentialSafeRefusal(() => f.scan.check('late output'))
     expect(f.pendingOutput.some(line => line.includes('persistenceVerified'))).toBe(false)
     assertNoLeak({ records: f.pendingOutput, events: f.events, output: f.output })
@@ -1613,7 +1734,7 @@ describe('private Codex login handoff through the actual driver and runner opera
         writeFileSync(join(f.home, 'sessions', 'session.jsonl'), raw)
       }
       await expectCredentialSafeRefusal((async () => { await f.d.retire('delivery'); await f.d.publishOutput() })())
-      expect(f.output).toHaveLength(0)
+      expectNoRichOutput(f)
       await expectCredentialSafeRefusal(() => f.scan.check('otherwise safe'))
       assertNoLeak({ output: f.output })
     })
@@ -1840,5 +1961,73 @@ describe('Codex AI case labels the model sees equal its oracle (static; no nativ
   })
   test('no model-facing string in the driver asks for an empty case label', () => {
     expect(source.split('\n').flatMap((line, i) => /"case"\s*:\s*""|\bcase\s+""/.test(line) ? [`line ${i + 1}`] : [])).toEqual([])
+  })
+})
+
+
+describe('Test 41 standard snapshots when preparation or final publication fails', () => {
+  const source = readFileSync(join(import.meta.dir, 'real-agent/codex-delivery.ts'), 'utf8')
+  const declaration = (name: string) => source.match(new RegExp(`^(?:async )?function ${name}[\\s\\S]*?^\\}`, 'm'))![0]
+  const scratch = suiteScratch('codex-early-failure-')
+  function projection(lines: string[], known = new Set<string>()) {
+    const { codexFailureSnapshotLine } = require(join(import.meta.dir, '../scripts/codex-auth-evidence.ts'))
+    return codexFailureSnapshotLine('test-41-fmk-real-codex.sh', known,
+      (pattern: RegExp, accept: (line: string) => boolean) => lines.filter(line => pattern.test(line)).every(accept))
+  }
+  async function run(path: 'prepare' | 'finish' | 'publish' | 'success', unsafe = false, saved = false) {
+    const root = scratch(), order: string[] = [], lines: string[] = [], errors: string[] = [], records: unknown[] = []
+    const proc = { argv: ['bun', 'driver', 'gate'], exitCode: 0, exit: (code: number) => { proc.exitCode = code; throw exit } }
+    const exit = Symbol('inert exit'), token = fakeToken(BOT_TOKEN_PREFIX, 'early-driver-failure'), error = new Error(token)
+    const scan = createCodexScan(); if (path !== 'prepare') scan.collect({ json: { access_token: token } } as any)
+    const row = failureSnapshot.projectCodexRowSummary({ instance_id: 'own', agent: 'codex', cwd: '/private/work', state: 'working',
+      session_id: token, jsonl_path: token, relay_mode: 'on', labels: { tag_prompt: '1' } }, 'own', '/private/work')
+    const rollout = { size: 256, incomplete: false, recordCount: 3, lastRecordKind: 'task_complete', lastRecordOffset: 128 }
+    if (unsafe) row.state = token
+    if (saved && !unsafe) failureSnapshot.publishCodexFailureSnapshot(root, { version: 1, mode: 'gate', row, rollout,
+      failure: { errorClass: 'other', reason: 'oracle-rejected', detail: {} } })
+    const boundary = source.lastIndexOf('\ntry {\n  const [command, file]')
+    expect(boundary).toBeGreaterThan(0)
+    const program = `let lastRow = deps.row, lastRollout = deps.rollout, retainedFailure = deps.saved, earlyFailureReported = false, fatalOracle;
+      let lastObservation = deps.row ? { sampledAt: 100, source: 'helper', rolloutSampledAt: deps.rollout ? 90 : null, rolloutSource: deps.rollout ? 'helper' : null } : null;
+      const failureContext = failure.createCodexFailureContext({}, () => false);
+      ${['currentFailureSnapshot', 'retainCaughtFailure', 'reportEarlyFailure', 'startupFailure'].map(declaration).join('\n')}
+      return (async () => { ${path === 'prepare' ? 'startupFailure(error)' : source.slice(boundary)} })()`
+    const result = diagnosticDriverFunction('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(program)} }`)({
+      saved, row: path === 'prepare' && !unsafe ? null : row, rollout: path === 'prepare' ? null : rollout,
+      failure: failureModule, failureSnapshot, join, stateDir: root, scan, emitCodexFailureSnapshot,
+      process: proc, console: { log: (line: string) => { lines.push(line); if (line.startsWith('real-agent-failure-evidence:')) order.push('snapshot') }, error: (line: string) => errors.push(line) },
+      error, borrowed: false, scratchLifecycle: path === 'prepare' ? undefined : { reject: async () => { order.push('reject') } },
+      queue: {}, instance: 'own', liveInstances: new Set(), stage: 'synthetic', lastKey: null,
+      crashCheckpoint: () => {}, crashProgress: { stage: 'startup', errors: 0 }, gate: async () => {},
+      paths: { root }, writeFileSync, stopEngine: async () => {},
+      record: (_label: string, value: unknown) => records.push(value), client: { close: async () => {} },
+      finishLogin: async () => { order.push('finish'); if (path === 'finish') throw error },
+      publishOutput: async () => { order.push('publish'); if (path === 'publish') throw error },
+    })
+    try { await result } catch (e) { if (e !== exit) throw e }
+    assertNoLeak({ lines, errors, records, files: writtenFile(root) })
+    return { lines, order, proc }
+  }
+  test.each(['prepare', 'finish', 'publish'] as const)('%s failure is accepted by ap before rejection/exit', async path => {
+    const r = await run(path)
+    expect(r.proc.exitCode).toBe(1)
+    expect(r.lines.filter(line => line.startsWith('real-agent-failure-evidence:'))).toHaveLength(1)
+    expect(projection(r.lines)).toBe('codex-failure-snapshot: test-41 mode=gate reason=unclassified-harness-error errorClass=other'
+      + (path === 'prepare' ? '' : ' state=working lastRecordKind=task_complete recordCount=3')
+      + ' leg=none botReason=none origin=none captureCount=none')
+    expect(r.order).toEqual(path === 'prepare' ? ['snapshot'] : path === 'finish' ? ['finish', 'snapshot', 'reject'] : ['finish', 'publish', 'snapshot', 'reject'])
+  })
+  test('a failed handoff preserves the first saved scenario failure and its facts', async () => {
+    const r = await run('finish', false, true)
+    expect(projection(r.lines)).toBe('codex-failure-snapshot: test-41 mode=gate reason=oracle-rejected errorClass=other state=working lastRecordKind=task_complete recordCount=3 leg=none botReason=none origin=none captureCount=none outputCount=none expectedOutputCount=none outputBreakdown=none retentionFailureClass=none scanRefusal=none scanArtifact=none scanField=none scanLength=none scanLine=none scanProbe=none headerAccount=none headerUser=none scanMatchCount=none scanMatchSet=none')
+  })
+  test('a successful final publication does not add a duplicate snapshot', async () => {
+    const r = await run('success')
+    expect(r.lines).toEqual([]); expect(r.order).toEqual(['finish', 'publish']); expect(r.proc.exitCode).toBe(0)
+  })
+  test.each(['prepare', 'finish', 'publish'] as const)('%s with secret-bearing closed facts emits no event', async path => {
+    const r = await run(path, true)
+    expect(r.proc.exitCode).toBe(1); expect(r.lines.filter(line => line.startsWith('real-agent-failure-evidence:'))).toEqual([])
+    expect(projection(r.lines)).toBe('codex-failure-snapshot: test-41 missing')
   })
 })

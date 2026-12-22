@@ -440,6 +440,7 @@ tests/
   slack-stub-server-files.test.ts # opt-in upload/download evidence, loopback HTTPS trust/routing and redaction controls
   agent-delivery-upgrade.test.ts    # historical bytes, materializer/generator refusals; proven resumes, final exact take-ins and success/failure leak controls
   fixtures/
+    codex-0.179.0/                # three-Start Test 78 receipt-records.jsonl and provenance.json; see Codex gate and heavy AI
     codex-0.166.0/                # native projections in receipt-records.jsonl (see Codex gate and heavy AI)
                                   # provenance.json records the source, transforms and verified 2026-12-16 re-copy after the b.xcp fix
     shared-channel-upgrade/       # generated reference-0.18.0, new-baseline, pending-edits and manifest
@@ -2542,8 +2543,11 @@ and one `recorded: codex-model <model>`. The crash worker verifies
 separately with its output suppressed.
 
 Launch evidence uses `version` and `nativePath` for the verified version
-and selected stable link. Receipt projections use `nativeVersion` and
-`native` for those values and keep their own schema version 1.
+and selected stable link. D1 receipt projections use `nativeVersion` and
+`native` for those values and retain projection version 1. Test 78
+first-dispatch projections add source EOF/time windows in version 2; the
+[current fixture provenance](fixtures/codex-0.179.0/provenance.json) records
+that separately from dataset schema 2 and the outer capture version 1.
 
 The tag description and scenario instructions live in `AGENTS.md`, including D1's exact sentence: “In this test there is no reply tool; answer only as the test's instructions say.” No positional/bootstrap first prompt is passed. Fixed product notices and certified fixtures remain unchanged.
 
@@ -2594,7 +2598,7 @@ A matching nonempty recorded send session remains valid; missing session/path fa
 
 Read only AD-owned contained paths through the bounded, identity-checked capture reader; never export credentials, private configuration or raw rollouts. The 77 captures contain 92 native positive user take-ins and 77 minimal `session_meta` negative controls; they are separate captures, not one continuous rollout, and original offsets are provenance rather than offsets into reserialized fixtures.
 
-All captured take-ins match the existing profile's `response_item` / `message` / `user` envelope with one `input_text` block and no top-level UUID. The production parser is unchanged. String and multiple/mixed-block content remain compatibility tolerance inside that exact envelope; optional UUID handling preserves durable credit identity and prevents re-crediting historical receipts.
+The historical 0.166.0 take-ins match the profile's `response_item` / `message` / `user` envelope with one `input_text` block and no top-level UUID. That qualification required no parser change. String and multiple/mixed-block content remain compatibility tolerance inside that exact envelope; optional UUID handling preserves durable credit identity and prevents re-crediting historical receipts.
 
 None is an observed native variant or an identified older-only form. Other envelope/content rejection cases are synthetic derivatives, not captured negatives; lifecycle, goal and control events never prove delivery.
 
@@ -2602,11 +2606,17 @@ None is an observed native variant or an identified older-only form. Other envel
 
 In the Codex 0.166.0 run at `835e19fa` on gmahoney-test2, Test 41 passed and AC11/12/15/20/106 each passed 3/3 trials. After the `b.xcp` fix, `collab1-part --resume` re-copied the evidence on 2026-12-16, preserved file modes and verified the export hash. That verification (`transferVerified: true`) supersedes the original transfer failure.
 
-That historical transfer cannot supply a current [v2 proof](../docker/README.md#resume-and-combined-verdict).
-Historical captures, synthetic refresh controls and a verified install
-cannot qualify Codex 0.179.0. The [native gate](#pinned-ad-release-and-uncertain-input-coverage)
-still requires the b.xdb release, updated pins and fresh Integration
-evidence on the final commit, package, image, runtime and client.
+That historical transfer cannot supply a current [v2 proof](../docker/README.md#resume-and-combined-verdict) or qualify Codex 0.179.0.
+
+The current [`codex-0.179.0/receipt-records.jsonl`](fixtures/codex-0.179.0/receipt-records.jsonl) and [`provenance.json`](fixtures/codex-0.179.0/provenance.json) retain Test 78's first input after plain spawn, resume and finished-ID reuse. Provenance binds the verified native artifact/platform/digest and selected executable, published runtime/client, proof commit/archive, package/image and run identities, first-dispatch receipts and transfer verification.
+
+Each independent capture contains one `response_item` / `message` / `user` take-in with one `input_text` block and a `session_meta` control; no top-level UUID occurs in this set. Original envelopes, block boundaries, timestamps and exact synthetic input remain intact, with stable local identity substitutions and allowlisted omissions. Source rollout spans, exported-container spans and fixture offsets are separate domains; repeated placeholders do not merge captures into one Conversation.
+
+The bounded capture uses recorded sends and a structural allowlist independently of production parser acceptance and final oracle success. The recorded native selection passed, capture coverage is complete, and certified export and verified transfer passed separately; safe failure captures can support diagnosis, while partial coverage or unrecognized receipts cannot establish complete qualification or a passing native gate.
+
+Current records required no production schema change: `delivery-receipt.test.ts` qualifies each slice through the profile, durable queue/reader and transcript consumer, with digest-bound inputs. Its labelled synthetic controls cover malformed/foreign/stale evidence, exact whitespace/Unicode and narrow paste matching, late AD path binding, partial versus full receipts and durable credit replay after reopen. No genuinely older-only accepted form was identified; historical full receipts still finish recorded sends across relaunch, with the synthetic compatibility and UUID credit rules above preserved.
+
+Real-record units, install verification and that selective result do not replace final-tree acceptance. The [native serving gate](#serving-codex-bot-test-78), [Guided Setup from both Agents](../docker/README.md#guided-setup-native-pair), full `/ci` with Test 41, complete heavy runs and [Test 32/mapped SR-17.2 companions](../docs/testing-guide.md#agent-director-call-budget-checks) remain separate Integration obligations at the final commit, package, image, runtime and client.
 
 Oracle rejections emit `recorded: codex-oracle {"case":"case_13","reason":"read-back-differs","fields":["attributes.user"]}` through the existing redaction. Fields are fixed schema names only; values, answer text and invented JSON keys are never recorded.
 
@@ -2705,6 +2715,30 @@ AD class labels come only from `src/agent-director-errors.ts`'s named re-exports
 Never infer a class from an error's name/message or copy its envelope; `ErrUnknownErrorName` retains only its own facade label. Detail rejects extra keys and values outside its reason's schema.
 
 #### Codex failure snapshot and retention
+
+Test 41 gate snapshots use schema v7, retaining the v6 null Bot fields. The
+`observation` names the latest actual AD read's `sampledAt` and closed `source`
+(`engine`, `helper` or `cleanup`); a helper-parsed rollout has its own sample
+time/source. An engine read supplies no fresh rollout summary. The original
+failure snapshot stays frozen through cleanup. Legacy schemas remain readable;
+Test 78 continues to use v6.
+
+For Test 41, `codex-failure` also names the gate `substage`, polled `seq` and
+`part`. Substages distinguish the probe, basic and burst inputs, crash recovery,
+successor and both trailing-sigil cases. The production-delivery deadline
+remains 180 seconds. `codex-receipt-export-refusal` reports a closed reason and
+sent/matched/unmatched input counts; it cannot replace the primary verdict.
+
+`codex-delivery-metadata` follows the existing private scan/publication path.
+It exports per-part record counts, attempt time/kind/number and binding-presence
+flags, fixed byte length, trailing-sigil class, closed wait reasons and exact
+user-receipt counts. History survives queue compaction. A null receipt count
+means no complete observation; zero requires a complete scan. Text, paths,
+session values and login values are excluded. These synthetic diagnostic
+controls establish no native qualification and change no delivery gate.
+Before crash recovery starts the parent's queue, its already-read child
+journal feeds the same private scan-first history, preserving attempts and
+refusals that startup compaction removes.
 
 Each caught scenario failure attempts an atomic write to `<scenario root>/codex-delivery-state/failure-evidence/codex-failure-<mode>.json` before cleanup stops the engine or kills native rows. Modes are `ai`, `gate`, `observe`, `crash-worker`, `start`, `deliver`, `recover` and `unknown`. Pre-containment refusals and the crash-worker's intentional SIGKILL are exempt; trusted startup failures emit `codex-startup-failure {errorClass,reason,detail}` without a snapshot, before any native agent exists.
 
@@ -2830,7 +2864,7 @@ See [the testing guide](../docs/testing-guide.md#real-agent-evidence-and-heavy-r
 
 Only bootstrap Test 1 is an implicit prerequisite, so Test 78 is independently selectable from Test 41. It remains in discovery and the image inventory but is excluded from the implicit local full selection; the operator's combined selection runs both gates in dedicated login-bearing shards. Use [the operator procedure](../docker/README.md#commands-and-evidence), never a host-native invocation.
 
-**Native qualification is pending.** Once the [release pin](#pinned-ad-release-and-uncertain-input-coverage) and [login prerequisites](../docker/README.md#codex-admission-login-and-scratch-lifecycle) are in place, the operator runs Test 78 and checks native receipt shapes in `t2.1yd.7f.9k`. Any necessary parser change belongs there.
+The [current fixture qualification](#codex-gate-and-heavy-ai) records the complete recorded three-Start capture and unchanged receipt schema. Final-tree native Integration remains separate from that selective run and its real-record units; the [release pin](#pinned-ad-release-and-uncertain-input-coverage), [login prerequisites](../docker/README.md#codex-admission-login-and-scratch-lifecycle) and serving assertions below remain unchanged.
 
 Integration still requires fresh evidence on the final commit, package, image, runtime and client even after a local full-selection PASS.
 
@@ -2846,6 +2880,19 @@ The selector forwards AD's lone `--version` probe unchanged after
 verification and adds no launch record. Only validated spawn and resume
 arguments receive policy flags. Each real launch records the run ID
 and verified install in the private selector history.
+
+AD's read-only resume goal check has a separate helper path. It preserves
+the image, contained HOME/CODEX_HOME, active login and verified-install
+checks, forwards only the [closed helper grammar](../docker/README.md#commands-and-evidence)
+unchanged and adds no TUI policy flags or launch evidence. Its private
+`bot-goal-helper.jsonl` contains only outcome, timestamp and instance;
+retention projects those closed fields into `goal-helper.json`.
+
+Prepare seeds the empty startup helper/selector mark before owner activation.
+Each successful leg requires AD `waiting` and exactly one accepted helper
+before each actual resume selector, with no rejected or extra calls.
+Fresh-spawn, reuse and server-only recovery legs require none. This check
+runs outside N3's measured window and preserves existing launch counts.
 
 For each reply, Test 78 checks the Slack router's structured MCP completion
 in the AD-bound turn. It accepts a legacy `mcp_tool_call_end` or a paginated

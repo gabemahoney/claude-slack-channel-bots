@@ -1342,8 +1342,8 @@ each probe, spawn or resume.
 
 Only a lone `--version` probe bypasses launch recording. Agent-director
 owns readiness, and install verification alone cannot prove readiness
-or delivery. [Native qualification](../tests/README.md#pinned-ad-release-and-uncertain-input-coverage)
-remains pending.
+or delivery. [Final-tree native Integration](../tests/README.md#pinned-ad-release-and-uncertain-input-coverage)
+remains separate from fixture capture and real-record units.
 
 D1 appends exactly: “In this test there is no reply tool; answer only as the test's instructions say.” The harness launches no production Codex persona and changes no shipped notice wording.
 
@@ -1355,9 +1355,9 @@ After genuine input, `rollout()` requires the authoritative nonempty session and
 
 `codex-gate.ts` binds an empty or different send-time path only through an independent engine `transcript-reference` event matching the persona key, recorded event instance, AD instance, session and exact full path. Receipt qualification, duplicate counting and every-send validation use this binding; known paths retain their own pre-send EOF, while a late path uses zero plus acceptance/send/receipt time ordering. The original EOF must remain a nonnegative safe integer; delivered paths alone cannot establish ownership, and exact receipts, FIFO and shim evidence remain required.
 
-`codex-evidence.ts` exports bounded, schema-preserving projections of actual synthetic-test records with stable identity placeholders and provenance. The [0.166.0 fixtures and qualification limits](../tests/README.md#codex-gate-and-heavy-ai) distinguish captured positives from synthetic derivatives and preliminary evidence from final qualification. These records cannot qualify 0.179.0.
+`codex-evidence.ts` exports bounded, schema-preserving projections of actual synthetic-test records with stable identity placeholders and provenance. The [fixture and qualification reference](../tests/README.md#codex-gate-and-heavy-ai) keeps historical 0.166.0 evidence separate from the current [0.179.0 Test 78 dataset](../tests/fixtures/codex-0.179.0/provenance.json): independent spawn/resume/reuse first inputs and metadata controls, with original source windows distinct from fixture offsets. Current real-record units required no receipt-schema change; capture/native/transfer verdicts remain separate from final-tree Integration.
 
-The profile-owned receipt parser still requires exact text, matching windows and durable credits. Lifecycle, goal or control events never prove delivery. Native answer/completion assertions are evidence checks and grant no authority to send keys.
+The Agent Profile owns receipt schemas; the shared reader enforces exact text, matching windows and durable UUID/path-offset credit exclusion. Full historical receipts can finish recorded sends after relaunch, while the first-delivery proof belongs to its tested Start. Lifecycle, goal or control events never prove delivery, and native answer/completion assertions grant no authority to send keys.
 
 Before the gate spawns in the observation's workdir, the harness stops
 its engine, preparation, lifecycle and queue owners. It retires the
@@ -2252,8 +2252,13 @@ Each table row is one argv element, in order; conditional rows are omitted entir
 | `--config=notice.hide_rate_limit_model_nudge=true` | Always |
 | `--config=developer_instructions=<encoded prepared text>` | Always |
 | `--disable=goals` | Always |
+| `--disable=mentions_v2` | Always |
 | `--model=<model>` | Model set |
 | `--config=model_reasoning_effort=<encoded effort>` | Effort set |
+
+`--disable=mentions_v2` follows `--disable=goals` on every Codex plain and reuse spawn; Test 41's independent `codexArguments` uses the same MentionsV2 setting, guarded by a parity unit test. This prevents Codex 0.179's `@` picker from matching an earlier chat on a trailing `@` word and consuming Enter, which can change the typed prompt.
+
+Resume replays AD's stored arguments, so an existing Bot receives this disable only on a fresh spawn. The legacy `@` file picker remains: a matching file path or a stale selected file row at Enter can still consume input; literal submission is not guaranteed (upstream agent-director #159).
 
 Every TOML value goes through `encodeTomlValue`: single-line basic strings, literal booleans or quoted-key inline tables of strings. It escapes quotes, backslashes, controls, newlines and line separators, replaces lone UTF-16 surrogates with U+FFFD and preserves valid Unicode scalars; arrays, nested tables, dates and raw TOML are outside its domain. Configured data cannot become an extra argv element or assignment. The validated model alone stays raw after the fixed `--model=` prefix. No approval/sandbox overrides, per-call Codex permission lists, first prompt, subcommands, selectors, remote/profile/cd controls or hooks/log_dir/sqlite_home keys are supplied; no `allow_pending` or Codex-specific pending grace is added.
 
@@ -2261,7 +2266,7 @@ Every TOML value goes through `encodeTomlValue`: single-line basic strings, lite
 
 Codex reads `AGENTS.md` itself; CSCB passes/writes no Agent Instruction File. Cold resume reloads `AGENTS.md`, but CSCB Instructions added through `developer_instructions` wait for a fresh Conversation because resume replays saved arguments. A reconnect to a running session is not a cold resume.
 
-`readAdDisableAskUser` reads at each actual Codex spawn, independently of the timing reader. Only literal true omits the synchronous-tool config element; both `--disable` elements always remain. `ErrSpawnDeniedFlag` follows the existing UNCLASSIFIED refusal/retry path; retry rereads the setting and rebuilds. Resume reads no new setting in CSCB and supplies no spawn payload.
+`readAdDisableAskUser` reads at each actual Codex spawn, independently of the timing reader. Only literal true omits the synchronous-tool config element; all fixed `--disable` elements always remain. `ErrSpawnDeniedFlag` follows the existing UNCLASSIFIED refusal/retry path; retry rereads the setting and rebuilds. Resume reads no new setting in CSCB and supplies no spawn payload.
 
 `botMcpUrl({ bind, port })` builds `http://<reachable-host>:<port>/mcp` from the applied address: `0.0.0.0` becomes `127.0.0.1`, IPv6 wildcard becomes `[::1]`, other addresses/hostnames stay as configured, and IPv6 is bracketed once. No default-port or Claude MCP-file assumption enters it. Codex appends `mcp_url=<digest>` after the common Start Labels; `BOT_MCP_URL_LABEL_KEY`, `BOT_MCP_URL_LABEL_PREFIX` and `botMcpUrlLabelValue` define its full 64-character lowercase SHA-256 of the exact UTF-8 argv URL. Claude adds no label.
 

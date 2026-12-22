@@ -1232,7 +1232,182 @@ After verified retirement, a withheld handoff can also leave one
 `codex-failure-snapshot:` line per failed Codex script. It gives the test
 number and validated mode, reason and error class. It includes the AD
 state, last record kind and record count when available.
-`missing` means the script published no snapshot, as with Test 78.
+Test 78's record also names the first failed `leg` and its first fixed
+`botReason`. `origin` identifies the branch that sent bridge `fail`:
+`lifecycle-reject`, `observer`, `owner-handler-retention`,
+`owner-handler-publication`, `finish-refused` or `publication-scan` retain their
+existing meaning. Version 6 distinguishes owner-handler refusal sites:
+
+| Origin | Refusing or throwing site |
+|---|---|
+| `owner-handler-inactive` | An operation arrived before activation |
+| `owner-handler-closed` | An operation arrived after finish or abort |
+| `owner-handler-authority` | The close/stop authority was absent or wrong |
+| `owner-handler-stopped-selector` | A selector arrived after server-stopped |
+| `owner-handler-lifecycle` | A lifecycle call failed, including its bridge fail |
+| `owner-handler-other` | Another owner-handler site |
+
+Version 6 also gives `ownerOp`: a fixed CLI/owner operation name, `unknown`
+for an unrecognized operation, or `none` outside an owner-handler failure.
+No authority, argument, path or environment value is retained. `origin=none`
+means no bridge failure origin was published. A
+`captureCount` from 0 to 3 counts collected receipt windows; `none` means
+collection was not observed. An observed count remains visible when a later
+bridge failure updates the origin. On an output-population failure, v3 through v6 also
+report `outputCount` and `expectedOutputCount`, latched before failure drain.
+Counts are exact from 0 to 4096, or the distinct `over-limit` token.
+`matchedOutput` counts records matched once to a registered expectation. For the
+first eight unmatched records, `unmatchedOutput` gives comma-separated
+`method:result:poster:noticeKind:destination` entries in recorded order.
+Methods are `postMessage` or `completeUploadExternal`; results are `ok` or
+`failed`; poster classes are `codex-bot`, `peer`, `server` or `other`.
+The stub retains the received Server Post marker and client label. Server
+notice kinds are `unrecorded`: the request has no kind, and the retained
+logs supply no structured kind correlated to that post. Other posters use
+`none` for kind. Destinations are `expected-channel`, `expected-dm` or
+`other`, compared with the registered expectation destinations. An empty
+list prints `none`. `omittedOutput` counts unmatched records past the eight
+retained entries, with the same bounded-count format.
+`retentionFailureClass` names a closed retention boundary when that branch
+sends bridge `fail`. Safety refusals remain sticky through later failures:
+`credential-scan` takes priority over `credential-detector`, and either takes
+priority over an ordinary retention class.
+Unrelated counts and classes print `none`. A final routing count failure
+outside a leg retains its counts with `leg=none`. Test 41 prints `none` for its Bot fields.
+The reader accepts v1 through v6 records; the v6 owner fields do not widen legacy schemas.
+
+At every server start, Test 78 marks the log and Slack prefixes, then waits
+for exactly one tmpfs storage warning per persona. The initial empty-prefix
+mark is prepared before activation, and its registration follows watch-launch
+completion and the durable native receipt. Later starts retain the same receipt.
+Before the first strict input it also audits the full output population. Each warning requires its `jsonl-non-persistent`
+startup class and configured Agent Folder root, exact client label and
+destination, Server Post marker, top-level shape and startup window. Its
+body must exactly equal the product storage check and notifier builders'
+output. The retained registration carries only closed identity, kind, Agent and
+window/fact fields; the oracle rebuilds the historical body in memory for each
+comparison, including Claude-folder starts during a switch. Windows cannot overlap.
+Neither body nor root is saved in that ledger. Retention scans original admitted
+raw bytes first, then projects private Agent Folder roots out of staged files. Missing, duplicate,
+failed, substituted or additional notices still fail the population.
+
+The Test 78 policy selector handles AD 0.21.2’s read-only resume goal query
+separately from interactive launches. Its helper grammar is exactly:
+
+```text
+--strict-config ( --config KEY=VALUE | --enable F | --disable F )* --enable goals app-server
+```
+
+Each option/value pair is two arguments, and `F` cannot be `goals` in the
+middle. The first `=` separates a nonempty KEY and VALUE; the remaining value
+is opaque, including any further or trailing `=` signs. Short `-c`, joined config options, neutral TUI options, extra operands,
+`resume`, `exec`, remote/profile/directory selectors and near misses refuse.
+The CI image, contained HOME, exact `CODEX_HOME=$HOME/.codex`, active login
+owner and verified native install remain required. The helper receives its
+original arguments and no TUI policy flags. It never supplies Bot start,
+selector, input, receipt or launch-count evidence.
+
+A private `bot-goal-helper.jsonl` holds only `outcome`, integer `at` and the
+fixed instance. Outcomes are `helper-accepted`, `rejected-grammar` and
+`rejected-guard`. Retention validates and projects these rows into
+`goal-helper.json`; arguments, environment values and paths are never included.
+Prepare writes the empty startup helper/selector mark before owner activation;
+each leg marks its own helper and selector journals. A successful leg
+requires AD waiting and exactly one accepted helper before each actual resume
+selector, with no rejection or extra helper. Clean, stop/start and death
+restarts require one resume. `instructions-agent` checks its full window,
+including its clean restart and later fresh spawn; its server-only restart
+keeps the existing no-new-launch oracle. Server-only restart and MCP recovery,
+fresh spawns and reuse require no helper. These checks run outside N3’s
+measured windows. The existing readiness, strict/probe, stop and certification
+rules still decide the gate.
+
+Snapshot v6 retains the first owner-scan refusal's closed v4 locator facts:
+`scanRefusal` is `known-literal`, `known-json-escaped`, `known-uri-encoded`,
+`invalidated` or `unseeded`; `scanArtifact` identifies the input role.
+`scanField` identifies the login key class: `access`, `refresh`, `identity`,
+`account`, `api`, `login-owner`, `token-type`, `oauth-issuer`,
+`oauth-client-id` or `other-sensitive`. Metadata has its own classes; an
+unknown sensitive key is never assumed metadata. `scanLength` is the matched
+UTF-8 spelling's byte bucket (`1-3`, `4-7`, `8-15`, `16-31`, `32-63`, `64+`).
+`scanLine` is 1 through 4096, or `none` past the bound. Invalidated/unseeded
+scans have no field, length or line. Absent facts and Test 41 print `none`.
+No value, hash, fingerprint, prefix or surrounding bytes enter these fields.
+The first scan facts stay fixed independently of the first assertion failure.
+
+Every harness rollout read passes through `readCodexCapture`. After checking
+file identity, that reader masks only `payload.creator_account_id` and
+`payload.creator_user_id` values in each `session_meta` line. Each value must
+be a plain printable ASCII string, without escapes, in a compact and unique
+exact key/value sequence. Only its value bytes become `~`, with the same byte
+length; the filler is used only when absent from every retained known spelling.
+Every other byte, receipt EOF, record offset and projection boundary stays the
+same. Structural keys are checked before selecting parsed values: duplicate or
+escaped top-level `type`/`payload` keys, or duplicate/escaped creator keys in any
+payload object of a header, make both header facts unmaskable. Unrelated nested
+metadata may reuse `type`, `payload` or creator names with different values;
+those names do not affect direct payload-key uniqueness. A repeated exact
+creator key/value sequence anywhere in the line still refuses the read.
+A discarded payload cannot be treated as an absent creator. The original file is untouched;
+no raw creator value is returned or cached.
+
+Before masking, the run scan classifies the creator values. A known non-account
+class refuses with its own field class. An unmaskable present, non-null creator
+field returns no buffer: the unchanged exact matcher checks the original bytes
+first, and any exact match wins. Otherwise the probe fails with
+`credential-probe-unavailable`. Null or absent fields remain absent. A malformed
+or partial line containing either literal quoted creator key refuses likewise;
+ordinary partial tails retain their bounded behavior. No known value is exempt
+from scanning elsewhere, including another header field or another artifact.
+
+V5 publishes `headerAccount=known-account|unknown|absent|unmaskable` and
+`headerUser=known-<scanField>|unknown|absent|unmaskable`, using the closed field
+classes above. The facts retain the strongest observation across headers and
+reads: unmaskable, known non-account class, known account, unknown, then absent;
+a known non-account class remains fixed until unmaskable. They reveal no value,
+hash or length. Test 41 prints `none` for both facts. A clean strict probe also
+publishes both header facts, with zero matches.
+
+Both failure retention and the strict probe finish a diagnostic scan before any
+staging. Refusal remains sticky and fatal while the diagnostic scan examines the
+remaining admitted inputs using the same selected values and exact spellings.
+`scanMatchCount` is the total number of distinct closed
+`(artifact, field, refusal, length bucket)` tuples, including those beyond the
+first 16 retained in `scanMatchSet`; repeated reads and projections do not
+inflate it. The closed tuple product bounds the total at 2340. The set prints
+comma-separated `artifact:field:refusal:length` entries in first-observed order,
+or `none`. Only `known-literal`, `known-json-escaped` and `known-uri-encoded` occur
+in this set. A known header class requires a visible matching rollout tuple
+when the exported set is complete (count at most 16); a larger count can place
+that tuple beyond the exported prefix. The first v4 locator facts remain fixed
+as the cumulative set grows. Both snapshot and clean events must preserve or
+strengthen earlier header facts and cumulative tuples; a clean event cannot
+reset an earlier unmaskable or known header to absent.
+No artifact, value or surrounding text is staged after a match. Test 41 prints
+`none` for the count and set.
+
+After the strict verdict, including PASS, the persistent login owner probes
+the same raw retention inputs: reasons, Slack records, queue journals,
+bindings, server/shim/send-exit logs, Bot files and launch records, AD get
+results, rollouts and admitted artifact names. It stages and publishes no
+artifacts. Clean requires separate positive raw-scan coverage, independently
+of best-effort projection completeness. Required inputs are the leg reasons,
+Slack records, selected own journal source, bindings, launch records, server,
+shim and send-exit logs, both AD get answers, bound rollouts and the admitted
+Bot tree. Failure-only journal observations and scenario-dependent extra Bot
+files may be absent; present admitted files must be readable and scanned.
+Derived rollout tails may be absent. Existing bounded log windows and summary
+truncation remain normal; a missing, unreadable or unsafe required input, failed
+AD get, or incomplete admitted-tree traversal makes the probe unavailable.
+A successful probe emits `scanProbe=clean` without inventing a
+failure. Any match fails closed at `delivery-strict` with
+`botReason=credential-probe-match` and the locator facts; an unavailable
+probe fails with `credential-probe-unavailable`. The existing scanner,
+detector, refusal, retirement and certification rules still apply.
+The host checks the closed fields, first-failure consistency and boundary
+order, refusing duplicate or malformed records. These diagnostics do not
+change the test verdict or certify richer output.
+`missing` means the script published no snapshot.
 `invalid` means the host could not verify the record. Neither status
 identifies the underlying test failure.
 
@@ -4168,6 +4343,8 @@ says PASS. Check the merge report (`report.md`) for the specific refusal.
 The operator entry selects `--shards 2 test-41-fmk-real-codex.sh test-78-fmk-real-codex-bot.sh` in the archived `ci-run.ts`. Its canonical script list is test-1/test-41/test-78, with test-1 first in each dedicated shard, for four physical script executions.
 
 Require `SELECTIVE (test-1 test-41 test-78): PASS`, reader exit 3 and the [Test 78 first-delivery proof](#test-78-first-delivery-proof). This selective result contributes to the combined gate and cannot establish a full-suite PASS on its own.
+
+Receipt-capture output, when retained, is collected at `collab1/evidence/lane/shard-N/test-78-fmk-real-codex-bot.sh.evidence/receipt-capture/receipts.json`. This bounded projection supplies the [current three-Start fixtures](../tests/README.md#codex-gate-and-heavy-ai); its capture coverage and native verdict are separate from transfer verification and the required inline first-delivery proof.
 
 The main driver never uses SSH. The operator command uses plain
 `ssh gmahoney-test2` and `scp`, with no host-key options, and streams a clean

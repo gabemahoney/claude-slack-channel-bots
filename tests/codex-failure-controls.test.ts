@@ -1,3 +1,4 @@
+import { diagnosticDriverFunction } from './test-helpers/codex-diagnostic-driver.ts'
 /** b.tkq: offline controls execute the real assertion sites and scenario catch.
  * No image entrypoint, native agent, AD binary, credentials or network. */
 import { describe, expect, test } from 'bun:test'
@@ -171,7 +172,7 @@ async function capture(f: Fixture, action: string, options: { functions?: string
     let caught;
     try { ${action} } catch (error) { caught = error; ${catchBody} }
     return { caught, stage, fatalOracle, exit: process.exitCode };`
-  const result: { caught: any; stage: string; exit: number; fatalOracle: any } = await new Function('deps', `with (deps) { return ${transpiler.transformSync(`(async () => { ${program} })()`)} }`)(deps)
+  const result: { caught: any; stage: string; exit: number; fatalOracle: any } = await diagnosticDriverFunction('deps', `with (deps) { return ${transpiler.transformSync(`(async () => { ${program} })()`)} }`)(deps)
   expect(result.caught).not.toBeInstanceOf(ReferenceError)
   const output = { stdout, stderr, records }
   safeOutput(output)
@@ -932,7 +933,7 @@ function adBoundaries() {
       if (!['get', 'sendKeys', 'kill', 'findMissing', 'spawn', 'close'].includes(method)) return
       // Startup construction and contract-refusal close use the actual
       // startupFailure path in the separate startup reporting controls below.
-      if (n.getStart(tree) < source.indexOf('async function buildEngine')) return
+      if (n.getStart(tree) < source.indexOf('async function engineRow')) return
       let expression: ts.Node = n
       while (expression.parent) {
         const p = expression.parent
@@ -1086,11 +1087,11 @@ describe('actual startup reporting (inert native boundaries)', () => {
     }
     const program = `let failureContext = ${initialContext};
       ${installed ? installedContext : ''}
-      let crashProgress = { stage: 'startup', errors: 0 }, scratchLifecycle;
-      ${['startupFailure', 'crashCheckpoint', 'entryExists', 'authContract'].map(declaration).join('\n')}
+      let crashProgress = { stage: 'startup', errors: 0 }, scratchLifecycle, earlyFailureReported = false;
+      ${['startupFailure', 'reportEarlyFailure', 'requestWithFailureSnapshot', 'observeWithFailureSnapshot', 'crashCheckpoint', 'entryExists', 'authContract'].map(declaration).join('\n')}
       try { ${action} } catch (error) { if (error !== deps.exitSignal) throw error }
     `
-    await new Function('deps', `with (deps) { return ${transpiler.transformSync(`(async () => { ${program} })()`)} }`)({ ...deps, exitSignal })
+    await diagnosticDriverFunction('deps', `with (deps) { return ${transpiler.transformSync(`(async () => { ${program} })()`)} }`)({ ...deps, exitSignal })
     const output = { stdout, stderr }
     safeOutput(output)
     expect(JSON.stringify(output)).not.toContain(f.path)

@@ -7381,10 +7381,10 @@ describe('the run lifecycle: the composed run (to)', () => {
     const snapshotProjection = cause + ' state=working lastRecordKind=task_complete recordCount=7'
     test.each(['valid', 'absent', 'missing', 'invalid', 'oversize', 'partial', 'malformed', 'extra field', 'secret',
       'foreign', 'duplicate key', 'duplicate snapshot', 'unknown kind', 'unknown state', 'unknown mode', 'unbounded',
-      'no observations', 'gate and worker', 'known token', 'too many', 'secret in another file', 'retirement unresolved', 'bot missing'] as const)(
+      'no observations', 'gate and worker', 'known token', 'too many', 'v2 gate', 'v2 bot', 'v2 duplicate', 'v2 unknown', 'secret in another file', 'retirement unresolved', 'bot missing'] as const)(
       'Codex withheld failure projection: %s', async shape => {
         const host = lifecycleHost(), secret = fakeCodexGrant().json.tokens.access_token
-        const script = shape === 'bot missing' ? bothGates[1]! : codexScript
+        const script = shape === 'bot missing' || shape.startsWith('v2 bot') ? bothGates[1]! : codexScript
         const valid = snapshotRecord({ snapshot }), missing = snapshotRecord({ status: 'missing' })
         const records = () => {
           switch (shape) {
@@ -7393,6 +7393,15 @@ describe('the run lifecycle: the composed run (to)', () => {
             case 'no observations': return snapshotRecord({ snapshot: { ...snapshot, row: null, rollout: null } })
             case 'gate and worker': return snapshotRecord({ snapshot: { ...snapshot, mode: 'crash-worker' } }) + valid
             case 'too many': return missing.repeat(9)
+            case 'v2 gate': return snapshotRecord({ snapshot: { ...snapshot, version: 2, leg: null, botReason: null,
+              boundary: 'failure', origin: null, captureCount: null } })
+            case 'v2 bot': return snapshotRecord({ scenario: script.slice(0, -3), snapshot: { ...snapshot, version: 2,
+              leg: 'delivery-strict', botReason: 'reaction-binding-invalid', boundary: 'bridge-fail', origin: 'observer', captureCount: null } })
+            case 'v2 duplicate': case 'v2 unknown': {
+              const v2 = snapshotRecord({ snapshot: { ...snapshot, version: 2, leg: null, botReason: null,
+                boundary: 'failure', origin: shape === 'v2 unknown' ? secret : null, captureCount: null } })
+              return shape === 'v2 duplicate' ? v2 + v2 : v2
+            }
             case 'invalid': return valid + snapshotRecord({ status: 'invalid' })
             case 'oversize': return snapshotRecord({ snapshot: { ...snapshot, mode: 'x'.repeat(65536) } })
             case 'partial': return valid.trimEnd()
@@ -7428,11 +7437,13 @@ describe('the run lifecycle: the composed run (to)', () => {
         if (shape === 'known token') {
           await lifecycleSettle(host, [run], [run.sequence({ onSequenceStart(seq) { seq.codexSecrets.add('task_complete') } })])
         } else await lifecycleRunToEnd(host, run)
-        const result = shape === 'no observations' ? cause :
+        const result = shape === 'v2 gate' ? snapshotProjection + ' leg=none botReason=none origin=none captureCount=none' :
+          shape === 'v2 bot' ? snapshotProjection + ' leg=delivery-strict botReason=reaction-binding-invalid origin=observer captureCount=none' :
+          shape === 'no observations' ? cause :
           shape === 'valid' || shape === 'secret in another file' || shape === 'gate and worker' ? snapshotProjection :
           shape === 'missing' || shape === 'absent' || shape === 'bot missing' ? 'missing' : 'invalid'
         const lines = run.logLines().filter(line => line.startsWith('codex-failure-snapshot:'))
-        const label = shape === 'bot missing' ? 'test-78' : 'test-41'
+        const label = shape === 'bot missing' || shape === 'v2 bot' ? 'test-78' : 'test-41'
         expect(lines).toEqual(shape === 'retirement unresolved' ? [] : [`codex-failure-snapshot: ${label} ${result}`])
         expect(run.verdict()).toEndWith(e13.internalErrorFailureLine(CODEX_LOGIN_RECOVERY))
         expect(login.held()).toBe(true)

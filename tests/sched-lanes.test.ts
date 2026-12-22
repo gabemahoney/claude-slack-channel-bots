@@ -3312,13 +3312,15 @@ const diagnosticReader = 'tests/real-agent/ai-failure-diagnostics.ts'
 const diagnosticImports = [
   'tests/fixtures/claude-covered-versions.ts', 'tests/integration/fixtures/transcript-receipts.ts',
   'tests/real-agent/codex-failure-snapshot.ts', 'tests/real-agent/codex-failure.ts',
+  'tests/real-agent/codex-delivery-diagnostics.ts',
+  'tests/real-agent/codex-bot-catalogue.ts',
   'tests/real-agent/native-task-notification.ts',
 ]
 // Positive runs need a commit containing the runners under test, including
 // before their first commit. Keep all fixed historical archives unmodified.
 const RUNNER_INPUTS = ['scripts/ci-run.ts', 'scripts/codex-login.ts', 'scripts/real-agent-matrix.ts',
   botRecordsFile, 'tests/real-agent/codex-evidence.ts', 'tests/real-agent/codex-guards.ts',
-  ...loginHelpers, 'ci-live/lib/redact.ts', strictNames, authProof, diagnosticReader, 'scripts/codex-trial-frame.ts', 'tests/runner.sh', 'docker/entrypoint.sh',
+  ...loginHelpers, 'ci-live/lib/redact.ts', strictNames, authProof, diagnosticReader, ...diagnosticImports, 'scripts/codex-trial-frame.ts', 'tests/runner.sh', 'docker/entrypoint.sh',
   ...['context', 'collab-proof', 'settings', 'plan', 'collab1', 'collab1-remote', 'collab1-scan'].map(file => `scripts/sched-lanes/${file}.ts`),
   'docker/Dockerfile.test.candidate', ...['test.base', 'test', 'test.candidate', 'real-agent'].map(name => `docker/Dockerfile.${name}.dockerignore`),
   'docker/Dockerfile.test.base', 'docker/Dockerfile.test', 'docker/Dockerfile.real-agent', CODEX_INSTALLER, CODEX_JOB]
@@ -3342,7 +3344,7 @@ beforeAll(function prepareArchiveFixtureSeed() {
 const COLLAB_SOURCE_FILES = [
   ...RUNNER_INPUTS, 'scripts/ci-verdict.ts', 'scripts/non-reclaimable-memory.ts',
   'scripts/safe-docker-inspect.ts', 'scripts/lib/ad-latest.ts', 'src/codex-config-keys.ts',
-  ...diagnosticImports, 'tests/real-agent/real-debug-log.ts', 'tests/ci-durations.tsv',
+  'tests/real-agent/real-debug-log.ts', 'tests/ci-durations.tsv',
   'docker/Dockerfile.test.base', 'docker/ad-client-check.sh', 'docker/install-real-agents.sh',
   'docker/install-real-codex.sh', APT_HELPER,
 ]

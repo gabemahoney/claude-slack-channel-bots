@@ -1807,6 +1807,13 @@ export function startSlackStub(options: SlackStubOptions): SlackStub {
         token_kind: kind,
         token_hash: token === undefined || token === '' ? null : tokenHash(token),
       }
+      if (control.file_evidence && (method === 'chat.postMessage' || method === 'files.completeUploadExternal')) {
+        // Retain only the received closed origin fact, never metadata payloads
+        // or a notice classification inferred from message text.
+        let metadata: unknown
+        try { metadata = JSON.parse(args.metadata ?? 'null') } catch { /* No marker on malformed metadata. */ }
+        fields.server_post = method === 'chat.postMessage' && isObject(metadata) && metadata.event_type === 'cscb_server_post'
+      }
       if (args.channel !== undefined) fields.channel = args.channel
       if (method === 'reactions.add' || method === 'reactions.remove') {
         if (args.name !== undefined) fields.name = recordedText(method, args.name)

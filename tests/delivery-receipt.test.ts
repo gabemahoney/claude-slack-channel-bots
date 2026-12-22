@@ -19,7 +19,7 @@ import { appendTranscript, codexPromptEntry, pastedText, promptEntry, queuedComm
 
 const cleanups: (() => Promise<void>)[] = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
-async function fixture(agent: SupportedAgent = 'claude', text = 'one\ntwo', now?: () => number) {
+async function fixture(agent: SupportedAgent = 'claude', text = 'one\ntwo', now?: () => number, parts = [text]) {
   const root = fs.mkdtempSync(join(tmpdir(), 'delivery-receipt-')), path = join(root, 'current.jsonl')
   const queue = await makeQueue(root, { now })
   cleanups.push(async () => { await queue.stop(); fs.rmSync(root, { recursive: true, force: true }) })
@@ -30,7 +30,7 @@ async function fixture(agent: SupportedAgent = 'claude', text = 'one\ntwo', now?
     const result = await queue.accept('alpha', injectedInput({ text }))
     if (result.status === 'failed') throw new Error('fixture acceptance failed')
     seq = result.seq
-    await queue.append('alpha', fixedRecord(seq, [text]))
+    await queue.append('alpha', fixedRecord(seq, parts))
     return seq
   }
   await accept()
@@ -275,17 +275,17 @@ describe('exact matching and agent schema', () => {
   })
 })
 
-describe('captured Codex receipt envelopes', () => {
-  // qh owns fixture integrity/transfer verification. Replay its projected native
+for (const dataset of ['codex-0.166.0', 'codex-0.179.0'] as const) describe(dataset === 'codex-0.166.0' ? 'captured Codex receipt envelopes' : 'current Codex receipt envelopes', () => {
+  // qh/2n own fixture integrity/transfer verification. Replay their actual native
   // objects unchanged, partitioned by capture, never as one combined rollout.
   // Scratch-file offsets below describe reserialization, not original offsets.
-  type NativeRecord = { type: string; timestamp: string; payload?: {
+  type NativeRecord = { type: string; timestamp: string; uuid?: string; payload?: {
     type: string; role: string; content: { type: string; text: string }[]; id: string
   } }
   type Capture = { script: string; trial: number; caseIndex: number | null; criterion: number | null
     records: { fixtureLine: number; input: number | null }[]
     inputBindings: { input: number; bytes: number; sha256: string }[] }
-  const dir = join(import.meta.dir, 'fixtures/codex-0.166.0')
+  const dir = join(import.meta.dir, 'fixtures', dataset)
   const provenance = JSON.parse(fs.readFileSync(join(dir, 'provenance.json'), 'utf8')) as { captures: Capture[] }
   const records: NativeRecord[] = fs.readFileSync(join(dir, 'receipt-records.jsonl'), 'utf8').trimEnd().split('\n').map(line => JSON.parse(line))
   const captures = provenance.captures.map((capture, index) => ({ ...capture, index }))
@@ -304,16 +304,19 @@ describe('captured Codex receipt envelopes', () => {
     }
   }
 
-  test.each(captures)('native projection $index: $script trial $trial case $caseIndex', async capture => {
+  test.each(captures)(dataset === 'codex-0.166.0'
+    ? 'native projection $index: $script trial $trial case $caseIndex'
+    : 'native $kind first seq $firstSeq: profile, durable reader and transcript consumer', async capture => {
     const controls = capture.records.filter(r => r.input === null).map(ref => records[ref.fixtureLine - 1]!)
     for (const control of controls) expect(CODEX_PROFILE.deliveryTranscript.parseRecord(control)).toEqual({ kind: 'other' })
     for (const { record, binding } of takes(capture)) {
       // Expected input is independently bound to the captured send by digest;
       // no codexPromptEntry or flattened replacement supplies the envelope.
       const expected = record.payload!.content[0]!.text
+      const expectedUuid = dataset === 'codex-0.166.0' ? undefined : record.uuid
       expect(Buffer.byteLength(expected)).toBe(binding.bytes)
       expect(createHash('sha256').update(expected).digest('hex')).toBe(binding.sha256)
-      expect(CODEX_PROFILE.deliveryTranscript.parseRecord(record)).toEqual({ kind: 'take-in', text: expected, uuid: undefined })
+      expect(CODEX_PROFILE.deliveryTranscript.parseRecord(record)).toEqual({ kind: 'take-in', text: expected, uuid: expectedUuid })
       expect(CLAUDE_PROFILE.deliveryTranscript.parseRecord(record)).toEqual({ kind: 'other' })
       const h = await fixture('codex', expected, createFakeClock().now)
       h.append(...controls)
@@ -324,7 +327,7 @@ describe('captured Codex receipt envelopes', () => {
       const observation = h.read()
       expect(observation).toMatchObject({ complete: true, receipt: {
         path: h.path, offset, end: fs.statSync(h.path).size, text: expected,
-        kind: 'take-in', uuid: undefined, at: Date.parse(record.timestamp),
+        kind: 'take-in', uuid: expectedUuid, at: Date.parse(record.timestamp),
       } })
       expect(observation.records).toEqual([observation.receipt!])
       const consumer = readTranscripts([h.path], profileReceiptAdapters(CODEX_PROFILE.deliveryTranscript, receiptTextMatches))
@@ -445,6 +448,129 @@ describe('captured Codex receipt envelopes', () => {
     expect(h.reader.read(CODEX_PROFILE.deliveryTranscript, { ...row, jsonl_path: h.path }, h.item(), 1).receipt)
       .toMatchObject({ path: h.path, offset: 0, text })
   })
+
+  if (dataset === 'codex-0.179.0') {
+    // All extra records below are labelled synthetic derivatives. Each native
+    // positive above is replayed unchanged in its own capture identity domain.
+    test.each(captures)('synthetic stale timestamp for current native $kind cannot finish an unknown send', async capture => {
+      const { record, binding } = takes(capture)[0]!
+      const text = record.payload!.content[0]!.text, sentAt = Date.parse(record.timestamp) + 1
+      expect(createHash('sha256').update(text).digest('hex')).toBe(binding.sha256)
+      const h = await fixture('codex', text, createFakeClock({ start: sentAt }).now)
+      await h.queue.append('alpha', sentRecord(1, 1, { at: sentAt, unknown_outcome: true,
+        quarantine: { path: join(h.root, 'quarantine'), line: 1 } }))
+      h.append(record)
+      const stale = h.read()
+      expect(stale.receipt).toBeUndefined()
+      h.append({ ...record, timestamp: new Date(sentAt).toISOString() })
+      expect(h.read().receipt).toMatchObject({ at: sentAt, offset: stale.size, text })
+      assertNoLeak({ stale, after: h.read(), files: writtenFile(h.root) })
+    })
+
+    test.each(['foreign session', 'pre-send timestamp', 'pre-launch send', 'pre-send EOF'] as const)(
+      'synthetic partial on current native form rejects %s but preserves a full historical receipt', async boundary => {
+        const { record, text, withContent } = capturedBaseline(), at = Date.parse(record.timestamp)
+        const h = await fixture('codex', text, createFakeClock({ start: at }).now)
+        const suffix = text.slice(20), partial = withContent([{ type: 'input_text', text: suffix }])
+        const row = { ...h.row, session_id: boundary === 'foreign session' ? 'next-session' : h.row.session_id,
+          launch_started_at: new Date(boundary === 'pre-launch send' ? at + 1 : at - 1).toISOString() }
+        if (boundary === 'pre-send EOF') h.append(partial)
+        await h.queue.append('alpha', sentRecord(1, 1, 'text', { session_id: h.row.session_id,
+          at: boundary === 'pre-send timestamp' ? at + 1 : at,
+          transcript_path: h.path, transcript_size: fs.statSync(h.path).size }))
+        if (boundary !== 'pre-send EOF') h.append(partial)
+        const read = () => h.reader.read(CODEX_PROFILE.deliveryTranscript, row, h.item(), 1)
+        const before = read()
+        expect(before.receipt).toBeUndefined()
+        expect(before.partialReceipt).toBeUndefined()
+        // A full receipt still completes its recorded send after a new Start.
+        h.append(record)
+        expect(read().receipt).toMatchObject({ path: h.path, text, offset: before.size })
+        assertNoLeak({ before, after: read(), files: writtenFile(h.root) })
+      })
+
+    test('synthetic dated partial on the current native form stays evidence until the full receipt', async () => {
+      const { record, text, withContent } = capturedBaseline(), at = Date.parse(record.timestamp)
+      const h = await fixture('codex', text, createFakeClock({ start: at }).now)
+      await h.queue.append('alpha', sentRecord(1, 1, 'text', { at, session_id: h.row.session_id,
+        transcript_path: h.path, transcript_size: 0 }))
+      const suffix = text.slice(20)
+      h.append(withContent([{ type: 'input_text', text: suffix }]))
+      const partial = h.read()
+      expect(partial.receipt).toBeUndefined()
+      expect(partial.partialReceipt).toMatchObject({ text: suffix, receivedBytes: Buffer.byteLength(suffix) })
+      expect(h.queue.openCount('alpha')).toBe(1)
+      h.append(record)
+      expect(h.read().receipt?.text).toBe(text)
+      expect(h.read().partialReceipt).toBeUndefined()
+      assertNoLeak({ partial, after: h.read(), files: writtenFile(h.root) })
+    })
+
+    test.each([
+      ['whitespace', ' \n\t ', ' '],
+      ['Unicode normalization', 'é e\u0301 😀', 'é é 😀'],
+    ] as const)('synthetic current native %s remains exact', async (_label, suffix, changed) => {
+      const { text, withContent } = capturedBaseline()
+      const expected = text.replace('</channel>', suffix + '</channel>')
+      const h = await fixture('codex', expected, createFakeClock().now)
+      await h.send()
+      h.append(withContent([{ type: 'input_text', text: text.replace('</channel>', changed + '</channel>') }]))
+      const before = h.read()
+      expect(before.receipt).toBeUndefined()
+      h.append(withContent([{ type: 'input_text', text: expected }]))
+      expect(h.read().receipt).toMatchObject({ text: expected, offset: before.size })
+      assertNoLeak({ before, after: h.read(), files: writtenFile(h.root) })
+    })
+
+    test('current native full receipt survives relaunch on its recorded path', async () => {
+      const { record, text } = capturedBaseline()
+      const h = await fixture('codex', text, createFakeClock().now)
+      await h.send(); h.append(record)
+      const current = join(h.root, 'next-session.jsonl')
+      fs.writeFileSync(current, '')
+      const row = { ...h.row, jsonl_path: current, session_id: 'next-session',
+        launch_started_at: new Date(Date.parse(record.timestamp) + 1).toISOString() }
+      const observed = h.reader.read(CODEX_PROFILE.deliveryTranscript, row, h.item(), 1)
+      expect(observed.receipt).toMatchObject({ path: h.path, offset: 0, text })
+      assertNoLeak({ observed, files: writtenFile(h.root) })
+    })
+
+    test('synthetic repeated multipart current native input needs a distinct offset after durable reopen', async () => {
+      const { record, text } = capturedBaseline()
+      const h = await fixture('codex', text, createFakeClock().now, [text, text])
+      await h.send(); h.append(record)
+      const first = h.read().receipt!
+      expect(first).toMatchObject({ path: h.path, offset: 0, text })
+      await h.queue.append('alpha', deliveredRecord(1, Date.parse(record.timestamp) + 1,
+        { receipt: { path: first.path, offset: first.offset, uuid: first.uuid } }))
+      // Keep part 1's durable credit in an unfinished multipart item. Completed
+      // items may legitimately be compacted at startup; that is not credit loss.
+      await h.queue.append('alpha', sentRecord(1, 2, 'text', { part: 2, session_id: h.row.session_id,
+        transcript_path: h.path, transcript_size: 0 }))
+      h.reader.forget()
+      expect(h.reader.read(CODEX_PROFILE.deliveryTranscript, h.row, h.item(), 2).receipt).toBeUndefined()
+      await h.queue.stop()
+      const queue = await makeQueue(h.root, { now: createFakeClock().now })
+      cleanups.push(() => queue.stop())
+      const reader = createQueueDeliveryReceiptReader(queue, 'alpha')
+      const read = () => reader.read(CODEX_PROFILE.deliveryTranscript, h.row, queue.items('alpha')[0]!, 2)
+      expect(queue.items('alpha')[0]!.records.filter(r => r.kind === 'delivered')).toHaveLength(1)
+      expect(queue.openCount('alpha')).toBe(1)
+      const replay = read()
+      expect(replay.receipt).toBeUndefined()
+      // Re-appending the same projected object is a SYNTHETIC second take-in;
+      // no second correlated representation occurs in the actual a14 data.
+      h.append(record)
+      expect(read().receipt).toMatchObject({ offset: first.end, text })
+      await queue.append('alpha', deliveredRecord(1, Date.parse(record.timestamp) + 2,
+        { part: 2, receipt: { path: h.path, offset: read().receipt!.offset } }))
+      reader.forget()
+      expect(read().receipt).toBeUndefined()
+      expect(queue.openCount('alpha')).toBe(0)
+      expect(queue.items('alpha')[0]!.records.filter(r => r.kind === 'delivered').map(r => r.part)).toEqual([1, 2])
+      assertNoLeak({ replay, after: read(), files: writtenFile(h.root) })
+    })
+  }
 })
 
 describe('receipt reader', () => {

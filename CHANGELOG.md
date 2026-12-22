@@ -119,6 +119,10 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ### Fixed
 
+- Codex Bot plain and reuse spawns now pass `--disable=mentions_v2` to prevent chat/task mention completion from consuming Enter on trailing `@` text. An operator must give each existing Codex Bot a fresh spawn to get the flag; resume keeps its saved launch arguments.
+
+  The legacy file picker remains: matching paths or a stale selected row can still consume input (agent-director #159). See the [Codex Bot upgrade note](docs/migration.md#upgrading-to-per-bot-agent-delivery).
+
 - Session and directory inspection now uses `list` for IDs/states and `get` for details, including the maintained [Phase 1 leftover-session comparison](docs/migration.md#step-1-check-the-host-and-stage-the-release). Failed or vanished detail reads leave session ownership unresolved.
 - Native-permission warnings now use Agent-neutral wording. Relay fallback advice asks a human to check the session and allows for a Codex Escape leaving no dialog; see [permission recovery](skills/debug-slack-channel-bots/SKILL.md#agent-director-permission-recovery).
 - Running sessions keep using their actual Agent's receipt rules through a pending Agent switch and server restart. Codex delivery confirmation uses agent-director's `jsonl_path`, including references published after sending, without searching for or rebuilding a transcript path.

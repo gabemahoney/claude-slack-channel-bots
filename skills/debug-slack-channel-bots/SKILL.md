@@ -4256,7 +4256,11 @@ folder, first use [`persona-config-dir-unresolvable`](#persona-config-dir-unreso
 collaboration mode with the default-mode and asynchronous question features
 disabled, so questions to people go through Slack `reply`. It also disables
 goals, the startup update check and the rate-limit model nudge, so no dialog
-waits at an unattended launch. Each fresh launch reads agent-director's
+waits at an unattended launch. CSCB also disables Mentions V2 (chat/task
+mention completion) to prevent a trailing `@` word from completing into a
+chat reference and changing the typed message.
+
+Each fresh launch reads agent-director's
 current `disable_ask_user` setting; resume keeps the saved launch options,
 while agent-director applies its current setting.
 

@@ -1,3 +1,4 @@
+import { diagnosticDriverFunction } from './test-helpers/codex-diagnostic-driver.ts'
 /** b.tkq: synthetic failure evidence only. Never runs the image entrypoint. */
 import { expectResolution } from './test-helpers/promise-assertions.ts'
 import { afterEach, describe, expect, test } from 'bun:test'
@@ -8,7 +9,7 @@ import ts from 'typescript'
 import * as fs from 'node:fs'
 import * as evidence from './real-agent/codex-evidence.ts'
 import { projectFailureState } from './real-agent/ai-failure-diagnostics.ts'
-import { assertNoLeak, LEAK_SENTINEL, writtenFile } from './test-helpers/credentials.ts'
+import { assertNoLeak, LEAK_SENTINEL, writtenFile, fakeToken, BOT_TOKEN_PREFIX } from './test-helpers/credentials.ts'
 import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
 import { makeFifo, mkfifoAvailable } from './test-helpers/fifo.ts'
 import { ErrStoreBusy, ErrCallTimeout, ErrTmuxUnresponsive, ErrInternal } from '../src/agent-director-errors.ts'
@@ -123,7 +124,7 @@ async function driver(mode: string = 'ai', options: { bytes?: Buffer; row?: any;
       status: () => process.exitCode };
   `
   const proc = { argv: ['bun', 'synthetic-driver', mode], env: {}, pid: 123, exitCode: 0 }
-  const actual = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transformSync(program))({
+  const actual = diagnosticDriverFunction('deps', new Bun.Transpiler({ loader: 'ts' }).transformSync(program))({
     root, stateDir, codexHome, work, evidence, transport, projectFailureState, liveIds: options.liveIds, ...helpers,
     diagnosticConstructors: { ...transport, ErrStoreBusy, ErrCallTimeout, ErrTmuxUnresponsive, ErrInternal }, isAdErrorInstance,
     readFileSync: (...args: any[]) => {
@@ -335,7 +336,11 @@ describe('real caught scenario failures freeze evidence before cleanup (baseline
       row: { state: 'working', matched: matched(), jsonlPathPresent: true, sessionIdPresent: true },
     }
     if (mode === 'unknown') expected.failure = failure('driver-command-invalid')
-    expect(snapshot).toEqual(expected)
+    if (mode === 'gate') {
+      expect(snapshot).toMatchObject({ ...expected, version: 7,
+        observation: { sampledAt: 0, source: 'helper', rolloutSampledAt: 0, rolloutSource: 'helper' },
+        deliveryContext: { substage: 'other', seq: null, part: null } })
+    } else expect(snapshot).toEqual(expected)
     expect(d.atCleanup.map(s => s.text)).toEqual([readFileSync(d.file, 'utf8'), readFileSync(d.file, 'utf8')])
     expect(readFileSync(d.rolloutPath).length).toBeGreaterThan(d.bytes.length)
     noPrivate({ snapshot, out: d.out, errors: d.errors }, [d.rolloutPath, d.goodRow.cwd])
@@ -615,7 +620,9 @@ async function snapshotWithIo(overrides: Record<string, unknown>) {
   const source = readFileSync(filename, 'utf8')
   const dependencies: Record<string, unknown> = { 'node:fs': { ...fs, ...overrides },
     'node:path': await import('node:path'), 'node:crypto': await import('node:crypto'),
-    './codex-failure.ts': await import(resolve('tests/real-agent/codex-failure.ts')) }
+    './codex-failure.ts': await import(resolve('tests/real-agent/codex-failure.ts')),
+    './codex-delivery-diagnostics.ts': await import('./real-agent/codex-delivery-diagnostics.ts'),
+    './codex-bot-catalogue.ts': await import('./real-agent/codex-bot-catalogue.ts') }
   const module = { exports: {} as Awaited<ReturnType<typeof snapshotModule>> }
   const js = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText
   new Function('require', 'module', 'exports', js)((name: string) => {
@@ -852,4 +859,653 @@ describe('strict snapshot schema and private bounded disk protocol', () => {
       expect(result).toEqual({ status: kind === 'missing' ? 'missing' : 'invalid' })
       noPrivate(result)
     })
+})
+
+
+describe('v2 closed failure boundaries through the host validator', () => {
+  const schema = require('./real-agent/codex-failure-snapshot.ts') as typeof import('./real-agent/codex-failure-snapshot.ts')
+  const { emitCodexFailureSnapshot } = require('./real-agent/ai-failure-diagnostics.ts') as typeof import('./real-agent/ai-failure-diagnostics.ts')
+  const { codexFailureSnapshotLine } = require('../scripts/codex-auth-evidence.ts') as typeof import('../scripts/codex-auth-evidence.ts')
+  const base = () => ({ ...safeSnapshot('deliver'), version: 2, leg: 'delivery-strict', botReason: 'reaction-binding-invalid',
+    boundary: 'failure', origin: null, captureCount: null })
+  function event(snapshot: any, scenario = 'test-78-fmk-real-codex-bot') {
+    return 'real-agent-failure-evidence: ' + JSON.stringify({ scenario, trial: '', agent: 'codex', event: 'codex-failure-snapshot', snapshot })
+  }
+  function project(lines: string[], script = 'test-78-fmk-real-codex-bot.sh') {
+    const line = codexFailureSnapshotLine(script, new Set(), (pattern, accept) => lines.filter(line => pattern.test(line)).every(accept))
+    assertNoLeak(line); return line
+  }
+  test('legacy v1 stays readable and has the original projection', () => {
+    expect(() => schema.projectCodexFailureSnapshot(safeSnapshot())).not.toThrow()
+    expect(schema.projectCodexFailureSnapshot(safeSnapshot())).toEqual(safeSnapshot())
+    expect(project([event(safeSnapshot())])).toBe('codex-failure-snapshot: test-78 mode=ai reason=unclassified-harness-error errorClass=other')
+  })
+  test.each(schema.CODEX_FAILURE_ORIGINS.filter(origin => !(schema.CODEX_OWNER_HANDLER_ORIGINS as readonly string[]).includes(origin)))('host validates the %s fail origin', origin => {
+    const lines: string[] = []
+    emitCodexFailureSnapshot('test-78-fmk-real-codex-bot', { ...base(), boundary: 'bridge-fail', origin }, line => lines.push(line))
+    expect(project(lines)).toEndWith(`leg=delivery-strict botReason=reaction-binding-invalid origin=${origin} captureCount=none`)
+    assertNoLeak(lines)
+  })
+  test.each([0, 1])('ordered boundaries preserve the first failure and observed capture count %s', captureCount => {
+    const initial = base(), capture = { ...initial, boundary: 'capture', captureCount }, fail = { ...initial, boundary: 'bridge-fail', origin: 'publication-scan' }
+    expect(project([event(initial)])).toEndWith('origin=none captureCount=none')
+    expect(project([event(initial), event(capture)])).toEndWith(`origin=none captureCount=${captureCount}`)
+    expect(project([event(initial), event(capture), event(fail)])).toEndWith(`origin=publication-scan captureCount=${captureCount}`)
+  })
+  test('Test 41 has a null leg and reason in the real v2 emitter', () => {
+    const lines: string[] = [], value = { ...base(), mode: 'gate', leg: null, botReason: null }
+    emitCodexFailureSnapshot('test-41-fmk-real-codex', value, line => lines.push(line))
+    expect(project(lines, 'test-41-fmk-real-codex.sh')).toEndWith('leg=none botReason=none origin=none captureCount=none')
+    assertNoLeak(lines)
+  })
+  test.each(['leg', 'botReason', 'origin', 'boundary', 'captureCount'])('unknown/token-shaped or extra %s is refused before emission and at the host', field => {
+    for (const value of ['unknown-unreviewed', fakeToken(BOT_TOKEN_PREFIX, 'snapshot-v2')]) {
+      const snapshot = { ...base(), boundary: 'bridge-fail', origin: 'observer', [field]: value }
+      const lines: string[] = []
+      expect(() => schema.projectCodexFailureSnapshot(snapshot)).toThrow('invalid failure snapshot')
+      let rejected = false
+      try { emitCodexFailureSnapshot('test-78-fmk-real-codex-bot', snapshot, line => lines.push(line)) } catch { rejected = true }
+      expect(rejected).toBe(true); expect(lines).toEqual([])
+      expect(project([event(snapshot)])).toBe('codex-failure-snapshot: test-78 invalid')
+      const extra = { ...base(), [field + 'Extra']: value }
+      expect(project([event(extra)])).toBe('codex-failure-snapshot: test-78 invalid')
+      assertNoLeak(lines)
+    }
+  })
+  test.each([-1, 4, 1.5, null, '1'])('capture count %s is refused', captureCount => {
+    expect(project([event({ ...base(), boundary: 'capture', captureCount })])).toBe('codex-failure-snapshot: test-78 invalid')
+  })
+  test.each(['duplicate-first', 'duplicate-capture', 'duplicate-origin', 'reversed', 'changed-leg', 'changed-reason', 'changed-mode', 'legacy-mixed', 'wrong-pair', 'cross-scenario', 'cross-boundary', 'extra-key'])('%s cannot replace or borrow a failure', kind => {
+    const initial = base(), capture = { ...initial, boundary: 'capture', captureCount: 1 }, fail = { ...initial, boundary: 'bridge-fail', origin: 'observer' }
+    const rows: any[] = kind === 'duplicate-first' ? [initial, initial]
+      : kind === 'duplicate-capture' ? [initial, capture, capture]
+      : kind === 'duplicate-origin' ? [initial, fail, fail]
+      : kind === 'reversed' ? [fail, capture]
+      : kind === 'changed-leg' ? [initial, { ...fail, leg: 'tools' }]
+      : kind === 'changed-reason' ? [initial, { ...fail, botReason: 'completion-chain-invalid' }]
+      : kind === 'changed-mode' ? [initial, { ...fail, mode: 'gate' }]
+      : kind === 'legacy-mixed' ? [safeSnapshot('deliver'), initial]
+      : kind === 'wrong-pair' ? [{ ...initial, leg: null }]
+      : kind === 'cross-scenario' ? [initial]
+      : kind === 'cross-boundary' ? [{ ...initial, leg: null, botReason: null, boundary: 'bridge-fail', origin: 'observer' }]
+      : [{ ...initial, extra: true }]
+    const gate = kind.startsWith('cross-')
+    expect(project(rows.map(row => event(row, gate ? 'test-41-fmk-real-codex' : undefined)),
+      gate ? 'test-41-fmk-real-codex.sh' : undefined)).toBe(`codex-failure-snapshot: ${gate ? 'test-41' : 'test-78'} invalid`)
+  })
+  test('duplicate JSON keys and getters never become proof', () => {
+    const text = event(base()).replace('"leg":"delivery-strict"', '"leg":"tools","leg":"delivery-strict"')
+    expect(project([text])).toBe('codex-failure-snapshot: test-78 invalid')
+    let read = false
+    const value = { ...base(), get origin() { read = true; return 'observer' } }
+    expect(() => schema.projectCodexFailureSnapshot(value)).toThrow(); expect(read).toBe(false)
+  })
+})
+
+
+
+describe('ax v3 bounded population and retention fields', () => {
+  const schema = require('./real-agent/codex-failure-snapshot.ts') as typeof import('./real-agent/codex-failure-snapshot.ts')
+  const catalogue = require('./real-agent/codex-bot-catalogue.ts') as typeof import('./real-agent/codex-bot-catalogue.ts')
+  const { codexFailureSnapshotLine } = require('../scripts/codex-auth-evidence.ts') as typeof import('../scripts/codex-auth-evidence.ts')
+  const post = () => ({ method: 'postMessage', result: 'ok', poster: 'codex-bot', noticeKind: null, destination: 'expected-channel' })
+  const population = () => ({ outputCount: 7, expectedOutputCount: 6, outputBreakdown: { matched: 6, unmatched: [post()], omitted: 0 } })
+  const base = (): any => ({ ...safeSnapshot('deliver'), version: 3, leg: 'delivery-strict', botReason: 'unexpected-output-count',
+    boundary: 'failure', origin: null, captureCount: null, ...population(), retentionFailureClass: null })
+  const frame = (value: any, scenario = 'test-78-fmk-real-codex-bot') => 'real-agent-failure-evidence: ' + JSON.stringify({
+    scenario, trial: '', agent: 'codex', event: 'codex-failure-snapshot', snapshot: value,
+  })
+  const project = (values: any[], scenario = 'test-78-fmk-real-codex-bot') => codexFailureSnapshotLine(scenario + '.sh', new Set(),
+    (pattern, accept) => values.map(value => typeof value === 'string' ? value : frame(value, scenario)).filter(line => pattern.test(line)).every(accept))
+  const invalid = (value: any) => {
+    expect(() => schema.projectCodexFailureSnapshot(value)).toThrow()
+    expect(project([value])).toBe('codex-failure-snapshot: test-78 invalid')
+    assertNoLeak(project([value]))
+  }
+  test('the count/list bounds and closed vocabularies are pinned', () => {
+    expect(catalogue.BOT_OUTPUT_COUNT_MAX).toBe(4096)
+    expect(catalogue.BOT_OUTPUT_OVER_LIMIT).toBe('over-limit')
+    expect(catalogue.BOT_UNMATCHED_OUTPUT_MAX).toBe(8)
+    expect(catalogue.BOT_OUTPUT_METHODS).toEqual(['postMessage', 'completeUploadExternal'])
+    expect(catalogue.BOT_OUTPUT_RESULTS).toEqual(['ok', 'failed'])
+    expect(catalogue.BOT_OUTPUT_POSTERS).toEqual(['codex-bot', 'peer', 'server', 'other'])
+    expect(catalogue.BOT_OUTPUT_DESTINATIONS).toEqual(['expected-channel', 'expected-dm', 'other'])
+    expect(catalogue.BOT_RETENTION_FAILURE_CLASSES).toEqual(['stage-import', 'stage-arguments', 'stage-destination', 'stage-window',
+      'stage-input-containment', 'package-resolution', 'package-containment', 'redactor-load', 'ad-binary-resolution',
+      'ad-binary-containment', 'capture-root', 'capture-parent', 'capture-parent-alias', 'credential-scan', 'credential-detector',
+      'redactor-execution', 'stage-sink', 'owner-bookkeeping', 'unknown'])
+  })
+  test('real host prints the unmatched post and preserves capture count through bridge failure', () => {
+    const first = base(), capture = { ...first, boundary: 'capture', captureCount: 1 }
+    const failed = { ...first, boundary: 'bridge-fail', origin: 'owner-handler-retention', retentionFailureClass: 'stage-window' }
+    expect(project([first, capture, failed])).toBe('codex-failure-snapshot: test-78 mode=deliver reason=unclassified-harness-error errorClass=other' +
+      ' leg=delivery-strict botReason=unexpected-output-count origin=owner-handler-retention captureCount=1 outputCount=7 expectedOutputCount=6' +
+      ' matchedOutput=6 omittedOutput=0 unmatchedOutput=postMessage:ok:codex-bot:none:expected-channel retentionFailureClass=stage-window')
+  })
+  test('real host prints every row field in physical order', () => {
+    const value = base()
+    value.outputCount = 10
+    value.outputBreakdown.unmatched = [
+      { method: 'completeUploadExternal', result: 'failed', poster: 'other', noticeKind: null, destination: 'other' },
+      { ...post(), poster: 'server', noticeKind: 'unrecorded' },
+      { ...post(), poster: 'peer', destination: 'expected-dm' }, post(),
+    ]
+    expect(project([value])).toContain('unmatchedOutput=completeUploadExternal:failed:other:none:other,' +
+      'postMessage:ok:server:unrecorded:expected-channel,postMessage:ok:peer:none:expected-dm,postMessage:ok:codex-bot:none:expected-channel')
+  })
+  test('the list bound and omitted count retain total population without silent truncation', () => {
+    const value = base(), max = catalogue.BOT_UNMATCHED_OUTPUT_MAX
+    value.outputCount = 6 + max + 2
+    value.outputBreakdown.unmatched = Array.from({ length: max }, post); value.outputBreakdown.omitted = 2
+    expect(schema.projectCodexFailureSnapshot(value)).toEqual(value)
+    expect(project([value])).toContain('matchedOutput=6 omittedOutput=2')
+    expect(project([value]).split('postMessage:ok:codex-bot:none:expected-channel')).toHaveLength(max + 1)
+  })
+  test('over-limit is explicit for totals, matched, expected and omitted counts', () => {
+    const over = catalogue.BOT_OUTPUT_OVER_LIMIT, limit = catalogue.BOT_OUTPUT_COUNT_MAX, max = catalogue.BOT_UNMATCHED_OUTPUT_MAX
+    const value = base(); value.outputCount = over
+    value.outputBreakdown.unmatched = Array.from({ length: max }, post)
+    value.outputBreakdown.omitted = limit + 1 - 6 - max
+    expect(project([value])).toContain('outputCount=over-limit expectedOutputCount=6')
+    value.outputBreakdown.omitted = over
+    expect(project([value])).toContain('omittedOutput=over-limit')
+    value.outputBreakdown = { matched: over, unmatched: [], omitted: 0 }
+    expect(project([value])).toContain('matchedOutput=over-limit omittedOutput=0 unmatchedOutput=none')
+    value.expectedOutputCount = over
+    expect(schema.projectCodexFailureSnapshot(value)).toEqual(value)
+  })
+  test('deficit, legacy v1/v2, unrelated v3 and Test 41 nulls remain readable', () => {
+    const value = base(); value.outputCount = 5; value.outputBreakdown = { matched: 5, unmatched: [], omitted: 0 }
+    expect(project([value])).toContain('outputCount=5 expectedOutputCount=6 matchedOutput=5 omittedOutput=0 unmatchedOutput=none')
+    expect(project([safeSnapshot('deliver')])).not.toContain('invalid')
+    const legacy = { ...base(), version: 2 }
+    for (const key of ['outputCount', 'expectedOutputCount', 'outputBreakdown', 'retentionFailureClass']) delete legacy[key]
+    expect(project([legacy])).not.toContain('invalid')
+    const unrelated = { ...base(), leg: null, botReason: null, outputCount: null, expectedOutputCount: null, outputBreakdown: null }
+    expect(project([unrelated], 'test-41-fmk-real-codex')).toEndWith('outputCount=none expectedOutputCount=none outputBreakdown=none retentionFailureClass=none')
+    expect(project([base()], 'test-41-fmk-real-codex')).toBe('codex-failure-snapshot: test-41 invalid')
+    for (const [kind, line] of [['deficit', project([value])], ['v1', project([safeSnapshot('deliver')])], ['v2', project([legacy])],
+      ['test41-nulls', project([unrelated], 'test-41-fmk-real-codex')]]) {
+      assertNoLeak(line); console.log('AX2-COMPAT ' + kind + ' ' + line)
+    }
+  })
+  test('legless final routing observations retain counts, while Test 41 still requires nulls', () => {
+    const value = { ...base(), mode: 'observe', leg: null, botReason: null }
+    expect(project([value])).toContain('leg=none botReason=none origin=none captureCount=none outputCount=7')
+    expect(project([value], 'test-41-fmk-real-codex')).toBe('codex-failure-snapshot: test-41 invalid')
+    invalid({ ...value, mode: 'start' })
+  })
+  for (const field of ['outputCount', 'expectedOutputCount', 'matched', 'omitted']) {
+    test.each([-1, catalogue.BOT_OUTPUT_COUNT_MAX + 1, 0.5, NaN, Infinity, true, null, undefined, 'unreviewed', fakeToken(BOT_TOKEN_PREFIX, 'ax-count')])(
+      'rejects malformed ' + field + ' count', bad => {
+        const value = base()
+        if (field === 'outputCount' || field === 'expectedOutputCount') value[field] = bad
+        else value.outputBreakdown[field] = bad
+        invalid(value)
+      })
+  }
+  for (const field of ['method', 'result', 'poster', 'noticeKind', 'destination']) {
+    test.each(['unreviewed', fakeToken(BOT_TOKEN_PREFIX, 'ax-post'), 1, true, undefined])('rejects malformed post ' + field, bad => {
+      const value = base(); value.outputBreakdown.unmatched[0][field] = bad; invalid(value)
+    })
+    test('requires post member ' + field, () => { const value = base(); delete value.outputBreakdown.unmatched[0][field]; invalid(value) })
+  }
+  test.each(['root', 'breakdown', 'post'])('rejects unknown nested member at %s', kind => {
+    const value = base(), target = kind === 'root' ? value : kind === 'breakdown' ? value.outputBreakdown : value.outputBreakdown.unmatched[0]
+    target[fakeToken(BOT_TOKEN_PREFIX, 'ax-key')] = 1; invalid(value)
+  })
+  test('private population envelopes reject unknown members rather than discarding them', () => {
+    expect(() => schema.projectBotOutputPopulation({ ...population(), extra: 1 })).toThrow()
+    for (const field of ['outputCount', 'expectedOutputCount', 'outputBreakdown']) {
+      const value: any = population(); delete value[field]; expect(() => schema.projectBotOutputPopulation(value)).toThrow()
+    }
+  })
+  test('rejects an excessive, absent, sparse or malformed unmatched list', () => {
+    const max = catalogue.BOT_UNMATCHED_OUTPUT_MAX
+    const excessive = base(); excessive.outputCount = 6 + max + 1; excessive.outputBreakdown.unmatched = Array.from({ length: max + 1 }, post)
+    invalid(excessive)
+    for (const bad of [undefined, null, {}, 'posts', [null], [1], new Array(1)]) {
+      const value = base(); value.outputBreakdown.unmatched = bad; invalid(value)
+    }
+  })
+  test('rejects inconsistent totals and omitted rows below the full list bound', () => {
+    const total = base(); total.outputBreakdown.matched = 5; invalid(total)
+    const omitted = base(); omitted.outputCount = 8; omitted.outputBreakdown.omitted = 1; invalid(omitted)
+    const equal = base(); equal.expectedOutputCount = equal.outputCount; invalid(equal)
+    const encoded = frame(base()).replace('"matched":6', '"matched":6,"matched":6')
+    expect(project([encoded])).toBe('codex-failure-snapshot: test-78 invalid')
+  })
+  test('server notice kind is explicitly unrecorded, and absent on every other poster', () => {
+    const server = base(); server.outputBreakdown.unmatched[0].poster = 'server'; invalid(server)
+    server.outputBreakdown.unmatched[0].noticeKind = 'messages-waiting'; invalid(server)
+    server.outputBreakdown.unmatched[0].noticeKind = 'unrecorded'
+    expect(project([server])).toContain(':server:unrecorded:')
+    const model = base(); model.outputBreakdown.unmatched[0].noticeKind = 'unrecorded'; invalid(model)
+  })
+  for (const field of ['outputCount', 'expectedOutputCount', 'outputBreakdown', 'retentionFailureClass']) {
+    test('requires v3 member ' + field, () => { const value = base(); delete value[field]; invalid(value) })
+    test('refuses ' + field + ' outside a population/retention failure', () => {
+      const value = base(); value.botReason = 'reaction-binding-invalid'
+      value.outputCount = null; value.expectedOutputCount = null; value.outputBreakdown = null
+      value[field] = field === 'retentionFailureClass' ? 'unknown' : base()[field]; invalid(value)
+    })
+  }
+  test.each(['unreviewed', fakeToken(BOT_TOKEN_PREFIX, 'ax-retention'), 1, false, null])('rejects unsafe retention class', bad => {
+    invalid({ ...base(), boundary: 'bridge-fail', origin: 'owner-handler-retention', retentionFailureClass: bad })
+  })
+  test.each([...catalogue.BOT_RETENTION_FAILURE_CLASSES])('accepts the closed %s class only on retention bridge-fail', kind => {
+    const value = { ...base(), boundary: 'bridge-fail', origin: 'owner-handler-retention', retentionFailureClass: kind }
+    expect(project([base(), value])).toEndWith('retentionFailureClass=' + kind)
+    invalid({ ...value, origin: 'owner-handler-publication' })
+  })
+  test.each(['outputCount', 'expectedOutputCount', 'outputBreakdown'])('refuses changed latched %s on cleanup', field => {
+    const first = base(), next = { ...first, boundary: 'bridge-fail', origin: 'owner-handler-retention', retentionFailureClass: 'unknown' }
+    if (field === 'expectedOutputCount') next.expectedOutputCount = 8
+    else if (field === 'outputCount') { next.outputCount = 8; next.outputBreakdown = { matched: 6, unmatched: [post(), post()], omitted: 0 } }
+    else next.outputBreakdown = { matched: 6, unmatched: [{ ...post(), poster: 'peer' }], omitted: 0 }
+    expect(project([first, next])).toBe('codex-failure-snapshot: test-78 invalid')
+  })
+})
+
+
+describe('41 v4 locator and clean probe boundaries', () => {
+  const schema = require('./real-agent/codex-failure-snapshot.ts') as typeof import('./real-agent/codex-failure-snapshot.ts')
+  const catalogue = require('./real-agent/codex-bot-catalogue.ts') as typeof import('./real-agent/codex-bot-catalogue.ts')
+  const diagnostics = require('./real-agent/ai-failure-diagnostics.ts') as typeof import('./real-agent/ai-failure-diagnostics.ts')
+  const { codexFailureSnapshotLine } = require('../scripts/codex-auth-evidence.ts') as typeof import('../scripts/codex-auth-evidence.ts')
+  const facts = () => ({ scanRefusal: 'known-literal', scanArtifact: 'stub-record', scanField: 'access', scanLength: '32-63', scanLine: 2 })
+  const base = (): any => ({ ...safeSnapshot('deliver'), version: 4, leg: 'delivery-strict', botReason: 'credential-probe-match',
+    boundary: 'failure', origin: null, captureCount: null, outputCount: null, expectedOutputCount: null, outputBreakdown: null,
+    retentionFailureClass: null, ...facts() })
+  const frame = (snapshot: any, scenario = 'test-78-fmk-real-codex-bot') => 'real-agent-failure-evidence: ' + JSON.stringify({
+    scenario, trial: '', agent: 'codex', event: 'codex-failure-snapshot', snapshot,
+  })
+  const clean = () => ({ scenario: 'test-78-fmk-real-codex-bot', trial: '', agent: 'codex', event: 'codex-scan-probe',
+    probe: { version: 4, leg: 'delivery-strict', scanProbe: 'clean' } })
+  const encoded = (value: any) => 'real-agent-failure-evidence: ' + JSON.stringify(value)
+  const project = (values: any[], scenario = 'test-78-fmk-real-codex-bot') => codexFailureSnapshotLine(scenario + '.sh', new Set(),
+    (pattern, accept) => values.map(value => typeof value === 'string' ? value : frame(value, scenario)).filter(line => pattern.test(line)).every(accept))
+  const invalid = (value: any) => {
+    expect(() => schema.projectCodexFailureSnapshot(value)).toThrow()
+    expect(() => diagnostics.emitCodexFailureSnapshot('test-78-fmk-real-codex-bot', value, () => { throw new Error('unsafe emission') })).toThrow()
+    expect(project([value])).toBe('codex-failure-snapshot: test-78 invalid')
+    assertNoLeak(project([value]))
+  }
+  test('41 v4 vocabulary is finite and pinned', () => {
+    expect(catalogue.BOT_SCAN_REFUSALS).toEqual(['known-literal', 'known-json-escaped', 'known-uri-encoded', 'invalidated', 'unseeded'])
+    expect(catalogue.BOT_SCAN_ARTIFACTS).toEqual(['reasons', 'stub-record', 'queue-journal', 'bindings', 'server-log', 'shim-log',
+      'send-exit-log', 'bot-tree', 'ad-get', 'rollout', 'launch-args', 'artifact-name', 'other'])
+    expect(catalogue.BOT_SCAN_FIELDS).toEqual(['access', 'refresh', 'identity', 'account', 'api', 'login-owner',
+      'token-type', 'oauth-issuer', 'oauth-client-id', 'other-sensitive'])
+    expect(catalogue.BOT_SCAN_LENGTHS).toEqual(['1-3', '4-7', '8-15', '16-31', '32-63', '64+'])
+    expect(catalogue.BOT_SCAN_LINE_MAX).toBe(4096)
+  })
+  for (const [field, values] of Object.entries({ scanRefusal: catalogue.BOT_SCAN_REFUSALS, scanArtifact: catalogue.BOT_SCAN_ARTIFACTS,
+    scanField: catalogue.BOT_SCAN_FIELDS, scanLength: catalogue.BOT_SCAN_LENGTHS })) {
+    test.each([...values])('41 host admits closed ' + field + '=%s', value => {
+      const snapshot = { ...base(), [field]: value }
+      if (['invalidated', 'unseeded'].includes(snapshot.scanRefusal)) Object.assign(snapshot, { scanField: null, scanLength: null, scanLine: null })
+      expect(schema.projectCodexFailureSnapshot(snapshot)).toEqual(snapshot)
+      expect(project([snapshot])).toContain(`${field}=${value}`)
+    })
+  }
+  for (const field of schema.SCAN_FACT_FIELDS) {
+    test.each(['unreviewed', fakeToken(BOT_TOKEN_PREFIX, '41-locator'), true, {}, [], undefined].map(bad => ({ bad })))('41 refuses hostile ' + field, ({ bad }) => {
+      invalid({ ...base(), [field]: bad })
+    })
+    test('41 requires ' + field, () => { const value = base(); delete value[field]; invalid(value) })
+    test('41 refuses ' + field + ' beside absent facts', () => { invalid({ ...base(), botReason: 'reaction-binding-invalid', ...schema.emptyBotScanFacts(), [field]: facts()[field] }) })
+  }
+  test.each([-1, 0, 0.5, catalogue.BOT_SCAN_LINE_MAX + 1, '2'])('41 refuses out-of-bound line %s', scanLine => invalid({ ...base(), scanLine }))
+  test('41 bounded and unknown line locations are valid, with no arbitrary metadata class', () => {
+    for (const scanLine of [1, catalogue.BOT_SCAN_LINE_MAX, null]) expect(project([{ ...base(), scanLine }])).toContain('scanLine=' + (scanLine ?? 'none'))
+    invalid({ ...base(), scanField: 'other-metadata' })
+    invalid({ ...base(), [fakeToken(BOT_TOKEN_PREFIX, '41-extra-key')]: 'anything' })
+    for (const scanRefusal of ['invalidated', 'unseeded']) {
+      for (const field of ['scanField', 'scanLength', 'scanLine']) invalid({ ...base(), ...schema.emptyBotScanFacts(), scanRefusal,
+        scanArtifact: 'other', [field]: facts()[field as keyof ReturnType<typeof facts>] })
+    }
+  })
+  test('41 direct closed facts reject unknown members without relying on the enclosing snapshot', () => {
+    expect(() => schema.projectBotScanFacts({ ...facts(), extra: 'ordinary' })).toThrow()
+  })
+  test('41 clean probe schema rejects ordinary malformed values and a correctly scoped Test 41 envelope', () => {
+    for (const [key, value] of [['version', 3], ['leg', 'tools'], ['scanProbe', 'unknown'], ['extra', 'ordinary']]) {
+      const row = clean(); Object.assign(row.probe, { [key as string]: value })
+      expect(project([encoded(row)])).toBe('codex-failure-snapshot: test-78 invalid')
+      expect(() => diagnostics.emitCodexScanProbe('test-78-fmk-real-codex-bot', row.probe)).toThrow()
+    }
+    expect(project([encoded({ ...clean(), scenario: 'test-41-fmk-real-codex' })], 'test-41-fmk-real-codex')).toBe('codex-failure-snapshot: test-41 invalid')
+  })
+  test.each(['unreviewed', true, 1, {}].map(bad => ({ bad })))('41 unknown state subtype cannot masquerade as a null-metadata refusal', ({ bad }) => {
+    invalid({ ...base(), scanRefusal: bad, scanField: null, scanLength: null, scanLine: null })
+  })
+  test('41 absent match facts and contradictory unavailable facts refuse', () => {
+    invalid({ ...base(), ...schema.emptyBotScanFacts() })
+    invalid({ ...base(), botReason: 'credential-probe-unavailable' })
+    expect(project([{ ...base(), botReason: 'credential-probe-unavailable', ...schema.emptyBotScanFacts() }])).toContain('botReason=credential-probe-unavailable')
+  })
+  test('41 the first scan observation may follow failure but never changes or disappears', () => {
+    const first = { ...base(), botReason: 'reaction-binding-invalid', ...schema.emptyBotScanFacts() }
+    const capture = { ...first, ...facts(), boundary: 'capture', captureCount: 0 }
+    const failed = { ...capture, boundary: 'bridge-fail', captureCount: null, origin: 'owner-handler-retention', retentionFailureClass: 'credential-scan' }
+    expect(project([first, capture, failed])).toContain('scanRefusal=known-literal scanArtifact=stub-record')
+    for (const key of schema.SCAN_FACT_FIELDS) {
+      const changed = { ...failed, [key]: key === 'scanLine' ? 3 : key === 'scanArtifact' ? 'rollout' : key === 'scanField' ? 'refresh'
+        : key === 'scanLength' ? '64+' : 'known-json-escaped' }
+      expect(project([first, capture, changed])).toBe('codex-failure-snapshot: test-78 invalid')
+    }
+    expect(project([first, capture, { ...failed, ...schema.emptyBotScanFacts() }])).toBe('codex-failure-snapshot: test-78 invalid')
+  })
+  test('41 v4 counts admit an equal-sized wrong warning and still freeze the population', () => {
+    const value = { ...base(), botReason: 'output-destination-or-count-invalid', ...schema.emptyBotScanFacts(),
+      outputCount: 8, expectedOutputCount: 8, outputBreakdown: { matched: 7, unmatched: [
+        { method: 'postMessage', result: 'ok', poster: 'server', noticeKind: 'unrecorded', destination: 'expected-channel' }], omitted: 0 } }
+    expect(project([value])).toContain('outputCount=8 expectedOutputCount=8 matchedOutput=7 omittedOutput=0 unmatchedOutput=postMessage:ok:server:unrecorded:expected-channel')
+    const changed = { ...value, boundary: 'capture', captureCount: 0, outputBreakdown: { matched: 8, unmatched: [], omitted: 0 } }
+    expect(project([value, changed])).toBe('codex-failure-snapshot: test-78 invalid')
+    invalid({ ...value, botReason: 'unexpected-output-count' })
+  })
+  test('41 Test 41 remains null for all v4 fields and legacy v1/v2/v3 still read', () => {
+    const value = { ...base(), leg: null, botReason: null, ...schema.emptyBotScanFacts() }
+    expect(project([value], 'test-41-fmk-real-codex')).toContain('scanRefusal=none scanArtifact=none scanField=none scanLength=none scanLine=none')
+    for (const field of schema.SCAN_FACT_FIELDS) expect(project([{ ...value, ...facts(), [field]: facts()[field] }], 'test-41-fmk-real-codex')).toBe('codex-failure-snapshot: test-41 invalid')
+    for (const version of [1, 2, 3]) {
+      const legacy: any = { ...value, version }
+      for (const key of schema.SCAN_FACT_FIELDS) delete legacy[key]
+      if (version < 3) for (const key of ['outputCount', 'expectedOutputCount', 'outputBreakdown', 'retentionFailureClass']) delete legacy[key]
+      if (version === 1) for (const key of ['leg', 'botReason', 'boundary', 'origin', 'captureCount']) delete legacy[key]
+      expect(project([legacy])).not.toContain('invalid')
+      expect(project([legacy])).not.toContain('scanRefusal')
+    }
+  })
+  test('41 clean probe never creates or poisons the first failure frame', () => {
+    const lines: string[] = []
+    diagnostics.emitCodexScanProbe('test-78-fmk-real-codex-bot', clean().probe, line => lines.push(line))
+    expect(project(lines)).toBe('codex-failure-snapshot: test-78 scanProbe=clean')
+    const failure = { ...base(), botReason: 'reaction-binding-invalid', ...schema.emptyBotScanFacts() }
+    for (const events of [[...lines, frame(failure)], [frame(failure), ...lines]]) {
+      expect(project(events)).toContain('mode=deliver reason=unclassified-harness-error')
+      expect(project(events)).toContain('botReason=reaction-binding-invalid')
+      expect(project(events)).toEndWith('scanProbe=clean')
+    }
+    expect(project([frame(base()), ...lines])).toBe('codex-failure-snapshot: test-78 invalid')
+    expect(project([...lines, ...lines])).toBe('codex-failure-snapshot: test-78 invalid')
+  })
+  test.each(['scenario', 'agent', 'trial', 'version', 'leg', 'scanProbe', 'extra', 'duplicate-key', 'escaped-key'])(
+    '41 host and emitter refuse malformed clean probe %s', field => {
+      const row: any = clean(), token = fakeToken(BOT_TOKEN_PREFIX, '41-probe')
+      if (['scenario', 'agent', 'trial'].includes(field)) row[field] = token
+      else if (['version', 'leg', 'scanProbe'].includes(field)) row.probe[field] = token
+      else if (field === 'extra') row.probe.extra = token
+      let line = encoded(row)
+      if (field === 'duplicate-key') line = line.replace('"scanProbe":"clean"', '"scanProbe":"clean","scanProbe":"clean"')
+      if (field === 'escaped-key') line = line.replace('"scanProbe":', '"scan\\u0050robe":')
+      expect(project([line])).toBe('codex-failure-snapshot: test-78 invalid')
+      expect(project([line], 'test-41-fmk-real-codex')).toBe('codex-failure-snapshot: test-41 invalid')
+      if (['version', 'leg', 'scanProbe', 'extra'].includes(field)) expect(() => diagnostics.emitCodexScanProbe('test-78-fmk-real-codex-bot', row.probe)).toThrow()
+      assertNoLeak(project([line]))
+    })
+})
+
+
+describe('d1 r2 v6 owner site and operation boundaries', () => {
+  const schema = require('./real-agent/codex-failure-snapshot.ts') as typeof import('./real-agent/codex-failure-snapshot.ts')
+  const { emitCodexFailureSnapshot } = require('./real-agent/ai-failure-diagnostics.ts') as typeof import('./real-agent/ai-failure-diagnostics.ts')
+  const { codexFailureSnapshotLine } = require('../scripts/codex-auth-evidence.ts') as typeof import('../scripts/codex-auth-evidence.ts')
+  const base = (): any => ({ ...safeSnapshot('start'), version: 6, leg: null, botReason: null, boundary: 'bridge-fail',
+    origin: 'owner-handler-inactive', ownerOp: 'helper-mark', captureCount: null,
+    outputCount: null, expectedOutputCount: null, outputBreakdown: null, retentionFailureClass: null,
+    ...schema.emptyBotScanFacts(), headerAccount: 'absent', headerUser: 'absent', scanMatchCount: 0, scanMatchSet: [] })
+  const project = (snapshots: any[]) => {
+    const lines: string[] = []
+    for (const value of snapshots) emitCodexFailureSnapshot('test-78-fmk-real-codex-bot', value, line => lines.push(line))
+    const line = codexFailureSnapshotLine('test-78-fmk-real-codex-bot.sh', new Set(), (_pattern, accept) => lines.every(accept))
+    assertNoLeak({ lines, line }); return line
+  }
+  test.each([...schema.CODEX_FAILURE_ORIGINS])('v6 host validates exact %s origin and scoped ownerOp', origin => {
+    const owner = origin.startsWith('owner-handler-'), value = { ...base(), origin,
+      ownerOp: owner ? 'helper-mark' : null, retentionFailureClass: origin === 'owner-handler-retention' ? 'unknown' : null }
+    expect(project([value])).toContain(`origin=${origin} captureCount=none ownerOp=${owner ? 'helper-mark' : 'none'}`)
+  })
+  test.each([...schema.CODEX_OWNER_OPERATIONS, 'unknown'])('v6 accepts only the closed operation %s', ownerOp => {
+    expect(project([{ ...base(), ownerOp }])).toContain(`ownerOp=${ownerOp} `)
+  })
+  test.each(['missing', 'null', 'arbitrary', 'authority', 'failure-boundary', 'capture-boundary', 'non-owner', 'extra'])(
+    'v6 rejects %s owner-operation scope without retaining values', kind => {
+      const value = base(), token = fakeToken('', 'private-owner-operation')
+      if (kind === 'missing') delete value.ownerOp
+      if (kind === 'null') value.ownerOp = null
+      if (kind === 'arbitrary' || kind === 'authority') value.ownerOp = token
+      if (kind === 'failure-boundary' || kind === 'capture-boundary') {
+        value.boundary = kind === 'failure-boundary' ? 'failure' : 'capture'; value.origin = null
+        if (kind === 'capture-boundary') value.captureCount = 0
+      }
+      if (kind === 'non-owner') value.origin = 'observer'
+      if (kind === 'extra') value.authority = token
+      let error: unknown
+      try { schema.projectCodexFailureSnapshot(value) } catch (caught) { error = caught }
+      expect(error).toBeInstanceOf(Error); assertNoLeak(error)
+      const line = 'real-agent-failure-evidence: ' + JSON.stringify({ scenario: 'test-78-fmk-real-codex-bot', trial: '', agent: 'codex', event: 'codex-failure-snapshot', snapshot: value })
+      const result = codexFailureSnapshotLine('test-78-fmk-real-codex-bot.sh', new Set(), (_pattern, accept) => accept(line))
+      expect(result).toBe('codex-failure-snapshot: test-78 invalid'); assertNoLeak(result)
+    })
+  test('operation mapping and old-version vocabulary remain closed', () => {
+    const token = fakeToken('', 'unknown-owner-op')
+    expect(schema.codexOwnerOperation(token)).toBe('unknown')
+    expect(schema.codexOwnerOperation({ op: 'prepare', authority: token })).toBe('unknown')
+    const old = { ...base(), version: 5 }; delete old.ownerOp
+    expect(() => schema.projectCodexFailureSnapshot(old)).toThrow('invalid failure snapshot')
+    expect(project([{ ...base(), ownerOp: 'unknown' }])).toContain('ownerOp=unknown')
+    const legacy = { ...old, origin: 'observer' }
+    expect(schema.projectCodexFailureSnapshot(legacy).version).toBe(5)
+    assertNoLeak([schema.codexOwnerOperation(token), schema.codexOwnerOperation(null)])
+  })
+  test('v6 operation vocabulary matches the actual fixed CLI and owner calls', () => {
+    const source = readFileSync(join(import.meta.dir, 'integration/fixtures/codex-bot-assertions.ts'), 'utf8')
+    const names = new Set([
+      ...[...source.matchAll(/(?:command|op) === '([a-z-]+)'/g)].map(match => match[1]),
+      ...[...source.matchAll(/check\('([a-z-]+)'\)/g)].map(match => match[1]),
+      ...[...source.matchAll(/process\.argv\[2\] === '([a-z-]+)'/g)].map(match => match[1]),
+      'finish', 'abort', 'server-stopped', 'retain',
+    ])
+    const actual: string[] = [...schema.CODEX_OWNER_OPERATIONS]
+    expect(actual.sort()).toEqual([...names].sort())
+  })
+  test.each([['snapshot', 5, 6], ['snapshot', 6, 5], ['probe', 5, 6], ['probe', 6, 5]] as const)(
+    'v6 reader rejects mixing %s versions %s and %s', (kind, firstVersion, secondVersion) => {
+      const frame = (version: number, boundary: string) => {
+        const value = { ...base(), version, boundary, origin: boundary === 'bridge-fail' ? 'owner-handler-other' : null,
+          ownerOp: boundary === 'bridge-fail' ? 'helper-mark' : null }
+        if (version === 5) delete value.ownerOp
+        return 'real-agent-failure-evidence: ' + JSON.stringify({ scenario: 'test-78-fmk-real-codex-bot', trial: '', agent: 'codex', event: 'codex-failure-snapshot', snapshot: value })
+      }
+      const first = kind === 'snapshot' ? frame(firstVersion, 'failure') : 'real-agent-failure-evidence: ' + JSON.stringify({
+        scenario: 'test-78-fmk-real-codex-bot', trial: '', agent: 'codex', event: 'codex-scan-probe',
+        probe: { version: firstVersion, leg: 'delivery-strict', scanProbe: 'clean', headerAccount: 'absent', headerUser: 'absent', scanMatchCount: 0, scanMatchSet: [] } })
+      const lines = [first, frame(secondVersion, 'bridge-fail')]
+      const result = codexFailureSnapshotLine('test-78-fmk-real-codex-bot.sh', new Set(), (_pattern, accept) => lines.every(accept))
+      expect(result).toBe('codex-failure-snapshot: test-78 invalid'); assertNoLeak({ result, lines })
+    })
+})
+
+describe('72 v5 header and all-match boundaries', () => {
+  const schema = require('./real-agent/codex-failure-snapshot.ts') as typeof import('./real-agent/codex-failure-snapshot.ts')
+  const catalogue = require('./real-agent/codex-bot-catalogue.ts') as typeof import('./real-agent/codex-bot-catalogue.ts')
+  const diagnostics = require('./real-agent/ai-failure-diagnostics.ts') as typeof import('./real-agent/ai-failure-diagnostics.ts')
+  const { codexFailureSnapshotLine } = require('../scripts/codex-auth-evidence.ts') as typeof import('../scripts/codex-auth-evidence.ts')
+  const empty = () => ({ headerAccount: 'absent', headerUser: 'absent', scanMatchCount: 0, scanMatchSet: [] })
+  const base = (): any => ({ ...safeSnapshot('deliver'), version: 5, leg: 'delivery-strict', botReason: 'reaction-binding-invalid',
+    boundary: 'failure', origin: null, captureCount: null, outputCount: null, expectedOutputCount: null, outputBreakdown: null,
+    retentionFailureClass: null, ...schema.emptyBotScanFacts(), ...empty() })
+  const matched = (): any => ({ ...base(), scanRefusal: 'known-literal', scanArtifact: 'rollout', scanField: 'access', scanLength: '32-63', scanLine: 1,
+    scanMatchCount: 1, scanMatchSet: [['rollout', 'access', 'known-literal', '32-63']] })
+  const frame = (snapshot: any, scenario = 'test-78-fmk-real-codex-bot') => 'real-agent-failure-evidence: ' + JSON.stringify({
+    scenario, trial: '', agent: 'codex', event: 'codex-failure-snapshot', snapshot })
+  const clean = (extra: any = {}) => 'real-agent-failure-evidence: ' + JSON.stringify({ scenario: 'test-78-fmk-real-codex-bot', trial: '', agent: 'codex',
+    event: 'codex-scan-probe', probe: { version: 5, leg: 'delivery-strict', scanProbe: 'clean', ...empty(), ...extra } })
+  const project = (values: any[], scenario = 'test-78-fmk-real-codex-bot') => codexFailureSnapshotLine(scenario + '.sh', new Set(),
+    (pattern, accept) => values.map(value => typeof value === 'string' ? value : frame(value, scenario)).filter(line => pattern.test(line)).every(accept))
+  const invalid = (value: any) => {
+    const errors = [() => schema.projectCodexFailureSnapshot(value),
+      () => diagnostics.emitCodexFailureSnapshot('test-78-fmk-real-codex-bot', value, () => { throw new Error('unsafe emission') })]
+      .map(action => { try { action() } catch (error) { return error } })
+    const line = project([value])
+    assertNoLeak({ errors, line })
+    for (const error of errors) expect(error).toBeInstanceOf(Error)
+    expect(line).toBe('codex-failure-snapshot: test-78 invalid')
+  }
+  test('72 header vocabularies and diagnostic bounds are pinned', () => {
+    expect(catalogue.BOT_HEADER_ACCOUNT).toEqual(['known-account', 'unknown', 'absent', 'unmaskable'])
+    expect(catalogue.BOT_HEADER_USER).toEqual(['known-account', 'unknown', 'absent', 'unmaskable', 'known-access', 'known-refresh', 'known-identity', 'known-api',
+      'known-login-owner', 'known-token-type', 'known-oauth-issuer', 'known-oauth-client-id', 'known-other-sensitive'])
+    expect(catalogue.BOT_SCAN_MATCH_MAX).toBe(16)
+    expect(catalogue.BOT_SCAN_MATCH_COUNT_MAX).toBe(2340)
+    expect(catalogue.BOT_SCAN_MATCH_COUNT_MAX).toBe(catalogue.BOT_SCAN_ARTIFACTS.length * catalogue.BOT_SCAN_FIELDS.length * 3 * catalogue.BOT_SCAN_LENGTHS.length)
+    expect(schema.SCAN_DIAGNOSTIC_FIELDS).toEqual(['headerAccount', 'headerUser', 'scanMatchCount', 'scanMatchSet'])
+  })
+  test.each([...catalogue.BOT_HEADER_ACCOUNT])('72 host validates headerAccount=%s', headerAccount => {
+    const value = { ...base(), headerAccount }
+    expect(schema.projectCodexFailureSnapshot(value)).toEqual(value)
+    expect(project([value])).toContain(`headerAccount=${headerAccount} headerUser=absent scanMatchCount=0 scanMatchSet=none`)
+  })
+  test.each([...catalogue.BOT_HEADER_USER])('72 host validates headerUser=%s with its class refusal where required', headerUser => {
+    const value = headerUser.startsWith('known-') && headerUser !== 'known-account' ? matched() : base()
+    value.headerUser = headerUser
+    if (value.scanField !== null) { value.scanField = headerUser.slice(6); value.scanMatchSet[0][1] = value.scanField }
+    expect(schema.projectCodexFailureSnapshot(value)).toEqual(value)
+    expect(project([value])).toContain(`headerUser=${headerUser}`)
+  })
+  test.each([
+    ['extra', (v: any) => { v.raw = fakeToken('', '72-extra') }],
+    ['missing-header', (v: any) => { delete v.headerUser }],
+    ['account-token-class', (v: any) => { v.headerAccount = 'known-access' }],
+    ['unknown-user-class', (v: any) => { v.headerUser = 'known-arbitrary' }],
+    ['partial-nulls', (v: any) => { v.headerAccount = null }],
+    ['count-string', (v: any) => { v.scanMatchCount = '1' }],
+    ['count-negative', (v: any) => { v.scanMatchCount = -1 }],
+    ['count-fraction', (v: any) => { v.scanMatchCount = 1.5 }],
+    ['count-overflow', (v: any) => { v.scanMatchCount = catalogue.BOT_SCAN_MATCH_COUNT_MAX + 1 }],
+    ['count-infinite', (v: any) => { v.scanMatchCount = Infinity }],
+    ['count-null', (v: any) => { v.scanMatchCount = null }],
+    ['set-null', (v: any) => { v.scanMatchSet = null }],
+    ['set-object', (v: any) => { v.scanMatchSet = {} }],
+    ['set-empty', (v: any) => { v.scanMatchSet = [] }],
+    ['duplicate-tuple', (v: any) => { v.scanMatchCount = 2; v.scanMatchSet.push([...v.scanMatchSet[0]]) }],
+    ['tuple-short', (v: any) => { v.scanMatchSet[0].pop() }],
+    ['tuple-extra', (v: any) => { v.scanMatchSet[0].push('arbitrary') }],
+    ['tuple-object', (v: any) => { v.scanMatchSet[0] = { artifact: 'rollout' } }],
+    ['artifact', (v: any) => { v.scanMatchSet[0][0] = 'raw-rollout' }],
+    ['field', (v: any) => { v.scanMatchSet[0][1] = 'secret-value' }],
+    ['refusal', (v: any) => { v.scanMatchSet[0][2] = 'invalidated' }],
+    ['bucket', (v: any) => { v.scanMatchSet[0][3] = 36 }],
+    ['first-missing', (v: any) => { v.scanMatchSet[0][0] = 'server-log' }],
+    ['no-first-refusal', (v: any) => { Object.assign(v, schema.emptyBotScanFacts()) }],
+    ['known-user-no-refusal', (v: any) => { v.headerUser = 'known-refresh' }],
+  ] as const)('72 rejects malformed v5 %s before publication and at the host', (_name, mutate) => {
+    const value = matched(); mutate(value); invalid(value)
+  })
+  test('72 a full distinct set has a total above 16, bounded text, and a private disk round trip', () => {
+    const tuples = catalogue.BOT_SCAN_ARTIFACTS.flatMap(artifact => catalogue.BOT_SCAN_FIELDS.map(field => [artifact, field, 'known-literal', '32-63']))
+    const value = { ...matched(), scanArtifact: tuples[0][0], scanField: tuples[0][1], scanMatchCount: tuples.length, scanMatchSet: tuples.slice(0, 16) }
+    expect(schema.projectCodexFailureSnapshot(value)).toEqual(value)
+    const lines: string[] = []
+    diagnostics.emitCodexFailureSnapshot('test-78-fmk-real-codex-bot', value, line => lines.push(line))
+    expect(Buffer.byteLength(lines[0].slice('real-agent-failure-evidence: '.length))).toBeLessThanOrEqual(4096)
+    expect(project(lines)).toContain(`scanMatchCount=${tuples.length} scanMatchSet=`)
+    const state = scratch(); schema.publishCodexFailureSnapshot(state, value)
+    expect(schema.readCodexFailureSnapshot(join(state, 'failure-evidence/codex-failure-deliver.json'))).toEqual({ status: 'valid', value })
+    invalid({ ...value, scanMatchSet: tuples.slice(0, 17) })
+    expect(schema.projectCodexFailureSnapshot({ ...value, scanMatchCount: catalogue.BOT_SCAN_MATCH_COUNT_MAX }).version).toBe(5)
+    assertNoLeak({ lines, file: writtenFile(join(state, 'failure-evidence/codex-failure-deliver.json')) })
+  })
+  test('72 cumulative match tuples and header facts advance without replacing first v4 facts', () => {
+    const first = matched(), second = { ...matched(), boundary: 'bridge-fail', origin: 'owner-handler-other', headerAccount: 'known-account',
+      scanMatchCount: 2, scanMatchSet: [...first.scanMatchSet, ['server-log', 'refresh', 'known-literal', '16-31']] }
+    const line = project([first, second])
+    expect(line).toContain('scanArtifact=rollout scanField=access scanLength=32-63 scanLine=1')
+    expect(line).toContain('headerAccount=known-account headerUser=absent scanMatchCount=2')
+    for (const changed of [
+      { ...second, scanMatchCount: 1, scanMatchSet: first.scanMatchSet },
+      { ...second, headerAccount: 'absent' },
+      { ...second, scanMatchSet: [...second.scanMatchSet].reverse() },
+    ]) expect(project([second, { ...changed, boundary: 'capture', origin: null, captureCount: 0 }])).toBe('codex-failure-snapshot: test-78 invalid')
+  })
+  test('72 a known header class cannot change to another class with the same priority', () => {
+    const first = { ...matched(), headerUser: 'known-access' }, second = { ...first, boundary: 'bridge-fail', origin: 'owner-handler-other',
+      headerUser: 'known-refresh', scanMatchCount: 2, scanMatchSet: [...first.scanMatchSet, ['rollout', 'refresh', 'known-literal', '32-63']] }
+    expect(project([first, second])).toBe('codex-failure-snapshot: test-78 invalid')
+  })
+  test('72 v5 clean probe publishes both header facts and zero matches, without a failure frame', () => {
+    const line = project([clean({ headerAccount: 'known-account', headerUser: 'unknown' })])
+    expect(line).toBe('codex-failure-snapshot: test-78 scanProbe=clean headerAccount=known-account headerUser=unknown scanMatchCount=0 scanMatchSet=none')
+    expect(project([clean(), clean()])).toBe('codex-failure-snapshot: test-78 invalid')
+    expect(project([clean()], 'test-41-fmk-real-codex')).toBe('codex-failure-snapshot: test-41 invalid')
+  })
+  test.each(['headerAccount', 'headerUser', 'scanMatchCount', 'scanMatchSet', 'extra', 'escaped-key', 'duplicate-key'])(
+    '72 host rejects malformed v5 clean %s', field => {
+      let line = clean()
+      if (field === 'escaped-key') line = line.replace('"headerUser":', '"header\\u0055ser":')
+      else if (field === 'duplicate-key') line = line.replace('"headerUser":"absent"', '"headerUser":"absent","headerUser":"absent"')
+      else line = clean({ [field]: field === 'scanMatchCount' ? 1 : field === 'scanMatchSet' ? [['rollout', 'access', 'known-literal', '32-63']] : 'arbitrary' })
+      expect(project([line])).toBe('codex-failure-snapshot: test-78 invalid'); assertNoLeak(project([line]))
+    })
+  test.each(['headerAccount', 'headerUser'])('72 clean refuses unmaskable %s', field => {
+    expect(project([clean({ [field]: 'unmaskable' })])).toBe('codex-failure-snapshot: test-78 invalid')
+  })
+  test('72 clean refuses a known non-account user class with no fatal refusal', () => {
+    expect(project([clean({ headerUser: 'known-access' })])).toBe('codex-failure-snapshot: test-78 invalid')
+  })
+  test('72 Bot v5 diagnostics cannot be all null; Test 41 requires all null', () => {
+    expect(project([{ ...base(), ...schema.emptyBotScanDiagnostics() }])).toBe('codex-failure-snapshot: test-78 invalid')
+    const gate = { ...base(), leg: null, botReason: null, ...schema.emptyBotScanDiagnostics() }
+    expect(project([gate], 'test-41-fmk-real-codex')).toContain('headerAccount=none headerUser=none scanMatchCount=none scanMatchSet=none')
+    for (const key of schema.SCAN_DIAGNOSTIC_FIELDS) expect(project([{ ...gate, [key]: empty()[key] }], 'test-41-fmk-real-codex')).toBe('codex-failure-snapshot: test-41 invalid')
+  })
+  test('72 old snapshot/probe versions remain readable and cannot be mixed into a v5 stream', () => {
+    for (const version of [1, 2, 3, 4]) {
+      const old = { ...base(), version }
+      for (const key of schema.SCAN_DIAGNOSTIC_FIELDS) delete old[key]
+      if (version < 4) for (const key of schema.SCAN_FACT_FIELDS) delete old[key]
+      if (version < 3) for (const key of ['outputCount', 'expectedOutputCount', 'outputBreakdown', 'retentionFailureClass']) delete old[key]
+      if (version < 2) for (const key of ['leg', 'botReason', 'boundary', 'origin', 'captureCount']) delete old[key]
+      expect(project([old])).not.toBe('codex-failure-snapshot: test-78 invalid')
+      expect(project([clean(), old])).toBe('codex-failure-snapshot: test-78 invalid')
+    }
+  })
+  test.each(['complete-missing', 'truncated-omitted', 'complete-visible'] as const)('72 R1 header-class corroboration at the tuple boundary (%s)', kind => {
+    const roles = catalogue.BOT_SCAN_ARTIFACTS.filter(role => role !== 'rollout').slice(0, 8)
+    const prefix = roles.flatMap(role => [[role, 'access', 'known-literal', '32-63'], [role, 'account', 'known-literal', '32-63']])
+    const value = { ...matched(), scanArtifact: roles[0], headerUser: 'known-access', scanMatchCount: kind === 'truncated-omitted' ? 17 : 16,
+      scanMatchSet: kind === 'complete-visible' ? [...prefix.slice(0, 15), ['rollout', 'access', 'known-literal', '32-63']] : prefix }
+    if (kind === 'complete-missing') invalid(value)
+    else {
+      expect(schema.projectCodexFailureSnapshot(value)).toEqual(value)
+      const lines: string[] = []; diagnostics.emitCodexFailureSnapshot('test-78-fmk-real-codex-bot', value, line => lines.push(line))
+      expect(project(lines)).toContain(`headerUser=known-access scanMatchCount=${value.scanMatchCount} scanMatchSet=`)
+      expect(value.scanMatchSet).toHaveLength(16); assertNoLeak(lines)
+    }
+  })
+  test.each([
+    ['unmaskable-user-regresses', { headerUser: 'unmaskable' }, {}, false],
+    ['known-account-regresses', { headerAccount: 'known-account', headerUser: 'unknown' }, { headerUser: 'unknown' }, false],
+    ['unknown-user-regresses', { headerUser: 'unknown' }, {}, false],
+    ['unknown-account-regresses', { headerAccount: 'unknown' }, {}, false],
+    ['unchanged', { headerAccount: 'known-account', headerUser: 'unknown' }, { headerAccount: 'known-account', headerUser: 'unknown' }, true],
+    ['stronger-both', {}, { headerAccount: 'known-account', headerUser: 'unknown' }, true],
+    ['stronger-user', { headerUser: 'unknown' }, { headerUser: 'known-account' }, true],
+  ] as const)('72 R1 failure then clean validates cumulative header facts (%s)', (name, before, after, accepted) => {
+    const value = { ...base(), ...before, botReason: name === 'unmaskable-user-regresses' ? 'credential-probe-unavailable' : 'reaction-binding-invalid' }
+    const probe = { version: 5, leg: 'delivery-strict', scanProbe: 'clean', ...empty(), ...after }
+    const lines: string[] = []
+    diagnostics.emitCodexFailureSnapshot('test-78-fmk-real-codex-bot', value, line => lines.push(line))
+    diagnostics.emitCodexScanProbe('test-78-fmk-real-codex-bot', probe, line => lines.push(line))
+    expect(lines).toHaveLength(2)
+    if (accepted) {
+      expect(project(lines)).toContain('botReason=reaction-binding-invalid')
+      expect(project(lines)).toContain(`scanProbe=clean headerAccount=${probe.headerAccount} headerUser=${probe.headerUser} scanMatchCount=0 scanMatchSet=none`)
+    } else expect(project(lines)).toBe('codex-failure-snapshot: test-78 invalid')
+    assertNoLeak(lines)
+  })
+
 })

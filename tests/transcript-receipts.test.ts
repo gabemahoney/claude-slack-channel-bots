@@ -1182,7 +1182,8 @@ function stageRecoveryCli(stateDir: string) {
   for (const file of [
     'fixtures/claude-covered-versions.ts', 'integration/fixtures/busy-proof.ts',
     'real-agent/ai-failure-diagnostics.ts', 'real-agent/native-task-notification.ts',
-    'real-agent/codex-failure-snapshot.ts', 'real-agent/codex-failure.ts',
+    'real-agent/codex-failure-snapshot.ts', 'real-agent/codex-delivery-diagnostics.ts', 'real-agent/codex-failure.ts',
+    'real-agent/codex-bot-catalogue.ts',
   ]) {
     mkdirSync(dirname(join(tests, file)), { recursive: true })
     fs.copyFileSync(join(import.meta.dir, file), join(tests, file))

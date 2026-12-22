@@ -3,6 +3,7 @@ import { isAbsolute, relative, resolve } from 'node:path'
 import { constants, closeSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, readSync, realpathSync, unlinkSync, writeSync, ftruncateSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { checkScratchLogin, CODEX_LOGIN_TARGET, type LoginRead } from '../../ci-live/lib/codex-auth.ts'
+import { BOT_SCAN_LINE_MAX, BOT_SCAN_MATCH_MAX, botHeaderFactRank, type BotScanFacts, type BotScanMatch, type BotScanDiagnostics } from './codex-bot-catalogue.ts'
 
 const CODEX_VERSION = '0.179.0'
 export const CODEX_NATIVE = `/opt/codex/${CODEX_VERSION}/codex`
@@ -37,7 +38,14 @@ export function under(root: string, path: string): boolean {
 /** A retired native rollout is the only capture input. Refuse path aliases,
  * non-files, links, oversized/changing files and reads outside this scratch
  * home before returning bytes to the in-container projection. */
-export function readCodexCapture(home: string, path: string): Buffer {
+export type CodexCaptureScan = ((text: string | Buffer, artifact?: BotScanFacts['scanArtifact']) => void) & {
+  header?(key: 'headerAccount' | 'headerUser', value: unknown, maskable: boolean, line: number): boolean
+  canMask?(): boolean
+  headerAvailable?(): boolean
+  inspect?(text: string | Buffer, artifact?: BotScanFacts['scanArtifact']): void
+}
+
+export function readCodexCapture(home: string, path: string, scan?: CodexCaptureScan): Buffer {
   try {
     const root = join(home, 'sessions'), limit = 32 * 1024 * 1024
     if (!under(root, path) || realpathSync(path) !== path || realpathSync(root) !== root) throw new Error()
@@ -57,6 +65,97 @@ export function readCodexCapture(home: string, path: string): Buffer {
       const after = lstatSync(path), final = fstatSync(fd)
       if (!after.isFile() || after.isSymbolicLink() || after.nlink !== 1 || after.dev !== before.dev || after.ino !== before.ino
         || final.size !== before.size || final.mtimeMs !== before.mtimeMs || after.size !== before.size || realpathSync(path) !== path) throw new Error()
+      // Validate every span before changing this single guarded allocation.
+      // A refusal scans the original bytes; no raw buffer copy is retained.
+      const masks: [number, number][] = []
+      const fields = [['creator_account_id', 'headerAccount'], ['creator_user_id', 'headerUser']] as const
+      // Keep structural key observations before consulting JSON.parse's
+      // selected values. A discarded payload must not turn an ID into absent.
+      const structure = (line: string) => {
+        const tokens = /"(?:[^"\\]|\\.)*"|[{}\[\]:,]/g
+        let depth = 0, payloadDepth = 0, rootObject = false, pending: string | undefined
+        let typeCount = 0, payloadCount = 0, typeValues = 0, header = false, ambiguousRoot = false, ambiguousCreator = false, escapedType = false
+        const creatorCounts = new Map<string, number>()
+        for (let match; (match = tokens.exec(line));) {
+          const raw = match[0]
+          if (raw === '{' || raw === '[') {
+            if (depth === 0) rootObject = raw === '{'
+            if (rootObject && depth === 1 && pending === 'payload' && raw === '{') {
+              payloadDepth = 2; creatorCounts.clear()
+            }
+            depth++; continue
+          }
+          if (raw === '}' || raw === ']') { if (depth === payloadDepth) payloadDepth = 0; depth--; continue }
+          if (raw === ',') { if (depth === 1) pending = undefined; continue }
+          if (!raw.startsWith('"')) continue
+          let next = tokens.lastIndex
+          while (next < line.length && /\s/.test(line[next])) next++
+          if (line[next] !== ':') {
+            if (rootObject && depth === 1 && pending === 'type') {
+              typeValues++; header ||= JSON.parse(raw) === 'session_meta'
+            }
+            continue
+          }
+          const key = JSON.parse(raw), escaped = raw !== JSON.stringify(key)
+          if (rootObject && depth === 1) {
+            pending = key
+            if (key === 'type') { typeCount++; ambiguousRoot ||= escaped; escapedType ||= escaped }
+            if (key === 'payload') { payloadCount++; ambiguousRoot ||= escaped }
+          } else if (payloadDepth && depth === payloadDepth && fields.some(([name]) => name === key)) {
+            const count = (creatorCounts.get(key) ?? 0) + 1; creatorCounts.set(key, count)
+            ambiguousCreator ||= escaped || count > 1
+          }
+        }
+        return { header, ambiguous: ambiguousRoot || typeCount > 1 || payloadCount > 1 || ambiguousCreator,
+          typeEstablished: rootObject && typeCount === 1 && typeValues === 1 && !escapedType }
+      }
+      let start = 0, lineNumber = 1, rejected = false
+      while (start < bytes.length) {
+        const newline = bytes.indexOf(10, start), end = newline < 0 ? bytes.length : newline
+        const rawLine = bytes.subarray(start, end)
+        const malformed = () => {
+          for (const [key, fact] of fields) if (rawLine.includes(`"${key}"`)) {
+            rejected = true; scan?.header?.(fact, {}, false, lineNumber)
+          }
+        }
+        // Partial ordinary tails retain their established bounded behavior.
+        if (newline < 0) { malformed(); break }
+        try {
+          const line = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(rawLine), row = JSON.parse(line)
+          const shape = structure(line), ambiguousHeader = shape.header && shape.ambiguous
+          const unknownTypeCreator = !shape.typeEstablished && fields.some(([key]) => rawLine.includes(`"${key}"`))
+          if (ambiguousHeader || unknownTypeCreator) {
+            rejected = true
+            for (const [, fact] of fields) scan?.header?.(fact, {}, false, lineNumber)
+          } else if (row?.type === 'session_meta') {
+            // Depth-specific uniqueness is established above. The exact
+            // creator key/value spelling must still be unique in this line.
+            for (const [key, fact] of fields) {
+              const value = row.payload?.[key]
+              const needle = typeof value === 'string' ? `"${key}":"${value}"` : ''
+              const index = needle ? line.indexOf(needle) : -1
+              const maskable = typeof value === 'string' && /^[\x20-\x21\x23-\x5b\x5d-\x7e]*$/.test(value)
+                && index >= 0 && line.indexOf(needle, index + 1) < 0
+                && !/\s/.test(line.replace(/"(?:[^"\\]|\\.)*"/g, '')) && scan?.canMask?.() !== false
+              const badClass = scan?.header?.(fact, value, maskable, lineNumber) === true
+              if (value != null && !maskable || badClass) rejected = true
+              if (maskable && !badClass) {
+                const offset = start + Buffer.byteLength(line.slice(0, index)) + key.length + 4
+                masks.push([offset, offset + Buffer.byteLength(value)])
+              }
+            }
+          }
+        } catch { malformed() }
+        start = end + 1; lineNumber++
+      }
+      if (rejected) {
+        // Diagnostic scans keep matching despite a prior sticky refusal. The
+        // ordinary exact scanner still throws, and no bytes escape either way.
+        if (scan?.inspect) scan.inspect(bytes, 'rollout')
+        else try { scan?.(bytes, 'rollout') } catch { /* sticky facts already recorded */ }
+        throw scratchRefusal()
+      }
+      for (const [from, until] of masks) bytes.fill(0x7e, from, until)
       return bytes
     } finally { closeSync(fd) }
   } catch { throw new Error('Codex receipt capture file unavailable or invalid') }
@@ -80,7 +179,7 @@ export function codexArguments(model: string): string[] {
   // tooltip persistence. Instructions live in AGENTS.md; b.e37 readiness
   // precedes genuine input and must not depend on a startup prompt.
   return ['-c', `model="${model}"`, '-c', 'check_for_update_on_startup=false', '-c', 'cli_auth_credentials_store="file"', '-c', 'tui.show_tooltips=false',
-    '-a', 'never', '-s', 'workspace-write']
+    '--disable=mentions_v2', '-a', 'never', '-s', 'workspace-write']
 }
 
 /** Only the scenario AD config is written by the harness. */
@@ -128,27 +227,106 @@ export function scratchCodexContract(home: string, authPhase: CheckPhase, fsType
  * match is sticky, including when a projection would have hidden the leak. */
 export function createCodexScan() {
   const values = new Set<string>()
+  const sources = new Map<string, { field: BotScanFacts['scanField']; refusal: BotScanFacts['scanRefusal'] }>()
   let unsafe = false
-  function refuse(): never { unsafe = true; throw scratchRefusal() }
-  function retain(value: unknown, sensitive = false) {
+  let first: BotScanFacts | null = null
+  const matches = new Map<string, BotScanMatch>()
+  const headerSources = new Map<string, { field: NonNullable<BotScanFacts['scanField']>; refusal: BotScanMatch[2] }[]>()
+  let headerAvailable = true
+  let headerAccount: BotScanDiagnostics['headerAccount'] = 'absent', headerUser: BotScanDiagnostics['headerUser'] = 'absent'
+  const bucket = (length: number): NonNullable<BotScanFacts['scanLength']> => length < 4 ? '1-3' : length < 8 ? '4-7'
+    : length < 16 ? '8-15' : length < 32 ? '16-31' : length < 64 ? '32-63' : '64+'
+  const remember = (facts: BotScanFacts) => {
+    first ??= Object.freeze(facts); unsafe = true
+    if (facts.scanField && facts.scanLength && facts.scanRefusal.startsWith('known-')) {
+      const tuple: BotScanMatch = [facts.scanArtifact, facts.scanField, facts.scanRefusal as BotScanMatch[2], facts.scanLength]
+      matches.set(JSON.stringify(tuple), tuple)
+    }
+  }
+  function inspect(text: string | Buffer, scanArtifact: BotScanFacts['scanArtifact'] = 'other') {
+    if (!first && (unsafe || !values.size)) remember(state(unsafe ? 'invalidated' : 'unseeded', scanArtifact))
+    for (const value of values) if (text.includes(value)) {
+      const source = sources.get(value)!, offset = text.indexOf(value)
+      let line = 1
+      for (let i = 0; i < offset && line <= BOT_SCAN_LINE_MAX; i++) if (typeof text === 'string' ? text[i] === '\n' : text[i] === 10) line++
+      remember({ scanRefusal: source.refusal, scanArtifact, scanField: source.field,
+        scanLength: bucket(Buffer.byteLength(value)), scanLine: line <= BOT_SCAN_LINE_MAX ? line : null })
+    }
+  }
+  function header(key: 'headerAccount' | 'headerUser', value: unknown, maskable: boolean, line: number) {
+    if (value != null && !maskable) headerAvailable = false
+    if (!first && unsafe) remember(state('invalidated', 'rollout'))
+    const entries = typeof value === 'string' ? headerSources.get(value) : undefined
+    const forbidden: { field: NonNullable<BotScanFacts['scanField']>; refusal: BotScanMatch[2]; length: number }[] = []
+    // A safe mask must not hide a known spelling embedded inside another ID.
+    // Account identity is allowed only as the entire literal creator value.
+    if (typeof value === 'string') for (const spelling of values) if (value.includes(spelling)) {
+      for (const source of headerSources.get(spelling)!) if (source.field !== 'account'
+          || source.refusal !== 'known-literal' || value !== spelling) forbidden.push({ ...source, length: Buffer.byteLength(spelling) })
+    }
+    for (const source of forbidden) remember({ scanRefusal: source.refusal, scanArtifact: 'rollout', scanField: source.field,
+      scanLength: bucket(source.length), scanLine: line <= BOT_SCAN_LINE_MAX ? line : null })
+    const outcome = value == null ? 'absent' : !maskable || forbidden.some(source => source.field === 'account') ? 'unmaskable'
+      : forbidden.length ? `known-${forbidden[0].field}` : entries?.length ? 'known-account' : 'unknown'
+    // Keep the strongest observation across repeated reads and resumed headers.
+    if (key === 'headerAccount') {
+      const next = outcome.startsWith('known-') && outcome !== 'known-account' ? 'unmaskable' : outcome
+      if (botHeaderFactRank(next) > botHeaderFactRank(headerAccount)) headerAccount = next as typeof headerAccount
+    } else if (botHeaderFactRank(outcome) > botHeaderFactRank(headerUser)) headerUser = outcome as typeof headerUser
+    return forbidden.length > 0
+  }
+  function refuse(facts: BotScanFacts): never { remember(facts); throw scratchRefusal() }
+  const state = (scanRefusal: 'invalidated' | 'unseeded', scanArtifact: BotScanFacts['scanArtifact'] = 'other'): BotScanFacts =>
+    ({ scanRefusal, scanArtifact, scanField: null, scanLength: null, scanLine: null })
+  function field(path: string[]): BotScanFacts['scanField'] {
+    const key = path.at(-1)!.toLowerCase().replace(/[_. -]/g, '')
+    const known: Record<string, BotScanFacts['scanField']> = { accesstoken: 'access', refreshtoken: 'refresh',
+      idtoken: 'identity', accountid: 'account', apikey: 'api', openaiapikey: 'api',
+      loginownerid: 'login-owner', tokentype: 'token-type' }
+    if (Object.hasOwn(known, key)) return known[key]!
+    if (path.at(-2)?.toLowerCase().replace(/[_. -]/g, '') === 'oauthprovenance') {
+      if (key === 'issuer') return 'oauth-issuer'
+      if (key === 'clientid') return 'oauth-client-id'
+    }
+    // An arbitrary string in a credential container is not proved metadata.
+    return 'other-sensitive'
+  }
+  function retain(value: unknown, sensitive = false, path: string[] = []) {
     if (typeof value === 'string' && sensitive && value) {
-      values.add(value)
-      values.add(JSON.stringify(value).slice(1, -1))
-      values.add(encodeURIComponent(value))
+      const add = (spelling: string, refusal: BotScanFacts['scanRefusal']) => {
+        values.add(spelling)
+        const entry = { field: field(path)!, refusal: refusal as BotScanMatch[2] }, all = headerSources.get(spelling) ?? []
+        if (!all.some(source => source.field === entry.field)) all.push(entry)
+        headerSources.set(spelling, all)
+        if (!sources.has(spelling)) sources.set(spelling, { field: field(path), refusal })
+      }
+      add(value, 'known-literal')
+      add(JSON.stringify(value).slice(1, -1), 'known-json-escaped')
+      add(encodeURIComponent(value), 'known-uri-encoded')
     } else if (value && typeof value === 'object') {
-      for (const [key, entry] of Object.entries(value)) retain(entry, sensitive || /token|api.?key|secret/i.test(key))
+      for (const [key, entry] of Object.entries(value)) retain(entry, sensitive || /token|api.?key|secret/i.test(key), [...path, key])
     }
   }
   return {
+    refusal: (): BotScanFacts | null => first && { ...first },
+    diagnostics: (): BotScanDiagnostics => ({ headerAccount, headerUser, scanMatchCount: matches.size,
+      scanMatchSet: [...matches.values()].slice(0, BOT_SCAN_MATCH_MAX).map(tuple => [...tuple]) }),
     invalidate() { unsafe = true },
     collect(read: LoginRead) {
-      try { retain(read.json) } catch { refuse() }
-      if (!values.size) refuse()
+      try { retain(read.json) } catch { refuse(state('invalidated')) }
+      if (!values.size) refuse(state('unseeded'))
     },
-    check(text: string | Buffer) {
-      if (unsafe || !values.size) refuse()
-      for (const value of values) if (text.includes(value)) refuse()
-    },
+    check: Object.assign(function check(text: string | Buffer, scanArtifact: BotScanFacts['scanArtifact'] = 'other') {
+      if (unsafe || !values.size) refuse(state(unsafe ? 'invalidated' : 'unseeded', scanArtifact))
+      for (const value of values) if (text.includes(value)) {
+        const source = sources.get(value)!, length = Buffer.byteLength(value), offset = text.indexOf(value)
+        let line = 1
+        for (let i = 0; i < offset && line <= BOT_SCAN_LINE_MAX; i++) if (typeof text === 'string' ? text[i] === '\n' : text[i] === 10) line++
+        refuse({ scanRefusal: source.refusal, scanArtifact, scanField: source.field,
+          scanLength: length < 4 ? '1-3' : length < 8 ? '4-7' : length < 16 ? '8-15' : length < 32 ? '16-31' : length < 64 ? '32-63' : '64+',
+          scanLine: line <= BOT_SCAN_LINE_MAX ? line : null })
+      }
+    }, { header, inspect, headerAvailable: () => headerAvailable, canMask: () => ![...values].some(value => value.includes('~')) }),
   }
 }
 

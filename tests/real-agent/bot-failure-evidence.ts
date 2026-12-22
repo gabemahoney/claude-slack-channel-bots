@@ -2,17 +2,29 @@
 import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { createConnection } from 'node:net'
 import { basename, dirname, join, relative, resolve } from 'node:path'
-import { BOT_LEGS, BOT_SLACK_TOOLS, botAssertionState, botSelector, botReadinessReason, botShimOptions, recentReasons } from '../integration/fixtures/codex-bot-records.ts'
+import { BOT_GOAL_HELPER_FILE, botGoalHelperJournal, BOT_LEGS, BOT_SLACK_TOOLS, botAssertionState, botSelector, botReadinessReason, botShimOptions, recentReasons } from '../integration/fixtures/codex-bot-records.ts'
 import { shimCommand, shimWords } from '../integration/fixtures/transcript-receipts.ts'
-import { readCodexCapture } from './codex-guards.ts'
+import { readCodexCapture, type CodexCaptureScan } from './codex-guards.ts'
 import { projectCodexRollout } from './codex-evidence.ts'
 import { debugLogRedactor } from './real-debug-log.ts'
-import { scrubDiagnosticText } from './ai-failure-diagnostics.ts'
+import { scrubDiagnosticText, isCredentialDetectorFault } from './ai-failure-diagnostics.ts'
+
+import type { BotRetentionFailureClass, BotScanFacts } from './codex-bot-catalogue.ts'
 
 export const BOT_FAILURE_DIRECTORY = 'test-78-fmk-real-codex-bot.sh.evidence'
 export const BOT_FAILURE_FILE_BYTES = 1024 * 1024
 export const BOT_FAILURE_TOTAL_BYTES = 4 * 1024 * 1024
 export const BOT_FAILURE_MAX_FILES = 128
+// Strict-leg writers always create these raw streams; queue-journal is the
+// selected saved observation or its live own-queue fallback. Both AD answers,
+// the bound rollout set and the admitted tree must also be inspectable.
+export const BOT_PROBE_REQUIRED_INPUTS = ['reasons', 'stub-record', 'queue-journal', 'bindings', 'server-log', 'shim-log',
+  'send-exit-log', 'launch-args', 'bot-tree', 'ad-codex', 'ad-peer', 'rollout'] as const
+// A journal observation exists only after an assertion failure; additional
+// Bot files are scenario-dependent. Present admitted files are still required
+// to scan. Rollout tails are derived and normally absent for short turns.
+export const BOT_PROBE_OPTIONAL_INPUTS = ['journal-observation', 'additional-bot-files', 'rollout-tail'] as const
+
 const WITHHELD = '[evidence unavailable or over limit]\n'
 
 // Only reviewed identifiers leave scratch. In particular, never trust a
@@ -202,6 +214,34 @@ function toolSummary(bytes: Buffer, session: string) {
   return { rows: [...calls.values()], incomplete: rollout.incomplete }
 }
 
+/** Private typed safety causes survive fallback errors, never inferred from
+ * messages. Scan refusal outranks detector refusal; either outranks ordinary
+ * failures. Preserve the first cause within the winning safety class. */
+export function createBotRetentionTrace(onFailure?: (kind: BotRetentionFailureClass) => void) {
+  const causes = new Map<unknown, BotRetentionFailureClass>()
+  let securityCause: { kind: 'credential-scan' | 'credential-detector'; error: unknown } | undefined
+  const note = (error: unknown, kind: BotRetentionFailureClass) => {
+    if (kind === 'credential-scan') {
+      if (securityCause?.kind !== 'credential-scan') securityCause = { kind, error }
+    } else if (kind === 'credential-detector') securityCause ??= { kind, error }
+    if (!causes.has(error)) causes.set(error, kind)
+  }
+  return {
+    note,
+    at<T>(kind: BotRetentionFailureClass, run: () => T): T {
+      try { return run() } catch (error) { note(error, kind); throw error }
+    },
+    async waiting<T>(kind: BotRetentionFailureClass, run: () => Promise<T>): Promise<T> {
+      try { return await run() } catch (error) { note(error, kind); throw error }
+    },
+    failure(error: unknown) {
+      const kind = securityCause?.kind ?? causes.get(error) ?? 'unknown'
+      try { onFailure?.(kind) } catch { /* Observation cannot change retention's rejection. */ }
+      return kind
+    },
+  }
+}
+
 type LegWindow = { from: number; until: number; slowOnly: boolean }
 type Tail = {
   startedAt: number; elapsedMs: number; status: 'complete' | 'aborted' | 'superseded' | 'open'
@@ -245,26 +285,46 @@ function slowTurns(rollout: ReturnType<typeof projectCodexRollout>, window: LegW
 export async function captureBotFailureEvidence(options: {
   root: string; home: string; directory: string; stateDir: string; shimLog: string
   row: (id: string) => Promise<string>; redact: (text: string) => string
-  scan?: (value: string | Buffer) => void
+  scan?: CodexCaptureScan
   stage?: (name: string, text: string) => void
-  leg?: LegWindow
-}, env: NodeJS.ProcessEnv): Promise<{ files: number; bytes: number; incomplete: boolean }> {
-  const root = realpathSync(options.root), destination = resolve(options.directory)
+  scanOnly?: boolean
+  leg?: LegWindow; retentionTrace?: ReturnType<typeof createBotRetentionTrace>
+}, env: NodeJS.ProcessEnv): Promise<{ files: number; bytes: number; incomplete: boolean; scanComplete?: boolean }> {
+  const trace = options.retentionTrace ?? createBotRetentionTrace()
+  const root = trace.at('capture-root', () => realpathSync(options.root)), destination = resolve(options.directory)
   // The caller supplies a new snapshot, never overlays another leg or follows
   // an existing parent alias. A failed snapshot remains available to the scan.
-  if (realpathSync(dirname(destination)) !== dirname(destination)) throw new Error('unsafe-evidence-destination')
+  if (!options.scanOnly) {
+    const parent = trace.at('capture-parent', () => realpathSync(dirname(destination)))
+    trace.at('capture-parent-alias', () => { if (parent !== dirname(destination)) throw new Error('unsafe-evidence-destination') })
+  }
   const slowOnly = options.leg?.slowOnly
-  if (!slowOnly && !options.stage) mkdirSync(destination, { mode: 0o700 })
+  if (!options.scanOnly && !slowOnly && !options.stage) mkdirSync(destination, { mode: 0o700 })
   let files = 0, bytes = 0, visited = 0, incomplete = false
-  const debug = debugLogRedactor(env)
-  const redact = (text: string) => options.redact(scrubDiagnosticText(text.split('\n').map(debug).join('\n'), env))
+  const scanned = new Set<string>()
+  let scanAvailable = true
+  const unavailable = () => { scanAvailable = false }
+  const result = () => ({ files, bytes, incomplete, ...(options.scanOnly ? {
+    scanComplete: scanAvailable && BOT_PROBE_REQUIRED_INPUTS.every(role => scanned.has(role)),
+  } : {}) })
+  const privateRoots = [join(options.home, '.codex'), join(options.home, '.claude')]
+  const hideRoots = (text: string) => privateRoots.reduce((value, root) => value.replaceAll(root, '[agent-folder]'), text)
+  const debug = trace.at('redactor-execution', () => debugLogRedactor(env))
+  const redact = (text: string) => trace.at('redactor-execution', () => {
+    let scrubbed: string
+    try { scrubbed = scrubDiagnosticText(text.split('\n').map(debug).join('\n'), env) }
+    catch (error) { if (isCredentialDetectorFault(error)) trace.note(error, 'credential-detector'); throw error }
+    const redacted = options.redact(scrubbed)
+    return typeof redacted === 'string' ? hideRoots(redacted) : redacted
+  })
+  const scan = (value: string | Buffer, artifact: BotScanFacts['scanArtifact'] = 'other') => trace.at('credential-scan', () => options.scan?.(value, artifact))
   const underRoot = (path: string) => {
     const part = relative(root, path)
     return part !== '' && !part.startsWith('..') && !part.startsWith('/') && realpathSync(path) === path
   }
-  const keep = (name: string, text: string) => {
-    options.scan?.(name)
-    options.scan?.(text)
+  const keep = (name: string, text: string, artifact: BotScanFacts['scanArtifact'] = 'other') => {
+    scan(name, 'artifact-name')
+    scan(text, artifact)
     if (files >= BOT_FAILURE_MAX_FILES || bytes >= BOT_FAILURE_TOTAL_BYTES) { incomplete = true; return }
     // Redacting encoded JSON can consume the backslash before a closing quote.
     // Scrub decoded strings (including keys) and only then serialize them.
@@ -287,9 +347,10 @@ export async function captureBotFailureEvidence(options: {
     const length = Buffer.byteLength(text)
     if (length > BOT_FAILURE_FILE_BYTES || bytes + length > BOT_FAILURE_TOTAL_BYTES) { text = WITHHELD; incomplete = true }
     if (bytes + Buffer.byteLength(text) > BOT_FAILURE_TOTAL_BYTES) return
-    options.scan?.(text)
+    scan(text, artifact)
+    if (options.scanOnly) { files++; bytes += Buffer.byteLength(text); return }
     if (options.stage) {
-      options.stage(name, text)
+      trace.at('stage-sink', () => options.stage!(name, text))
       files++; bytes += Buffer.byteLength(text)
       return
     }
@@ -299,7 +360,7 @@ export async function captureBotFailureEvidence(options: {
     try { writeFileSync(fd, text) } finally { closeSync(fd) }
     files++; bytes += Buffer.byteLength(text)
   }
-  const read = (path: string, log = false) => {
+  const read = (path: string, log = false, artifact: BotScanFacts['scanArtifact'] = 'other') => {
     if (!underRoot(path)) throw new Error()
     const before = lstatSync(path)
     if (!before.isFile() || before.nlink !== 1) throw new Error()
@@ -322,7 +383,8 @@ export async function captureBotFailureEvidence(options: {
       // Drop partial boundary lines before decoding. A byte limit may
       // split a multibyte Slack message even when all intact rows are valid.
       let data = buffer.subarray(0, length)
-      options.scan?.(data)
+      scan(data, artifact)
+      scanned.add(artifact)
       if (log) {
         if (offset) data = data.subarray(data.includes(10) ? data.indexOf(10) + 1 : data.length)
         if (data.length && data.at(-1) !== 10) { data = data.subarray(0, data.lastIndexOf(10) + 1); incomplete = true }
@@ -330,12 +392,16 @@ export async function captureBotFailureEvidence(options: {
       return new TextDecoder('utf-8', { fatal: true }).decode(data)
     } finally { closeSync(fd) }
   }
-  const copy = (source: string, name: string, log = false) => {
+  const rawRead = read
+  const checkedRead: typeof read = (...args) => {
+    try { return rawRead(...args) } catch (error) { unavailable(); throw error }
+  }
+  const copy = (source: string, name: string, log = false, artifact: BotScanFacts['scanArtifact'] = 'bot-tree') => {
     try {
       // Keep a marker at the original path; do not even open credential/key bytes.
-      if (/\.credentials\.json$|\.(?:key|pem|csr|srl)$|\/(?:config\.toml|settings\.json)$/.test(source)) keep(name, '[credential material withheld]\n')
-      else keep(name, read(source, log))
-    } catch { incomplete = true; keep(name, WITHHELD) }
+      if (/\.credentials\.json$|\.(?:key|pem|csr|srl)$|\/(?:config\.toml|settings\.json)$/.test(source)) keep(name, '[credential material withheld]\n', artifact)
+      else keep(name, checkedRead(source, log, artifact), artifact)
+    } catch { incomplete = true; keep(name, WITHHELD, artifact) }
   }
   // A leg may span a fresh Conversation. Read each AD-bound session once for
   // this projection, including the current failed row if observation stopped early.
@@ -349,29 +415,30 @@ export async function captureBotFailureEvidence(options: {
         if (binding?.instance !== 'cscb_codex78' || typeof binding.session !== 'string'
           || typeof binding.path !== 'string' || !binding.path.endsWith('.jsonl') || !underRoot(home)) throw new Error()
         if (sessions.has(binding.session)) return
-        const bytes = readCodexCapture(home, binding.path)
-        options.scan?.(bytes)
+        const bytes = readCodexCapture(home, binding.path, options.scan)
+        scan(bytes, 'rollout')
+        scanned.add('rollout')
         const rollout = projectCodexRollout(bytes, binding.session)
         sessions.add(binding.session)
         if (rollout.incomplete) incomplete = true
         tails.push(...slowTurns(rollout, window, latest))
-      } catch { incomplete = true }
+      } catch { unavailable(); incomplete = true }
     }
     if (current) visit({ ...current, instance: 'cscb_codex78' }, true)
     try {
-      const saved = JSON.parse(read(join(root, 'codex-bot/bindings.json')))
+      const saved = JSON.parse(checkedRead(join(root, 'codex-bot/bindings.json'), false, 'bindings'))
       if (!Array.isArray(saved) || saved.length > BOT_FAILURE_MAX_FILES) throw new Error()
       for (const binding of saved) visit(binding, !current && binding === saved.at(-1))
-    } catch { incomplete = true }
+    } catch { unavailable(); incomplete = true }
     if (!tails.length) return
-    if (slowOnly && !options.stage) mkdirSync(destination, { mode: 0o700 })
+    if (!options.scanOnly && slowOnly && !options.stage) mkdirSync(destination, { mode: 0o700 })
     if (tails.length > BOT_FAILURE_SUMMARY_ROWS) incomplete = true
     tails.sort((a, b) => a.startedAt - b.startedAt)
     keep('codex-rollout-tail.json', JSON.stringify(tails.slice(-BOT_FAILURE_SUMMARY_ROWS)) + '\n')
   }
   if (slowOnly) {
     retainTails()
-    return { files, bytes, incomplete }
+    return result()
   }
   // Keep the small projections before bulk evidence. A missing assertion
   // stream (e.g. a shell failure) cannot borrow reasons from a previous leg.
@@ -379,10 +446,10 @@ export async function captureBotFailureEvidence(options: {
   try {
     const leg = basename(destination)
     if (leg !== 'exit' && !BOT_LEGS.some(name => name === leg)) throw new Error()
-    reasons = read(join(root, `bot-reasons-${leg}.log`), true)
+    reasons = checkedRead(join(root, `bot-reasons-${leg}.log`), true, 'reasons')
   } catch { incomplete = true }
   const failedLeg = basename(destination) === 'exit' ? env.BOT_ABORT_AFTER_LEG : undefined
-  keep('reasons.json', JSON.stringify(recentReasons(reasons, failedLeg)) + '\n')
+  keep('reasons.json', JSON.stringify(recentReasons(reasons, failedLeg)) + '\n', 'reasons')
   const summary = (name: string, project: () => unknown[]) => {
     try {
       const rows = project()
@@ -390,7 +457,7 @@ export async function captureBotFailureEvidence(options: {
       keep(name, JSON.stringify(rows.slice(-BOT_FAILURE_SUMMARY_ROWS)) + '\n')
     } catch { incomplete = true; keep(name, '{"unavailable":true}\n') }
   }
-  summary('slack-api.json', () => slackSummary(read(join(root, 'real-slack-stub/record.jsonl'), true)))
+  summary('slack-api.json', () => slackSummary(checkedRead(join(root, 'real-slack-stub/record.jsonl'), true, 'stub-record')))
   summary('journal-summary.json', () => {
     const leg = basename(destination)
     if (leg !== 'exit' && !BOT_LEGS.some(name => name === leg)) throw new Error()
@@ -400,31 +467,35 @@ export async function captureBotFailureEvidence(options: {
     // lstat distinguishes genuine absence from dangling or otherwise unsafe
     // entries. Never substitute live evidence for an invalid existing snapshot.
     let present = true
-    try { lstatSync(saved) } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') present = false; else throw error }
-    const observations = present ? journalObservations(JSON.parse(read(saved))) : []
-    const assertionText = read(join(root, `bot-reasons-${leg}.log`))
+    try { lstatSync(saved) } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') present = false; else { unavailable(); throw error } }
+    const observations = present ? journalObservations(JSON.parse(checkedRead(saved, false, 'queue-journal'))) : []
+    const assertionText = checkedRead(join(root, `bot-reasons-${leg}.log`), false, 'reasons')
     if (assertionText && !assertionText.endsWith('\n')) throw new Error()
     const selected = botAssertionState(assertionText).selected
     const observation = selected && observations.find(row => row.line === selected.line)
     if (selected && (!observation || 'unavailable' in observation)) throw new Error()
     const projected = observation && 'rows' in observation ? botJournalSummary(observation.rows)
-      : botJournalSummary(read(join(options.stateDir, 'queue/codex78.jsonl')).split('\n').filter(Boolean).map(line => JSON.parse(line)))
+      : botJournalSummary(checkedRead(join(options.stateDir, 'queue/codex78.jsonl'), false, 'queue-journal').split('\n').filter(Boolean).map(line => JSON.parse(line)))
     if (projected.incomplete || observation && 'incomplete' in observation && observation.incomplete) incomplete = true
     return projected.rows
   })
+  const helperJournal = join(root, BOT_GOAL_HELPER_FILE)
+  if (existsSync(helperJournal)) summary('goal-helper.json', () => botGoalHelperJournal(checkedRead(helperJournal)))
   let current: { session: string; path: string } | undefined
   for (const id of ['cscb_codex78', 'cscb_peer78']) {
     try {
       const text = await options.row(id)
-      options.scan?.(text)
+      scan(text, 'ad-get')
       if (Buffer.byteLength(text) > BOT_FAILURE_FILE_BYTES) throw new Error()
       const value = JSON.parse(text)
       if (value.instance_id !== id) throw new Error()
+      scanned.add(id === 'cscb_codex78' ? 'ad-codex' : 'ad-peer')
       if (id === 'cscb_codex78' && value.agent === 'codex' && value.session_id && value.jsonl_path) {
         current = { session: value.session_id, path: value.jsonl_path }
       }
-      keep(`ad-${id}.json`, JSON.stringify(value) + '\n')
-    } catch { incomplete = true; keep(`ad-${id}.json`, '{"unavailable":true}\n') }
+      if (options.scanOnly && id === 'cscb_codex78' && !current) unavailable()
+      keep(`ad-${id}.json`, JSON.stringify(value) + '\n', 'ad-get')
+    } catch { unavailable(); incomplete = true; keep(`ad-${id}.json`, '{"unavailable":true}\n', 'ad-get') }
   }
   retainTails(current)
   summary('codex-tools.json', () => {
@@ -432,31 +503,34 @@ export async function captureBotFailureEvidence(options: {
     // only the last Codex binding previously recorded by the AD observer.
     const home = join(options.home, '.codex')
     if (!underRoot(home)) throw new Error()
-    const binding = current ?? JSON.parse(read(join(root, 'codex-bot/bindings.json'))).at(-1)
+    const binding = current ?? JSON.parse(checkedRead(join(root, 'codex-bot/bindings.json'), false, 'bindings')).at(-1)
     if ((!current && binding?.instance !== 'cscb_codex78') || typeof binding?.session !== 'string'
       || typeof binding.path !== 'string' || !binding.path.endsWith('.jsonl')) throw new Error()
-    const bytes = readCodexCapture(home, binding.path)
-    options.scan?.(bytes)
+    let bytes: Buffer
+    try { bytes = readCodexCapture(home, binding.path, options.scan) }
+    catch (error) { unavailable(); throw error }
+    scan(bytes, 'rollout')
+    scanned.add('rollout')
     const result = toolSummary(bytes, binding.session)
     if (result.incomplete) incomplete = true
     return result.rows
   })
-  copy(join(options.stateDir, 'server.log'), 'server.log', true)
+  copy(join(options.stateDir, 'server.log'), 'server.log', true, 'server-log')
   let shim: string | undefined
-  try { shim = read(options.shimLog, true) } catch { incomplete = true }
-  keep('agent-director-shim.log', shim ?? WITHHELD)
+  try { shim = checkedRead(options.shimLog, true, 'shim-log') } catch { incomplete = true }
+  keep('agent-director-shim.log', shim ?? WITHHELD, 'shim-log')
   summary('launch-summary.json', () => {
     if (shim === undefined) throw new Error()
     return launchSummary(shim)
   })
-  if (existsSync(options.shimLog + '.send-exits')) copy(options.shimLog + '.send-exits', 'agent-director-shim.log.send-exits', true)
+  if (options.scanOnly || existsSync(options.shimLog + '.send-exits')) copy(options.shimLog + '.send-exits', 'agent-director-shim.log.send-exits', true, 'send-exit-log')
   const walk = (path: string, name: string, depth = 0) => {
-    if (++visited > BOT_FAILURE_MAX_FILES || depth > 8 || bytes >= BOT_FAILURE_TOTAL_BYTES) { incomplete = true; return }
+    if (++visited > BOT_FAILURE_MAX_FILES || depth > 8 || bytes >= BOT_FAILURE_TOTAL_BYTES) { unavailable(); incomplete = true; return }
     try {
       if (!underRoot(path)) throw new Error()
       const stat = lstatSync(path)
       if (stat.isDirectory()) {
-        if (!options.stage) mkdirSync(join(destination, name), { recursive: true, mode: 0o700 })
+        if (!options.scanOnly && !options.stage) mkdirSync(join(destination, name), { recursive: true, mode: 0o700 })
         // Generated names are ASCII. Foreign/credential-shaped names never leave scratch.
         for (const entry of readdirSync(path).sort()) {
           // The remote export validator refuses these basenames regardless of
@@ -465,14 +539,15 @@ export async function captureBotFailureEvidence(options: {
           if (['exit', ...BOT_LEGS].some(leg => entry === `journal-${leg}.json`)) continue
           if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(entry) || redact(entry) !== entry) { incomplete = true; continue }
           walk(join(path, entry), `${name}/${entry}`, depth + 1)
-          if (visited >= BOT_FAILURE_MAX_FILES) { incomplete = true; break }
+          if (visited >= BOT_FAILURE_MAX_FILES) { unavailable(); incomplete = true; break }
         }
-      } else if (stat.isFile()) copy(path, name, /\.(?:log|out)$/.test(path))
+      } else if (stat.isFile()) copy(path, name, /\.(?:log|out)$/.test(path), name === 'codex-bot/launches.jsonl' ? 'launch-args' : name === 'codex-bot/bindings.json' ? 'bindings' : 'bot-tree')
       else throw new Error()
-    } catch { incomplete = true }
+    } catch { unavailable(); incomplete = true }
   }
+  scanned.add('bot-tree')
   walk(join(root, 'codex-bot'), 'codex-bot')
-  return { files, bytes, incomplete }
+  return result()
 }
 
 /** The one Test 78 owner keeps generations and pending exports in memory
@@ -509,21 +584,43 @@ export function exportBotEvidence(pending: Map<string, Map<string, string>>, sca
 }
 
 export async function stageBotEvidence(paths: { root: string; home: string }, args: string[],
-    scan: (value: string | Buffer) => void, stage: (name: string, text: string) => void, onStopped: () => void) {
-    const { under } = await import('./codex-guards.ts')
-    const [abort, directory, stateDir, shimLog, startUs, endUs, mode] = args
-    const name = basename(directory!)
-    if (directory !== join('/test-results', BOT_FAILURE_DIRECTORY, name)
+    scan: CodexCaptureScan, stage: (name: string, text: string) => void, onStopped: () => void,
+    onFailure?: (kind: BotRetentionFailureClass) => void, probe: boolean | 'failure' = false,
+    sharedTrace?: ReturnType<typeof createBotRetentionTrace>) {
+  const trace = sharedTrace ?? createBotRetentionTrace(onFailure)
+  // Read the full diagnostic population before any ordinary retention sink.
+  // Availability remains best-effort here; a sticky refusal never does.
+  if (!probe && scan.inspect) {
+    try { await stageBotEvidence(paths, args, scan, () => { throw new Error() }, onStopped, onFailure, 'failure', trace) }
+    catch (error) { scan(''); if (scan.headerAvailable?.() === false) throw error }
+  }
+  try {
+    const { under } = await trace.waiting('stage-import', () => import('./codex-guards.ts'))
+    const [abort, directory, stateDir, shimLog, startUs, endUs, mode] = trace.at('stage-arguments', () => [...args])
+    const name = trace.at('stage-arguments', () => basename(directory!))
+    trace.at('stage-destination', () => {
+      if (directory !== join('/test-results', BOT_FAILURE_DIRECTORY, name)
         || !(name === 'exit' || BOT_LEGS.some(value => value === name))) throw new Error()
-    const leg = startUs ? { from: Math.floor(Number(startUs) / 1000), until: Math.floor(Number(endUs) / 1000),
-      slowOnly: mode === 'slow-only' } : undefined
-    if (leg && (!Number.isSafeInteger(leg.from) || !Number.isSafeInteger(leg.until) || leg.from > leg.until)) throw new Error()
-    if (!directory || !stateDir || !shimLog || !under(paths.root, stateDir) || !under(paths.root, shimLog)) throw new Error()
-    const pkg = realpathSync(process.env.CSCB_PKG_DIR ?? '/test-repo/node_modules/claude-slack-channel-bots')
-    if (!under('/test-repo/node_modules', pkg)) throw new Error()
-    const { redactSlackLogText } = await import(join(pkg, 'src/slack-log-redaction.ts'))
+    })
+    const leg = trace.at('stage-window', () => {
+      const value = startUs ? { from: Math.floor(Number(startUs) / 1000), until: Math.floor(Number(endUs) / 1000),
+        slowOnly: mode === 'slow-only' } : undefined
+      if (probe === true && (!value || value.slowOnly)) throw new Error()
+      if (value && (!Number.isSafeInteger(value.from) || !Number.isSafeInteger(value.until) || value.from > value.until)) throw new Error()
+      return value
+    })
+    trace.at('stage-input-containment', () => {
+      if (!directory || !stateDir || !shimLog || !under(paths.root, stateDir) || !under(paths.root, shimLog)) throw new Error()
+    })
+    const pkg = trace.at('package-resolution', () => realpathSync(process.env.CSCB_PKG_DIR ?? '/test-repo/node_modules/claude-slack-channel-bots'))
+    trace.at('package-containment', () => { if (!under('/test-repo/node_modules', pkg)) throw new Error() })
+    const { redactSlackLogText } = await trace.waiting('redactor-load', () => import(join(pkg, 'src/slack-log-redaction.ts')))
     const binary = join(paths.home, '.config/agent-director/bin/agent-director.real')
-    if (!under(paths.home, realpathSync(binary))) throw new Error()
+    const resolvedBinary = trace.at('ad-binary-resolution', () => realpathSync(binary))
+    trace.at('ad-binary-containment', () => { if (!under(paths.home, resolvedBinary)) throw new Error() })
+    const checkedScan = Object.assign((value: string | Buffer, artifact: BotScanFacts['scanArtifact'] = 'other') =>
+      trace.at('credential-scan', () => probe && scan.inspect ? scan.inspect(value, artifact) : scan(value, artifact)),
+      { header: scan.header, canMask: scan.canMask, headerAvailable: scan.headerAvailable })
     const row = async (id: string) => {
       const child = Bun.spawn([binary, 'get', '--instance-id', id], { stdout: 'pipe', stderr: 'ignore',
         env: { ...process.env, NODE_EXTRA_CA_CERTS: undefined, HTTPS_PROXY: undefined, NO_PROXY: undefined } })
@@ -537,7 +634,7 @@ export async function stageBotEvidence(paths: { root: string; home: string }, ar
         }
         if (await child.exited !== 0) throw new Error()
         const text = Buffer.concat(chunks).toString('utf8')
-        scan(text)
+        checkedScan(text, 'ad-get')
         if (name === 'exit' && id === 'cscb_codex78') {
           const value = JSON.parse(text)
           if (value.instance_id === id && value.cwd === join(paths.root, 'work', 'codex78')
@@ -546,8 +643,17 @@ export async function stageBotEvidence(paths: { root: string; home: string }, ar
         return text
       } finally { clearTimeout(timer) }
     }
-    return captureBotFailureEvidence({ root: paths.root, home: paths.home, directory, stateDir, shimLog, leg, row, scan, stage,
-      redact: redactSlackLogText }, { ...process.env, BOT_ABORT_AFTER_LEG: abort })
+    const result = await captureBotFailureEvidence({ root: paths.root, home: paths.home, directory: directory!, stateDir: stateDir!, shimLog: shimLog!,
+      leg, row, scan: checkedScan, stage, scanOnly: !!probe, redact: redactSlackLogText, retentionTrace: trace }, { ...process.env, BOT_ABORT_AFTER_LEG: abort })
+    // Capture may replace an unavailable projection with a marker. A probe
+    // must surface any sticky scanner refusal swallowed by that fallback.
+    if (probe) {
+      trace.at('credential-scan', () => scan(''))
+      if (scan.headerAvailable?.() === false) throw new Error('probe-header-unavailable')
+      if (probe === true && result.scanComplete !== true) throw new Error('probe-input-unavailable')
+    }
+    return result
+  } catch (error) { trace.failure(error); throw error }
 }
 
 if (import.meta.main) {

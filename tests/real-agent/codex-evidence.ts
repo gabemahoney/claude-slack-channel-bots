@@ -1,3 +1,4 @@
+import { receiptExportRefusal, type ReceiptExportSummary } from './codex-delivery-diagnostics.ts'
 /** Offline evidence checks for D1. Synthetic controls are never native provenance.
  * Raw rollout objects and the Codex home must remain inside the container. */
 import { harnessError } from './codex-failure.ts'
@@ -172,8 +173,16 @@ export interface CodexCaptureInput { text: string; sentAt: number }
  * and projectCodexRollout. Output is a safe projection, never reconstructed
  * from the flattened observer. No raw bytes, arbitrary error text or private
  * identity values escape this function, including on malformed input. */
-export function projectCodexReceiptCapture(bytes: Buffer, session: string, inputs: readonly CodexCaptureInput[], observedAt: number) {
-  const refuse: () => never = () => { throw new Error('Codex receipt capture unavailable or invalid') }
+export function projectCodexReceiptCapture(bytes: Buffer, session: string, inputs: readonly CodexCaptureInput[], observedAt: number,
+  onSummary?: (summary: ReceiptExportSummary) => void, onUserReceipt?: (text: string, at: number) => void) {
+  const matched = new Set<number>(), exactMatches = inputs.length <= 128 ? inputs.map(() => 0) : []
+  let complete = false
+  const summary = (): ReceiptExportSummary => ({ sentInputs: inputs.length, matchedInputs: matched.size,
+    unmatchedInputs: inputs.length - matched.size, exactMatches: [...exactMatches], complete })
+  const refuse: (reason?: Parameters<typeof receiptExportRefusal>[0]) => never = (reason = 'invalid-shape') => {
+    const counts = summary(); onSummary?.(counts); throw receiptExportRefusal(reason, counts)
+  }
+  if (!inputs.length) refuse('no-sent-inputs')
   if (!safeId(session) || !Number.isSafeInteger(observedAt) || observedAt < 0 || bytes.length > 32 * 1024 * 1024
     || !inputs.length || inputs.length > 128 || inputs.some(input => typeof input.text !== 'string' || !input.text.length
       || Buffer.byteLength(input.text) > 16384 || !Number.isFinite(input.sentAt) || input.sentAt < 0 || input.sentAt > observedAt)) refuse()
@@ -181,7 +190,7 @@ export function projectCodexReceiptCapture(bytes: Buffer, session: string, input
   const identity = (value: unknown, name: string) => {
     if (value === null) return null
     if (typeof value !== 'string' || !value.length || value.length > 512) return refuse()
-    if (name === 'session_id' && value !== session) return refuse()
+    if (name === 'session_id' && value !== session) return refuse('binding-mismatch')
     if (!identities.has(value)) identities.set(value, `capture-id-${identities.size}`)
     return identities.get(value)!
   }
@@ -189,7 +198,6 @@ export function projectCodexReceiptCapture(bytes: Buffer, session: string, input
     for (const key of ['id', 'uuid', 'session_id', 'turn_id']) if (Object.hasOwn(from, key)) to[key] = identity(from[key], key)
   }
   const records: { offset: number; end: number; input: number | null; record: Record<string, any> }[] = []
-  const matched = new Set<number>()
   let offset = 0, count = 0, owner = false, outputBytes = 0
   while (offset < bytes.length) {
     const newline = bytes.indexOf(10, offset)
@@ -205,13 +213,14 @@ export function projectCodexReceiptCapture(bytes: Buffer, session: string, input
     const timestampSafe = typeof value.timestamp === 'number' && Number.isSafeInteger(value.timestamp) && value.timestamp >= 0
       || typeof value.timestamp === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$/.test(value.timestamp)
     if (value.type === 'session_meta') {
-      if (owner || p.id !== session || !timestampSafe || !Number.isFinite(at) || at > observedAt) refuse()
+      if (p.id !== session) refuse('binding-mismatch')
+      if (owner || !timestampSafe || !Number.isFinite(at) || at > observedAt) refuse()
       owner = true
       projected = { type: value.type, timestamp: value.timestamp, payload: { id: 'capture-session' } }
     } else {
       if (!owner) refuse()
       const hasContent = Object.hasOwn(p, 'content'), hasMessage = Object.hasOwn(p, 'message')
-      if (hasContent && hasMessage) refuse()
+      if (hasContent && hasMessage) refuse('ambiguous-match')
       // Select once: a fallback field must never authorize a different value
       // at emission. Parsed JSON has no getters or subsequent mutations.
       const selected = hasContent ? { field: 'content', value: p.content }
@@ -222,6 +231,16 @@ export function projectCodexReceiptCapture(bytes: Buffer, session: string, input
         else if (selected.field === 'content' && Array.isArray(selected.value) && selected.value.length
           && selected.value.every(block => object(block) && typeof block.text === 'string')) text = selected.value.map(block => block.text).join('')
         else if (['message', 'user_message'].includes(p.type)) refuse()
+      }
+      // Diagnostic receipt counts use the profile's input_text shape, without
+      // changing the independent exporter's historical matching predicates.
+      const inputBlocks = Array.isArray(p.content) ? p.content.filter(block => object(block)?.type === 'input_text' && typeof block.text === 'string') : []
+      const receiptText = typeof p.content === 'string' ? p.content : inputBlocks.length ? inputBlocks.map(block => block.text).join('') : undefined
+      if (value.type === 'response_item' && p.type === 'message' && p.role === 'user' && receiptText !== undefined
+        && Number.isFinite(at) && at <= observedAt) {
+        onUserReceipt?.(receiptText, at)
+        const receiptIndex = inputs.findIndex(candidate => candidate.text === receiptText && at >= candidate.sentAt)
+        if (receiptIndex >= 0) exactMatches[receiptIndex]!++
       }
       const index = inputs.findIndex(candidate => candidate.text === text && Number.isFinite(at) && at >= candidate.sentAt && at <= observedAt)
       if (index >= 0) {
@@ -255,7 +274,32 @@ export function projectCodexReceiptCapture(bytes: Buffer, session: string, input
     }
     offset = end
   }
-  if (!owner || matched.size !== inputs.length) refuse()
+  if (!owner) refuse()
+  complete = true
+  if (matched.size !== inputs.length) refuse('unmatched-input')
+  onSummary?.(summary())
   return { version: 1, session: 'capture-session', observedAt, size: bytes.length,
     windows: inputs.map(({ sentAt }, input) => ({ input, sentAt })), transformations: CODEX_CAPTURE_TRANSFORMATIONS, records }
+}
+
+/** Test 78 adds an independently observed dispatch EOF and a closed source
+ * window. Keep the historical v1 transformation and its provenance unchanged.
+ * This is observation only: no receipt parser or completed-turn oracle runs. */
+export function projectBoundedCodexReceiptCapture(bytes: Buffer, session: string,
+    input: CodexCaptureInput & { offset: number; until: number }, observedAt: number) {
+  const refuse = () => { throw new Error('Codex bounded receipt capture unavailable or invalid') }
+  if (!Number.isSafeInteger(input.offset) || input.offset < 0 || input.offset > bytes.length
+      || input.offset > 0 && bytes[input.offset - 1] !== 10
+      || !Number.isSafeInteger(input.until) || input.until < input.sentAt || input.until > observedAt) refuse()
+  const projection = projectCodexReceiptCapture(bytes, session, [input], observedAt)
+  const records = projection.records.filter(r => {
+    if (r.input === null) return true
+    const at = typeof r.record.timestamp === 'number' ? r.record.timestamp : Date.parse(r.record.timestamp)
+    return r.offset >= input.offset && at <= input.until
+  })
+  if (!records.some(r => r.input === 0 && (r.record.type === 'response_item' && r.record.payload.role === 'user'
+      || r.record.type === 'event_msg' && r.record.payload.type === 'user_message'))) refuse()
+  return { ...projection, version: 2, windows: [{ input: 0, sentAt: input.sentAt, offset: input.offset, until: input.until }],
+    transformations: [...CODEX_CAPTURE_TRANSFORMATIONS,
+      'Keep only matching native envelopes at or after the independently observed dispatch EOF and within its closed source-time window.'], records }
 }

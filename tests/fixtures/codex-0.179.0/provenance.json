@@ -1,0 +1,554 @@
+{
+  "schemaVersion": 2,
+  "dataset": "codex-0.179.0-test-78-first-dispatch",
+  "source": {
+    "commit": "402f8ae86efd6dfeb690e034b36bf2c2ce07f5ec",
+    "tree": "a6706afdfcd0a2ff31498c105d4322c32bb19688",
+    "archive": {
+      "file": "collab1-upload/commit.tar",
+      "bytes": 130457600,
+      "sha256": "e954049466663bc59fd80e93f73041280b3ee89f1af2cd0d1f248bf2b10c27d6"
+    },
+    "stagedTreeDigest": "adadc2ed1073cdfd1907027416d98816aa7990ebe4ae13a6ea93068156dcafe2",
+    "runId": "20261221t232754z-slcodex1",
+    "script": "test-78-fmk-real-codex-bot.sh",
+    "trial": 0,
+    "model": "gpt-6.1-sol",
+    "manifest": {
+      "version": 1,
+      "hostname": "gmahoney-test2",
+      "commit": "402f8ae86efd6dfeb690e034b36bf2c2ce07f5ec",
+      "model": "gpt-6.1-sol",
+      "startedAt": "2026-12-21T23:27:54.920Z",
+      "endedAt": "2026-12-22T00:06:41.032Z",
+      "laneExit": 0,
+      "reportExit": 3,
+      "heavyExit": 0,
+      "outcome": "PASS",
+      "reason": "all Codex runners passed",
+      "exportHash": "477e678a69b51c3a1e8acfd7ed270214603e5f90c5efadb6805a66b53183a9cc"
+    },
+    "packageSha256": "501b36627872e1435552a6460ff082993fadee2ed4b58ed984193c9d8f9a02cf",
+    "base": {
+      "image": "docker.io/library/cscb-ci-base:v20",
+      "digest": "sha256:73e60f0fbcb6bda960a16035530637e393c623c473712557c4d362ec94f7a9e6"
+    },
+    "native": {
+      "lane": {
+        "imageId": "sha256:649ab8134d003cbe72768a51137c1a9d7ed797bb6df144565a169244694592de",
+        "install": {
+          "version": "0.179.0",
+          "target": "x86_64-unknown-linux-musl",
+          "archiveSha256": "415bdd1152999b6d54c36986fb8f0b6fcf0ed6dfd1fdeab6f3137273cf1eb3cf",
+          "executable": "/opt/codex/0.179.0/bin/codex"
+        }
+      },
+      "heavy": {
+        "imageId": "sha256:40304ad2781637ae938705d87a3ccfe20e961749d67b0f20426507e1c192af04",
+        "install": {
+          "version": "0.179.0",
+          "target": "x86_64-unknown-linux-musl",
+          "archiveSha256": "415bdd1152999b6d54c36986fb8f0b6fcf0ed6dfd1fdeab6f3137273cf1eb3cf",
+          "executable": "/opt/codex/0.179.0/bin/codex"
+        }
+      }
+    },
+    "runtime": {
+      "clientVersion": "0.21.2",
+      "clientTarballSha256": "dbf3b181c230b6bfb469f3f4434c52d64c4e227de95c10e761a30dfbdabfc046",
+      "version": "0.21.2",
+      "commit": "a33647db88aa23f5931b1dd0ce20f88b893396de",
+      "binarySha256": "c6b8f7fb48c0bd70bb0bce1d674874bd6464ffafb541e4f8ffaa0a00ee2e4585",
+      "clientFloor": "0.12.0"
+    },
+    "firstRun": {
+      "id": "2bf6702726ca58bb0b0d096c",
+      "began": 1797895704502,
+      "install": {
+        "selected": "/opt/codex/0.179.0/codex",
+        "release": {
+          "version": "0.179.0",
+          "target": "x86_64-unknown-linux-musl",
+          "archiveSha256": "415bdd1152999b6d54c36986fb8f0b6fcf0ed6dfd1fdeab6f3137273cf1eb3cf",
+          "executable": "/opt/codex/0.179.0/bin/codex"
+        }
+      }
+    },
+    "firstDeliveries": [
+      {
+        "kind": "spawn",
+        "leg": "delivery-strict",
+        "verdict": "PASS",
+        "run": "2bf6702726ca58bb0b0d096c",
+        "version": "0.179.0",
+        "instance": "cscb_codex78",
+        "calledAt": 1797895705722.1328,
+        "selectedAt": 1797895708179,
+        "returnedAt": 1797895706970,
+        "dispatch": 1,
+        "firstSeq": 1,
+        "binding": 1,
+        "textAt": 1797895718969.218,
+        "enterAt": 1797895719527.209,
+        "receipt": {
+          "seq": 1,
+          "binding": 1,
+          "offset": 126215,
+          "at": 1797895721962,
+          "deliveredAt": 1797895722165,
+          "completedAt": 1797895728241
+        }
+      },
+      {
+        "kind": "resume",
+        "leg": "restart-clean",
+        "verdict": "PASS",
+        "run": "2bf6702726ca58bb0b0d096c",
+        "version": "0.179.0",
+        "instance": "cscb_codex78",
+        "calledAt": 1797896267591.8838,
+        "selectedAt": 1797896271088,
+        "returnedAt": 1797896269940,
+        "dispatch": 1,
+        "firstSeq": 37,
+        "binding": 3,
+        "textAt": 1797896296947.705,
+        "enterAt": 1797896297509.738,
+        "receipt": {
+          "seq": 37,
+          "binding": 3,
+          "offset": 210154,
+          "at": 1797896297593,
+          "deliveredAt": 1797896298569,
+          "completedAt": 1797896301926
+        }
+      },
+      {
+        "kind": "reuse",
+        "leg": "switch-codex",
+        "verdict": "PASS",
+        "run": "2bf6702726ca58bb0b0d096c",
+        "version": "0.179.0",
+        "instance": "cscb_codex78",
+        "calledAt": 1797896493690.881,
+        "selectedAt": 1797896496207,
+        "returnedAt": 1797896495011,
+        "dispatch": 1,
+        "firstSeq": 46,
+        "binding": 4,
+        "textAt": 1797896500764.481,
+        "enterAt": 1797896501671.156,
+        "receipt": {
+          "seq": 46,
+          "binding": 4,
+          "offset": 131317,
+          "at": 1797896508623,
+          "deliveredAt": 1797896509054,
+          "completedAt": 1797896514226
+        }
+      }
+    ],
+    "certification": {
+      "privateRegularLogin": true,
+      "cleaned": true,
+      "persistenceVerified": true,
+      "cleanup": {
+        "checkpoint": "cleanup",
+        "instance": "cscb_codex78",
+        "authPhase": "cleaned",
+        "privateRegular": false,
+        "privateHome": true,
+        "scratchConfigPresent": true,
+        "keyNames": [
+          "tui.screen_reader_detection_done",
+          "tui"
+        ],
+        "unknownKeyCount": 0,
+        "allowed": true,
+        "nativeSpawnRecorded": true,
+        "persistenceVerified": true
+      },
+      "credentialPatternScan": "PASS",
+      "copiedEvidenceReader": "PASS"
+    },
+    "files": [
+      {
+        "file": "collab1/evidence/lane/shard-1/test-78-fmk-real-codex-bot.sh.evidence/receipt-capture/receipts.json",
+        "bytes": 6993,
+        "sha256": "f71f9b38d7ce768717fc7f9be2f20fa84639165b2c67794eb308f2d91022c828",
+        "mode": 384
+      },
+      {
+        "file": "collab1/manifest.json",
+        "bytes": 416,
+        "sha256": "bfb056a37963955ccd623a3fe37df378fc279bd8ee4e726290982e5ea658e12b",
+        "mode": 384
+      },
+      {
+        "file": "collab1-state.json",
+        "bytes": 255,
+        "sha256": "d97f99f621c0e29c6b62c35926683a24e6e3e58bd3574da9ed83acbfc291d971",
+        "mode": 384
+      },
+      {
+        "file": "collab1/evidence/lane/results.json",
+        "bytes": 9504,
+        "sha256": "94e56aa5278c3c4e316c1ea947c8ef9fe16c060d8cdd95d79d273b4a5a99f90a",
+        "mode": 384
+      },
+      {
+        "file": "collab1/evidence/lane/status.json",
+        "bytes": 311,
+        "sha256": "43fea0427228ece6cc0089ec09510d0168a65fc69e1caa9012f95ba507e44477",
+        "mode": 384
+      },
+      {
+        "file": "collab1/evidence/lane/verdict.txt",
+        "bytes": 41,
+        "sha256": "05b8686b8f4ff12a5ba3beb35f1b886a0ceac6a6922b95dcabab0f0941a16d46",
+        "mode": 384
+      },
+      {
+        "file": "collab1/evidence/lane/runner.log",
+        "bytes": 5397,
+        "sha256": "64193cef302601820267ff0e4b3e95edc5250e05df2cf4c5507886d0883c68e1",
+        "mode": 384
+      },
+      {
+        "file": "collab1/evidence/lane/shard-1/test-78-fmk-real-codex-bot.sh.log",
+        "bytes": 496723,
+        "sha256": "34994458ea3256f90dfd8ddf3478a2fcf6b3d1f7274e72320bbbb8265752401b",
+        "mode": 420
+      },
+      {
+        "file": "collab1/evidence/lane/shard-1/test-1-install-startup.sh.log",
+        "bytes": 510,
+        "sha256": "1159280e0b0edafa8f717a0a281fb26b2089d70706200f44de643bd65a55c4d0",
+        "mode": 420
+      },
+      {
+        "file": "collab1/evidence/heavy/job-codex.json",
+        "bytes": 12332,
+        "sha256": "4df89fb9114d06dc5c783bc8364da5a444da600e9fecc7a283c689256d3d4908",
+        "mode": 384
+      },
+      {
+        "file": "collab1/evidence/heavy/plan.json",
+        "bytes": 2456,
+        "sha256": "f68182163418aa9ccf409c577e1a7f86098a8e9bf27b5adae4bc2ccb0e74f8f6",
+        "mode": 384
+      },
+      {
+        "file": "collab1/evidence/heavy/codex-final.json",
+        "bytes": 228,
+        "sha256": "27a85e093df1229a5ba85126b5aae2ab29c12bd86e5b330bcac9007b81d6d6e0",
+        "mode": 384
+      },
+      {
+        "file": "collab1/evidence/heavy/run.log",
+        "bytes": 628180,
+        "sha256": "e215accc24a093e7634fcc5bde07205143c4cb5bb181cee3b5f1076e4722924f",
+        "mode": 384
+      },
+      {
+        "file": "collab1/evidence/logs/lane-report.log",
+        "bytes": 1540,
+        "sha256": "45c902c30f334d0f772cd5be56dd7e24498312e809832b3ed3ca7bdb1d5de74c",
+        "mode": 384
+      }
+    ]
+  },
+  "transferVerified": true,
+  "transferIssue": null,
+  "transferVerification": {
+    "method": "existing v2 treeDigest and readCollabEvidence; read-only, no transport",
+    "remoteRun": "cscb-sched-lanes/402f8ae86efd6dfeb690e034b36bf2c2ce07f5ec-a6b2bd8b2180aeea",
+    "phase": "collected",
+    "commit": "402f8ae86efd6dfeb690e034b36bf2c2ce07f5ec",
+    "exportHash": "477e678a69b51c3a1e8acfd7ed270214603e5f90c5efadb6805a66b53183a9cc",
+    "localV2Digest": "477e678a69b51c3a1e8acfd7ed270214603e5f90c5efadb6805a66b53183a9cc",
+    "readerProblems": [],
+    "heavyResultCount": 15,
+    "verdict": "PASS"
+  },
+  "capture": {
+    "version": 1,
+    "coverage": "complete",
+    "missing": [],
+    "nativeVerdict": "PASS",
+    "captureCount": 3
+  },
+  "transformations": [
+    "Keep original type, timestamp, payload envelope, role, content representation and text-block boundaries.",
+    "Keep text only when the complete content equals an independently supplied synthetic input with an actual own-instance shim send.",
+    "Require one content or message representation; validate it once and emit that same representation. Refuse ambiguous or malformed message shapes.",
+    "Replace session, turn and other identity values with stable local placeholders; preserve presence and null.",
+    "Allow envelope type/timestamp/payload; payload type/role/content or message; text-block type/text; optional id/uuid/session_id/turn_id at each level. Omit every other key.",
+    "Allow response_item/event_msg and message/user_message; roles user/assistant/developer/system; block types input_text/output_text/text. Do not normalize text or timestamps.",
+    "Retain session_meta only as a minimal negative control with its id replaced; do not retain other unrelated records.",
+    "Keep only matching native envelopes at or after the independently observed dispatch EOF and within its closed source-time window."
+  ],
+  "fixture": {
+    "file": "receipt-records.jsonl",
+    "bytes": 1719,
+    "sha256": "825e120e3c4b4ab4aea35d673d4ac2dc6160eedb2db8941ace62b84fc772c1b5",
+    "recordCount": 6,
+    "captureCount": 3,
+    "serialization": "JSON.stringify each projected native record plus LF, in capture/record order; source and fixture offsets are distinct",
+    "partitionRule": "Read only each capture fixture slice as its own native conversation. Local placeholder values are scoped to that capture; resume may share original native history."
+  },
+  "captures": [
+    {
+      "kind": "spawn",
+      "leg": "delivery-strict",
+      "run": "2bf6702726ca58bb0b0d096c",
+      "version": "0.179.0",
+      "instance": "cscb_codex78",
+      "binding": 1,
+      "selectedAt": 1797895708179,
+      "calledAt": 1797895705722.1328,
+      "returnedAt": 1797895706970,
+      "dispatch": 1,
+      "firstSeq": 1,
+      "textAt": 1797895718969.218,
+      "enterAt": 1797895719527.209,
+      "checkpointAt": 1797895760866,
+      "partition": "capture-1",
+      "source": {
+        "file": "collab1/evidence/lane/shard-1/test-78-fmk-real-codex-bot.sh.evidence/receipt-capture/receipts.json",
+        "pointer": "/captures/0"
+      },
+      "projectionVersion": 2,
+      "session": "capture-session",
+      "observedAt": 1797896646645,
+      "sourceRolloutBytes": 574665,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797895719527.209,
+          "offset": 0,
+          "until": 1797895728330
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 267,
+          "sha256": "ccc2385431401bf186ddc5a0fe717b0b79103ad1ce5d8da3feb229f758ac3451"
+        }
+      ],
+      "fixture": {
+        "fromLine": 1,
+        "toLine": 2,
+        "offset": 0,
+        "end": 552,
+        "bytes": 552,
+        "sha256": "3c00fb3a81e530633e1eb8f92e8136f2d18a610b9a5570a5b5d0f39b2a2a4c04"
+      },
+      "records": [
+        {
+          "input": null,
+          "sourceOffset": 0,
+          "sourceEnd": 22972,
+          "sourceRecord": {
+            "pointer": "/captures/0/projection/records/0/record",
+            "line": 1,
+            "offset": 1758,
+            "end": 1855,
+            "sha256": "da39ec665b51771b57fb0cc5ade6b24183f7791138b66723881a4e4e481fbacc"
+          },
+          "fixtureLine": 1,
+          "fixtureOffset": 0,
+          "fixtureEnd": 98,
+          "fixtureRecordSha256": "3aaa92503aabe9e98bbad2d0955f7de6ec7128d60f99033b47ce1d8044d908db",
+          "classification": "session-metadata-control"
+        },
+        {
+          "input": 0,
+          "sourceOffset": 126215,
+          "sourceEnd": 127260,
+          "sourceRecord": {
+            "pointer": "/captures/0/projection/records/1/record",
+            "line": 1,
+            "offset": 1906,
+            "end": 2359,
+            "sha256": "01dc6ca8c91ea17494a694f8418ff930d34bf5cefab83acede09de6e9ee82b2f"
+          },
+          "fixtureLine": 2,
+          "fixtureOffset": 98,
+          "fixtureEnd": 552,
+          "fixtureRecordSha256": "067619d0757a9b3bfefb56945cb1b79293a73a1408a2a29b329af9dc7016f994",
+          "classification": "candidate-user-receipt"
+        }
+      ]
+    },
+    {
+      "kind": "resume",
+      "leg": "restart-clean",
+      "run": "2bf6702726ca58bb0b0d096c",
+      "version": "0.179.0",
+      "instance": "cscb_codex78",
+      "binding": 2,
+      "selectedAt": 1797896271088,
+      "calledAt": 1797896267591.8838,
+      "returnedAt": 1797896269940,
+      "dispatch": 1,
+      "firstSeq": 37,
+      "textAt": 1797896296947.705,
+      "enterAt": 1797896297509.738,
+      "checkpointAt": 1797896312063,
+      "partition": "capture-2",
+      "source": {
+        "file": "collab1/evidence/lane/shard-1/test-78-fmk-real-codex-bot.sh.evidence/receipt-capture/receipts.json",
+        "pointer": "/captures/1"
+      },
+      "projectionVersion": 2,
+      "session": "capture-session",
+      "observedAt": 1797896646645,
+      "sourceRolloutBytes": 320696,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797896297509.738,
+          "offset": 204083,
+          "until": 1797896303341
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 326,
+          "sha256": "fcbdf443736283bfe6beae50ddcd76c3641e1dfa6bf1ad0ffc22add9113b2b69"
+        }
+      ],
+      "fixture": {
+        "fromLine": 3,
+        "toLine": 4,
+        "offset": 552,
+        "end": 1163,
+        "bytes": 611,
+        "sha256": "0fb38a6ea856389b7691e4e68167237a3720825c3acb1e852ae5d47b40bf2a66"
+      },
+      "records": [
+        {
+          "input": null,
+          "sourceOffset": 0,
+          "sourceEnd": 22972,
+          "sourceRecord": {
+            "pointer": "/captures/1/projection/records/0/record",
+            "line": 1,
+            "offset": 4044,
+            "end": 4141,
+            "sha256": "3be1669d61ab4e2da70f9f5388137c3d064a031d5730fe8a8ddcd7c4adae9f3f"
+          },
+          "fixtureLine": 3,
+          "fixtureOffset": 552,
+          "fixtureEnd": 650,
+          "fixtureRecordSha256": "b1a32a839f51ce8580be6280fecd600e549254936071bfdbe3ecea6ce2c8fdad",
+          "classification": "session-metadata-control"
+        },
+        {
+          "input": 0,
+          "sourceOffset": 210154,
+          "sourceEnd": 211261,
+          "sourceRecord": {
+            "pointer": "/captures/1/projection/records/1/record",
+            "line": 1,
+            "offset": 4192,
+            "end": 4704,
+            "sha256": "f9fb3a80a1de77d4bc0ffb5843c0df80600754c1a8fe46bc9fdbaeb34ad59320"
+          },
+          "fixtureLine": 4,
+          "fixtureOffset": 650,
+          "fixtureEnd": 1163,
+          "fixtureRecordSha256": "f537c5c68b1acada1449a78b082ac40c45b61d41b03473cf017a9aa307073a42",
+          "classification": "candidate-user-receipt"
+        }
+      ]
+    },
+    {
+      "kind": "reuse",
+      "leg": "switch-codex",
+      "run": "2bf6702726ca58bb0b0d096c",
+      "version": "0.179.0",
+      "instance": "cscb_codex78",
+      "binding": 3,
+      "selectedAt": 1797896496207,
+      "calledAt": 1797896493690.881,
+      "returnedAt": 1797896495011,
+      "dispatch": 1,
+      "firstSeq": 46,
+      "textAt": 1797896500764.481,
+      "enterAt": 1797896501671.156,
+      "checkpointAt": 1797896525124,
+      "partition": "capture-3",
+      "source": {
+        "file": "collab1/evidence/lane/shard-1/test-78-fmk-real-codex-bot.sh.evidence/receipt-capture/receipts.json",
+        "pointer": "/captures/2"
+      },
+      "projectionVersion": 2,
+      "session": "capture-session",
+      "observedAt": 1797896646645,
+      "sourceRolloutBytes": 203662,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797896501671.156,
+          "offset": 0,
+          "until": 1797896515431
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 271,
+          "sha256": "5d6cafa000133421be20f7ec436141c787a54d007ade03c418d6b3ba339dbbc0"
+        }
+      ],
+      "fixture": {
+        "fromLine": 5,
+        "toLine": 6,
+        "offset": 1163,
+        "end": 1719,
+        "bytes": 556,
+        "sha256": "e37cdd82849cac0e0ebb9901b8c3e133bc7c80ca8dba4d88a8e3dd9a803249c3"
+      },
+      "records": [
+        {
+          "input": null,
+          "sourceOffset": 0,
+          "sourceEnd": 22972,
+          "sourceRecord": {
+            "pointer": "/captures/2/projection/records/0/record",
+            "line": 1,
+            "offset": 6381,
+            "end": 6478,
+            "sha256": "54520408f7664ead883c94fcc28467b1f42d8caf84f227e3de2ca2135cdb3819"
+          },
+          "fixtureLine": 5,
+          "fixtureOffset": 1163,
+          "fixtureEnd": 1261,
+          "fixtureRecordSha256": "7abb90297b6bdfe91cb9fd3a82ccec6a04d8a36b5ae64774ef8a369a0bd63416",
+          "classification": "session-metadata-control"
+        },
+        {
+          "input": 0,
+          "sourceOffset": 131317,
+          "sourceEnd": 132366,
+          "sourceRecord": {
+            "pointer": "/captures/2/projection/records/1/record",
+            "line": 1,
+            "offset": 6529,
+            "end": 6986,
+            "sha256": "5b35157b7a0db52bc0f8858c8f6ebd05b28408ce9e3dadd44bfad34056d863cd"
+          },
+          "fixtureLine": 6,
+          "fixtureOffset": 1261,
+          "fixtureEnd": 1719,
+          "fixtureRecordSha256": "639f1604095b932583bc4fab0943ecce8defe924deadaf892b94c6f3b2bd90ba",
+          "classification": "candidate-user-receipt"
+        }
+      ]
+    }
+  ]
+}

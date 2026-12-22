@@ -1817,23 +1817,26 @@ const DELIVERY_UPGRADE_ENTRY_PATH = join(INTEGRATION_DIR, 'fixtures', 'agent-del
 const IMAGE_GUARDED_TS_PATHS: readonly string[] = [FMK_DRIVER_PATH, STUB_MCP_SESSION_PATH, SWITCH_OVER_PATH, FMK_TEXTS_PATH, CODEX_DELIVERY_PATH, join(INTEGRATION_DIR, 'fixtures', 'displayed-states.ts'), join(INTEGRATION_DIR, 'fixtures', 'shared-stub-permission.ts'), UPGRADE_ENTRY_PATH, DELIVERY_UPGRADE_ENTRY_PATH, join(INTEGRATION_DIR, 'fixtures', 'busy-kill-resume-driver.ts'), join(INTEGRATION_DIR, 'fixtures', 'busy-kill-resume-stat.ts'), ...['legacy-native-input.ts', 'covered-custody-driver.ts', 'custody-gate-mcp.ts'].map(name => join(TESTS_DIR, 'real-agent', name))]
 // Dual-use helpers defer all CLI work to their import.meta.main block.
 const MAIN_ONLY_IMAGE_GUARDED_TS_PATHS = [join(TESTS_DIR, 'real-agent', 'pane-evidence.ts')]
-const CODEX_IMPORT_ONLY_PATHS = ['codex-guards.ts', 'codex-evidence.ts', 'codex-ai.ts', 'codex-gate.ts', 'codex-crash-barrier.ts', 'codex-failure.ts', 'codex-failure-snapshot.ts'].map(name => join(TESTS_DIR, 'real-agent', name))
+const CODEX_IMPORT_ONLY_PATHS = ['codex-guards.ts', 'codex-evidence.ts', 'codex-ai.ts', 'codex-gate.ts', 'codex-crash-barrier.ts', 'codex-failure.ts', 'codex-failure-snapshot.ts', 'codex-delivery-diagnostics.ts', 'codex-bot-catalogue.ts'].map(name => join(TESTS_DIR, 'real-agent', name))
 // Every non-node static edge is exact and its destination is audited too.
 const CODEX_IMPORT_GRAPH: Record<string, readonly string[]> = {
-  'tests/real-agent/codex-guards.ts': ['../../ci-live/lib/codex-auth.ts'],
+  'tests/real-agent/codex-guards.ts': ['../../ci-live/lib/codex-auth.ts', './codex-bot-catalogue.ts'],
   'ci-live/lib/codex-auth.ts': [],
-  'tests/real-agent/codex-evidence.ts': ['./codex-failure.ts'],
+  'tests/real-agent/codex-evidence.ts': ['./codex-delivery-diagnostics.ts', './codex-failure.ts'],
   'tests/real-agent/codex-ai.ts': ['./ai-fixture-audit.ts', './codex-evidence.ts', './codex-failure.ts'],
   'tests/real-agent/codex-gate.ts': ['../integration/fixtures/transcript-receipts.ts', './codex-evidence.ts', './codex-failure.ts'],
   'tests/real-agent/codex-crash-barrier.ts': ['./codex-failure.ts'],
   'tests/real-agent/codex-failure.ts': [],
-  'tests/real-agent/codex-failure-snapshot.ts': ['./codex-failure.ts'],
+  'tests/real-agent/codex-failure-snapshot.ts': ['./codex-failure.ts', './codex-delivery-diagnostics.ts', './codex-bot-catalogue.ts'],
+  'tests/real-agent/codex-delivery-diagnostics.ts': ['./codex-failure.ts', './codex-evidence.ts'],
+  'tests/real-agent/codex-bot-catalogue.ts': [],
   'tests/real-agent/ai-fixture-audit.ts': [],
   'tests/integration/fixtures/transcript-receipts.ts': ['../../fixtures/claude-covered-versions.ts'],
   'tests/integration/fixtures/downgrade-set-aside.ts': [],
   'tests/integration/fixtures/downgrade-covered-limit.ts': [],
   'tests/integration/fixtures/codex-bot-records.ts': [
     '../../real-agent/codex-evidence.ts', '../../real-agent/codex-failure.ts', '../../real-agent/codex-guards.ts',
+    '../../real-agent/codex-bot-catalogue.ts', '../../real-agent/codex-bot-catalogue.ts',
   ],
   'tests/fixtures/claude-covered-versions.ts': [],
   'src/codex-config-keys.ts': [],
@@ -3396,7 +3399,7 @@ function codexProcessFindings(source: string): string[] {
     'const pkg = resolve(process.env.CSCB_PKG_DIR',
     "if (!under('/test-repo/node_modules', realpathSync(pkg)))", 'await prepare().catch(startupFailure)',
     "import(join(pkg, 'src/delivery-engine.ts'))", "await failureContext.adCall('client-create', () => transport.Client.create()).catch(startupFailure)"], 'guard order')
-  order(body('prepare'), ["!existsSync(CODEX_AUTH_MOUNT)", "scan.collect(await observeCodexLogin('/tmp', CODEX_AUTH_MOUNT))", 'scan, request: requestCodexLogin',
+  order(body('prepare'), ["!existsSync(CODEX_AUTH_MOUNT)", "scan.collect(await observeWithFailureSnapshot('/tmp', CODEX_AUTH_MOUNT))", 'scan, request: requestWithFailureSnapshot',
     "consumer: () => process.argv[2] === 'ai'",
     '`real-agent/test-${100 + Number(process.argv[3])}-fmk-real-codex-ai-ac${Number(process.argv[3])}.sh:${Number(process.env.REAL_AGENT_TRIAL)}:${instance}`',
     '`test-41-fmk-real-codex.sh:0:${instance}`', "await authContract('prepare')",
@@ -3410,7 +3413,7 @@ function codexProcessFindings(source: string): string[] {
     'nativePath: verifiedInstall.selected, model: paths.model'], 'prompt-free startup')
   order(body('captureNativeRecords'), ['if (!queue) return', 'const r = await row()', "!['ended', 'missing'].includes(r.state)",
     'const fixed = journal()', 'receipts.shimSends(receipts.readShimLog(shimLog))',
-    'readCodexCapture(codexHome, r.jsonl_path)', 'await scratchLifecycle!.collect()', 'scan.check(bytes)', 'evidence.projectCodexReceiptCapture(bytes, r.session_id, inputs, Date.now())',
+    'readCodexCapture(codexHome, r.jsonl_path, scan.check)', 'await scratchLifecycle!.collect()', 'scan.check(bytes)', 'evidence.projectCodexReceiptCapture(bytes, r.session_id, inputs, Date.now(),',
     'evidence.bindCodexConversation(nativeRollouts', 'native: verifiedInstall.selected, nativeVersion: verifiedInstall.release.version',
     'observation.redactRealObservation(text, process.env) !== text',
     "record('receipt-projection', value)"], 'native capture boundary')
@@ -3613,7 +3616,7 @@ describe('Codex executable inventory and import safety', () => {
   test('Codex Bot reviewed inputs and native helper inventory cannot drift silently', () => {
     const files = ['integration/test-78-fmk-real-codex-bot.sh', 'integration/lib/codex-bot-scenario.sh',
       ...['assertions.ts', 'records.ts', 'file-host.ts', 'native.sh'].map(name => `integration/fixtures/codex-bot-${name}`),
-      'real-agent/bot-failure-evidence.ts']
+      'real-agent/bot-failure-evidence.ts', 'real-agent/codex-bot-catalogue.ts']
     const manifest = JSON.parse(readFileSync(join(TESTS_DIR, 'real-agent/fixtures/input-audit.json'), 'utf8')).codex_bot
     const sources = Object.fromEntries(files.map(file => [file, readFileSync(join(TESTS_DIR, file), 'utf8')]))
     const audit = (record: any, inputs: Record<string, string>): string[] => {
@@ -3629,7 +3632,7 @@ describe('Codex executable inventory and import safety', () => {
     expect(audit(manifest, sources)).toEqual([])
     const actual = filesUnder(INTEGRATION_DIR, path => /(?:\/codex-bot-[^/]+\.(?:ts|sh)|\/test-78-[^/]+\.sh)$/.test(path))
       .map(path => relative(TESTS_DIR, path)).sort()
-    expect([...actual, 'real-agent/bot-failure-evidence.ts'].sort()).toEqual([...files].sort())
+    expect([...actual, 'real-agent/bot-failure-evidence.ts', 'real-agent/codex-bot-catalogue.ts'].sort()).toEqual([...files].sort())
     for (const change of [
       (copy: any) => { copy.sources.pop() },
       (copy: any) => { copy.sources.push(copy.sources[0]) },
@@ -3645,7 +3648,7 @@ describe('Codex executable inventory and import safety', () => {
   })
   test('Codex Bot native selector guards every access and preserves the serving argv', () => {
     const source = readFileSync(join(INTEGRATION_DIR, 'fixtures/codex-bot-native.sh'), 'utf8')
-    const expected = [
+    const interactiveExpected = [
       `[[ -f /etc/cscb-ci-image ]] || { echo 'codex-bot-native requires the CI image' >&2; exit 70; }`,
       '[[ -n "${SCENARIO_ROOT:-}" && "${HOME:-}" == "${SCENARIO_ROOT}"/* ]] || exit 70',
       'if [[ $# != 1 || "$1" != --version ]]; then',
@@ -3660,12 +3663,24 @@ describe('Codex executable inventory and import safety', () => {
       'fi',
       'exec "${native}" "${policy[@]}" "$@"',
     ]
+    const helperExpected = [
+      'if [[ "${!#}" == app-server ]]; then',
+      'unset NODE_EXTRA_CA_CERTS HTTPS_PROXY NO_PROXY',
+      'native="$(env -u TMUX -u TMUX_PANE bun /tests/integration/fixtures/codex-bot-assertions.ts selector-helper "$@")" || exit 70',
+      'exec "${native}" "$@"',
+      'fi',
+    ]
+    const expected = [...helperExpected, ...interactiveExpected]
     const audit = (text: string) => JSON.stringify(shellLogicalLines(text).filter(line => !isShellNonStep(line)).map(line => line.text.trim())) === JSON.stringify(expected)
     expect(audit(source)).toBe(true)
-    for (const changed of [source.replace(expected[0]!, ''), source.replace(expected[1]!, ''),
-      source.replace(expected[3]!, ''), source.replace('"$@"', '"startup prompt" "$@"'),
+    for (const changed of [source.replace(interactiveExpected[0]!, ''), source.replace(interactiveExpected[1]!, ''),
+      source.replace(interactiveExpected[3]!, ''), source.replace('"$@"', '"startup prompt" "$@"'),
       'codex --version\n' + source, source.replace(' selector "$@")', ' unchecked "$@")'),
-      source.replace('"${@:3}"', '')]) {
+      source.replace('"${@:3}"', ''), ...helperExpected.map(step => {
+        const lines = source.split('\n'), index = lines.findIndex(line => line.trim() === step)
+        lines.splice(index, 1)
+        return lines.join('\n')
+      })]) {
       expect(changed).not.toBe(source); expect(audit(changed)).toBe(false)
     }
   })
@@ -3736,7 +3751,7 @@ describe('Codex executable inventory and import safety', () => {
   test('Codex driver dynamic import graphs are explicitly reviewed behind containment', () => {
     const expected: Record<string, string[]> = {
       '../../real-agent/codex-delivery.ts': ["'./codex-guards.ts'", "'./codex-crash-barrier.ts'", "'./ai-failure-diagnostics.ts'",
-        "'../../ci-live/lib/codex-login-bridge.ts'", "'./codex-failure.ts'", "'./codex-failure-snapshot.ts'", "join(pkg, 'src/codex-config-keys.ts')",
+        "'../../ci-live/lib/codex-login-bridge.ts'", "'./codex-failure.ts'", "'./codex-failure-snapshot.ts'", "'./codex-delivery-diagnostics.ts'", "join(pkg, 'src/codex-config-keys.ts')",
         ...['delivery-engine', 'delivery-queue', 'delivery-intake', 'persona-diagnostics', 'persona-identity', 'delivery-notices',
           'tag-description'].map(name => `join(pkg, 'src/${name}.ts')`),
         "'./codex-evidence.ts'", "'../integration/fixtures/real-observations.ts'",
@@ -3744,11 +3759,12 @@ describe('Codex executable inventory and import safety', () => {
         "'../integration/fixtures/transcript-receipts.ts'", "join(pkg, 'src/ad-version-gate.ts')",
         "join(pkg, 'src/ad-error-class.ts')", "join(pkg, 'src/agent-director-errors.ts')",
         "'./codex-ai.ts'", "'./codex-gate.ts'", "'./codex-ai.ts'", "'./codex-gate.ts'"],
-      'codex-bot-assertions.ts': ["'../../real-agent/codex-guards.ts'", "'../../real-agent/bot-failure-evidence.ts'",
-        "join(pkg, 'src/codex-config-keys.ts')", "'../../../ci-live/lib/codex-login-bridge.ts'",
+      'codex-bot-assertions.ts': ["'./codex-bot-records.ts'", "'../../real-agent/codex-guards.ts'", "'../../real-agent/bot-failure-evidence.ts'", "'../../real-agent/codex-guards.ts'", "'../../real-agent/bot-failure-evidence.ts'",
+        "'../../real-agent/codex-failure-snapshot.ts'", "'../../real-agent/ai-failure-diagnostics.ts'",
+        "'./codex-bot-records.ts'", "join(pkg, 'src/codex-config-keys.ts')", "'../../../ci-live/lib/codex-login-bridge.ts'",
         "'./codex-bot-records.ts'", "'./transcript-receipts.ts'", "join(pkg, 'src/agent-profiles.ts')",
-        "join(pkg, 'src/permission-action-id.ts')", "'./codex-bot-file-host.ts'",
-        "'../../real-agent/bot-failure-evidence.ts'", "'./codex-bot-records.ts'"],
+        "join(pkg, 'src/jsonl-persistence-check.ts')", "join(pkg, 'src/persona-notifier.ts')", "join(pkg, 'src/permission-action-id.ts')", "'./codex-bot-file-host.ts'",
+        "'../../real-agent/bot-failure-evidence.ts'", "'./codex-bot-records.ts'", "'../../real-agent/ai-failure-diagnostics.ts'"],
       'codex-bot-file-host.ts': ["'../../real-agent/codex-guards.ts'"],
       'codex-bot-records.ts': [],
     }
@@ -3764,8 +3780,15 @@ describe('Codex executable inventory and import safety', () => {
     const audit = (text: string) => {
       const sf = parse(text, file), failures: string[] = [], compact = (s: string) => s.replace(/\s+/g, ' ').trim()
       const entry = sf.statements.at(-1)!
-      if (compact(entry.getText(sf).replace(/^\s*\/\/.*$/gm, '')) !== compact('if (import.meta.main) main().catch(async error => {\n'
+      if (compact(entry.getText(sf).replace(/^\s*\/\/.*$/gm, '')) !== compact("if (import.meta.main) (process.argv[2] === 'selector-helper' ? selectGoalHelper() : main()).catch(async error => {\n"
         + "const { botEvidenceFailureReason } = await import('./codex-bot-records.ts')\n"
+        + "if (process.argv[2] === 'serve-login' && existsSync('/etc/cscb-ci-image')) {\n"
+        + "try {\n"
+        + "const { emitCodexFailureSnapshot } = await import('../../real-agent/ai-failure-diagnostics.ts')\n"
+        + "emitCodexFailureSnapshot('test-78-fmk-real-codex-bot', { version: 1, mode: 'start',\n"
+        + "failure: { errorClass: 'other', reason: 'unclassified-harness-error', detail: {} }, row: null, rollout: null })\n"
+        + "} catch { /* no unsafe startup diagnostic */ }\n"
+        + "}\n"
         + 'console.error(`FAIL: codex-bot ${botEvidenceFailureReason(error)}`); process.exitCode = 1\n'
         + '})')) failures.push('observation CLI dispatch changed')
       failures.push(...codexHelperFindings(file, text.slice(0, entry.getStart(sf))))
@@ -3779,17 +3802,37 @@ describe('Codex executable inventory and import safety', () => {
         "if (!guard.under('/test-repo/node_modules', pkg)) throw new Error('packed-package-required')",
       ])) failures.push('observation CLI image/scratch checks must precede package/process access')
       if (!codexProcessesMatch(sf, [
+        CODEX_VERIFIER_PROCESS,
         "Bun.spawn([binary, ...argv], { stdout: 'pipe', stderr: 'ignore', env: { ...process.env, NODE_EXTRA_CA_CERTS: undefined, HTTPS_PROXY: undefined, NO_PROXY: undefined } })",
         CODEX_VERIFIER_PROCESS,
       ])) failures.push('observation CLI process inventory changed')
+      const helper = sf.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'selectGoalHelper') as ts.FunctionDeclaration | undefined
+      const helperBody = compact(helper?.body?.getText(sf) ?? '')
+      let helperOffset = 0
+      for (const step of ["const proof = await import('./codex-bot-records.ts')", "const guard = await import('../../real-agent/codex-guards.ts')",
+        'await proof.selectBotGoalHelper(process.argv.slice(3),', "image: existsSync('/etc/cscb-ci-image'), env: process.env",
+        'paths = guard.codexContainment(process.env, realpathSync)',
+        "proof.requireEvidence(guard.under('/test-repo/node_modules', pkg), 'packed-package-required')",
+        "await bot.botLoginRequest(paths.root, 'selector'", 'realpathSync(selector) === selector',
+        "proof.verifyCodeModeHost(join(guard.CODEX_NATIVE, '..', 'bin', 'codex-code-mode-host'))",
+        `guard.verifyCodexInstall(argv => ${CODEX_VERIFIER_PROCESS})`, "proof.requireEvidence(install, 'native-version-mismatch')",
+        'return install.selected', 'proof.recordBotGoalHelper(process.env.SCENARIO_ROOT, outcome, Date.now())', 'process.stdout.write(selected)']) {
+        const at = helperBody.indexOf(step, helperOffset)
+        if (at < 0) { failures.push(`goal helper missing or delayed: ${step}`); break }
+        helperOffset = at + step.length
+      }
+      if (/\b(?:appendFileSync|writeFileSync)\s*\(/.test(helperBody)) failures.push('goal helper cannot write launch evidence')
       const body = compact(main?.body?.getText(sf) ?? '')
       let offset = 0
-      for (const step of ["if (command === 'serve-login') { privateDir(dir)", "const bot = await import('../../real-agent/bot-failure-evidence.ts')",
+      for (const step of ["const bot = await import('../../real-agent/bot-failure-evidence.ts')",
+        "if (command === 'failure-snapshot') return bot.botLoginRequest(paths.root, command, [args[0] ?? 'unknown'])",
+        "if (command === 'leg' && args[1] !== '0') await bot.botLoginRequest(paths.root, 'failure-snapshot', [process.env.BOT_FAILURE_PHASE ?? 'unknown', 'leg'])",
+        "if (command === 'serve-login') { privateDir(dir)",
         "if (command === 'server-stopped')", "lines.some(line => line.includes('Process outlived kill'))",
-        "scan.collect(await observeCodexLogin('/tmp', guard.CODEX_AUTH_MOUNT))", 'const lifecycle = guard.createScratchCodexLifecycle(',
+        "scan.collect(await observeWithFailureSnapshot('/tmp', guard.CODEX_AUTH_MOUNT))", 'const lifecycle = guard.createScratchCodexLifecycle(',
         'consumer: () => `test-78-fmk-real-codex-bot.sh:0:${instance}`',
-        'request: requestCodexLogin, receiptInstance: instance', 'scan.check(raw)', 'scan.check(output)',
-        'bot.exportBotEvidence(pending, scan.check)', 'process.stdout.write(output)', 'serveBotLogin(paths.root, owner, lifecycle.reject)',
+        'request: requestWithFailureSnapshot, receiptInstance: instance', 'scan.check(raw)', 'scan.check(output)',
+        'bot.exportBotEvidence(pending, scan.check)', 'process.stdout.write(output)', "serveBotLogin(paths.root, owner, lifecycle.reject, reportFailure, () => requestWithFailureSnapshot.origin('owner-handler-other'))",
         'await check(command!)', 'const verifyNative = () => {',
         "read(selectorPath).equals(readFileSync('/tests/integration/fixtures/codex-bot-native.sh'))",
         "proof.verifyCodeModeHost(join(guard.CODEX_NATIVE, '..', 'bin', 'codex-code-mode-host'))",
@@ -3819,7 +3862,7 @@ describe('Codex executable inventory and import safety', () => {
       source.replace("if (!existsSync('/etc/cscb-ci-image')) throw new Error('image-required')", ''),
       source.replace('const paths = guard.codexContainment(process.env, realpathSync)', 'const paths = {} as any'),
       source.replace('async function main() {', 'async function main() { const pkg = process.env.CSCB_PKG_DIR;'),
-      ...['await check(command!)', "scan.collect(await observeCodexLogin('/tmp', guard.CODEX_AUTH_MOUNT))", 'scan.check(raw)', 'scan.check(output)',
+      ...['await check(command!)', "scan.collect(await observeWithFailureSnapshot('/tmp', guard.CODEX_AUTH_MOUNT))", 'scan.check(raw)', 'scan.check(output)',
         'bot.exportBotEvidence(pending, scan.check)', "await check('launched')", "await check('terminal')"].map(step => source.replace(step, 'void 0')),
       source.replace('guard.verifyCodexInstall(', 'other('),
       source.replace('proof.verifyCodeModeHost(', 'other('),
@@ -3865,7 +3908,7 @@ describe('Codex executable inventory and import safety', () => {
         "if (!under(paths.root, dir) || lstatSync(dir).isSymbolicLink() || realpathSync(dir) !== dir) throw new Error('scratch-required')",
       ]
       if (JSON.stringify(prefix) !== JSON.stringify(guarded)) failures.push('file host image/scratch checks must precede access')
-      expect(CODEX_IMPORT_GRAPH['tests/real-agent/codex-guards.ts']).toEqual(['../../ci-live/lib/codex-auth.ts'])
+      expect(CODEX_IMPORT_GRAPH['tests/real-agent/codex-guards.ts']).toEqual(['../../ci-live/lib/codex-auth.ts', './codex-bot-catalogue.ts'])
       return failures
     }
     expect(audit(source)).toEqual([])
@@ -4021,8 +4064,8 @@ describe('Codex executable inventory and import safety', () => {
     ['constant capture version', 'nativeVersion: verifiedInstall.release.version', 'nativeVersion: expected.version'],
     ['startup prompt restored', 'agent_args: codexArguments(paths.model)', 'agent_args: codexArguments(paths.model, tagDescription)'],
     ['live capture', "!['ended', 'missing'].includes(r.state)", 'false'],
-    ['unbounded raw capture', 'readCodexCapture(codexHome, r.jsonl_path)', 'readFileSync(r.jsonl_path)'],
-    ['flattened capture', 'evidence.projectCodexReceiptCapture(bytes, r.session_id, inputs, Date.now())', 'evidence.safeCodexEvents(data)'],
+    ['unbounded raw capture', 'readCodexCapture(codexHome, r.jsonl_path, scan.check)', 'readFileSync(r.jsonl_path)'],
+    ['flattened capture', 'evidence.projectCodexReceiptCapture(bytes, r.session_id, inputs, Date.now(),', 'evidence.safeCodexEvents(data)'],
     ['unbound case capture', 'evidence.bindCodexConversation(nativeRollouts', 'unreviewedBinding(nativeRollouts'],
     ['capture redaction bypass', 'observation.redactRealObservation(text, process.env) !== text', 'false'],
     ['explicit durable successor', "r.kind === 'accepted' && r.seq === pair.successorSeq", 'true'],

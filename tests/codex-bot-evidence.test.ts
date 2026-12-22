@@ -2,9 +2,11 @@
 import { expectRejection, expectRejectionToThrow, expectResolution } from './test-helpers/promise-assertions.ts'
 import { afterEach, describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
-import { appendFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { MCP_SERVER_NAME } from '../src/config.ts'
+import { buildCodexAgentArgs } from '../src/codex-launch-args.ts'
 import { CODEX_PROFILE } from '../src/agent-profiles.ts'
 import { isQueueRecord } from '../src/delivery-queue.ts'
 import { buildMessagesWaitingNotice } from '../src/delivery-notices.ts'
@@ -21,6 +23,7 @@ import { BOT_LEGS, nativeRecords, verifyBotReceipts, verifyContinuation, verifyL
   verifyFreshConversation, verifyLifecycleTransition, verifyOutputPopulation, requireEvidence } from './integration/fixtures/codex-bot-records.ts'
 import { assertNoLeak, fakeToken, BOT_TOKEN_PREFIX, LEAK_SENTINEL, writtenFile } from './test-helpers/credentials.ts'
 import { expectCredentialSafeRefusal, syntheticGrants } from './test-helpers/codex-driver-grants.ts'
+import { CODEX_BOT_REPLAY_TIMEOUT_MS, replayCodexBotRun } from './test-helpers/codex-bot-whole-run.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import * as botProof from './integration/fixtures/codex-bot-records.ts'
 import * as receipts from './integration/fixtures/transcript-receipts.ts'
@@ -409,7 +412,7 @@ ${restore}
 SLACK_STATE_DIR=private; BOT_CHANNEL=C0CODEX78; BOT_TS=1.000001; published=0; resume=1
 bot_apply() { if [[ "$1" == *false* ]]; then resume=0; else resume=1; echo restored; fi; }
 jq() { [[ "$resume" == 1 ]]; }
-stop_server() { :; }; start_server() { :; }
+stop_server() { :; }; bot_start_server() { :; }
 bot_wait() { if [[ "$1" == ready ]]; then [[ "$published" == 0 ]]; echo ready-without-session; else echo completed; fi; }
 bot_push() { echo first-input; [[ '${mode}' != input-fails ]]; published=1; }
 bot_assert() { if [[ "$1" == fresh-row ]]; then [[ "$published" == 1 && '${mode}' != fresh-fails ]]; echo fresh; fi; }
@@ -566,7 +569,7 @@ bot_seed_conversation() { :; }; bot_assert() { :; }
 _scenario_harness_tmux() { [[ "$1" == --private ]]; }; bot_stopped() { :; }
 configuration_record_matches() { [[ "$(< "$2")" == original && "$3" == applied ]]; }
 stop_server() { [[ "$1" == --stop-bots ]]; echo stopped; }
-start_server() {
+bot_start_server() {
     [[ "$1" == --live && ! -e "$SLACK_STATE_DIR/config.json.last-applied" ]]
     jq -e '.session_restart_delay == 0 and .resume_enabled' "$SLACK_STATE_DIR/config.json"
     exit 0
@@ -1155,7 +1158,7 @@ test('leg runner preserves failure and continues independent legs', () => {
   try {
     const source = readFileSync(join(import.meta.dir, 'integration/lib/codex-bot-scenario.sh'), 'utf8')
     const leg = source.match(/^bot_leg\(\) \{[\s\S]*?^\}/m)![0]
-    const child = spawnSync('bash', ['-c', `set -euo pipefail\n${leg}\nbot_drain_failure() { :; }\nbot_assert() { printf '%s %s\\n' "$2" "$3"; }\nbot_retain_evidence() { [[ "$#" == 4 ]] || printf 'retained %s\\n' "$1"; }\nfirst() { false; echo FALSE_PASS; }\nsecond() { :; }\nbot_leg first first\nbot_leg second second\n`], {
+    const child = spawnSync('bash', ['-c', `set -euo pipefail\n${leg}\nbot_drain_failure() { :; }\nbot_assert() { case "$1" in helper-mark|helper-check) return 0 ;; esac; printf '%s %s\\n' "$2" "$3"; }\nbot_retain_evidence() { [[ "$#" == 4 ]] || printf 'retained %s\\n' "$1"; }\nfirst() { false; echo FALSE_PASS; }\nsecond() { :; }\nbot_leg first first\nbot_leg second second\n`], {
       env: hostSafeChildEnv(root, { tools: ['bash', 'sed'] }), encoding: 'utf8', timeout: 3000,
     })
     assertNoLeak({ stdout: child.stdout, stderr: child.stderr })
@@ -1168,6 +1171,64 @@ const launchArgs = ['--config=mcp_servers.slack.tools.reply.approval_mode="appro
   '--config=mcp_servers.slack.http_headers={"X-CSCB-Persona"="codex78"}', '--disable=goals', '--model=gpt-6.1-sol',
   '--no-alt-screen', '--no-daemon', '-c', 'hooks.SessionStart=[]', '--enable', 'write_stdin_approval']
 
+test.each(['success', 'leg-failure', 'early-failure'] as const)('d1 r3 whole run %s obeys the source shell owner protocol', async mode => {
+  const result = await replayCodexBotRun(mode)
+  const refused = result.ops.filter(row => row.refused)
+  if (mode === 'early-failure') {
+    expect(result.status).not.toBe(0)
+    expect(result.events).not.toContain('activate')
+    expect(result.publications).toEqual([])
+    expect(refused.length).toBeGreaterThan(0)
+    expect(refused.every(row => row.refused === 'private-evidence-required')).toBe(true)
+  } else {
+    expect(result.output).not.toMatch(/unbound variable|receipt capture unavailable|external predicate failed/)
+    expect(result.output).not.toContain('No such file')
+    expect(result.output).not.toContain('command not found')
+    expect(result.output).not.toContain('external ready file missing')
+    expect(refused).toEqual([])
+    expect(result.ops.find(row => row.op === 'launched')).toBeDefined()
+    expect(result.legs.map(row => row.leg)).toEqual(result.declaredLegs)
+    expect([...result.declaredLegs].sort()).toEqual([...BOT_LEGS].sort())
+    expect(result.ops.filter(row => row.op === 'helper-mark')).toHaveLength(BOT_LEGS.length)
+    expect(result.ops.some(row => row.op === 'ready' && row.leg === 'exit')).toBe(true)
+    expect(result.ops.filter(row => row.op === 'capture')).toHaveLength(3)
+    expect(result.ops.filter(row => row.op === 'scan-probe')).toHaveLength(1)
+    if (mode === 'success') {
+      expect(result.status).toBe(0)
+      expect(result.legs.every(row => row.verdict === 'PASS')).toBe(true)
+      expect(result.ops.slice(-3).map(row => row.op)).toEqual(['usage', 'guard', 'finish'])
+      expect(result.publications).toEqual([true])
+      expect(result.ops.some(row => row.op === 'terminal')).toBe(true)
+    } else {
+      expect(result.status).not.toBe(0)
+      expect(result.legs.filter(row => row.verdict === 'FAIL').map(row => row.leg)).toEqual(['tools'])
+      expect(result.ops.at(-1)?.op).toBe('abort')
+      expect(result.events).toContain('retain:tools')
+      expect(result.events).toContain('retain:exit')
+      expect(result.publications).toEqual([false])
+    }
+  }
+  assertNoLeak(result)
+}, CODEX_BOT_REPLAY_TIMEOUT_MS)
+
+test('d1 r4 missing server start cancels the timed-out replay before removing its root', async () => {
+  const result = await replayCodexBotRun('success', { missingStart: true, childTimeoutMs: 1500, watchDeadlineMs: 4000 })
+  expect(result.status).not.toBe(0)
+  expect(result.events).toContain('activate')
+  expect(result.ops.some(row => row.op === 'watch-launch')).toBe(true)
+  expect(result.ops.some(row => row.op === 'launched')).toBe(false)
+  expect(result.resources.pendingWatches).toBe(0)
+  expect(result.resources.pendingDispatches).toBe(0)
+  expect(result.resources.connections).toBe(0)
+  expect(result.resources.pendingWaits).toBe(0)
+  expect(result.resources.listenerOpen).toBe(false)
+  expect(result.resources.watchRequests).toBe(1)
+  expect(result.resources.settledWatchRequests).toBe(1)
+  expect(result.resources.cancelledWatches).toBe(1)
+  expect(existsSync(result.root)).toBe(false)
+  assertNoLeak(result)
+})
+
 describe('Test 78 single-owner login and publication', () => {
   const loginObservers = onFirstUse(() => {
     const source = readFileSync(join(import.meta.dir, 'integration/fixtures/codex-bot-assertions.ts'), 'utf8')
@@ -1176,7 +1237,11 @@ describe('Test 78 single-owner login and publication', () => {
     const stopBlock = source.match(/^  if \(command === 'server-stopped'\) \{[\s\S]*?^  \}/m)![0]
     const checkStop = new Function('command', 'paths', 'join', 'read', new Bun.Transpiler({ loader: 'ts' }).transformSync(stopBlock))
     const failureSource = readFileSync(join(import.meta.dir, 'real-agent/bot-failure-evidence.ts'), 'utf8')
-    const rowBlock = failureSource.slice(failureSource.indexOf('    const row = async (id: string) => {'), failureSource.indexOf('    return captureBotFailureEvidence({ root: paths.root'))
+    const ts = require('typescript') as typeof import('typescript')
+    const retentionTree = ts.createSourceFile('retention.ts', failureSource, ts.ScriptTarget.Latest, true)
+    let rowBlock = ''
+    const findRow = (node: any) => { if (ts.isVariableDeclaration(node) && node.name.getText(retentionTree) === 'row') rowBlock = 'const ' + node.getText(retentionTree); ts.forEachChild(node, findRow) }
+    findRow(retentionTree); expect(rowBlock).not.toBe('')
     const makeRowReader = new Function('deps', `with (deps) {
       ${new Bun.Transpiler({ loader: 'ts' }).transformSync(rowBlock)}
       return row;
@@ -1225,7 +1290,7 @@ describe('Test 78 single-owner login and publication', () => {
       published.push(passed)
     }, async (_args: string[], stopped: () => void) => {
       const row = makeRowReader({ paths: { root }, join, name: options.leg ?? 'exit', binary: '/inert/agent-director',
-        BOT_FAILURE_FILE_BYTES: 1024 * 1024, process: { env: {} }, scan: scan.check, onStopped: stopped,
+        BOT_FAILURE_FILE_BYTES: 1024 * 1024, process: { env: {} }, checkedScan: scan.check, onStopped: stopped,
         setTimeout: () => 1, clearTimeout: () => {},
         Bun: { spawn: ([, , , id]: [string, string, string, string]) => {
           queries.push(id)
@@ -1263,13 +1328,14 @@ describe('Test 78 single-owner login and publication', () => {
 
   // Exercise the real owner and scratch guard before handing their compact
   // records to the same reader used for retained local and archived proof.
-  async function r4Timeline(retry: 'none' | 'before' | 'after' = 'none') {
+  async function r4Timeline(retry: 'none' | 'before' | 'after' = 'none', observations: readonly string[] = []) {
     const f = harness()
     for (const op of ['prepare', 'watch-launch', 'selector']) await f.call(op)
     if (retry === 'before') await f.call('selector')
     writeFileSync(join(f.home, 'config.toml'), '[tui]\nscreen_reader_detection_done = true\n', { mode: 0o600 })
     await f.call('launched')
     if (retry === 'after') await f.call('selector')
+    for (const op of observations) await f.call(op)
     for (const op of ['ready', 'recovery-mark', 'recovery-stopped', 'recovery-restarted', 'mcp-recovery',
       'server-stopped', 'final', 'terminal', 'finish']) await f.call(op)
     expect(f.tracker.complete()).toBe(true)
@@ -1277,6 +1343,11 @@ describe('Test 78 single-owner login and publication', () => {
     assertNoLeak({ records: f.records, events: f.events, published: f.published })
     return f
   }
+  test('d1 r2 real owner checkpoint records remain valid through the strict host reader', async () => {
+    const f = await r4Timeline('none', ['helper-mark', 'helper-check', 'capture'])
+    expect(verifyCodexAuth(f.script, 0, f.records)).toEqual({ ok: true, consumers: [instance] })
+    assertNoLeak(f.records)
+  })
   test.each(['none', 'before', 'after'] as const)('R4 accepts the first postspawn config and a %s selector retry', async retry => {
     const f = await r4Timeline(retry)
     const rows = f.records.filter(line => line.startsWith('recorded: codex-auth-contract '))
@@ -1498,7 +1569,7 @@ describe('Test 78 verified preparation and native selector (inert boundaries)', 
     const files: Record<string, { content: string; mode: number; flag?: string }> = {}, reads: string[] = []
     const invoke = (command: 'prepare' | 'selector', args: string[] = []) => run({
       command, args, instance, key: 'codex78', join, paths: { root: '/scratch', home: '/scratch/home', model },
-      pkg: '/packed', dir: '/scratch/bot', work: '/scratch/work', transitionFiles: { selectors: '/scratch/launches' },
+      pkg: '/packed', dir: '/scratch/bot', state: '/scratch/state', existsSync: (file: string) => Object.hasOwn(files, file), work: '/scratch/work', transitionFiles: { selectors: '/scratch/launches' },
       Date: { now: () => 123 }, randomBytes: () => Buffer.alloc(12),
       writeFileSync: (file: string, content: string, options: { mode: number; flag?: string }) => { files[file] = { content, ...options } },
       save: (name: string, value: unknown) => { files[join('/scratch/bot', name)] = { content: JSON.stringify(value), mode: 0o600 } },
@@ -1526,6 +1597,21 @@ describe('Test 78 verified preparation and native selector (inert boundaries)', 
     })
     return { invoke, captured: { calls, launches, selected, log, files, reads } }
   }
+  test('d1 r2 prepare creates the empty startup mark consumed by helper-check startup', async () => {
+    const f = fixture(); await f.invoke('prepare')
+    const files = f.captured.files, markPath = '/scratch/bot-helper-mark.json'
+    const read = (path: string) => Buffer.from(fixtureFile(files, path).content)
+    files['/scratch/launches'] = { content: JSON.stringify({ at: 124, instance, resume: false, session: null }) + '\n', mode: 0o600 }
+    const helperCheck = lazyObserver(() => observationBranch('helper-check', 'startup-warnings'))
+    await helperCheck({ json: (name: string) => JSON.parse(read(name).toString()), join, paths: { root: '/scratch' },
+      args: ['startup'], row: async () => ({ state: 'waiting' }), proof: botProof, read,
+      transitionFiles: { selectors: '/scratch/launches' }, Date: { now: () => 125 } })
+    expect(JSON.parse(files[markPath].content)).toEqual({ at: 123, helpers: botProof.transitionMark(Buffer.alloc(0)), selectors: botProof.transitionMark(Buffer.alloc(0)) })
+    expect(files[markPath]).toMatchObject({ mode: 0o600, flag: 'wx' })
+    expect(JSON.parse(files['/scratch/bot-startup-mark.json']!.content)).toEqual(botProof.initialStartupMark(123, Buffer.alloc(0), Buffer.alloc(0)))
+    expect(files['/scratch/bot-startup-mark.json']).toMatchObject({ mode: 0o600, flag: 'wx' })
+    assertNoLeak(f.captured)
+  })
   test('preparation configures the guarded wrapper and emits one runner-readable native record', async () => {
     const { invoke, captured } = fixture()
     await expectResolution(invoke('prepare'))
@@ -1797,7 +1883,7 @@ wait_for_count() { echo "startup $1 $2"; }
 slack_post_mark() { echo marked >&2; echo 31; }
 slack_wait_messages_waiting() { echo "notice $*" >&2; echo observed; }
 bot_assert() { echo "assert $*"; }; bot_wait() { echo "wait $*"; }; bot_apply() { echo apply; }
-stop_server() { echo stop; }; start_server() { echo start; }; bot_disable_restart() { :; }; bot_clean_restart() { echo launch; }
+stop_server() { echo stop; }; bot_start_server() { echo start; }; bot_disable_restart() { :; }; bot_clean_restart() { echo launch; }
 bot_pause_for_switch() { echo paused; }; bot_push() { echo queued; }; bot_peer() { echo peer; }
 bot_turn() { echo post-launch-input; }; shared_stub_notice_setup() { :; }
 bot_switch "$2"
@@ -1824,7 +1910,7 @@ test('PM-V2-3 instruction scenario exercises source edits after the established 
 ${scenarioFunction('bot_instruction')}
 BOT_CHANNEL=C0CODEX78; BOT_TS=1.000001
 bot_push() { echo input; }; bot_wait() { echo "proved $*"; }
-stop_server() { [[ "$#" == 0 ]]; echo stopped; }; start_server() { [[ "$1" == --live ]]; echo started; }
+stop_server() { [[ "$#" == 0 ]]; echo stopped; }; bot_start_server() { [[ "$1" == --live ]]; echo started; }
 bot_assert() { echo "$*"; }
 bot_instruction_edits() { echo edits; }
 bot_instruction agent
@@ -1856,11 +1942,12 @@ test.each(['strict', 'open'])('PM-V2-1 delivery population requires ordered chan
 describe('Test 78 first delivery after each actual Start', () => {
   const run = { id: 'a'.repeat(24), began: 100, install: { selected: CODEX_NATIVE, release: CODEX_RELEASE } }
   const check = lazyObserver(() => observationBranch('check', 'receipt'))
+  const capture = lazyObserver(() => observationBranch('capture', 'check'))
   const final = lazyObserver(() => observationBranch('final', 'usage'))
   const kinds = ['spawn', 'resume', 'reuse'] as const
   const time = (at: number) => new Date(at).toISOString()
-  async function startFixture(kind: typeof kinds[number], withLater = kind === 'spawn') {
-    const index = kinds.indexOf(kind), base = index * 3000, at = base + 1000
+  async function startFixture(kind: typeof kinds[number], withLater = kind === 'spawn', base = kinds.indexOf(kind) * 3000) {
+    const index = kinds.indexOf(kind), at = base + 1000
     const { journal, rows } = fixture(), leg = ['delivery-strict', 'restart-clean', 'switch-codex'][index]
     const file = path + index, iso = (n: number) => time(base + n)
     const first = journal[0], ts = first.ts
@@ -1942,18 +2029,365 @@ describe('Test 78 first delivery after each actual Start', () => {
       const result = verifyBotReceipts({ instance, model, parse, journal, bindings, sends })
       return { value: after, journal, bindings: [...Array(index).fill({}), ...bindings], result }
     }
+    let observedAt = at + 1200
     const invoke = () => check({ args, join, dir: '.', paths: { root: '.' }, proof: botProof, receipts, transitionFiles, observe,
-      Date: { now: () => at + 1200 }, json: (name: string) => fixtureFile(files, name), serverIdentity: () => ({ pid: 456 }),
+      Date: { now: () => observedAt }, json: (name: string) => fixtureFile(files, name), serverIdentity: () => ({ pid: 456 }),
       process: { env: { BOT_DIAGNOSTIC_LEG: leg } }, read, console: { log: (s: string) => output.push(s) } })
+    let checkpoint: ReturnType<typeof botProof.botCaptureCheckpoint> | undefined
+    if (kind === 'reuse') files['before-switch-codex.json'] = (files['switch-codex-delivery.json'] as any).before
+    const invokeCapture = () => capture({ args: [args[0], 'calls'], join, dir: '.', paths: { root: '.' }, proof: botProof, receipts,
+      transitionFiles, row: () => after, remember: () => {}, ownJournal: () => journal,
+      Date: { now: () => observedAt }, json: (name: string) => fixtureFile(files, name), serverIdentity: () => ({ pid: 456 }),
+      process: { env: { BOT_DIAGNOSTIC_LEG: leg } }, read,
+      writeFileSync: (name: string, text: string, options: unknown) => {
+        expect(name).toBe(`bot-capture-${kind}.json`)
+        expect(options).toEqual({ flag: 'wx', mode: 0o600 }); checkpoint = JSON.parse(text)
+      } })
     function earlierPair() {
       const pair = [called(901, 103, `${keys} --text earlier --no-enter`), called(902, 104, `${keys} --key Enter`)]
       sendCalls.unshift(...pair)
       exits.unshift(...pair.map(exit))
       trail.splice(trail.indexOf(keyRows[0]), 0, ...[901, 902].map(n => ({ ...keyRows[0], ts: iso(n) })))
     }
-    return { args, initial, after, journal, rows, selector, selectors, sendCalls, keyRows, trail, exits, server,
-      inputs, observe, output, invoke, earlierPair }
+    return { args, initial, after, journal, rows, selector, selectors, sendCalls, keyRows, trail, exits, server, readEvidence: read, launchCalls: calls,
+      observeAt: (value: number) => { observedAt = value },
+      inputs, observe, output, invoke, earlierPair, invokeCapture, checkpoint: () => checkpoint }
   }
+  const resumeCall = (at: number, pid: number, args: string) => `call\t${(at / 1000).toFixed(6)}\t${pid}\t456\tcscb\t${args}\n`
+  async function resumedAfterLaterTraffic(collision: boolean) {
+    const f = await startFixture('resume'), ref = '"codex78" (key=codex78)'
+    if (collision) {
+      f.launchCalls.unshift(resumeCall(3500, 120, `spawn --instance-id ${instance} --agent codex`))
+      f.server.unshift(`[${time(3550)}] [slack] spawnForPersona: ErrInstanceIdCollision for ${ref} — fetching current state`)
+    }
+    f.observeAt(4200)
+    await expectResolution(f.invoke()) // Actual F check before either later workload.
+    expect(f.output).toHaveLength(1)
+    const first = JSON.parse(f.output[0].slice('recorded: codex-bot first-delivery '.length))
+    expect(first.kind).toBe('resume')
+    const later = await startFixture('resume', true), oldText = later.journal[5].parts[0]
+    const text = oldText.replace('distinct 2 Ω', 'Please give the operator signature.')
+    later.journal[5].parts[0] = text; later.rows[9].payload.content[0].text = text
+    later.sendCalls[2] = later.sendCalls[2].replace(oldText.replaceAll(' ', '\\ '), text.replaceAll(' ', '\\ '))
+    f.journal.push(...later.journal.slice(4)); f.rows.push(...later.rows.slice(7))
+    f.inputs.push(later.inputs.at(-1)!)
+    f.sendCalls.push(...later.sendCalls.slice(2)); f.keyRows.push(...later.keyRows.slice(2))
+    f.trail.push(...later.keyRows.slice(2)); f.exits.push(...later.exits.slice(2))
+    const peer = [resumeCall(5100, 128, 'send-keys --instance-id cscb_peer78 --text independent --no-enter'),
+      resumeCall(5101, 129, 'send-keys --instance-id cscb_peer78 --key Enter')]
+    f.sendCalls.push(...peer)
+    f.exits.push(...peer.map(line => 'send-v1\t' + line.split('\t').slice(1, 4).join('\t') + '\t0\n'))
+    f.trail.push(...peer.map(line => ({ ...later.keyRows[0], instance_id: 'cscb_peer78',
+      ts: time(Number(line.split('\t')[1]) * 1000) })))
+    f.observeAt(5200)
+    expect(f.observe().result.completions).toHaveLength(2)
+    return { ...f, first }
+  }
+  test.each(['direct', 'collision'] as const)('hx resume capture binds the first dispatch after later signature and peer traffic (%s)', async prefix => {
+    const f = await resumedAfterLaterTraffic(prefix === 'collision')
+    await expectResolution(f.invokeCapture())
+    const checkpoint = f.checkpoint()!
+    expect(checkpoint.kind).toBe('resume')
+    for (const key of ['calledAt', 'selectedAt', 'returnedAt', 'textAt', 'enterAt', 'firstSeq'] as const)
+      expect(checkpoint[key]).toBe(f.first[key])
+    expect(checkpoint.input.until).toBe(5000)
+    expect(checkpoint.input.until).toBeLessThan(Number(f.sendCalls[2].split('\t')[1]) * 1000)
+    const kept = botProof.collectBotReceiptCaptures([checkpoint], () => jsonl(f.rows), () => {}, 6000)
+    expect(kept.captures).toHaveLength(1); expect(kept.missing).toEqual(['spawn', 'reuse'])
+    expect(kept.nativeVerdict).toBe('separate')
+    assertNoLeak({ proof: f.output, kept })
+  })
+  test.each([
+    { name: 'ordered calls', spawnAt: 999, valid: true },
+    { name: 'ordered calls within one rounded millisecond', spawnAt: 1000.05, valid: true },
+    { name: 'fractional reversed calls', spawnAt: 1000.9, valid: false },
+  ])('hx resume capture requires strict call ordering: $name', async ({ spawnAt, valid }) => {
+    const f = await startFixture('resume', false, 0), ref = '"codex78" (key=codex78)'
+    f.launchCalls.splice(0, f.launchCalls.length,
+      resumeCall(spawnAt, 120, `spawn --instance-id ${instance} --agent codex`),
+      resumeCall(1000.1, 121, `resume --instance-id ${instance}`))
+    f.server.splice(0, f.server.length,
+      `[${time(1000)}] [slack] spawnForPersona: ErrInstanceIdCollision for ${ref} — fetching current state`,
+      `[${time(1100)}] [slack] spawnForPersona: resumed ${ref}`)
+    f.selector.at = 1001; f.trail[0].ts = time(1050)
+    f.journal[0].received_at = 1150; f.journal[2].at = 1199; f.journal[3].at = 1240
+    for (const row of f.rows.slice(1)) row.timestamp += 200
+    for (const [i, at] of [1200, 1201].entries()) {
+      f.sendCalls[i] = resumeCall(at, 122 + i, f.sendCalls[i].split('\t')[5].trimEnd())
+      f.keyRows[i].ts = time(at)
+    }
+    f.exits.splice(0, f.exits.length, ...f.sendCalls.map(line => 'send-v1\t' + line.split('\t').slice(1, 4).join('\t') + '\t0\n'))
+    f.observeAt(2000)
+    if (valid) {
+      await expectResolution(f.invoke()); await expectResolution(f.invokeCapture())
+      const first = JSON.parse(f.output[0].slice('recorded: codex-bot first-delivery '.length))
+      expect(f.checkpoint()).toMatchObject({ calledAt: 1000.1, selectedAt: 1001, returnedAt: 1100, textAt: 1200, enterAt: 1201,
+        firstSeq: first.firstSeq })
+    } else {
+      exactRefusal(await expectRejection(f.invokeCapture()), 'first-delivery-launch-invalid')
+      exactRefusal(await expectRejection(f.invoke()), 'first-delivery-launch-invalid')
+      expect(f.checkpoint()).toBeUndefined(); expect(f.output).toEqual([])
+    }
+  })
+  test.each([
+    ['wrong initial agent', 'first-delivery-launch-invalid', 'requireEvidence(outcomes.length === starts.length'],
+    ['initial reuse flag', 'first-delivery-launch-invalid', 'requireEvidence(outcomes.length === starts.length'],
+    ['missing collision', 'first-delivery-launch-invalid', 'requireEvidence(outcomes.length === starts.length'],
+    ['normal spawn outcome', 'first-delivery-launch-invalid', 'requireEvidence(outcomes.length === starts.length'],
+    ['extra leading resume', 'first-delivery-launch-invalid', 'requireEvidence(outcomes.length === starts.length'],
+    ['later resume', 'first-delivery-launch-invalid', 'requireEvidence(index > 0 && call && text'],
+    ['later outcome', 'first-delivery-launch-invalid', 'requireEvidence(outcomes.length === starts.length'],
+    ['future call', 'first-delivery-launch-invalid', 'requireEvidence(calls.every(c => c.at <= observedAt)'],
+    ['replaced conversation', 'first-delivery-dispatch-invalid', 'requireEvidence(Number.isSafeInteger(first.seq)'],
+  ])('hx resume capture still rejects %s at its existing predicate', async (damage, reason, site) => {
+    const f = await resumedAfterLaterTraffic(true)
+    if (damage === 'wrong initial agent') f.launchCalls[0] = f.launchCalls[0].replace('--agent codex', '--agent claude')
+    if (damage === 'initial reuse flag') f.launchCalls[0] = f.launchCalls[0].trimEnd() + ' --reuse-finished\n'
+    if (damage === 'missing collision') f.server.shift()
+    if (damage === 'normal spawn outcome') f.server[0] = `[${time(3550)}] [slack] spawnForPersona: spawned "codex78" (key=codex78) instanceId=${instance}`
+    if (damage === 'extra leading resume') {
+      f.launchCalls.splice(1, 0, resumeCall(3575, 130, `resume --instance-id ${instance}`))
+      f.server.splice(1, 0, `[${time(3580)}] [slack] spawnForPersona: resumed "codex78" (key=codex78)`)
+    }
+    if (damage === 'later resume') f.sendCalls.push(resumeCall(5102, 130, `resume --instance-id ${instance}`))
+    if (damage === 'later outcome') f.server.push(`[${time(5102)}] [slack] spawnForPersona: resumed "codex78" (key=codex78)`)
+    if (damage === 'future call') f.sendCalls.push(resumeCall(6500, 130, `send-keys --instance-id ${instance} --text future --no-enter`))
+    if (damage === 'replaced conversation') f.after.session_id = 'later-conversation'
+    const error = await expectRejection(f.invokeCapture())
+    exactRefusal(error, reason)
+    // Pin the refusing predicate without coupling the test to fixed line numbers.
+    const source = readFileSync(join(import.meta.dir, 'integration/fixtures/codex-bot-records.ts'), 'utf8')
+    const pos = source.indexOf(site)
+    expect(pos).toBeGreaterThan(0)
+    expect((error as Error).stack).toContain(`codex-bot-records.ts:${source.slice(0, pos).split('\n').length}:`)
+    expect(f.checkpoint()).toBeUndefined()
+  })
+  test.each([...kinds])('%s captures native envelopes after receipt/oracle failure without claiming qualification', async kind => {
+    const f = await startFixture(kind)
+    // A current native envelope outside the production profile and no answer
+    // or durable receipt: capture still observes the first actual workload.
+    f.rows.splice(3, f.rows.length - 3, { timestamp: f.journal[2].at + 30, type: 'event_msg',
+      payload: { type: 'user_message', message: f.journal[1].parts[0] } })
+    f.journal.splice(3, 1)
+    await expectResolution(f.invokeCapture())
+    const checkpoint = f.checkpoint()!
+    expect(checkpoint).toMatchObject({ kind, instance, firstSeq: f.journal[0].seq,
+      input: { offset: kind === 'resume' ? f.journal[2].transcript_size : 0, sentAt: f.keyRows[1].ts ? Date.parse(f.keyRows[1].ts) : -1 } })
+    const output = botProof.collectBotReceiptCaptures([checkpoint], () => jsonl(f.rows), () => {}, 10000)
+    expect(output.coverage).toBe('partial'); expect(output.nativeVerdict).toBe('separate')
+    expect(output.missing).toEqual(kinds.filter(k => k !== kind))
+    expect(output.captures).toHaveLength(1)
+    assertNoLeak({ output, checkpoint })
+    const error = await expectRejection(f.invoke())
+    expect(error).toBeInstanceOf(Error); assertNoLeak(error)
+  })
+  async function capturePopulation() {
+    const fixtures = await Promise.all(kinds.map(kind => startFixture(kind)))
+    for (const f of fixtures) await expectResolution(f.invokeCapture())
+    const checkpoints = fixtures.map(f => f.checkpoint()!)
+    const files = new Map(checkpoints.map((c, i) => [c.path, jsonl(fixtures[i].rows)]))
+    return { fixtures, checkpoints, files,
+      collect: (scan: (value: string | Buffer) => void = () => {}) => botProof.collectBotReceiptCaptures(checkpoints,
+        path => { const data = files.get(path); if (!data) throw new Error('private filesystem error'); return data }, scan, 10000) }
+  }
+  const collectCapture = (f: StartFixture) => botProof.collectBotReceiptCaptures([f.checkpoint()!], () => jsonl(f.rows), () => {}, 10000)
+  function expectOwnCapture(f: StartFixture) {
+    const output = collectCapture(f)
+    expect(output.captures).toHaveLength(1)
+    expect(output.missing).toEqual(kinds.filter(kind => kind !== f.checkpoint()!.kind))
+    assertNoLeak(output)
+    return output.captures[0] as { projection: { records: { input: number | null; offset: number }[] } }
+  }
+  function expectMissingCapture(f: StartFixture) {
+    const output = collectCapture(f)
+    expect(output).toEqual({ version: 1, coverage: 'partial', nativeVerdict: 'separate', missing: [...kinds], captures: [] })
+    assertNoLeak(output)
+  }
+  async function publishedCapture(kind: typeof kinds[number]) {
+    const f = await startFixture(kind, true)
+    // An already published AD path is also supported at first dispatch.
+    // Only the session metadata precedes this independently observed EOF.
+    Object.assign(f.journal[2], { session_id: f.after.session_id, transcript_path: f.after.jsonl_path,
+      transcript_size: jsonl(f.rows.slice(0, 1)).length })
+    return f
+  }
+  test.each([...kinds])('capture %s excludes a later matching input when its first matching receipt is absent', async kind => {
+    const f = await startFixture(kind, true), firstText = f.journal[1].parts[0], laterText = f.journal[5].parts[0]
+    // Establish two genuine dispatches of the same text first. The sole
+    // damaged fact below is absence of the first dispatch's matching receipt.
+    f.journal[5].parts[0] = firstText
+    f.sendCalls[2] = f.sendCalls[2].replace(laterText.replaceAll(' ', '\\ '), firstText.replaceAll(' ', '\\ '))
+    const later = f.rows.find((r, i) => i > 3 && r.type === 'response_item' && r.payload.role === 'user')
+    later.payload.content[0].text = firstText
+    await expectResolution(f.invokeCapture())
+    const retained = expectOwnCapture(f).projection.records.filter(r => r.input === 0)
+    expect(retained.map(r => r.offset)).toContain(jsonl(f.rows.slice(0, 3)).length)
+    f.rows[3].payload.content[0].text = 'unrelated synthetic input'
+    expectMissingCapture(f)
+  })
+  test.each(kinds.flatMap(kind => ['EOF', 'pre-send time', 'next-input time'].map(bound => ({ kind, bound }))))(
+    'capture $kind enforces its $bound bound independently', async ({ kind, bound }) => {
+      const f = await publishedCapture(kind)
+      await expectResolution(f.invokeCapture()); expectOwnCapture(f)
+      if (bound === 'EOF') {
+        // Move only the observed EOF past the otherwise unchanged receipt.
+        f.journal[2].transcript_size = jsonl(f.rows.slice(0, 4)).length
+        await expectResolution(f.invokeCapture())
+      } else if (bound === 'pre-send time') f.rows[3].timestamp = f.checkpoint()!.enterAt - 1
+      else f.rows[3].timestamp = f.checkpoint()!.input.until + 1
+      expectMissingCapture(f)
+    })
+  test.each(kinds.flatMap(kind => ['session', 'path'].map(binding => ({ kind, binding }))))(
+    'capture $kind rejects a foreign dispatch $binding independently', async ({ kind, binding }) => {
+      const baseline = await publishedCapture(kind)
+      await expectResolution(baseline.invokeCapture()); expectOwnCapture(baseline)
+      const f = await publishedCapture(kind)
+      f.journal[2][binding === 'session' ? 'session_id' : 'transcript_path'] = fakeToken(BOT_TOKEN_PREFIX, 'foreign-binding')
+      const error = await expectRejection(f.invokeCapture())
+      exactRefusal(error, 'first-delivery-dispatch-invalid')
+      expect(f.checkpoint()).toBeUndefined(); assertNoLeak(f.output)
+    })
+  test.each(kinds.flatMap(kind => ['text', 'Enter'].flatMap((key, i) =>
+    ['non-waiting', 'pending override', 'pending trail', 'trail outcome', 'exit failure'].map(damage => ({ kind, key, i, damage })))))(
+    'capture $kind checks its first $key for $damage independently', async ({ kind, i, damage }) => {
+      const baseline = await startFixture(kind)
+      await expectResolution(baseline.invokeCapture()); expectOwnCapture(baseline)
+      const f = await startFixture(kind)
+      if (damage === 'non-waiting') f.keyRows[i].row_state = 'working'
+      if (damage === 'pending override') f.sendCalls[i] = f.sendCalls[i].replace('--instance-id', '--allow-pending --instance-id')
+      if (damage === 'pending trail') f.keyRows[i].allow_pending = true
+      if (damage === 'trail outcome') f.keyRows[i].outcome = 'refused'
+      if (damage === 'exit failure') f.exits[i] = f.exits[i].replace(/0\n$/, '1\n')
+      const error = await expectRejection(f.invokeCapture())
+      exactRefusal(error, kind === 'reuse' && damage === 'exit failure' ? 'switch-launch-invalid' : 'first-delivery-dispatch-invalid')
+      expect(f.checkpoint()).toBeUndefined(); assertNoLeak(f.output)
+    })
+  test.each([...kinds])('capture %s accepts post-dispatch working while F still requires waiting', async kind => {
+    const f = await startFixture(kind)
+    f.after.state = 'working'
+    await expectResolution(f.invokeCapture()); expectOwnCapture(f)
+    exactRefusal(await expectRejection(f.invoke()), 'native-not-idle')
+    expect(f.output).toEqual([]); assertNoLeak(f.output)
+  })
+  test('three independently bound captures retain exact envelopes, local identities and separate coverage', async () => {
+    const f = await capturePopulation(), output = f.collect(), captures = output.captures as any[]
+    expect({ ...output, captures: [] }).toEqual({ version: 1, coverage: 'complete', nativeVerdict: 'separate', missing: [], captures: [] })
+    expect(captures.map(c => [c.kind, c.binding, c.firstSeq, c.projection.version])).toEqual([
+      ['spawn', 1, 1, 2], ['resume', 2, 3, 2], ['reuse', 3, 4, 2],
+    ])
+    for (const [i, c] of captures.entries()) {
+      expect(c.projection.records).toHaveLength(2)
+      expect(c.projection.records[1].record).toEqual({ type: 'response_item', timestamp: f.fixtures[i].rows[3].timestamp,
+        payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: f.fixtures[i].journal[1].parts[0] }] } })
+      expect(Object.keys(c)).toEqual(['kind', 'leg', 'run', 'version', 'instance', 'binding', 'selectedAt', 'calledAt',
+        'returnedAt', 'dispatch', 'firstSeq', 'textAt', 'enterAt', 'checkpointAt', 'projection'])
+    }
+    expect(JSON.stringify(output)).not.toContain('/private/')
+    expect(JSON.stringify(output)).not.toContain('synthetic-session')
+    assertNoLeak(output)
+  })
+  test('a genuine same-conversation resume can reuse identity only with a later disjoint EOF/time window', async () => {
+    const f = await capturePopulation(), [spawn, resume] = f.checkpoints
+    const prefix = f.files.get(spawn.path)!
+    resume.session = spawn.session; resume.path = spawn.path; resume.input.offset = prefix.length
+    f.files.set(spawn.path, Buffer.concat([prefix, jsonl(f.fixtures[1].rows.slice(1))]))
+    const output = f.collect()
+    expect(output.coverage).toBe('complete'); expect(output.missing).toEqual([])
+    resume.input.offset = spawn.input.offset
+    const refused = f.collect()
+    expect(refused.coverage).toBe('partial'); expect(refused.missing).toEqual(['resume'])
+    assertNoLeak({ output, refused })
+  })
+  test.each(kinds.flatMap(kind => ['session-reuse', 'path-reuse', 'foreign-owner', 'missing-path', 'past-window', 'before-eof',
+    'missing-checkpoint', 'duplicate-checkpoint', 'missing-offset', 'missing-time', 'unknown-schema', 'partial-record'].map(damage => ({ kind, damage }))))(
+    'capture coverage remains partial for $kind $damage while preserving the other independent observations', async ({ kind, damage }) => {
+      const f = await capturePopulation(), index = kinds.indexOf(kind), c = f.checkpoints[index], other = f.checkpoints[(index + 1) % kinds.length]
+      if (damage === 'session-reuse') c.session = other.session
+      if (damage === 'path-reuse') c.path = other.path
+      if (damage === 'foreign-owner') c.session = 'foreign'
+      if (damage === 'missing-path') c.path = ''
+      if (damage === 'past-window') c.input.until = c.input.sentAt
+      if (damage === 'before-eof') c.input.offset = f.files.get(c.path)!.length
+      if (damage === 'missing-checkpoint') f.checkpoints.splice(index, 1)
+      if (damage === 'duplicate-checkpoint') f.checkpoints[(index + 1) % kinds.length] = c
+      if (damage === 'missing-offset') delete (c.input as any).offset
+      if (damage === 'missing-time') delete (c as any).enterAt
+      if (damage === 'unknown-schema') f.fixtures[index].rows[3].payload.type = fakeToken(BOT_TOKEN_PREFIX)
+      if (damage === 'unknown-schema') f.files.set(c.path, jsonl(f.fixtures[index].rows))
+      if (damage === 'partial-record') f.files.set(c.path, f.files.get(c.path)!.subarray(0, -1))
+      const output = f.collect()
+      expect(output.coverage).toBe('partial'); expect(output.nativeVerdict).toBe('separate')
+      expect(output.missing).toContain(kind)
+      expect(output.captures.length).toBeLessThan(3); assertNoLeak(output)
+    })
+  test('a private read or scan refusal never exposes arbitrary bytes or upgrades capture coverage', async () => {
+    const f = await capturePopulation(), secret = fakeToken(BOT_TOKEN_PREFIX)
+    f.files.set(f.checkpoints[0].path, Buffer.from(secret))
+    const output = f.collect(() => { throw new Error(secret) })
+    expect(output).toEqual({ version: 1, coverage: 'partial', nativeVerdict: 'separate', missing: [...kinds], captures: [] })
+    assertNoLeak(output)
+  })
+  test.each(['finish', 'abort', 'retirement-refused', 'scan-refused'] as const)('actual owner publication after %s keeps capture separate and waits for certified retirement', async op => {
+    const f = await capturePopulation(), events: string[] = [], exported: unknown[] = [], stdout: string[] = []
+    const diagnostics: { captureCount?: number; origin?: string } = {}
+    const scan = createCodexScan(), secret = fakeToken(BOT_TOKEN_PREFIX)
+    scan.collect({ json: { access_token: secret } } as any)
+    if (op === 'scan-refused') f.files.set(f.checkpoints[0].path, Buffer.concat([f.files.get(f.checkpoints[0].path)!, Buffer.from(secret)]))
+    const source = readFileSync(join(import.meta.dir, 'integration/fixtures/codex-bot-assertions.ts'), 'utf8')
+    const block = source.slice(source.indexOf('    const publish = (passed: boolean) => {'), source.indexOf('    const owner = createBotOwner'))
+    const publish = new Function('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(block)}; return publish; }`)({
+      captureProof: botProof, join, paths: { root: '/scratch' }, dir: '/scratch/codex-bot', home: '/scratch/home/.codex', checks: [],
+      json: (path: string) => {
+        if (path.endsWith('/bindings.json')) return []
+        const index = kinds.findIndex(k => path.endsWith(`/bot-capture-${k}.json`))
+        if (index < 0) throw new Error('private checkpoint unavailable')
+        return f.checkpoints[index]
+      }, read: () => Buffer.from('recorded: native scenario outcome\n'), Date: { now: () => 10000 },
+      guard: { loginSummary, readCodexCapture: (_home: string, path: string) => { events.push('read'); return f.files.get(path)! } },
+      pending: new Map(), scan,
+      reportFailure: (_operation: string, boundary: string, _origin: null, count: number) => { expect(boundary).toBe('capture'); diagnostics.captureCount = count },
+      requestWithFailureSnapshot: { origin: (origin: string) => { diagnostics.origin = origin } },
+      mkdirSync: (path: string, options: unknown) => {
+        expect(path).toBe('/test-results/test-78-fmk-real-codex-bot.sh.evidence')
+        expect(options).toEqual({ recursive: true, mode: 0o700 })
+      },
+      bot: { exportBotEvidence: (pending: Map<string, Map<string, string>>) => {
+        events.push('export')
+        expect([...pending.keys()]).toEqual(['/test-results/test-78-fmk-real-codex-bot.sh.evidence/receipt-capture'])
+        const files = [...pending.values()][0]
+        expect([...files.keys()]).toEqual(['receipts.json']); exported.push(JSON.parse(files.get('receipts.json')!))
+      } }, process: { stdout: { write: (text: string) => stdout.push(text) } },
+    })
+    const create = new Function(new Bun.Transpiler({ loader: 'ts' }).transformSync(
+      source.match(/^function createBotOwner\([\s\S]*?^\}/m)![0] + '\nreturn createBotOwner'))()
+    const handle = create({ absent() {}, activate() {}, beforeSpawn() {}, afterSpawn() {}, observe() {},
+      finish(stopped: () => boolean) { expect(stopped()).toBe(true); events.push('retire'); if (op === 'retirement-refused') throw new Error('private refusal') },
+    }, instance, 'own', publish, (_args: string[], stopped: () => void) => stopped())
+    for (const name of ['prepare', 'watch-launch', 'launched']) await handle(name, [])
+    await handle('server-stopped', ['own']); await handle('retain', [])
+    if (op === 'retirement-refused' || op === 'scan-refused') {
+      await expectRejection(handle('abort', ['own']))
+      expect(events).toEqual(op === 'retirement-refused' ? ['retire'] : ['retire', 'read', 'read', 'read'])
+      expect(exported).toEqual([]); expect(stdout).toEqual([])
+    } else {
+      await expectResolution(handle(op, ['own']))
+      expect(events).toEqual(['retire', 'read', 'read', 'read', 'export'])
+      expect(diagnostics).toEqual({ captureCount: 3 })
+      expect(exported[0]).toMatchObject({ coverage: 'complete', nativeVerdict: op === 'finish' ? 'PASS' : 'FAIL', missing: [] })
+      expect(stdout[0]).toContain(op === 'finish' ? 'PASS: test-78' : 'FAIL: codex-bot scenario failed')
+    }
+    assertNoLeak({ exported, stdout, diagnostics })
+  })
+  test.each(kinds.flatMap(kind => ['wrong Start kind', 'foreign instance', 'foreign selector', 'stale selector',
+    'unverified executable', 'no return', 'duplicate selector', 'prior send', 'missing Enter', 'wrong text', 'implicit Enter',
+    'foreign AD result'].map(name => ({ kind, name }))))('capture $kind refuses $name without writing a checkpoint', async ({ kind, name }) => {
+    const f = await startFixture(kind), [, mutate] = changes[name]
+    mutate(f)
+    const error = await expectRejection(f.invokeCapture())
+    expect(error).toBeInstanceOf(Error); expect(error).not.toBeInstanceOf(ReferenceError)
+    expect((error as Error).message).toMatch(/^(?:first-delivery|transition|switch|native-relaunch)-[a-z-]+$/)
+    expect(f.checkpoint()).toBeUndefined(); assertNoLeak({ error, output: f.output })
+  })
   test.each([
     ['spawn', 'delivery-strict', 'bot_delivery strict', '0'],
     ['resume', 'restart-clean', 'bot_restart clean', '4'],
@@ -1971,7 +2405,7 @@ bot_peer() { :; }; bot_apply() { :; }; bot_wait() { :; }; bot_pause_for_switch()
 bot_disable_restart() { :; }; bot_drain_failure() { :; }; bot_retain_evidence() { :; }
 completion_match() { echo done; }; count_log() { echo 1; }; wait_for_count() { :; }
 slack_post_mark() { echo 1; }; slack_wait_messages_waiting() { echo identity; }
-stop_server() { :; }; start_server() { :; }; bot_clean_restart() { :; }
+stop_server() { :; }; bot_start_server() { :; }; bot_clean_restart() { :; }
 bot_seed_conversation() { BOT_TS=99; }; bot_push() { BOT_TS=$((BOT_TS+1)); }
 cscb_ad_calls_between() { printf '%s|%s|%s' "$1" "$2" "$3"; }
 bun() {
@@ -2083,7 +2517,9 @@ bot_leg n3 true
     }
     const observations = fixtures.map(f => f.observe())
     const observed = { value: { agent: 'codex', state: 'ended' }, journal: observations.flatMap(o => o.journal),
-      bindings: observations.map(o => o.bindings.at(-1)!), result: { duplicates: 0, completions: observations.flatMap(o => o.result.completions) } }
+      bindings: observations.map(o => o.bindings.at(-1)!), result: { originals: observations.reduce((sum, o) => sum + o.result.originals, 0),
+        reminders: observations.reduce((sum, o) => sum + o.result.reminders, 0), parts: observations.reduce((sum, o) => sum + o.result.parts, 0),
+        duplicates: 0, completions: observations.flatMap(o => o.result.completions) } }
     const launches = fixtures.map(f => f.selector)
     const legs = BOT_LEGS.map(leg => safeLegResult(leg, true))
     const output: string[] = []
@@ -2093,8 +2529,203 @@ bot_leg n3 true
       observe: () => observed, check: () => {}, checkRouting: () => {},
       read: (name: string) => fixtureFile({ 'bot-output.log': Buffer.from(log.join('\n') + '\n') }, name),
       verifyNative: () => run.install, console: { log: (s: string) => output.push(s) } })
-    return { log, observed, invoke, output }
+    return { log, observed, invoke, output, fixtures, launches }
   }
+  let startupReplay: ReturnType<typeof replayCodexBotRun> | undefined
+  const pollAttempt = lazyObserver(() => {
+    const source = readFileSync(join(import.meta.dir, 'integration/fixtures/codex-bot-assertions.ts'), 'utf8')
+    const marker = '    proof.recordBotAssertion(paths.root, process.env.BOT_DIAGNOSTIC_LEG, null, process.env.BOT_DIAGNOSTIC_POLL)'
+    const start = source.indexOf(marker), end = source.indexOf('    // Bind the projection', start)
+    expect(start).toBeGreaterThan(0); expect(end).toBeGreaterThan(start)
+    // Execute the actual shared success/catch path through durable reason
+    // recording; failure-only journal projection is outside this control.
+    return new Bun.Transpiler({ loader: 'ts' }).transformSync('try { await attempt();\n' + source.slice(start, end) + '}')
+  })
+  async function resolvedPolls(root: string) {
+    const output: string[] = [], journal = join(root, 'bot-reasons-delivery-strict.log')
+    const reasons = ['first-delivery-launch-invalid', 'native-not-idle']
+    for (const [i, reason] of reasons.entries()) {
+      const poll = `${i + 1}-1`, env = { BOT_DIAGNOSTIC_LEG: 'delivery-strict', BOT_DIAGNOSTIC_POLL: poll }
+      for (const failed of [true, false]) {
+        const control = { env, exitCode: 0 }
+        await pollAttempt({ proof: botProof, paths: { root }, process: control, command: 'ready',
+          attempt() { if (failed) throw new Error(reason) }, console: { error: (line: string) => output.push(line) } })
+        expect(control.exitCode).toBe(failed ? 1 : 0)
+        const history = readFileSync(journal, 'utf8'), state = botProof.botAssertionState(history)
+        if (failed) expect(state.selected?.reason).toBe(reason)
+        else expect(state.selected).toBeUndefined()
+        expect(state.unresolved.size).toBe(failed ? 1 : 0)
+        expect(history.endsWith(`${poll}\t${failed ? reason : 'ok'}\n`)).toBe(true)
+      }
+    }
+    expect(output).toEqual(reasons.map(reason => `recorded: codex-bot poll ${reason}`))
+    return output
+  }
+  async function mixedFinal() {
+    const f = await complete()
+    const startup = await (startupReplay ??= replayCodexBotRun('success', { contracts: 'host' }))
+    expect(startup.status).toBe(0)
+    const warnings = startup.authRecords.filter(line => line.startsWith('recorded: codex-auth-contract ')
+      && JSON.parse(line.slice('recorded: codex-auth-contract '.length)).checkpoint === 'startup-warnings')
+    expect(warnings).toHaveLength(22) // mark and register for each of eleven starts
+    const entry = readFileSync(join(import.meta.dir, 'integration/test-78-fmk-real-codex-bot.sh'), 'utf8')
+    const order = [...entry.matchAll(/^bot_leg ([a-z0-9-]+) /gm)].map(match => match[1])
+    expect(new Set(order)).toEqual(new Set(BOT_LEGS))
+    expect(order).toHaveLength(21)
+    const first = f.log.filter(line => line.startsWith('recorded: codex-bot first-delivery '))
+    const args = order.map(leg => first.find(line => JSON.parse(line.slice('recorded: codex-bot first-delivery '.length)).leg === leg) ?? '-')
+    const root = mkdtempSync(join(tmpdir(), 't78-mixed-'))
+    try {
+      // Run the real best-effort capture boundary. Only workload/native I/O
+      // are inert; a capture refusal must still leave its leg PASS and visible.
+      const child = spawnSync('bash', ['-c', `set -euo pipefail
+${scenarioFunction('bot_leg')}
+bot_assert() {
+  case "$1" in
+    capture)
+      case "$2" in
+        spawn) printf 'FAIL: codex-bot first-delivery-launch-invalid\\n' >&2 ;;
+        resume) printf 'FAIL: codex-bot native-binding-invalid\\n' >&2 ;;
+        reuse) printf 'FAIL: codex-bot first-delivery-dispatch-invalid\\n' >&2 ;;
+      esac
+      return 7 ;;
+    leg) [[ "$3" == 0 ]]; printf 'recorded: codex-bot %s PASS\\n' "$2" ;;
+  esac
+}
+bot_drain_failure() { :; }
+bot_retain_evidence() { :; }
+work() { if [[ "$1" != - ]]; then printf '%s\\n' "$1"; fi; }
+${order.map(leg => `bot_leg ${leg} work "$1"\nshift`).join('\n')}
+wait
+`, 'mixed-final', ...args], { env: hostSafeChildEnv(root, { tools: ['bash', 'sed'] }), encoding: 'utf8', timeout: 3000 })
+      expect(child.error).toBeUndefined(); expect(child.signal).toBeNull(); expect(child.status).toBe(0)
+      const verdicts = child.stdout.split('\n').filter(line => /^recorded: codex-bot [a-z0-9-]+ PASS$/.test(line))
+      expect(verdicts).toEqual(order.map(leg => `recorded: codex-bot ${leg} PASS`))
+      expect(child.stderr).toContain('recorded: codex-bot first-delivery-launch-invalid\n')
+      expect(child.stderr).toContain('recorded: codex-bot native-binding-invalid\n')
+      expect(child.stderr).toContain('recorded: codex-bot first-delivery-dispatch-invalid\n')
+      expect(child.stderr.match(/recorded: codex-bot receipt capture unavailable/g)).toHaveLength(3)
+      const polls = await resolvedPolls(root)
+      f.log.splice(2, f.log.length - 2, ...warnings, ...child.stdout.trimEnd().split('\n'),
+        ...child.stderr.trimEnd().split('\n'), ...polls)
+      assertNoLeak(f.log)
+    } finally { rmSync(root, { recursive: true, force: true }) }
+    const proofIndexes = f.log.flatMap((line, i) => line.startsWith('recorded: codex-bot first-run ')
+      || line.startsWith('recorded: codex-bot first-delivery ') || line.startsWith('recorded: codex-bot native=')
+      || botProof.botStarts().some(start => line === `recorded: codex-bot ${start.leg} PASS`) ? [i] : [])
+    expect(proofIndexes).toHaveLength(8)
+    return { ...f, proofIndexes }
+  }
+  test('mixed final proof accepts all 21 legs with real startup records and nonfatal capture diagnostics', async () => {
+    const f = await mixedFinal()
+    await expectResolution(f.invoke())
+    expect(f.output).toEqual(['duplicates: 0'])
+    const summary = botProof.verifyBotFirstDeliveries(f.log.join('\n'), CODEX_RELEASE, run.began, 8000)
+    expect(summary.checks.map(row => row.kind)).toEqual([...kinds])
+    botProof.recheckBotFirstDeliveries(summary, run, f.observed, f.launches)
+    assertNoLeak({ summary, output: f.output })
+  }, CODEX_BOT_REPLAY_TIMEOUT_MS)
+  test.each([
+    ...Array.from({ length: 8 }, (_, slot) => ({ slot, damage: 'diagnostic lookalike', reason: 'first-delivery-proof-invalid' })),
+    { slot: 0, damage: 'native header trailing bytes', reason: 'first-delivery-run-invalid' },
+    { slot: 0, damage: 'native model prefix', reason: 'first-delivery-run-invalid' },
+  ])('mixed final proof rejects $damage in slot $slot', async ({ slot, damage, reason }) => {
+    const f = await mixedFinal(), index = f.proofIndexes[slot], line = f.log[index]
+    const replacement = damage === 'native header trailing bytes' ? line + ' trailing-header-bytes'
+      : damage === 'native model prefix' ? line + '-unapproved'
+      : slot === 0 ? line.replace('native=', 'native-binding-invalid ')
+      : slot === 1 ? line.replace('first-run ', 'first-run-unavailable ')
+      : slot % 2 === 0 ? line.replace('first-delivery ', 'first-delivery-launch-invalid ')
+      : line + ' capture unavailable'
+    f.log[index] = replacement
+    refuse(() => botProof.verifyBotFirstDeliveries(f.log.join('\n'), CODEX_RELEASE, run.began, 8000), reason)
+    exactRefusal(await expectRejection(f.invoke()), reason)
+    expect(f.output).toEqual([])
+  }, CODEX_BOT_REPLAY_TIMEOUT_MS)
+  test.each(['raw failure', 'leg failure', 'drop', 'duplicate', 'canonical', 'row', 'window', 'seq', 'binding'] as const)(
+    'mixed final proof refuses %s after successful leg verdicts', async damage => {
+      const f = await mixedFinal(), index = f.proofIndexes[4], prefix = 'recorded: codex-bot first-delivery '
+      if (damage === 'raw failure') f.log.push('FAIL: codex-bot scenario failed')
+      else if (damage === 'leg failure') f.log.push('recorded: codex-bot n3 FAIL')
+      else if (damage === 'drop') f.log.splice(index, 1)
+      else if (damage === 'duplicate') f.log.push(f.log[index])
+      else if (damage === 'canonical') f.log[index] = f.log[index].replace('{', '{"kind":"resume",')
+      else {
+        const row = JSON.parse(f.log[index].slice(prefix.length))
+        if (damage === 'row') row.extra = 'unexpected'
+        if (damage === 'window') {
+          // Internally ordered and after run start, but before the prior Start completed.
+          for (const key of ['calledAt', 'selectedAt', 'returnedAt', 'textAt', 'enterAt']) row[key] -= 3500
+          for (const key of ['at', 'deliveredAt', 'completedAt']) row.receipt[key] -= 3500
+        }
+        if (damage === 'seq') row.firstSeq = row.receipt.seq = 1
+        if (damage === 'binding') row.binding = row.receipt.binding = 1
+        f.log[index] = prefix + JSON.stringify(row)
+      }
+      refuse(() => botProof.verifyBotFirstDeliveries(f.log.join('\n'), CODEX_RELEASE, run.began, 8000), 'first-delivery-proof-invalid')
+      exactRefusal(await expectRejection(f.invoke()), 'first-delivery-proof-invalid')
+      expect(f.output).toEqual([])
+    }, CODEX_BOT_REPLAY_TIMEOUT_MS)
+  test.each(['launch', 'receipt', 'run'] as const)('mixed final proof rechecks the durable %s after a valid copied log', async damage => {
+    const f = await mixedFinal()
+    const summary = botProof.verifyBotFirstDeliveries(f.log.join('\n'), CODEX_RELEASE, run.began, 8000)
+    expect(summary.checks).toHaveLength(3)
+    if (damage === 'launch') f.launches[1].run = 'b'.repeat(24)
+    if (damage === 'receipt') receiptDamage.offset(f.observed)
+    if (damage === 'run') f.launches[0].install = { ...run.install, selected: LEAK_SENTINEL }
+    exactRefusal(await expectRejection(f.invoke()), damage === 'receipt'
+      ? 'first-delivery-receipt-invalid' : 'first-delivery-launch-invalid')
+    expect(f.output).toEqual([])
+    assertNoLeak(f.output)
+  }, CODEX_BOT_REPLAY_TIMEOUT_MS)
+  test('d1 real helper preserves the exact launch/start/input/count files and existing launch oracles', async () => {
+    const f = await complete(), w = d1WrapperFixture(), state = join(w.root, 'state'), dir = join(w.root, 'codex-bot')
+    const file = (name: string, data: string | Buffer) => {
+      mkdirSync(dirname(name), { recursive: true, mode: 0o700 }); writeFileSync(name, data, { mode: 0o600 })
+    }
+    const readJson = (name: string) => JSON.parse(readFileSync(name, 'utf8'))
+    const lines = (name: string) => readFileSync(name, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    const snapshot = (root: string): Record<string, Buffer> => {
+      const files: Record<string, Buffer> = {}
+      for (const entry of readdirSync(root, { withFileTypes: true })) {
+        const name = join(root, entry.name)
+        if (entry.isDirectory()) Object.assign(files, snapshot(name))
+        else files[name.slice(w.root.length + 1)] = readFileSync(name)
+      }
+      return files
+    }
+    try {
+      file(join(w.root, 'bot-first-run.json'), JSON.stringify(run))
+      file(join(w.root, 'bot-output.log'), f.log.join('\n') + '\n')
+      file(join(dir, 'launches.jsonl'), jsonl(f.launches))
+      file(join(dir, 'inputs.json'), JSON.stringify(f.fixtures.flatMap(start => start.inputs)))
+      file(join(dir, 'legs.jsonl'), jsonl(BOT_LEGS.map(leg => safeLegResult(leg, true))))
+      file(join(state, 'queue/codex78.jsonl'), jsonl(f.observed.journal))
+      file(join(state, 'server.log'), f.fixtures.flatMap(start => start.server).join('\n') + '\n')
+      file(join(w.home, '.config/agent-director/ad-trail.jsonl'), jsonl(f.fixtures.flatMap(start => start.trail)))
+      file(join(w.home, '.config/agent-director/bin/agent-director-shim.log'), Buffer.concat(f.fixtures.map(start => start.readEvidence('calls'))))
+      file(join(w.home, '.config/agent-director/bin/agent-director-shim.log.send-exits'), f.fixtures.flatMap(start => start.exits).join(''))
+      file(join(dir, 'bindings.json'), JSON.stringify(f.observed.bindings.map(({ bytes, ...binding }) => binding)))
+      f.observed.bindings.forEach((binding, i) => file(join(w.root, `native-${i}.jsonl`), binding.bytes))
+      const observe = () => ({ ...f.observed, journal: receipts.receiptJournal(state, 'codex78'),
+        bindings: readJson(join(dir, 'bindings.json')).map((binding: any, i: number) => ({ ...binding, bytes: readFileSync(join(w.root, `native-${i}.jsonl`)) })) })
+      const check = () => final({ proof: botProof, join, dir, paths: { root: w.root }, Date: { now: () => 8000 },
+        json: readJson, lines, observe, check() {}, checkRouting() {}, read: readFileSync, verifyNative: () => run.install,
+        console: { log(value: string) { expect(value).toBe('duplicates: 0') } } })
+      await check()
+      const before = snapshot(w.root), child = w.launch(d1Projection(d1Saved()))
+      expect(child.status).toBe(0); expect(existsSync(w.execMarker)).toBe(true)
+      const after = snapshot(w.root)
+      expect(Object.keys(after).filter(name => !(name in before))).toEqual([botProof.BOT_GOAL_HELPER_FILE])
+      for (const [name, bytes] of Object.entries(before)) expect(after[name]?.equals(bytes), 'unchanged evidence: ' + name).toBe(true)
+      await check()
+      const summary = botProof.verifyBotFirstDeliveries(readFileSync(join(w.root, 'bot-output.log'), 'utf8'), CODEX_RELEASE, 50, 8000)
+      expect(summary.checks.map(row => row.kind)).toEqual(['spawn', 'resume', 'reuse'])
+      botProof.recheckBotFirstDeliveries(summary, readJson(join(w.root, 'bot-first-run.json')), observe(), lines(join(dir, 'launches.jsonl')))
+      expect(w.journal().map(row => row.outcome)).toEqual(['helper-accepted'])
+      assertNoLeak({ files: writtenFile(w.root), trace: w.trace() })
+    } finally { w.cleanup() }
+  })
   test('delayed AD publication, real receipt chains, final audit and copied reader agree', async () => {
     const { log, invoke, output, observed } = await complete()
     const proof = botProof.verifyBotFirstDeliveries(log.join('\n'), CODEX_RELEASE, 50, 8000)
@@ -2544,7 +3175,7 @@ bot_apply() {
 }
 bot_clean_restart() { if [[ "$startup" == true ]]; then phase=resumed; else phase=fresh; fi; }
 stop_server() { if [[ "$*" == --stop-bots ]]; then stopped=all; else stopped=server; fi; }
-start_server() {
+bot_start_server() {
     startup="$resume"
     if [[ "$stopped" == all ]]; then [[ "$startup" == false ]]; phase=fresh; else [[ "$phase" == original && "$startup" == true ]]; fi
 }
@@ -2731,7 +3362,7 @@ stop_server() {
     if [[ "$*" == --stop-bots ]]; then bots=0; if [[ "$retained" == 0 ]]; then server=gone; fi; fi
 }
 bot_stopped() { [[ "$bots" == 0 && "$server" == running ]]; echo empty; }
-start_server() { [[ "$server" == running ]]; bots=2; }
+bot_start_server() { [[ "$server" == running ]]; bots=2; }
 bot_seed_conversation() { [[ "$bots" == 2 ]]; }
 bot_assert() { if [[ "$1" == transition ]]; then echo "$4"; fi; }
 bot_wait() { if [[ "$1" == switch ]]; then echo "$3"; fi; }
@@ -2797,4 +3428,343 @@ ${source.slice(start, end)}
     expect(wrapper).toContain('unset NODE_EXTRA_CA_CERTS HTTPS_PROXY NO_PROXY\nexec ')
     expect(wrapper).toContain('/claude-stub/claude" "$@"')
   } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+// AD 0.21.2 internal/spawn/codexgoals.go:113-149, codexargs.go:24.
+// Mirror its canonical projection of the real saved argv; neutral options
+// are discarded, not forwarded. Fail if the real builder gains another form.
+function d1Projection(saved: string[]) {
+  const result = ['--strict-config']
+  for (let i = 0; i < saved.length; i++) {
+    const arg = saved[i]
+    if (arg === 'resume') { i++; continue }
+    const config = arg.startsWith('--config=') ? arg.slice(9) : arg === '-c' || arg === '--config' ? saved[++i] : undefined
+    if (config !== undefined) { result.push('--config', config); continue }
+    const toggle = /^(--enable|--disable)(?:=(.*))?$/.exec(arg)
+    if (toggle) {
+      const feature = toggle[2] ?? saved[++i]
+      if (feature !== 'goals') result.push(toggle[1], feature)
+      continue
+    }
+    if (arg.startsWith('--model=')) continue
+    if (['--no-alt-screen', '--no-daemon', '--dangerously-bypass-hook-trust', '--strict-config'].includes(arg)) continue
+    throw new Error('unmirrored AD helper projection')
+  }
+  return [...result, '--enable', 'goals', 'app-server']
+}
+function d1Saved() {
+  return buildCodexAgentArgs({ mcpServerName: MCP_SERVER_NAME, mcpUrl: 'http://127.0.0.1:8080/mcp', key: 'codex78',
+    personaPromptText: 'Ordinary synthetic instructions.', model: 'gpt-6.1-sol', effort: 'low' })
+}
+/** The owned bun shim runs the actual extracted CLI selector, its real proof
+ * module and real journal writer. Only image/installed-package/native/owner
+ * dependencies are injected; the shell and its failure propagation stay real. */
+function d1WrapperFixture(fault = 'none') {
+  const temp = mkdtempSync('/tmp/d1-wrapper-'), root = join(temp, 'scenario'), control = join(temp, 'control')
+  const home = join(root, 'home'), bin = join(root, 'bin'), script = join(bin, 'codex-bot-native')
+  const marker = join(control, 'image'), execMarker = join(control, 'executed'), trace = join(control, 'selector.jsonl')
+  for (const dir of [root, control, home, bin, join(root, 'tmux'), join(home, '.codex'), join(root, 'runner-home'), join(temp, 'outside-home')]) mkdirSync(dir, { mode: 0o700 })
+  const source = readFileSync(join(import.meta.dir, 'integration/fixtures/codex-bot-assertions.ts'), 'utf8')
+  const helper = source.match(/^async function selectGoalHelper\(\) \{[\s\S]*?^\}/m)![0]
+    .replace("await import('./codex-bot-records.ts')", 'providedProof')
+    .replace("await import('../../real-agent/codex-guards.ts')", 'providedGuard')
+    .replace("await import('../../real-agent/bot-failure-evidence.ts')", 'providedBot')
+  const wrapper = readFileSync(join(import.meta.dir, 'integration/fixtures/codex-bot-native.sh'), 'utf8')
+    .replace('/etc/cscb-ci-image', marker)
+  writeFileSync(script, wrapper, { mode: 0o700 }); writeFileSync(marker, '')
+  const native = join(control, 'native'), runner = join(control, 'selector.ts'), shim = join(bin, 'bun')
+  writeFileSync(native, '#!/bin/bash\nprintf "%s\\0" "$@" > "$D1_EXEC_MARK"\n[[ -z ${NODE_EXTRA_CA_CERTS+x} && -z ${HTTPS_PROXY+x} && -z ${NO_PROXY+x} ]]\n', { mode: 0o700 })
+  writeFileSync(shim, '#!/bin/bash\nexec "$D1_BUN" "$D1_RUNNER" "$@"\n', { mode: 0o700 })
+  const selector = observationBranch('selector', 'watch-launch')
+  writeFileSync(runner, `import * as fs from 'node:fs'
+import { join } from 'node:path'
+import * as proof from ${JSON.stringify(join(import.meta.dir, 'integration/fixtures/codex-bot-records.ts'))}
+import * as guard from ${JSON.stringify(join(import.meta.dir, 'real-agent/codex-guards.ts'))}
+const env = { ...globalThis.process.env, HOME: globalThis.process.env.D1_HOME!, CODEX_HOME: globalThis.process.env.D1_CODEX_HOME!, TMUX_TMPDIR: join(globalThis.process.env.SCENARIO_ROOT!, 'tmux') }, root = env.SCENARIO_ROOT!, command = globalThis.process.argv[3], args = globalThis.process.argv.slice(4)
+const record = (row: unknown) => fs.appendFileSync(env.D1_TRACE!, JSON.stringify(row)+'\\n')
+if (env.D1_FAULT === 'selector-failure') globalThis.process.exit(23)
+const selected = guard.CODEX_NATIVE
+const process = { env, argv: ['bun','observer',command,...args], stdout: { write(value: string) {
+  proof.requireEvidence(value === selected, 'private-evidence-required')
+  globalThis.process.stdout.write(env.D1_NATIVE!)
+} } }
+const existsSync = (path: string) => path === '/etc/cscb-ci-image' ? env.D1_FAULT !== 'image' : fs.existsSync(path)
+const realpathSync = (path: string) => path === '/test-repo/node_modules/claude-slack-channel-bots' ? path : fs.realpathSync(path)
+const lstatSync = fs.lstatSync, appendFileSync = fs.appendFileSync
+const readFileSync = (path: string) => fs.readFileSync(path === '/tests/integration/fixtures/codex-bot-native.sh' ? env.D1_SCRIPT! : path)
+const providedProof = { ...proof, verifyCodeModeHost() {} }
+const providedGuard = { ...guard, verifyCodexInstall() { return env.D1_FAULT === 'native' ? undefined : { selected } } }
+const providedBot = { async botLoginRequest() {} }
+const verifyNative = () => ({ selected }), key = 'codex78', instance = 'cscb_codex78', paths = { root }
+const json = (path: string) => JSON.parse(fs.readFileSync(path, 'utf8'))
+const transitionFiles = { selectors: join(root,'codex-bot/launches.jsonl') }
+${helper}
+try {
+  if (command === 'selector-helper') await selectGoalHelper()
+  else if (command === 'selector') { ${selector} }
+  else throw new Error('private-evidence-required')
+  record({ command, outcome: 'selected' })
+} catch (error) {
+  const reason = proof.botEvidenceFailureReason(error)
+  record({ command, reason })
+  console.error('FAIL: codex-bot '+reason)
+  globalThis.process.exitCode = 1
+}
+`)
+  const launch = (args: string[]) => {
+    const actualHome = fault === 'home' ? join(temp, 'outside-home') : home
+    const child = spawnSync('/bin/bash', [script, ...args], { env: hostSafeChildEnv(join(root, 'runner-home'), {
+      pathDirs: [bin], tools: ['env'], extras: { SCENARIO_ROOT: root,
+        CODEX_HOME: join(root, 'runner-home/.codex'), D1_HOME: actualHome,
+        D1_CODEX_HOME: fault === 'codex-home' ? join(root, 'other') : join(actualHome, '.codex'), CODEX_TEST_MODEL: model,
+        D1_BUN: process.execPath, D1_RUNNER: runner, D1_SCRIPT: script, D1_NATIVE: native, D1_EXEC_MARK: execMarker,
+        D1_TRACE: trace, D1_FAULT: fault, BUN_RUNTIME_TRANSPILER_CACHE_PATH: '0', NODE_EXTRA_CA_CERTS: '/synthetic/ca', HTTPS_PROXY: 'http://127.0.0.1:1', NO_PROXY: 'synthetic' },
+    }), encoding: 'utf8', timeout: 10000 })
+    assertNoLeak({ stdout: child.stdout, stderr: child.stderr, error: child.error })
+    expect(child.error).toBeUndefined(); expect(child.signal).toBeNull()
+    return child
+  }
+  return { root, home, script, execMarker, launch,
+    trace: () => existsSync(trace) ? readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [],
+    journal: () => existsSync(join(root, botProof.BOT_GOAL_HELPER_FILE)) ? botProof.botGoalHelperJournal(readFileSync(join(root, botProof.BOT_GOAL_HELPER_FILE), 'utf8')) : [],
+    cleanup: () => rmSync(temp, { recursive: true, force: true }) }
+}
+const D1_MALFORMED = ['missing-strict', 'tail', 'missing-goals', 'double-goals', 'disable-goals', 'prompt', 'resume', 'exec',
+  'remote', 'profile', 'cd', 'oss', 'local-provider', 'worktree', 'unknown', 'bad-config', 'short-config', 'joined-config', 'neutral']
+function d1Malformed(kind: string) {
+  const args = d1Projection(d1Saved()), secret = fakeToken('', 'd1-private')
+  let bad = [...args]
+  if (kind === 'missing-strict') bad.shift()
+  else if (kind === 'tail') bad.push('--strict-config')
+  else if (kind === 'missing-goals') bad.splice(-3, 2)
+  else if (kind === 'double-goals') bad.splice(1, 0, '--enable', 'goals')
+  else if (kind === 'disable-goals') bad.splice(1, 0, '--disable', 'goals')
+  else if (kind === 'prompt') bad.splice(1, 0, secret)
+  else if (kind === 'resume') bad.splice(1, 0, 'resume', secret)
+  else if (kind === 'exec') bad.splice(1, 0, 'exec')
+  else if (['remote','profile','cd','oss','local-provider','worktree','unknown','neutral'].includes(kind)) bad.splice(1, 0, kind === 'neutral' ? '--no-daemon' : '--' + kind)
+  else if (kind === 'bad-config') bad = ['--strict-config', '--config', secret, '--enable', 'goals', 'app-server']
+  else if (kind === 'short-config') bad = ['--strict-config', '-c', 'a=b', '--enable', 'goals', 'app-server']
+  else if (kind === 'joined-config') bad = ['--strict-config', '--config=a=b', '--enable', 'goals', 'app-server']
+  return bad
+}
+test('d1 real wrapper selects the actual helper and preserves argv without TUI policy', () => {
+  const f = d1WrapperFixture()
+  try {
+    const args = d1Projection(d1Saved()), child = f.launch(args)
+    expect({ status: child.status, trace: f.trace() }).toEqual({ status: 0, trace: [{ command: 'selector-helper', outcome: 'selected' }] })
+    expect(readFileSync(f.execMarker, 'utf8').split('\0').slice(0, -1)).toEqual(args)
+    expect(f.journal().map(row => row.outcome)).toEqual(['helper-accepted'])
+    assertNoLeak({ journal: f.journal(), trace: f.trace() })
+  } finally { f.cleanup() }
+})
+test.each([...D1_MALFORMED, 'empty-key', 'empty-value'])(
+  'd1 real wrapper rejects %s before native exec', kind => {
+    const f = d1WrapperFixture()
+    try {
+      const args = kind === 'empty-key' || kind === 'empty-value'
+        ? ['--strict-config', '--config', kind === 'empty-key' ? '=value' : 'key=', '--enable', 'goals', 'app-server'] : d1Malformed(kind)
+      const child = f.launch(args)
+      expect(child.status).not.toBe(0); expect(existsSync(f.execMarker)).toBe(false)
+      expect(f.trace()).toEqual([{ command: kind === 'tail' ? 'selector' : 'selector-helper', reason: 'unexpected-native-launch-argument' }])
+      expect(f.journal().map(row => row.outcome)).toEqual(kind === 'tail' ? [] : ['rejected-grammar'])
+      assertNoLeak({ journal: f.journal(), trace: f.trace(), files: writtenFile(f.root) })
+    } finally { f.cleanup() }
+  })
+test.each(['image', 'home', 'codex-home', 'native', 'selector-failure'])(
+  'd1 real wrapper propagates %s refusal without native exec', fault => {
+    const f = d1WrapperFixture(fault)
+    try {
+      const child = f.launch(d1Projection(d1Saved()))
+      expect(child.status).not.toBe(0); expect(existsSync(f.execMarker)).toBe(false)
+      expect(f.journal().map(row => row.outcome)).toEqual(fault === 'selector-failure' ? [] : ['rejected-guard'])
+      expect(f.trace()).toEqual(fault === 'selector-failure' ? [] : [{ command: 'selector-helper', reason: 'private-evidence-required' }])
+      assertNoLeak({ journal: f.journal(), trace: f.trace(), files: writtenFile(f.root) })
+    } finally { f.cleanup() }
+  })
+describe('d1 goal helper', () => {
+  const roots: string[] = []
+  afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
+  const api = botProof as any
+  test.each(['spawn', 'resume'])('accepts the real saved %s projection and preserves interactive grammar', kind => {
+    const saved = kind === 'resume' ? ['resume', 'fixture-session', ...d1Saved()] : d1Saved()
+    expect(saved).toContain('--disable=mentions_v2')
+    expect(verifyLaunchArguments(saved, 'codex78')).toEqual({ resume: kind === 'resume' })
+    const helper = d1Projection(saved), feature = helper.indexOf('mentions_v2')
+    expect(helper.slice(feature - 1, feature + 1)).toEqual(['--disable', 'mentions_v2'])
+    expect(api.verifyBotGoalHelperArguments(helper)).toBeUndefined()
+  })
+  test.each(D1_MALFORMED)('rejects %s with the complete closed error', async kind => {
+    const bad = d1Malformed(kind)
+    await expectCredentialSafeRefusal(() => api.verifyBotGoalHelperArguments(bad), 'unexpected-native-launch-argument')
+  })
+  test.each(['image', 'home', 'codex-home', 'native'])('keeps the %s guard and journals one closed refusal', async fault => {
+    const secret = fakeToken('', 'd1-guard'), rows: any[] = [], env = { SCENARIO_ROOT: '/tmp/fixture', HOME: '/tmp/fixture/home', CODEX_HOME: '/tmp/fixture/home/.codex' }
+    if (fault === 'home') { env.HOME = '/private/' + secret; env.CODEX_HOME = env.HOME + '/.codex' }
+    if (fault === 'codex-home') env.CODEX_HOME = '/private/' + secret
+    await expectCredentialSafeRefusal(() => api.selectBotGoalHelper(d1Projection(d1Saved()), {
+      image: fault !== 'image', env, containment() {},
+      verify() { if (fault === 'native') throw new Error(secret); return CODEX_NATIVE },
+      record(outcome: string) { rows.push({ outcome, at: 1000, instance: 'cscb_codex78' }) },
+    }), 'private-evidence-required')
+    expect(rows).toEqual([{ outcome: 'rejected-guard', at: 1000, instance: 'cscb_codex78' }]); assertNoLeak(rows)
+  })
+  test('malformed helper records only rejected-grammar and never verifies or selects native', async () => {
+    const rows: string[] = [], secret = fakeToken('', 'd1-bad-helper')
+    await expectCredentialSafeRefusal(() => api.selectBotGoalHelper(['--strict-config', 'resume', secret, '--enable', 'goals', 'app-server'], {
+      image: true, env: { SCENARIO_ROOT: '/tmp/fixture', HOME: '/tmp/fixture/home', CODEX_HOME: '/tmp/fixture/home/.codex' },
+      containment() {}, verify() { throw new Error('native must not be selected') }, record: (outcome: string) => rows.push(outcome),
+    }), 'unexpected-native-launch-argument')
+    expect(rows).toEqual(['rejected-grammar']); assertNoLeak(rows)
+  })
+  test.each(['key=value=', 'key==', 'key=a=b=c=', 'developer_instructions="ordinary" # trailing='])(
+    'd1 config value remains opaque after its first separator (%s)', value => {
+      expect(api.verifyBotGoalHelperArguments(['--strict-config', '--config', value, '--enable', 'goals', 'app-server'])).toBeUndefined()
+    })
+  test.each(['=value', 'key=', 'key'])('d1 refuses an empty key/value or missing separator (%s)', async value => {
+    await expectCredentialSafeRefusal(() => api.verifyBotGoalHelperArguments(['--strict-config', '--config', value, '--enable', 'goals', 'app-server']), 'unexpected-native-launch-argument')
+  })
+  const accepted = { outcome: 'helper-accepted', at: 1100, instance: 'cscb_codex78' }
+  test.each(['one','zero','two','rejected','late','pending','fresh','reuse','none'])(
+    'enforces the actual resume and no-helper windows (%s)', async kind => {
+      const events = kind === 'zero' || kind === 'none' ? [] : kind === 'two' ? [accepted, {...accepted, at:1150}]
+        : kind === 'rejected' ? [{...accepted,outcome:'rejected-guard'}] : kind === 'late' ? [{...accepted,at:1300}] : [accepted]
+      const launches = ['fresh','reuse'].includes(kind) ? [{at:1200, instance:'cscb_codex78',resume:false,session:null}]
+        : kind === 'none' ? [] : [{at:1200, instance:'cscb_codex78',resume:true,session:'fixture'}]
+      const invoke = () => api.verifyBotGoalHelperWindow(events, launches, 1000, 1400, kind === 'pending' ? 'pending' : 'waiting')
+      if (kind === 'one' || kind === 'none') { invoke(); assertNoLeak(events) }
+      else await expectCredentialSafeRefusal(invoke, 'transition-resume-missing')
+    })
+  test('retains only exact closed journal rows and rejects value-bearing extras', async () => {
+    expect(api.botGoalHelperJournal(JSON.stringify(accepted)+'\n')).toEqual([accepted])
+    const value = fakeToken('', 'd1-journal')
+    for (const row of [{...accepted,args:[value]},{...accepted,env:value},{...accepted,path:value},{...accepted,outcome:value}])
+      await expectCredentialSafeRefusal(() => api.botGoalHelperJournal(JSON.stringify(row)+'\n'), 'private-evidence-required')
+    assertNoLeak(api.botGoalHelperJournal(JSON.stringify(accepted)+'\n'))
+  })
+
+})
+
+// Exercise the actual helper selector with injected IO; no executable is run.
+test.each(['accepted', 'image', 'home', 'codex-home', 'native'])('d1 actual helper selector keeps verification and writes only closed facts (%s)', async fault => {
+  const source=readFileSync(join(import.meta.dir,'integration/fixtures/codex-bot-assertions.ts'),'utf8')
+  const body=source.match(/^async function selectGoalHelper\(\) \{[\s\S]*?^\}/m)![0]
+    .replace("await import('./codex-bot-records.ts')",'providedProof')
+    .replace("await import('../../real-agent/codex-guards.ts')",'providedGuard')
+    .replace("await import('../../real-agent/bot-failure-evidence.ts')",'providedBot')
+  const rows:any[]=[],writes:any[]=[],nativeChecks:string[]=[], helperArgs=d1Projection(d1Saved()), secret=fakeToken('', 'd1-selector-private')
+  helperArgs.splice(1,0,'--config','developer_instructions='+JSON.stringify(secret))
+  const guardModule=await import('./real-agent/codex-guards.ts')
+  const env={SCENARIO_ROOT:'/tmp/fixture',HOME:'/tmp/fixture/home',CODEX_HOME:'/tmp/fixture/home/.codex',TMUX_TMPDIR:'/tmp/fixture/tmux',CODEX_TEST_MODEL:model,PRIVATE:secret}
+  const run=new Function('providedProof','providedGuard','providedBot','process','existsSync','realpathSync','join','lstatSync','readFileSync','Date','Bun','appendFileSync',
+    new Bun.Transpiler({loader:'ts'}).transformSync(body+'; return selectGoalHelper()'))
+  const fsStat={isFile:()=>true,nlink:1,mode:0o700}
+  if (fault === 'home') { env.HOME = '/private/' + secret; env.CODEX_HOME = env.HOME + '/.codex' }
+  if (fault === 'codex-home') env.CODEX_HOME = '/private/' + secret
+  const invoke = () => run({...botProof, verifyCodeModeHost(){nativeChecks.push('host')}, recordBotGoalHelper(_root:string,outcome:string,at:number){rows.push({outcome,at,instance})}},
+    {...guardModule,verifyCodexInstall(){nativeChecks.push('install');return fault === 'native' ? undefined : {selected:CODEX_NATIVE}}},
+    {async botLoginRequest(_root:string,op:string){expect(op).toBe('selector')}},
+    {argv:['bun','observer','selector-helper',...helperArgs],env,stdout:{write(value:string){writes.push(value)}}},
+    ()=>fault !== 'image',(p:string)=>p,join,()=>fsStat,()=>Buffer.from('verified wrapper'),{now:()=>1000},{},()=>{writes.push('UNEXPECTED FILE WRITE')})
+  if (fault === 'accepted') await invoke()
+  else await expectCredentialSafeRefusal(invoke, 'private-evidence-required')
+  expect(nativeChecks).toEqual(fault === 'accepted' || fault === 'native' ? ['host','install'] : [])
+  expect(writes).toEqual(fault === 'accepted' ? [CODEX_NATIVE] : [])
+  expect(rows).toEqual([{outcome:fault === 'accepted' ? 'helper-accepted' : 'rejected-guard',at:1000,instance}]);assertNoLeak(rows)
+})
+
+test.each(['one','zero','two','late','rejected','pending','fresh'])(
+  'd1 actual observer parses the marked window and requires waiting (%s)', async kind => {
+    const f=transitionFixture('clean'), helper={outcome:'helper-accepted',at:1100,instance}
+    const helpers=kind==='zero'?[]:kind==='two'?[helper,helper]:[{...helper,...(kind==='late'?{at:1300}:{}),...(kind==='rejected'?{outcome:'rejected-grammar'}:{})}]
+    const launch={at:1200,instance,resume:kind!=='fresh',session:kind==='fresh'?null:session}
+    const mark={at:1000,helpers:botProof.transitionMark(Buffer.alloc(0)),selectors:botProof.transitionMark(Buffer.alloc(0))}
+    const branch=observationBranch('helper-check','startup-warnings')
+    const run=new Function('json','join','paths','args','row','proof','read','transitionFiles','Date',`return (async()=>{${branch}})()`)
+    const invoke=()=>run(()=>mark,join,{root:'/tmp/fixture'},['restart-clean'],async()=>({state:kind==='pending'?'pending':'waiting'}),botProof,
+      (path:string)=>path.endsWith(botProof.BOT_GOAL_HELPER_FILE)?jsonl(helpers):jsonl([launch]),{selectors:'selectors'},{now:()=>1400})
+    if(kind==='one') await invoke()
+    else await expectCredentialSafeRefusal(invoke,'transition-resume-missing')
+  })
+
+test('d1 actual leg invokes its helper assertion and a failed assertion defeats a passing body', () => {
+  const root=mkdtempSync(join(tmpdir(),'d1-leg-'))
+  try{
+    const source=readFileSync(join(import.meta.dir,'integration/lib/codex-bot-scenario.sh'),'utf8'),leg=source.match(/^bot_leg\(\) \{[\s\S]*?^\}/m)![0]
+    const child=spawnSync('bash',['-c',`set -euo pipefail
+${leg}
+bot_assert() { case "$1" in helper-mark) echo mark ;; helper-check) echo check; return 19 ;; leg) echo "leg $3" ;; esac; }
+bot_drain_failure() { :; }
+bot_retain_evidence() { :; }
+body() { echo body; }
+bot_leg restart-clean body
+`],{env:hostSafeChildEnv(root,{tools:['bash','sed']}),encoding:'utf8',timeout:3000})
+    expect(child.status).toBe(0);expect(child.stdout).toBe('mark\nbody\ncheck\nleg 19\n');assertNoLeak({stdout:child.stdout,stderr:child.stderr})
+  }finally{rmSync(root,{recursive:true,force:true})}
+})
+
+test.each(['ordinary','symlink','hardlink'])('d1 journal writer admits only an owned private regular file (%s)', async kind => {
+  const root=mkdtempSync(join(tmpdir(),'d1-journal-'))
+  try{
+    const file=join(root,botProof.BOT_GOAL_HELPER_FILE), target=join(root,'ordinary')
+    if(kind!=='ordinary'){
+      writeFileSync(target,'unchanged',{mode:0o600})
+      if(kind==='symlink') symlinkSync(target,file);else linkSync(target,file)
+      await expectCredentialSafeRefusal(()=>botProof.recordBotGoalHelper(root,'helper-accepted',1000),'private-evidence-required')
+      expect(readFileSync(target,'utf8')).toBe('unchanged')
+    }else{
+      botProof.recordBotGoalHelper(root,'helper-accepted',1000)
+      botProof.recordBotGoalHelper(root,'rejected-guard',2000)
+      expect(lstatSync(file).mode & 0o777).toBe(0o600)
+      expect(botProof.botGoalHelperJournal(readFileSync(file,'utf8'))).toEqual([{outcome:'helper-accepted',at:1000,instance},{outcome:'rejected-guard',at:2000,instance}])
+      assertNoLeak(writtenFile(root))
+    }
+  }finally{rmSync(root,{recursive:true,force:true})}
+})
+
+// A 500 ms producer delay outlasts the observed 145 ms iteration spin while
+// staying within the shell caller's existing 20 s readiness deadline.
+test.each([0, 500])('su whole run registers all eleven server starts (ready delay %i ms)', async readyDelayMs => {
+  const result = await replayCodexBotRun('success', { readyDelayMs })
+  expect(result.status, result.output).toBe(0)
+  expect(result.startupCalls.filter(row => row.mode === 'mark')).toHaveLength(11)
+  expect(result.startupCalls.filter(row => row.mode === 'register')).toHaveLength(11)
+  expect(result.ops.filter(row => row.refused)).toEqual([])
+  const order = ['', 'instructions-own', 'instructions-agent', 'instructions-agent', 'restart-server',
+    'restart-stop-start', 'restart-death', 'switch-claude', 'switch-claude', 'switch-codex', 'switch-codex']
+  expect(result.startupCalls.filter(row => row.mode === 'mark').map(row => row.leg)).toEqual(order.map(leg => leg || 'exit'))
+  expect(result.startupCalls.filter(row => row.mode === 'register').map(row => row.leg)).toEqual(order.map(leg => leg || 'exit'))
+  expect(result.startupWindows.map(window => window.agent)).toEqual(['codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'claude', 'claude', 'codex', 'codex'])
+  expect(result.startupWindows.every((window, i) => i === 0 || result.startupWindows[i - 1]!.until < window.since)).toBe(true)
+  assertNoLeak(result)
+
+}, CODEX_BOT_REPLAY_TIMEOUT_MS)
+
+test.each(['host', 'scratch'] as const)('su r1 connected %s replay validates actual startup through the lifecycle and host reader', async contracts => {
+  const result = await replayCodexBotRun('success', { contracts })
+  console.log('SU-R1 ' + JSON.stringify({ contracts, status: result.status, hostProof: result.hostProof,
+    firstRejectedCheckpoint: result.firstRejectedCheckpoint, origins: result.origins, bridgeOps: result.bridgeOps }))
+  expect(result.status).toBe(0)
+  expect(result.hostProof).toEqual({ ok: true, consumers: ['cscb_codex78'] })
+  expect(result.ops.filter(row => row.refused)).toEqual([])
+  expect(result.bridgeOps).toEqual(['activate', 'finish'])
+  expect(result.notifierBoots).toBe(11); expect(result.cleanedNotifiers).toBe(11)
+  expect(result.notifierRoots.every(path => !existsSync(path))).toBe(true)
+  expect(result.startupWindows).toHaveLength(11)
+  const contractsRead = result.authRecords.filter(line => line.startsWith('recorded: codex-auth-contract '))
+    .map(line => JSON.parse(line.slice('recorded: codex-auth-contract '.length)))
+  expect(contractsRead.slice(0, 7).map(row => row.checkpoint)).toEqual([
+    'prepare', 'before-activation', 'activation', 'prespawn', 'selector', 'postspawn', 'postspawn'])
+  expect(contractsRead.findIndex(row => row.checkpoint === 'startup-warnings')).toBeGreaterThan(6)
+  expect(contractsRead.filter(row => row.checkpoint === 'postspawn').map(row => [row.scratchConfigPresent, row.nativeSpawnRecorded]))
+    .toEqual([[contracts === 'scratch', false], [contracts === 'scratch', true]])
+  assertNoLeak(result)
+}, CODEX_BOT_REPLAY_TIMEOUT_MS)
+
+test('su r1 initial mark requires empty log and Slack prefixes before any start', () => {
+  const empty = Buffer.alloc(0), old = Buffer.from('prior-start\n')
+  expect(botProof.initialStartupMark(123, empty, empty)).toEqual({ since: 123, agent: 'codex',
+    log: botProof.transitionMark(empty), slack: botProof.transitionMark(empty) })
+  for (const [log, slack] of [[old, empty], [empty, old], [old, old]])
+    expect(() => botProof.initialStartupMark(123, log!, slack!)).toThrow('routing-expectations-missing')
 })

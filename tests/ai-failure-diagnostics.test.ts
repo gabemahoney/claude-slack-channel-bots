@@ -100,7 +100,7 @@ describe('diagnostic boundary', () => {
       stageFile(detector, layout.detector)
     } else if (layout === 'working') stageFile(detector)
     else if (broken[layout] !== undefined) stageFile(detector, broken[layout])
-    for (const name of ['ai-mismatch-diagnostics', 'ai-fixture-audit', 'native-task-notification', 'codex-failure-snapshot', 'codex-failure'])
+    for (const name of ['ai-mismatch-diagnostics', 'ai-fixture-audit', 'native-task-notification', 'codex-failure-snapshot', 'codex-delivery-diagnostics', 'codex-failure', 'codex-bot-catalogue'])
       stageFile('tests/real-agent/' + name + '.ts')
     stageFile('tests/fixtures/claude-covered-versions.ts')
     stageFile('tests/integration/fixtures/transcript-receipts.ts')

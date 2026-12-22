@@ -5,9 +5,10 @@ import type * as CredentialText from '../../ci-live/lib/credential-text.ts'
 import type { TranscriptEntry } from '../integration/fixtures/transcript-receipts.ts'
 import { claudeWakePrefix, claudeWakeSuffix, claudeWakeEvent, coveredBatchSlotCount } from '../integration/fixtures/transcript-receipts.ts'
 import { taskNotificationFields } from './native-task-notification.ts'
-import { CODEX_FAILURE_MODES, readCodexFailureSnapshot } from './codex-failure-snapshot.ts'
+import { CODEX_FAILURE_MODES, readCodexFailureSnapshot, projectCodexFailureSnapshot, projectCodexScanProbe, checkCodexFailureSnapshotScope } from './codex-failure-snapshot.ts'
 
-class DetectorFault extends Error {}
+export class DetectorFault extends Error {}
+export const isCredentialDetectorFault = (error: unknown): boolean => error instanceof DetectorFault
 
 // The AD gate runs Test 0's busy-proof assertions with only tests/ staged.
 // Load on demand and keep detector failures distinct from missing evidence.
@@ -300,6 +301,22 @@ export function claudeFailureRecords(journal: any[], entries: TranscriptEntry[],
 
 function emitRecord(record: object, emit: (line: string) => void) {
   emit(checkedDiagnosticText(AI_FAILURE_PREFIX + scrubDiagnosticText(JSON.stringify(record))))
+}
+/** A closed event can precede login completion; richer evidence still waits
+ * for certification. Refuse unsafe fields rather than redact a proof record. */
+export function emitCodexFailureSnapshot(scenario: string, snapshot: unknown, emit: (line: string) => void = console.log) {
+  if (scenario !== 'test-41-fmk-real-codex' && scenario !== 'test-78-fmk-real-codex-bot') throw new Error('Invalid snapshot scope')
+  const value = projectCodexFailureSnapshot(snapshot)
+  checkCodexFailureSnapshotScope(scenario, value)
+  const line = checkedDiagnosticText(AI_FAILURE_PREFIX + JSON.stringify({ scenario, trial: '', agent: 'codex',
+    event: 'codex-failure-snapshot', snapshot: value }))
+  emit(line)
+}
+/** A clean probe is evidence of a scan, never an assertion failure. */
+export function emitCodexScanProbe(scenario: string, probe: unknown, emit: (line: string) => void = console.log) {
+  if (scenario !== 'test-78-fmk-real-codex-bot') throw new Error('Invalid snapshot scope')
+  const value = projectCodexScanProbe(probe)
+  emit(checkedDiagnosticText(AI_FAILURE_PREFIX + JSON.stringify({ scenario, trial: '', agent: 'codex', event: 'codex-scan-probe', probe: value })))
 }
 export function emitFailureEvidence(scope: Record<string, unknown>, records: unknown[], emit = console.log) {
   emitRecord({ ...scope, event: 'failure', records: records.length }, emit)

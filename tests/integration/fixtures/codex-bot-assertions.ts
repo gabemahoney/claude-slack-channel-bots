@@ -7,63 +7,151 @@ import { createServer } from 'node:net'
 /** Only this owner spans the short-lived selector and assertion CLIs. It
  * serializes checks, never sends credentials and releases no partial output. */
 function createBotOwner(lifecycle: ReturnType<typeof import('../../real-agent/codex-guards.ts').createScratchCodexLifecycle>,
-    instance: string, authority: string, publish: (passed: boolean) => void, retain: (args: string[], stopped: () => void) => Promise<void>) {
+    instance: string, authority: string, publish: (passed: boolean) => void, retain: (args: string[], stopped: () => void, probe?: boolean) => Promise<void>,
+    reportFailure: (operation: string, boundary?: 'failure', origin?: null, count?: null, failedLeg?: boolean) => void = () => {},
+    failureOrigin: ((origin: import('../../real-agent/codex-failure-snapshot.ts').CodexFailureOrigin, operation?: string) => void) & { context?(operation: string | null): void } = () => {}) {
   let prepared = false, active = false, launched = false, stopped = false, terminal = false, closed = false
-  const refuse = () => { throw new Error('private-evidence-required') }
+  let handling: import('../../real-agent/codex-failure-snapshot.ts').CodexFailureOrigin = 'owner-handler-other'
+  const refuse = (site: typeof handling = 'owner-handler-other') => { handling = site; throw new Error('private-evidence-required') }
+  const lifecycleCall = async (op: string, call: () => unknown) => {
+    handling = 'owner-handler-lifecycle'
+    failureOrigin.context?.(op)
+    try { return await call() } finally { failureOrigin.context?.(null) }
+  }
   return async (op: string, args: string[]) => {
-    if (closed) return refuse()
-    if (['server-stopped', 'finish', 'abort'].includes(op) && (args.length !== 1 || args[0] !== authority)) return refuse()
-    if (op === 'prepare' && !prepared) {
-      lifecycle.absent()
-      prepared = true
-    } else if (op === 'watch-launch' && prepared && !active) {
-      await lifecycle.activate()
-      active = true
-      await lifecycle.beforeSpawn()
-    } else if (!active) return refuse()
-    else if (op === 'launched' && !launched) {
-      await lifecycle.afterSpawn(instance)
-      launched = true
-    } else if (op === 'finish' || op === 'abort') {
-      closed = true
-      await lifecycle.finish(() => stopped && terminal)
-      if (op === 'finish' && !launched) return refuse()
-      publish(op === 'finish')
-    } else {
-      if (stopped && op === 'selector') return refuse()
-      await lifecycle.observe(op)
-      if (op === 'server-stopped') stopped = true
-      if (op === 'terminal' && stopped) terminal = true
-      if (op === 'retain') await retain(args, () => { if (stopped) terminal = true })
+    try {
+      handling = 'owner-handler-other'
+      if (op === 'failure-snapshot') { reportFailure(args[0] ?? 'unknown', 'failure', null, null, args[1] === 'leg'); return }
+      if (closed) return refuse('owner-handler-closed')
+      if (['server-stopped', 'finish', 'abort'].includes(op) && (args.length !== 1 || args[0] !== authority)) return refuse('owner-handler-authority')
+      if (op === 'prepare' && !prepared) {
+        await lifecycleCall(op, () => lifecycle.absent())
+        prepared = true
+      } else if (op === 'watch-launch' && prepared && !active) {
+        await lifecycleCall(op, () => lifecycle.activate())
+        active = true
+        await lifecycleCall(op, () => lifecycle.beforeSpawn())
+      } else if (!active) return refuse('owner-handler-inactive')
+      else if (op === 'launched' && !launched) {
+        await lifecycleCall(op, () => lifecycle.afterSpawn(instance))
+        launched = true
+      } else if (op === 'finish' || op === 'abort') {
+        if (op === 'abort') reportFailure('gate')
+        closed = true
+        await lifecycleCall(op, () => lifecycle.finish(() => stopped && terminal))
+        if (op === 'finish' && !launched) return refuse()
+        handling = 'owner-handler-publication'
+        publish(op === 'finish')
+      } else {
+        if (stopped && op === 'selector') return refuse('owner-handler-stopped-selector')
+        await lifecycleCall(op, () => lifecycle.observe(op))
+        if (op === 'server-stopped') stopped = true
+        if (op === 'terminal' && stopped) terminal = true
+        if (op === 'retain' || op === 'scan-probe') {
+          handling = 'owner-handler-retention'
+          await retain(args, () => { if (stopped) terminal = true }, op === 'scan-probe')
+        }
+      }
+    } catch (error) {
+      failureOrigin(handling, op)
+      reportFailure(['finish', 'abort', 'server-stopped', 'retain'].includes(op) ? op : args[0] ?? op)
+      throw error
     }
   }
 }
 
-function serveBotLogin(root: string, handle: (op: string, args: string[]) => Promise<void>, refuse: () => Promise<never>) {
-  let queue = Promise.resolve()
+function botFailureMode(operation: string) {
+  if (['start', 'prepare', 'watch-launch', 'launched', 'selector'].includes(operation)) return 'start'
+  if (['recover', 'recovery-mark', 'recovery-stopped', 'recovery-restarted', 'mcp-recovery'].includes(operation)
+    || /^(?:restart-|switch-|instructions-)/.test(operation)) return 'recover'
+  if (['gate', 'abort', 'finish', 'final', 'server-stopped', 'usage', 'guard', 'n3'].includes(operation)) return 'gate'
+  if (['deliver', 'delivery-strict', 'delivery-open', 'tools', 'files', 'relay-allow', 'relay-deny', 'question',
+    'schedule-interject', 'reminder', 'reminder-opt-out', 'reply', 'receipt'].includes(operation)) return 'deliver'
+  return 'observe'
+}
+
+function serveBotLogin(root: string, handle: (op: string, args: string[]) => Promise<void>, refuse: () => Promise<never>,
+    reportFailure: (operation: string) => void = () => {}, failureOrigin: () => void = () => {}) {
+  let queue = Promise.resolve(), failed = false
+  let failure: Promise<void> | undefined
+  const sockets = new Set<import('node:net').Socket>()
+  const fail = (operation: string): Promise<void> => {
+    if (failed) return failure ?? Promise.resolve()
+    failed = true
+    reportFailure(operation)
+    process.exitCode = 1
+    try { server.close() } catch { /* a failed listener may not have started */ }
+    failure = (async () => {
+      failureOrigin()
+      try { await refuse() } catch { /* never acknowledge an uncertain finish */ }
+      try { console.log('FAIL: codex-bot login verification failed') }
+      finally {
+        for (const socket of sockets) socket.destroy()
+        sockets.clear()
+      }
+    })()
+    return failure
+  }
   const server = createServer({ allowHalfOpen: true }, socket => {
+    if (failed) { socket.destroy(); return }
+    sockets.add(socket)
     let text = ''
-    socket.setTimeout(60000, () => socket.destroy())
-    socket.on('error', () => socket.destroy())
-    socket.on('data', chunk => { text += chunk; if (text.length > 4096) socket.destroy() })
+    socket.setTimeout(60000, () => { void fail('observe') })
+    socket.on('close', () => sockets.delete(socket))
+    socket.on('error', () => { void fail('observe') })
+    socket.on('data', chunk => {
+      if (failed) return
+      text += chunk
+      if (Buffer.byteLength(text) > 4096) void fail('observe')
+    })
     socket.on('end', () => {
       queue = queue.then(async () => {
+        if (failed) return
         const parts = JSON.parse(text)
         if (!Array.isArray(parts) || !parts.every(x => typeof x === 'string') || !/^[a-z0-9-]{1,64}$/.test(parts[0])) throw new Error()
         const [op, ...args] = parts
         await handle(op, args)
+        if (failed) return
         if (op === 'finish' || op === 'abort') server.close()
         socket.end('ok')
-      }).catch(async () => {
-        server.close()
-        try { await refuse() } catch { /* never acknowledge an uncertain finish */ }
-        socket.destroy()
-        console.log('FAIL: codex-bot login verification failed')
-        process.exitCode = 1
-      })
+      }).catch(() => fail('observe'))
     })
   })
-  server.listen(join(root, 'login.sock'), () => writeFileSync(join(root, 'login-ready'), '', { flag: 'wx', mode: 0o600 }))
+  server.on?.('error', () => { void fail('start') })
+  server.listen(join(root, 'login.sock'), () => {
+    try { writeFileSync(join(root, 'login-ready'), '', { flag: 'wx', mode: 0o600 }) }
+    catch { void fail('start') }
+  })
+}
+
+async function selectGoalHelper() {
+  const proof = await import('./codex-bot-records.ts')
+  const guard = await import('../../real-agent/codex-guards.ts')
+  let paths: ReturnType<typeof guard.codexContainment>
+  const selected = await proof.selectBotGoalHelper(process.argv.slice(3), {
+    image: existsSync('/etc/cscb-ci-image'), env: process.env,
+    containment() {
+      paths = guard.codexContainment(process.env, realpathSync)
+      const pkg = realpathSync(process.env.CSCB_PKG_DIR ?? '/test-repo/node_modules/claude-slack-channel-bots')
+      proof.requireEvidence(guard.under('/test-repo/node_modules', pkg), 'packed-package-required')
+    },
+    async verify() {
+      const bot = await import('../../real-agent/bot-failure-evidence.ts')
+      await bot.botLoginRequest(paths.root, 'selector', [process.env.BOT_FAILURE_PHASE ?? 'selector'])
+      const selector = join(paths.root, 'bin/codex-bot-native'), stat = lstatSync(selector)
+      proof.requireEvidence(realpathSync(selector) === selector && stat.isFile() && stat.nlink === 1
+        && (stat.mode & 0o777) === 0o700 && readFileSync(selector).equals(readFileSync('/tests/integration/fixtures/codex-bot-native.sh')), 'native-version-mismatch')
+      proof.verifyCodeModeHost(join(guard.CODEX_NATIVE, '..', 'bin', 'codex-code-mode-host'))
+      const install = guard.verifyCodexInstall(argv => Bun.spawnSync(argv, {
+        stdin: 'ignore', stdout: 'pipe', stderr: 'ignore', env: { PATH: '/usr/bin:/bin' },
+      }))
+      proof.requireEvidence(install, 'native-version-mismatch')
+      return install.selected
+    },
+    record(outcome) { proof.recordBotGoalHelper(process.env.SCENARIO_ROOT, outcome, Date.now()) },
+  })
+  // No selector, Bot start or launch record is written for a helper.
+  process.stdout.write(selected)
 }
 
 async function main() {
@@ -75,6 +163,9 @@ async function main() {
   const command = process.argv[2], args = process.argv.slice(3)
   const dir = join(paths.root, 'codex-bot'), home = join(paths.home, '.codex'), state = process.env.SLACK_STATE_DIR!
   const key = 'codex78', instance = `cscb_${key}`, work = join(paths.root, 'work', key)
+  const bot = await import('../../real-agent/bot-failure-evidence.ts')
+  if (command === 'failure-snapshot') return bot.botLoginRequest(paths.root, command, [args[0] ?? 'unknown'])
+  if (command === 'leg' && args[1] !== '0') await bot.botLoginRequest(paths.root, 'failure-snapshot', [process.env.BOT_FAILURE_PHASE ?? 'unknown', 'leg'])
   if (!state || !guard.under(paths.root, realpathSync(state))) throw new Error('state-not-private')
   const privateDir = (path: string) => {
     mkdirSync(path, { recursive: true, mode: 0o700 }); chmodSync(path, 0o700)
@@ -94,8 +185,23 @@ async function main() {
     return bytes.split('\n').filter(Boolean).map(line => JSON.parse(line))
   }
   const save = (name: string, value: unknown) => writeFileSync(join(dir, name), JSON.stringify(value), { mode: 0o600 })
-  const bot = await import('../../real-agent/bot-failure-evidence.ts')
-  const check = (op: string) => bot.botLoginRequest(paths.root, op)
+  const snapshot = await import('../../real-agent/codex-failure-snapshot.ts')
+  const diagnostics = await import('../../real-agent/ai-failure-diagnostics.ts')
+  const factsFile = join(paths.root, 'bot-failure-facts.json')
+  const facts = () => {
+    try { lstatSync(factsFile) }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { row: null, rollout: null }
+      throw error
+    }
+    return json(factsFile)
+  }
+  const rememberFacts = (patch: object) => {
+    try { writeFileSync(factsFile, JSON.stringify({ ...facts(), ...patch }), { mode: 0o600 }) }
+    catch { /* diagnostics must never change an assertion's result */ }
+  }
+  if (command !== 'serve-login') rememberFacts({ phase: process.env.BOT_FAILURE_PHASE ?? 'start', leg: process.env.BOT_DIAGNOSTIC_LEG ?? null })
+  const check = (op: string) => bot.botLoginRequest(paths.root, op, [process.env.BOT_FAILURE_PHASE ?? op])
   const authority = () => {
     const value = readFileSync(0, 'utf8').trim()
     if (!/^[a-f0-9-]{36}$/.test(value)) throw new Error('private-evidence-required')
@@ -109,37 +215,171 @@ async function main() {
         || lines.some(line => line.includes('Process outlived kill'))) throw new Error('stop-start-bots-not-stopped')
   }
   if (command === 'serve-login') {
+    const captureProof = await import('./codex-bot-records.ts')
     const { checkCodexScratchConfigKeys } = await import(join(pkg, 'src/codex-config-keys.ts'))
     const { requestCodexLogin, observeCodexLogin } = await import('../../../ci-live/lib/codex-login-bridge.ts')
     const scan = guard.createCodexScan(), checks: string[] = []
+    const reportFailure = (() => {
+      let first: ReturnType<typeof snapshot.projectCodexFailureSnapshot> | undefined, attempted = false
+      let retentionFailureClass: import('../../real-agent/codex-bot-catalogue.ts').BotRetentionFailureClass | null = null
+      let probeReason: 'credential-probe-match' | 'credential-probe-unavailable' | undefined
+      const seen = new Set<string>()
+      const report = (operation: string, boundary: 'failure' | 'bridge-fail' | 'capture' = 'failure',
+          origin: import('../../real-agent/codex-failure-snapshot.ts').CodexFailureOrigin | null = null,
+          captureCount: number | null = null, failedLeg = false, ownerOp: import('../../real-agent/codex-failure-snapshot.ts').CodexOwnerOperation | null = null) => {
+        if (seen.has(boundary) || boundary === 'failure' && attempted || boundary === 'capture' && !first) return
+        seen.add(boundary)
+        try {
+          if (!attempted) {
+            attempted = true
+            const known = facts(), hasPopulation = Object.hasOwn(known, 'population')
+            const phase = hasPopulation ? known.populationLeg === 'exit' ? 'routing' : known.populationLeg
+              : ['finish', 'abort', 'gate', 'server-stopped', 'usage', 'guard', 'retain', 'lifecycle'].includes(operation)
+                ? known.phase ?? (operation === 'lifecycle' ? 'start' : operation) : operation
+            let leg = null, botReason = null
+            const currentLeg = hasPopulation ? known.populationLeg : failedLeg ? operation : known.leg
+            if (currentLeg !== undefined && currentLeg !== null && currentLeg !== 'exit') {
+              // Return the catalogue entry, never an argument or arbitrary log text.
+              leg = captureProof.BOT_LEGS.find(name => name === currentLeg) ?? null
+              if (leg === null) throw new Error('unknown-leg')
+              let reasons = ''
+              try { reasons = read(join(paths.root, `bot-reasons-${leg}.log`)).toString('utf8') }
+              catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+              // Validate raw values before the shared resolver can map an
+              // unknown value to its fixed fallback, even in a resolved poll.
+              for (const line of reasons.split('\n')) {
+                if (!line) continue
+                const tab = line.indexOf('\t')
+                const outcome = tab > 0 && captureProof.BOT_POLL_ID.test(line.slice(0, tab)) ? line.slice(tab + 1) : line
+                if (outcome !== 'ok' && captureProof.botReasonLiteral(outcome) !== outcome) throw new Error('private-evidence-required')
+              }
+              const reason = captureProof.botAssertionState(reasons).selected?.reason
+              botReason = hasPopulation ? known.populationReason ?? 'unexpected-output-count' : reason ?? probeReason ?? captureProof.BOT_UNKNOWN_REASON
+            }
+            const population = hasPopulation ? snapshot.projectBotOutputPopulation(known.population, botReason !== 'unexpected-output-count') : null
+            first = snapshot.projectCodexFailureSnapshot({ version: 6, ownerOp: null, mode: botFailureMode(phase),
+              failure: { errorClass: 'other', reason: 'unclassified-harness-error', detail: {} }, row: known.row, rollout: known.rollout,
+              leg, botReason, boundary: 'failure', origin: null, captureCount: null,
+              outputCount: population?.outputCount ?? null, expectedOutputCount: population?.expectedOutputCount ?? null,
+              outputBreakdown: population?.outputBreakdown ?? null, retentionFailureClass: null,
+              ...(scan.refusal?.() ?? snapshot.emptyBotScanFacts()), ...scan.diagnostics() })
+          }
+          if (!first) return
+          diagnostics.emitCodexFailureSnapshot('test-78-fmk-real-codex-bot', { ...first, boundary, origin, captureCount,
+            ownerOp: boundary === 'bridge-fail' && origin?.startsWith('owner-handler-') ? snapshot.codexOwnerOperation(ownerOp) : null,
+            ...(scan.refusal?.() ?? snapshot.emptyBotScanFacts()), ...scan.diagnostics(),
+            retentionFailureClass: boundary === 'bridge-fail' && origin === 'owner-handler-retention' ? retentionFailureClass ?? 'unknown' : null }, line => console.log(line))
+        } catch { /* unsafe or unreadable facts never cross the boundary */ }
+      }
+      return Object.assign(report, {
+        retentionFailure(kind: import('../../real-agent/codex-bot-catalogue.ts').BotRetentionFailureClass) { retentionFailureClass ??= kind },
+        probeFailure(reason: typeof probeReason) { probeReason ??= reason; report('delivery-strict', 'failure', null, null, true) },
+      })
+    })()
+    const requestWithFailureSnapshot = (() => {
+      let origin: import('../../real-agent/codex-failure-snapshot.ts').CodexFailureOrigin = 'lifecycle-reject'
+      let ownerOp: import('../../real-agent/codex-failure-snapshot.ts').CodexOwnerOperation | null = null, context: typeof ownerOp = null
+      const request: typeof requestCodexLogin = (...args) => {
+        if (args[1] === 'fail') reportFailure('lifecycle', 'bridge-fail',
+          origin === 'lifecycle-reject' && context !== null ? 'owner-handler-lifecycle' : origin, null, false,
+          origin === 'lifecycle-reject' ? context : ownerOp)
+        if (args[1] === 'finish') {
+          const stopped = args[3]
+          args[3] = () => {
+            try { const confirmed = stopped?.() === true; if (!confirmed) origin = 'finish-refused'; return confirmed }
+            catch (error) { origin = 'finish-refused'; throw error }
+          }
+        }
+        return requestCodexLogin(...args)
+      }
+      return Object.assign(request, { origin: Object.assign((value: typeof origin, operation?: string) => {
+        if (origin === 'lifecycle-reject') {
+          origin = value
+          ownerOp = value.startsWith('owner-handler-') ? snapshot.codexOwnerOperation(operation) : null
+        }
+      }, { context(operation: string | null) { context = operation === null ? null : snapshot.codexOwnerOperation(operation) } }) })
+    })()
+    const observeWithFailureSnapshot = (root: string, home: string) => observeCodexLogin(root, home, (...args) => {
+      if (args[1] === 'fail') requestWithFailureSnapshot.origin('observer')
+      return requestWithFailureSnapshot(...args)
+    })
     if (paths.model !== 'gpt-6.1-sol') throw new Error('native-version-mismatch')
-    try { scan.collect(await observeCodexLogin('/tmp', guard.CODEX_AUTH_MOUNT)) } catch { throw new Error('login-mount-required') }
+    try { scan.collect(await observeWithFailureSnapshot('/tmp', guard.CODEX_AUTH_MOUNT)) }
+    catch {
+      scan.invalidate()
+      reportFailure('start')
+      console.error(`FAIL: codex-bot ${captureProof.botEvidenceFailureReason(new Error('login-mount-required'))}`)
+      process.exitCode = 1
+      return
+    }
     const lifecycle = guard.createScratchCodexLifecycle({ root: paths.root, home, stateDir: dir, scan,
       consumer: () => `test-78-fmk-real-codex-bot.sh:0:${instance}`,
-      request: requestCodexLogin, receiptInstance: instance, observeLogin: observeCodexLogin, hostProjection: process.env.CODEX_HOST_CONFIG_KEYS,
+      request: requestWithFailureSnapshot, receiptInstance: instance, observeLogin: observeWithFailureSnapshot, hostProjection: process.env.CODEX_HOST_CONFIG_KEYS,
       checkConfigKeys: checkCodexScratchConfigKeys, onCheck: (checkpoint, contract) =>
         checks.push(`recorded: codex-auth-contract ${JSON.stringify({ checkpoint, instance, ...contract })}`) })
     const pending = new Map<string, Map<string, string>>()
     const publish = (passed: boolean) => {
-      for (const b of json(join(dir, 'bindings.json'))) scan.check(guard.readCodexCapture(home, b.path))
-      const raw = read(join(paths.root, 'bot-output.log'))
-      scan.check(raw)
-      const output = [raw.toString('utf8'), ...checks, ...guard.loginSummary('test-78-fmk-real-codex-bot.sh', 0),
-        passed ? 'PASS: test-78-fmk-real-codex-bot' : 'FAIL: codex-bot scenario failed'].join('\n') + '\n'
-      scan.check(output)
-      bot.exportBotEvidence(pending, scan.check)
-      process.stdout.write(output)
+      try {
+        for (const b of json(join(dir, 'bindings.json'))) scan.check(guard.readCodexCapture(home, b.path, scan.check))
+        const raw = read(join(paths.root, 'bot-output.log'))
+        scan.check(raw)
+        const output = [raw.toString('utf8'), ...checks, ...guard.loginSummary('test-78-fmk-real-codex-bot.sh', 0),
+          passed ? 'PASS: test-78-fmk-real-codex-bot' : 'FAIL: codex-bot scenario failed'].join('\n') + '\n'
+        scan.check(output)
+        // finish() has retired the native writer, removed the regular-file login
+        // and certified export. Collect from authoritative AD checkpoints even
+        // when the receipt oracle or a later scenario assertion failed.
+        const checkpoints = captureProof.botStarts().flatMap(start => {
+          try { return [json(join(paths.root, `bot-capture-${start.kind}.json`))] } catch { return [] }
+        })
+        const capture = captureProof.collectBotReceiptCaptures(checkpoints,
+          path => guard.readCodexCapture(home, path, scan.check), scan.check, Date.now())
+        reportFailure('finish', 'capture', null, capture.captures.length)
+        const captureText = JSON.stringify({ ...capture, nativeVerdict: passed ? 'PASS' : 'FAIL' }) + '\n'
+        scan.check(captureText)
+        mkdirSync('/test-results/test-78-fmk-real-codex-bot.sh.evidence', { recursive: true, mode: 0o700 })
+        pending.set('/test-results/test-78-fmk-real-codex-bot.sh.evidence/receipt-capture',
+          new Map([['receipts.json', captureText]]))
+        bot.exportBotEvidence(pending, scan.check)
+        process.stdout.write(output)
+      } catch (error) {
+        try { scan.check('') } catch { requestWithFailureSnapshot.origin('publication-scan') }
+        throw error
+      }
     }
-    const owner = createBotOwner(lifecycle, instance, authority(), publish, async (args, stopped) => {
-      const files = new Map<string, string>()
-      const result = await bot.stageBotEvidence(paths, args, scan.check, (name, text) => files.set(name, text), stopped)
-      if (result.incomplete) checks.push('recorded: codex-bot failure evidence incomplete')
-      pending.set(args[1]!, files)
-    })
-    serveBotLogin(paths.root, owner, lifecycle.reject)
+    const owner = createBotOwner(lifecycle, instance, authority(), publish, async (args, stopped, probe) => {
+      let staging = false
+      try {
+        if (probe) {
+          staging = true
+          await bot.stageBotEvidence(paths, args, scan.check, () => { throw new Error() }, stopped,
+            reportFailure.retentionFailure, true)
+          diagnostics.emitCodexScanProbe('test-78-fmk-real-codex-bot', { version: 6, leg: 'delivery-strict', scanProbe: 'clean', ...scan.diagnostics() })
+          return
+        }
+        const files = new Map<string, string>()
+        staging = true
+        const result = await bot.stageBotEvidence(paths, args, scan.check, (name, text) => files.set(name, text), stopped, reportFailure.retentionFailure)
+        staging = false
+        if (result.incomplete) checks.push('recorded: codex-bot failure evidence incomplete')
+        pending.set(args[1]!, files)
+      } catch (error) {
+        reportFailure.retentionFailure(staging ? 'unknown' : 'owner-bookkeeping')
+        if (probe) {
+          const reason = scan.refusal() ? 'credential-probe-match' : 'credential-probe-unavailable'
+          reportFailure.probeFailure(reason)
+          // Closed facts retain the cause class; no private exception escapes.
+          throw new Error(reason)
+        }
+        throw error
+      }
+    }, reportFailure, requestWithFailureSnapshot.origin)
+    serveBotLogin(paths.root, owner, lifecycle.reject, reportFailure, () => requestWithFailureSnapshot.origin('owner-handler-other'))
     return
   }
   if (['finish', 'abort', 'server-stopped'].includes(command!)) return bot.botLoginRequest(paths.root, command!, [authority()])
+  if (command === 'scan-probe') return bot.botLoginRequest(paths.root, command, ['', '/test-results/test-78-fmk-real-codex-bot.sh.evidence/delivery-strict',
+    state, join(paths.home, '.config/agent-director/bin/agent-director-shim.log'), args[0]!, args[1]!])
   await check(command!)
   const proof: typeof import('./codex-bot-records.ts') = await import('./codex-bot-records.ts')
   let observedJournal: any[] | undefined
@@ -152,6 +392,29 @@ async function main() {
     }
     const { CODEX_PROFILE, CLAUDE_PROFILE } = await import(join(pkg, 'src/agent-profiles.ts'))
     const parse = CODEX_PROFILE.deliveryTranscript.parseRecord
+    const readNative = (binding: import('./codex-bot-records.ts').NativeBinding) => {
+      const result = proof.nativeRecords(binding, parse), records = result.rollout.records, last = records.at(-1)
+      rememberFacts({ rollout: { size: result.rollout.size, incomplete: result.rollout.incomplete, recordCount: records.length,
+        lastRecordKind: last ? snapshot.codexRecordKind(last.kind) : null, lastRecordOffset: last?.offset ?? null } })
+      return result
+    }
+    const { runPersonaStorageCheck } = await import(join(pkg, 'src/jsonl-persistence-check.ts'))
+    const { formatPersonaNotice } = await import(join(pkg, 'src/persona-notifier.ts'))
+    const startupPersona = (label: string, agent: 'codex' | 'claude' = 'codex') => {
+      proof.requireEvidence(label === key || label === 'peer78', 'private-evidence-required')
+      return { name: label, key: label, agent: label === key ? agent : 'claude',
+        ...(label === key && agent === 'codex' ? { codex_home: join(paths.home, '.codex') } : { claude_config_dir: join(paths.home, '.claude') }) }
+    }
+    const warningBody = (label: string, agent: 'codex' | 'claude' = 'codex') => {
+      let body: string | undefined
+      const persona = startupPersona(label, agent)
+      runPersonaStorageCheck(persona, (_key: string, text: string) => { body = text }, {
+        home: paths.home, readMountinfo: () => `42 23 0:42 / ${paths.home} rw - tmpfs fixture rw\n`, recordStartupError() {},
+      })
+      proof.requireEvidence(typeof body === 'string', 'private-evidence-required')
+      return formatPersonaNotice(persona, body)
+    }
+    const privateOutputs = () => proof.privateSlackOutputs(json(join(dir, 'outputs.json')), warningBody)
     const permissionActions = () => import(join(pkg, 'src/permission-action-id.ts'))
     // Raw requests and action IDs stay outside the retained codex-bot tree.
     const toolRequests = join(paths.root, 'bot-tool-requests.json')
@@ -169,6 +432,8 @@ async function main() {
     }
     const row = async (id = instance) => {
       const value = await ad('get', '--instance-id', id)
+      if (id === instance) rememberFacts({ row: snapshot.projectCodexRowSummary(value, instance, work),
+        ...(value.agent === 'codex' ? {} : { rollout: null }) })
       proof.requireEvidence(value.instance_id === id && (id !== instance || value.cwd === work), 'ad-row-binding-invalid')
       return value
     }
@@ -178,13 +443,13 @@ async function main() {
       const file = join(dir, 'bindings.json'), bindings: any[] = existsSync(file) ? json(file) : []
       const previous = bindings.find(b => b.session === value.session_id)
       if (previous && (previous.path !== value.jsonl_path || previous.instance !== value.instance_id)) throw new Error('native-binding-changed')
-      if (!previous) bindings.push({ instance: value.instance_id, session: value.session_id, path: value.jsonl_path })
+      if (!previous) { bindings.push({ instance: value.instance_id, session: value.session_id, path: value.jsonl_path }); rememberFacts({ rollout: null }) }
       save('bindings.json', bindings)
     }
     const switchTakes = (rows: any[]) => {
       const bindings = json(join(dir, 'bindings.json'))
       const takes: import('./codex-bot-records.ts').NativeTake[] = bindings.flatMap((b: any) =>
-        proof.nativeRecords({ ...b, bytes: guard.readCodexCapture(home, b.path) }, parse).takes)
+        readNative({ ...b, bytes: guard.readCodexCapture(home, b.path) }).takes)
       for (const value of rows.filter(r => r.agent === 'claude')) {
         proof.requireEvidence(value.instance_id === instance && value.cwd === work
           && guard.under(join(paths.home, '.claude', 'projects'), value.jsonl_path), 'switch-stub-binding-invalid')
@@ -242,8 +507,12 @@ async function main() {
     }
     const expectReply = (item: any, complete: { receiptAt: number; at: number }, text: string, thread: string | null = item.ts) =>
       expectOutput({ method: 'chat.postMessage', label: key, channel: item.channel, thread, text, since: complete.receiptAt, until: complete.at })
+    const rememberPopulation = (population: import('../../real-agent/codex-bot-catalogue.ts').BotOutputPopulation, populationReason: string) => {
+        // One immutable observation, from the exact failing oracle inputs.
+        if (!Object.hasOwn(facts(), 'population')) rememberFacts({ population, populationReason, populationLeg: process.env.BOT_DIAGNOSTIC_LEG })
+    }
     const checkRouting = () => proof.verifyRouting(Object.fromEntries(['codex78', 'peer78'].map(k => [k, k === key ? ownJournal() : receipts.receiptJournal(state, k)])),
-      slack(), json(join(dir, 'inputs.json')), json(join(dir, 'outputs.json')))
+      slack(), json(join(dir, 'inputs.json')), privateOutputs(), rememberPopulation)
     const target = (journal: any[], ts: string) => {
       const items = journal.filter(r => r.kind === 'accepted' && !r.compact && r.ts === ts)
       proof.requireEvidence(items.length === 1, 'exact-input-missing'); return items[0]
@@ -252,7 +521,7 @@ async function main() {
       proof.requireEvidence(complete, 'own-turn-missing')
       const binding = bindings.find(b => b.session === complete.session)
       proof.requireEvidence(binding, 'own-turn-binding-missing')
-      return proof.nativeRecords(binding, parse).raw.filter(r => r.offset > complete.startOffset && r.offset < complete.endOffset)
+      return readNative(binding).raw.filter(r => r.offset > complete.startOffset && r.offset < complete.endOffset)
     }
     const serverIdentity = (): import('./codex-bot-records.ts').BotServerIdentity => {
       try {
@@ -278,8 +547,15 @@ async function main() {
     if (command === 'prepare') {
       const install = verifyNative()
       guard.configureScratchCodex(paths.root, paths.home, selectorPath)
+      writeFileSync(join(paths.root, proof.BOT_GOAL_HELPER_FILE), '', { flag: 'wx', mode: 0o600 })
+      writeFileSync(join(paths.root, 'bot-helper-mark.json'), JSON.stringify({ at: Date.now(),
+        helpers: proof.transitionMark(Buffer.alloc(0)), selectors: proof.transitionMark(Buffer.alloc(0)) }), { flag: 'wx', mode: 0o600 })
       const run = { id: randomBytes(12).toString('hex'), began: Date.now(), install }
       writeFileSync(join(paths.root, 'bot-first-run.json'), JSON.stringify(run), { mode: 0o600, flag: 'wx' })
+      writeFileSync(join(paths.root, 'bot-startup-mark.json'), JSON.stringify(proof.initialStartupMark(run.began,
+        existsSync(join(state, 'startup-errors.log')) ? read(join(state, 'startup-errors.log')) : Buffer.alloc(0),
+        existsSync(join(paths.root, 'real-slack-stub/record.jsonl')) ? read(join(paths.root, 'real-slack-stub/record.jsonl')) : Buffer.alloc(0))),
+        { flag: 'wx', mode: 0o600 })
       const nonce = randomBytes(12).toString('hex')
       const shared = `SHARED-${nonce}`, own = `OWN-${nonce}`, agent = `AGENT-${nonce}`
       const common = 'Use the Slack reply tool for every Slack message unless it explicitly asks for silence. Copy chat_id and message_id exactly; use the incoming message_id as thread_ts unless explicitly asked for a top-level channel post. Never ask a question in the terminal. Do not inspect credentials or settings. Follow safe explicit tool requests. For cron/interject inputs, complete the requested task without a Slack reply unless a destination is given.\n'
@@ -295,6 +571,64 @@ async function main() {
       const versionRow = await ad('version')
       const packageJson = JSON.parse(readFileSync(join(pkg, 'package.json'), 'utf8'))
       console.log(`recorded: codex-bot package=${packageJson.version} client=${packageJson.dependencies['agent-director']} runtime=${versionRow.version}`)
+    } else if (command === 'helper-mark') {
+      writeFileSync(join(paths.root, 'bot-helper-mark.json'), JSON.stringify({ at: Date.now(),
+        helpers: proof.transitionMark(read(join(paths.root, proof.BOT_GOAL_HELPER_FILE))),
+        selectors: proof.transitionMark(existsSync(transitionFiles.selectors) ? read(transitionFiles.selectors) : Buffer.alloc(0)) }), { mode: 0o600 })
+    } else if (command === 'helper-check') {
+      const mark = json(join(paths.root, 'bot-helper-mark.json')), value = await row(), now = Date.now()
+      proof.requireEvidence(args.length === 1 && (args[0] === 'startup' || proof.BOT_LEGS.some(leg => leg === args[0])), 'private-evidence-required')
+      const helpers = proof.botGoalHelperJournal(proof.transitionSuffix(read(join(paths.root, proof.BOT_GOAL_HELPER_FILE)), mark.helpers).join('\n') + '\n')
+      const selectors = proof.transitionSuffix(read(transitionFiles.selectors), mark.selectors).map(line => proof.botSelector(JSON.parse(line)))
+      proof.verifyBotGoalHelperWindow(helpers, selectors, mark.at, now, value.state)
+      const resumes = selectors.filter(launch => launch.resume).length
+      proof.requireEvidence(args[0] === 'instructions-agent' ? resumes >= 1 && resumes <= 2
+        : ['restart-clean', 'restart-stop-start', 'restart-death'].includes(args[0]!) ? resumes === 1 : resumes === 0, 'transition-resume-missing')
+    } else if (command === 'startup-warnings') {
+      proof.requireEvidence(args.length === 1 && ['mark', 'register', 'initial'].includes(args[0]!), 'routing-expectations-missing')
+      const markFile = join(paths.root, 'bot-startup-mark.json'), windowsFile = join(dir, 'startup-windows.json')
+      const previous: import('./codex-bot-records.ts').BotStartupWindow[] = existsSync(windowsFile) ? json(windowsFile) : []
+      const startupLog = () => {
+        try { return read(join(state, 'startup-errors.log')) }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; return Buffer.alloc(0) }
+      }
+      const configuredAgent = () => {
+        const config = json(join(state, 'config.json')), agent = config.personas.find((p: any) => p.name === key)?.agent
+        proof.requireEvidence(agent === 'codex' || agent === 'claude', 'routing-expectations-missing')
+        for (const label of ['codex78', 'peer78']) {
+          const actual = config.personas.find((p: any) => p.name === label), selected = startupPersona(label, agent)
+          proof.requireEvidence(actual?.agent === selected.agent
+            && (selected.agent === 'codex' ? actual.codex_home === selected.codex_home
+              : actual.claude_config_dir === selected.claude_config_dir), 'routing-expectations-missing')
+        }
+        return agent
+      }
+      if (args[0] === 'mark') {
+        // An unfinished mark cannot be replaced by a retry or another start.
+        proof.requireEvidence(!existsSync(markFile) || json(markFile).since === previous.at(-1)?.since, 'routing-expectations-missing')
+        const agent = configuredAgent()
+        const since = Date.now()
+        proof.requireEvidence(previous.length === 0 || previous.at(-1)!.until < since, 'routing-expectations-missing')
+        writeFileSync(markFile, JSON.stringify({ since, agent, log: proof.transitionMark(startupLog()),
+          slack: proof.transitionMark(read(join(paths.root, 'real-slack-stub/record.jsonl'))) }), { mode: 0o600 })
+      } else if (args[0] === 'register') {
+        const mark = json(markFile)
+        proof.requireEvidence(mark.agent === configuredAgent(), 'routing-expectations-missing')
+        const expected = ['codex78', 'peer78'].map(label => {
+          const persona = startupPersona(label, mark.agent)
+          return { label, root: persona.codex_home ?? persona.claude_config_dir!,
+            channel: label === key ? 'C0CODEX78' : 'C0PEER78', text: warningBody(label, mark.agent) }
+        })
+        const registered = proof.registerStartupWarnings(mark, Date.now(), startupLog(),
+          read(join(paths.root, 'real-slack-stub/record.jsonl')), previous, expected)
+        for (const output of registered.outputs) expectOutput(output)
+        save('startup-windows.json', [...previous, registered.window])
+      } else {
+        // Only the initial, pre-input boundary audits the whole population here.
+        // Queued switch replies acquire their expectations after registration.
+        proof.requireEvidence(previous.length === 1 && json(join(dir, 'inputs.json')).length === 0, 'routing-expectations-missing')
+        proof.verifyOutputPopulation(slack(), privateOutputs(), rememberPopulation)
+      }
     } else if (command === 'selector') {
       // AD probes the selected program before launch. Verify it on both
       // calls, but count only the real spawn/resume as a launch.
@@ -389,6 +723,25 @@ async function main() {
         proof.requireEvidence(journal.filter(r => r.kind === 'delivered' && r.seq === item.seq && r.part === i + 1).length === 1, 'peer-durable-receipt-missing')
       }
       proof.requireEvidence(fixed?.parts.length > 0, 'peer-fixed-parts-missing')
+    } else if (command === 'capture') {
+      const [kind, file] = args
+      proof.requireEvidence(args.length === 2 && proof.botStarts().some(s => s.kind === kind && s.leg === process.env.BOT_DIAGNOSTIC_LEG),
+        'first-delivery-launch-invalid')
+      const before = json(join(dir, kind === 'spawn' ? 'initial-row.json'
+        : kind === 'resume' ? 'before-clean.json' : 'queued-before-switch-codex.json'))
+      const files = { ...transitionFiles, exits: transitionFiles.shim + '.send-exits' }
+      const suffix = (name: keyof typeof files) => proof.transitionSuffix(read(files[name]),
+        kind === 'spawn' ? proof.transitionMark(Buffer.alloc(0)) : before.marks[name])
+      const after = await row(); remember(after)
+      const checkpoint = proof.botCaptureCheckpoint({ kind, before, after,
+        prior: kind === 'reuse' ? json(join(dir, 'before-switch-codex.json')) : undefined,
+        run: json(join(paths.root, 'bot-first-run.json')), journal: ownJournal(), inputs: json(join(dir, 'inputs.json')),
+        calls: proof.markedCalls(suffix('shim'), read(file).toString('utf8'), text => receipts.shimCommand(receipts.shimWords(text))),
+        leg: process.env.BOT_DIAGNOSTIC_LEG, serverPid: serverIdentity().pid,
+        selectors: suffix('selectors').map(s => JSON.parse(s)), trail: suffix('trail').map(s => JSON.parse(s)),
+        server: suffix('server'), exits: receipts.shimSendExits(suffix('exits').join('\n') + '\n'), observedAt: Date.now() })
+      // Outside codex-bot/: never copy private session/path/text checkpoints.
+      writeFileSync(join(paths.root, `bot-capture-${kind}.json`), JSON.stringify(checkpoint), { flag: 'wx', mode: 0o600 })
     } else if (command === 'check') {
       const observed = await observe()
       proof.requireEvidence(observed.value.state === 'waiting', 'native-not-idle')
@@ -750,7 +1103,7 @@ async function main() {
       const bindings = json(join(dir, 'bindings.json'))
       proof.requireEvidence(bindings.length > 0, 'usage-bindings-missing')
       for (const b of bindings) {
-        const data = proof.nativeRecords({ ...b, bytes: guard.readCodexCapture(home, b.path) }, parse).rollout
+        const data = readNative({ ...b, bytes: guard.readCodexCapture(home, b.path) }).rollout
         const usage = data.records.filter(r => r.usage).at(-1)?.usage
         proof.requireEvidence(usage && usage.input > 0 && usage.output > 0, 'usage-missing')
         for (const name of ['input', 'output', 'cache_read', 'cache_creation'] as const) totals[name] += usage[name]
@@ -785,8 +1138,15 @@ async function main() {
     }
   }
 }
-if (import.meta.main) main().catch(async error => {
+if (import.meta.main) (process.argv[2] === 'selector-helper' ? selectGoalHelper() : main()).catch(async error => {
   // This import is inert: containment failures may expose only reviewed labels.
   const { botEvidenceFailureReason } = await import('./codex-bot-records.ts')
+  if (process.argv[2] === 'serve-login' && existsSync('/etc/cscb-ci-image')) {
+    try {
+      const { emitCodexFailureSnapshot } = await import('../../real-agent/ai-failure-diagnostics.ts')
+      emitCodexFailureSnapshot('test-78-fmk-real-codex-bot', { version: 1, mode: 'start',
+        failure: { errorClass: 'other', reason: 'unclassified-harness-error', detail: {} }, row: null, rollout: null })
+    } catch { /* no unsafe startup diagnostic */ }
+  }
   console.error(`FAIL: codex-bot ${botEvidenceFailureReason(error)}`); process.exitCode = 1
 })

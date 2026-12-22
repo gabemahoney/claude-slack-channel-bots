@@ -36,6 +36,7 @@ export function buildCodexAgentArgs(input: CodexLaunchArgsInput): string[] {
     `--config=notice.hide_rate_limit_model_nudge=${encodeTomlValue(true)}`,
     developerInstructionsArg(input.personaPromptText),
     '--disable=goals',
+    '--disable=mentions_v2',
     ...(input.model === undefined ? [] : [`--model=${input.model}`]),
     ...(input.effort === undefined ? [] : [`--config=model_reasoning_effort=${encodeTomlValue(input.effort)}`]),
   ]

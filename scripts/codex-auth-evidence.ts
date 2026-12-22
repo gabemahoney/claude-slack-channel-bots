@@ -31,30 +31,106 @@ export function codexFailureSnapshotLine(script: string, known: ReadonlySet<stri
   try {
     const schema: typeof import('../tests/real-agent/codex-failure-snapshot.ts') = require('../tests/real-agent/codex-failure-snapshot.ts')
     const detector: typeof import('../ci-live/lib/credential-text.ts') = require('../ci-live/lib/credential-text.ts')
-    const modes = new Set<string>()
-    let projection: string | undefined, count = 0
+    const modes = new Map<string, { version: number; boundary: number; first: string; captureCount: number | null }>()
+    let projection: string | undefined, projectionMode: string | undefined, count = 0, slots = 0
+    let cleanProbe = false, scanFacts: string | undefined, v4 = false
+    let scanDiagnostics: ReturnType<typeof schema.projectBotScanDiagnostics> | undefined
+    let extendedStream: number | undefined
+    const sameVersion = (version: number) => {
+      const next = version >= 5 ? version : 0
+      if (extendedStream !== undefined && extendedStream !== next) return false
+      extendedStream = next; return true
+    }
     const valid = read(/^real-agent-failure-evidence:/, line => {
       if (!line.startsWith(FAILURE_PREFIX)) return false
       const text = line.slice(FAILURE_PREFIX.length)
       const row = JSON.parse(text)
+      if (row?.event === 'codex-scan-probe') {
+        if (label !== 'test-78' || cleanProbe || scanFacts || text.length > MAX_FAILURE_EVENT_BYTES || JSON.stringify(row) !== text ||
+            Object.keys(row).length !== 5 || row.scenario !== script.slice(0, -3) || row.trial !== '' || row.agent !== 'codex' ||
+            detector.containsCredential(text, { known }) !== false) return false
+        const probe = schema.projectCodexScanProbe(row.probe)
+        if (!sameVersion(probe.version)) return false
+        if ((probe.version === 5 || probe.version === 6)) {
+          const next = schema.projectBotScanDiagnostics(Object.fromEntries(schema.SCAN_DIAGNOSTIC_FIELDS.map(key => [key, probe[key]])))
+          if (scanDiagnostics && !schema.botScanDiagnosticsAdvance(scanDiagnostics, next)) return false
+          scanDiagnostics = next
+        }
+        cleanProbe = true
+        return true
+      }
       if (row?.event !== 'codex-failure-snapshot') return ['failure', 'transcript', 'ad-state'].includes(row?.event)
       // Compact producer JSON also rules out duplicate or escaped keys.
-      if (++count > schema.CODEX_FAILURE_MODES.length || text.length > MAX_FAILURE_EVENT_BYTES || JSON.stringify(row) !== text ||
+      if (++count > schema.CODEX_FAILURE_MODES.length * 3 || text.length > MAX_FAILURE_EVENT_BYTES || JSON.stringify(row) !== text ||
           Object.keys(row).length !== 5 || row.scenario !== script.slice(0, -3) || row.trial !== '' || row.agent !== 'codex' ||
           detector.containsCredential(text, { known }) !== false) return false
-      if (Object.hasOwn(row, 'status')) return row.status === 'missing'
-      const { mode, failure, row: state, rollout } = schema.projectCodexFailureSnapshot(row.snapshot)
-      if (modes.has(mode)) return false
-      modes.add(mode)
+      if (Object.hasOwn(row, 'status')) return ++slots <= schema.CODEX_FAILURE_MODES.length && row.status === 'missing'
+      const snapshot = schema.projectCodexFailureSnapshot(row.snapshot)
+      schema.checkCodexFailureSnapshotScope(row.scenario, snapshot)
+      if (!sameVersion(snapshot.version)) return false
+      if (snapshot.version === 4 || snapshot.version === 5 || snapshot.version === 6) {
+        v4 = true
+        const next = JSON.stringify(Object.fromEntries(schema.SCAN_FACT_FIELDS.map(key => [key, snapshot[key]])))
+        // Scan refusal is a separate sticky observation: it may arrive after
+        // the assertion failure, but may never change or disappear after that.
+        if (scanFacts && scanFacts !== next) return false
+        if (snapshot.scanRefusal !== null) scanFacts ??= next
+      }
+      if (snapshot.version === 5 || snapshot.version === 6) {
+        const next = schema.projectBotScanDiagnostics(Object.fromEntries(schema.SCAN_DIAGNOSTIC_FIELDS.map(key => [key, snapshot[key]])))
+        if (scanDiagnostics && !schema.botScanDiagnosticsAdvance(scanDiagnostics, next)) return false
+        scanDiagnostics = next
+      }
+      const { mode, failure, row: state, rollout } = snapshot
+      const boundary = snapshot.version === 1 ? 0 : ['failure', 'capture', 'bridge-fail'].indexOf(snapshot.boundary)
+      const first = JSON.stringify({ mode, failure, state, rollout,
+        ...(snapshot.version !== 1 ? { leg: snapshot.leg, botReason: snapshot.botReason } : {}),
+        ...((snapshot.version === 3 || snapshot.version === 4 || snapshot.version === 5 || snapshot.version === 6) ? { outputCount: snapshot.outputCount, expectedOutputCount: snapshot.expectedOutputCount,
+          outputBreakdown: snapshot.outputBreakdown } : {}) })
+      const previous = modes.get(mode)
+      // Test 78 has one persistent owner. A later phase cannot introduce
+      // another first failure; Test 41 still permits its crash worker.
+      if (label === 'test-78' && !previous && modes.size &&
+          (snapshot.version !== 1 || [...modes.values()].some(value => value.version !== 1))) return false
+      if (!previous && ++slots > schema.CODEX_FAILURE_MODES.length) return false
+      // Each boundary occurs once, in order, with the same latched failure.
+      // Legacy streams still allow exactly one snapshot per mode.
+      if (previous && (previous.version !== snapshot.version || boundary <= previous.boundary || previous.first !== first)) return false
+      const captureCount = snapshot.version !== 1 && snapshot.boundary === 'capture'
+        ? snapshot.captureCount : previous?.captureCount ?? null
+      modes.set(mode, { version: snapshot.version, boundary, first, captureCount })
       // A failed crash worker can accompany the gate's own failure.
-      if (!projection || mode === 'gate') {
+      if (!projection || mode === 'gate' || mode === projectionMode) {
+        projectionMode = mode
         projection = `mode=${mode} reason=${failure.reason} errorClass=${failure.errorClass}`
         if (state) projection += ` state=${state.state}`
         if (rollout?.lastRecordKind) projection += ` lastRecordKind=${rollout.lastRecordKind}`
         if (rollout) projection += ` recordCount=${rollout.recordCount}`
+        if (snapshot.version !== 1) projection += ` leg=${snapshot.leg ?? 'none'} botReason=${snapshot.botReason ?? 'none'}` +
+          ` origin=${snapshot.origin ?? 'none'} captureCount=${captureCount ?? 'none'}`
+        if (snapshot.version === 6) projection += ` ownerOp=${snapshot.ownerOp ?? 'none'}`
+        if ((snapshot.version === 3 || snapshot.version === 4 || snapshot.version === 5 || snapshot.version === 6)) {
+          projection += ` outputCount=${snapshot.outputCount ?? 'none'} expectedOutputCount=${snapshot.expectedOutputCount ?? 'none'}`
+          const b = snapshot.outputBreakdown
+          projection += b ? ` matchedOutput=${b.matched} omittedOutput=${b.omitted} unmatchedOutput=` +
+            (b.unmatched.length ? b.unmatched.map(post =>
+              `${post.method}:${post.result}:${post.poster}:${post.noticeKind ?? 'none'}:${post.destination}`).join(',') : 'none')
+            : ' outputBreakdown=none'
+          projection += ` retentionFailureClass=${snapshot.retentionFailureClass ?? 'none'}`
+        }
       }
       return true
     })
+    if (v4 && projection) {
+      const facts = scanFacts ? JSON.parse(scanFacts) : schema.emptyBotScanFacts()
+      projection += schema.SCAN_FACT_FIELDS.map(key => ` ${key}=${facts[key] ?? 'none'}`).join('')
+    }
+    if (v4 && projection || cleanProbe) projection = (projection ?? '') + `${projection ? ' ' : ''}scanProbe=${cleanProbe ? 'clean' : 'none'}`
+    if (scanDiagnostics) {
+      projection = (projection ?? '') + `${projection ? ' ' : ''}headerAccount=${scanDiagnostics.headerAccount ?? 'none'} headerUser=${scanDiagnostics.headerUser ?? 'none'}` +
+        ` scanMatchCount=${scanDiagnostics.scanMatchCount ?? 'none'} scanMatchSet=` +
+        (scanDiagnostics.scanMatchSet?.length ? scanDiagnostics.scanMatchSet.map(tuple => tuple.join(':')).join(',') : 'none')
+    }
     const result = prefix + (projection ?? 'missing')
     return valid && detector.containsCredential(result, { known }) === false ? result : invalid
   } catch { return invalid }
@@ -99,7 +175,7 @@ function contract(line: string) {
 // Test 78's persistent owner observes each guarded assertion, including
 // retries. Only the specified lifecycle checkpoints advance the proof.
 const BOT_OBSERVATIONS = [
-  'selector', 'ready', 'drain', 'row', 'expect-input', 'routing', 'peer', 'check', 'receipt', 'reply',
+  'helper-mark', 'helper-check', 'capture', 'startup-warnings', 'scan-probe', 'selector', 'ready', 'drain', 'row', 'expect-input', 'routing', 'peer', 'check', 'receipt', 'reply',
   'instruction', 'reactions', 'delivery-mode', 'continuation', 'same-row', 'fresh-row', 'transition-mark',
   'edit-instructions', 'instruction-session', 'adopt-instructions', 'transition', 'source-count', 'reminders',
   'tools', 'tool-open', 'upload', 'files', 'download-unavailable', 'permission-open', 'permission-click',

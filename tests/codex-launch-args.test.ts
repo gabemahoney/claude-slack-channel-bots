@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { parse } from 'smol-toml'
 import { MCP_SERVER_NAME } from '../src/config.ts'
 import { TAG_DESCRIPTION } from '../src/tag-description.ts'
+import { codexArguments } from './real-agent/codex-guards.ts'
 import {
   buildCodexAgentArgs, developerInstructionsArg, MAX_LAUNCH_ARGUMENT_BYTES, selectDeveloperInstructionsText,
 } from '../src/codex-launch-args.ts'
@@ -24,6 +25,7 @@ describe('Codex launch arguments', () => {
       '--config=notice.hide_rate_limit_model_nudge=true',
       '--config=developer_instructions="Instructions"',
       '--disable=goals',
+      '--disable=mentions_v2',
       ...('model' in options ? [`--model=${options.model}`] : []),
       ...('effort' in options ? ['--config=model_reasoning_effort="high"'] : []),
     ]) // Exact equality also excludes approval/sandbox, selectors, prompts and Claude options.
@@ -36,8 +38,8 @@ describe('Codex launch arguments', () => {
     const personaPromptText = 'Read /tmp/a\\b\r\n"; --resume=other\n[hooks]\nrun="x"\ud800'
     const effort = 'high"\nlog_dir="/tmp/other"'
     const args = buildCodexAgentArgs({ mcpServerName: MCP_SERVER_NAME, key, mcpUrl, personaPromptText, model, effort })
-    expect(args).toHaveLength(12)
-    expect(args[10]).toBe(`--model=${model}`)
+    expect(args).toHaveLength(13)
+    expect(args[11]).toBe(`--model=${model}`)
     const settings = parse(args.filter(arg => arg.startsWith('--config=')).map(arg => arg.slice('--config='.length)).join('\n'))
     expect(settings).toEqual({
       mcp_servers: { [MCP_SERVER_NAME]: { url: mcpUrl, http_headers: { 'X-CSCB-Persona': key }, tools: { reply: { approval_mode: 'approve' } } } },
@@ -46,9 +48,17 @@ describe('Codex launch arguments', () => {
       developer_instructions: Buffer.from(personaPromptText, 'utf8').toString('utf8'), model_reasoning_effort: effort,
     })
     expect(args.filter(arg => arg.startsWith('--disable='))).toEqual([
-      '--disable=default_mode_request_user_input', '--disable=send_message_to_user_async', '--disable=goals',
+      '--disable=default_mode_request_user_input', '--disable=send_message_to_user_async', '--disable=goals', '--disable=mentions_v2',
     ])
     for (const arg of args) expect(arg).not.toMatch(/[\0\r\n]/)
+  })
+
+  test('Test 41 and the Bot profile keep the same MentionsV2 disable', () => {
+    const bot = buildCodexAgentArgs({ mcpServerName: MCP_SERVER_NAME, mcpUrl: 'http://127.0.0.1:4567/mcp',
+      key: 'alpha', personaPromptText: 'Instructions' })
+    const mentions = (args: string[]) => args.filter(arg => arg === '--disable=mentions_v2')
+    expect(mentions(bot)).toEqual(['--disable=mentions_v2'])
+    expect(mentions(codexArguments('gpt-example'))).toEqual(mentions(bot))
   })
 })
 
