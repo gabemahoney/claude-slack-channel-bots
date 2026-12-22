@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path'
 import type { GuidedRow } from './guided-agent.ts'
 import type { GuidedNativeSite } from './guided-diagnostics.ts'
 import { rawViolations } from './guided-files.ts'
+import { countKnownSecrets, countTokenShaped } from './redact.ts'
 import { SWITCH_KEY } from './live-config.ts'
 import { CODEX_NATIVE, CODEX_RELEASE, CODEX_VERIFIER } from './codex-scratch.ts'
 
@@ -423,6 +424,51 @@ function metadataCommand(command: unknown, s: GuidedSpec): boolean {
 
 type ConversationPolicySite = Extract<GuidedNativeSite, `conversation-policy:${string}`>
 
+const TRANSCRIPT_SCAN = 'conversation-policy:transcript-scan'
+const TRANSCRIPT_SITES = {
+  raw: {
+    known: 'conversation-policy:transcript-scan-raw-known',
+    field: 'conversation-policy:transcript-scan-raw-field',
+    slack: 'conversation-policy:transcript-scan-raw-slack',
+    key: 'conversation-policy:transcript-scan-raw-key',
+    jwt: 'conversation-policy:transcript-scan-raw-jwt',
+    mixed: 'conversation-policy:transcript-scan-raw-mixed',
+  },
+  decoded: {
+    known: 'conversation-policy:transcript-scan-decoded-known',
+    field: 'conversation-policy:transcript-scan-decoded-field',
+    slack: 'conversation-policy:transcript-scan-decoded-slack',
+    key: 'conversation-policy:transcript-scan-decoded-key',
+    jwt: 'conversation-policy:transcript-scan-decoded-jwt',
+    mixed: 'conversation-policy:transcript-scan-decoded-mixed',
+  },
+} as const
+
+/** Explain only the first positive scan. The field predicate contributes
+ * zero or one, and every counted shape must have a recognized family. */
+function classifyTranscriptScan(pass: keyof typeof TRANSCRIPT_SITES, text: string,
+  secrets: readonly string[], count: number): ConversationPolicySite {
+  try {
+    const sites = TRANSCRIPT_SITES[pass]
+    const hits = new Set<keyof typeof sites>()
+    const known = countKnownSecrets(text, secrets)
+    let attributed = 0
+    const shapes = countTokenShaped(text, family => {
+      hits.add(family)
+      attributed++
+    })
+    const field = count - known - shapes
+    if (attributed !== shapes || (field !== 0 && field !== 1)) return TRANSCRIPT_SCAN
+    if (known) hits.add('known')
+    if (field) hits.add('field')
+    const [first] = hits
+    if (!first) return TRANSCRIPT_SCAN
+    return hits.size > 1 ? sites.mixed : sites[first]
+  } catch {
+    return TRANSCRIPT_SCAN
+  }
+}
+
 function classifyPathViolation(tool: unknown): ConversationPolicySite {
   if (tool === 'Bash') return 'conversation-policy:path-bash'
   if (tool === 'Read') return 'conversation-policy:path-read'
@@ -441,15 +487,21 @@ export function inspectGuidedConversation(raw: string, s: GuidedSpec, secrets: r
     facts.violations += count
     if (count > 0) firstHit ??= site
   }
+  function scan(pass: keyof typeof TRANSCRIPT_SITES, text: string) {
+    const count = rawViolations(text, secrets)
+    const site = count > 0 && !firstHit && onViolation
+      ? classifyTranscriptScan(pass, text, secrets, count) : TRANSCRIPT_SCAN
+    addViolations(site, count)
+  }
   if (!raw.endsWith('\n') || Buffer.byteLength(raw) > 64 * 1024 * 1024) throw new Error('Guided Setup conversation is incomplete')
-  addViolations('conversation-policy:transcript-scan', rawViolations(raw, secrets))
+  scan('raw', raw)
   for (const line of raw.split('\n').filter(Boolean)) {
     let r: any
     try { r = JSON.parse(line) } catch { throw new Error('Guided Setup conversation is incomplete') }
     if (!r || typeof r !== 'object' || Array.isArray(r)) throw new Error('Guided Setup conversation is incomplete')
     facts.records++
     const decodedScan = (value: unknown): void => {
-      if (typeof value === 'string') addViolations('conversation-policy:transcript-scan', rawViolations(value, secrets))
+      if (typeof value === 'string') scan('decoded', value)
       else if (value && typeof value === 'object') for (const child of Object.values(value)) decodedScan(child)
     }
     decodedScan(r)

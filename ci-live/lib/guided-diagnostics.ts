@@ -9,6 +9,18 @@ import { CODEX_BRIDGE_FAILURE_SITES } from './codex-login-bridge.ts'
 // These are also the contained client's failure exit codes. A withheld
 // response carries only the code, never an evidence or error payload.
 const NATIVE_STATUS = {
+  50: 'conversation-policy:transcript-scan-raw-known',
+  51: 'conversation-policy:transcript-scan-raw-field',
+  52: 'conversation-policy:transcript-scan-raw-slack',
+  53: 'conversation-policy:transcript-scan-raw-key',
+  54: 'conversation-policy:transcript-scan-raw-jwt',
+  55: 'conversation-policy:transcript-scan-raw-mixed',
+  60: 'conversation-policy:transcript-scan-decoded-known',
+  61: 'conversation-policy:transcript-scan-decoded-field',
+  62: 'conversation-policy:transcript-scan-decoded-slack',
+  63: 'conversation-policy:transcript-scan-decoded-key',
+  64: 'conversation-policy:transcript-scan-decoded-jwt',
+  65: 'conversation-policy:transcript-scan-decoded-mixed',
   80: 'conversation-policy', 81: 'scan-finding', 82: 'writer-retirement',
   83: 'scratch-guard', 84: 'raw-scan', 85: 'export', 86: 'prepare',
   87: 'wizard', 88: 'finish', 89: 'seal', 90: 'login-bridge',

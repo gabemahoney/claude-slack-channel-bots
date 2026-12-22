@@ -60,6 +60,7 @@ const PREFIXES = {
   config: `${BOT_TOKEN_PREFIX.slice(0, 3)}e.`,
   refresh: BOT_TOKEN_PREFIX.replace('b', 'e'),
 }
+const KEY_TOKEN_PREFIX = 'sk-'
 
 /** A password-like known secret: not token-shaped, so only the known-value rule can catch it. */
 const PASSWORD = `hunter-${LEAK_SENTINEL}-pw`
@@ -348,6 +349,52 @@ describe('Redactor.redactWrapped (a tmux pane: Claude Code hard-wraps a long lin
 })
 
 describe('the closing scan counters', () => {
+  test.each(['', '=', '"', "'", ' ', ':', '\n', '_', '-', 'é'])('counts keys after boundary %j while retaining broad masking', lead => {
+    for (const kind of ['', 'proj-', 'svcacct-']) {
+      const key = fakeToken(KEY_TOKEN_PREFIX + kind, 'boundary')
+      const text = lead + key, masked = new Redactor().redact(text)
+      expect(countTokenShaped(text)).toBe(1)
+      expect(masked).toBe(lead + REDACTED_TOKEN)
+      assertNoLeak(masked)
+    }
+  })
+
+  test('letters and digits block only key counting, while literal counting and masking stay broad', () => {
+    const key = fakeToken(KEY_TOKEN_PREFIX, 'embedded')
+    const r = redactorWith(key)
+    for (const lead of 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789') {
+      const text = lead + key + 'tail'
+      expect(countTokenShaped(text)).toBe(0)
+      expect(countKnownSecrets(text, r.knownSecrets())).toBe(1)
+      const masked = new Redactor().redact(text), registered = r.redact(text)
+      expect(masked).toBe(lead + REDACTED_TOKEN)
+      expect(registered).toBe(lead + REDACTED_SECRET + 'tail')
+      assertNoLeak({ masked, registered })
+    }
+  })
+
+  test.each([
+    ['task marker', (): string => `ta${KEY_TOKEN_PREFIX}notification`, 'ta', ''],
+    ['task tag', (): string => `<ta${KEY_TOKEN_PREFIX}notification>`, '<ta', '>'],
+    ['risk prose', (): string => `ri${KEY_TOKEN_PREFIX}${'a'.repeat(12)}`, 'ri', ''],
+    ['disk prose', (): string => `di${KEY_TOKEN_PREFIX}${'a'.repeat(20)}`, 'di', ''],
+  ] as const)('does not count %s, without relaxing its mask', (_label, input, lead, tail) => {
+    const text = input(), masked = new Redactor().redact(text)
+    expect(countTokenShaped(text)).toBe(0)
+    expect(masked).toBe(lead + REDACTED_TOKEN + tail)
+    assertNoLeak(masked)
+  })
+
+  test('JSON quoting and nested JSON keep a key boundary visible to the counter', () => {
+    const key = fakeToken(KEY_TOKEN_PREFIX, 'json-boundary')
+    for (const text of [JSON.stringify({ text: key }), JSON.stringify({ outer: JSON.stringify({ text: key }) })]) {
+      expect(countTokenShaped(text)).toBe(1)
+      const masked = new Redactor().redact(text)
+      expect(masked.includes(key)).toBe(false)
+      assertNoLeak(masked)
+    }
+  })
+
   test('countTokenShaped counts each token-shaped string and no bare prefix', () => {
     const text = `${fakeToken(PREFIXES.bot, 'a')} ${fakeToken(PREFIXES.app, 'b')} ${fakeToken(PREFIXES.config, 'c')} ${BOT_TOKEN_PREFIX}`
     expect(countTokenShaped(text)).toBe(3)

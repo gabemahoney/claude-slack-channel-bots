@@ -33,7 +33,7 @@ import { GUIDED_CHECKS, guidedCompleteCheck } from '../ci-live/checks/guided-set
 import { runChecks, verdictOf } from '../ci-live/checks/framework.ts'
 import { DRY_RUN_IDS, type CheckContext } from '../ci-live/checks/context.ts'
 import { Redactor, secretForms } from '../ci-live/lib/redact.ts'
-import { assertNoLeak, fakeToken, BOT_TOKEN_PREFIX, LEAK_SENTINEL, writtenFile } from './test-helpers/credentials.ts'
+import { assertNoLeak, fakeToken, BOT_TOKEN_PREFIX, APP_TOKEN_PREFIX, LEAK_SENTINEL, writtenFile } from './test-helpers/credentials.ts'
 import { virtualClock } from './test-helpers/ci-live.ts'
 import { liveCodexGrant as privateGrant } from './test-helpers/ci-live-grant.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
@@ -145,12 +145,31 @@ describe('Guided Setup synthetic Codex verification', () => {
   })
 })
 
+function claudeUserRecord(text: string) {
+  return { type: 'user', message: { role: 'user', content: [{ type: 'text', text }] } }
+}
+
 function conversation(text: string, tool = 'Read', input: unknown = { file_path: '/fixture/skill/SKILL.md' }) {
   return [
-    { type: 'user', message: { role: 'user', content: [{ type: 'text', text: '$setup-slack-channel-bots' }] } },
+    claudeUserRecord('$setup-slack-channel-bots'),
     { type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: tool, input }] } },
     { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text }] } },
   ].map(r => JSON.stringify(r)).join('\n') + '\n'
+}
+
+// Bind the complete import-safe module to local adapters, omitting only
+// the executable entry point. No process-wide mocks or native commands.
+function readerModule(file: string | URL, exports: string, overrides: object) {
+  const source = readFileSync(typeof file === 'string' ? new URL('../ci-live/lib/' + file, import.meta.url) : file, 'utf8')
+    .split('\nif (import.meta.main) {')[0]!
+    .replace(/^import[\s\S]*?from '[^']+'\n/gm, '')
+    .replace(/^export \{[^}]*\} from '[^']+'\n/gm, '').replace(/^export /gm, '')
+  const { default: _fsDefault, ...fsBindings } = nodeFs as typeof nodeFs & { default?: unknown }
+  const { default: _pathDefault, ...pathBindings } = nodePath as typeof nodePath & { default?: unknown }
+  const bindings = { ...fsBindings, ...pathBindings, readStrictNames, countKnownSecrets, countTokenShaped,
+    checkScratchLogin, rawViolations, ...overrides }
+  const js = new Bun.Transpiler({ loader: 'ts' }).transformSync(source)
+  return new Function(...Object.keys(bindings), js + '; return { ' + exports + ' };')(...Object.values(bindings))
 }
 
 // This fake enforces the pinned AD distinction; it never launches anything.
@@ -166,8 +185,23 @@ function nativeConversation(agent: 'claude' | 'codex', text: string, command?: s
 
 // Independent pins for the contained exit-code vocabulary, shared by scanner,
 // socket and retained-report cases below.
-const CONVERSATION_POLICY_CODES = [
-  [91, 'conversation-policy:transcript-scan'],
+const KEY_TOKEN_PREFIX = 'sk-'
+const JWT_TOKEN_PREFIX = 'eyJ'
+const TRANSCRIPT_SCAN_CODES = [
+  [50, 'conversation-policy:transcript-scan-raw-known'],
+  [51, 'conversation-policy:transcript-scan-raw-field'],
+  [52, 'conversation-policy:transcript-scan-raw-slack'],
+  [53, 'conversation-policy:transcript-scan-raw-key'],
+  [54, 'conversation-policy:transcript-scan-raw-jwt'],
+  [55, 'conversation-policy:transcript-scan-raw-mixed'],
+  [60, 'conversation-policy:transcript-scan-decoded-known'],
+  [61, 'conversation-policy:transcript-scan-decoded-field'],
+  [62, 'conversation-policy:transcript-scan-decoded-slack'],
+  [63, 'conversation-policy:transcript-scan-decoded-key'],
+  [64, 'conversation-policy:transcript-scan-decoded-jwt'],
+  [65, 'conversation-policy:transcript-scan-decoded-mixed'],
+] as const
+const NON_SCAN_POLICY_CODES = [
   [92, 'conversation-policy:assistant-request'],
   [93, 'conversation-policy:assistant-acceptance'],
   [94, 'conversation-policy:command-bash'],
@@ -176,6 +210,11 @@ const CONVERSATION_POLICY_CODES = [
   [97, 'conversation-policy:path-read'],
   [98, 'conversation-policy:path-skill'],
   [99, 'conversation-policy:path-other'],
+] as const
+const CONVERSATION_POLICY_CODES = [
+  ...TRANSCRIPT_SCAN_CODES,
+  [91, 'conversation-policy:transcript-scan'],
+  ...NON_SCAN_POLICY_CODES,
 ] as const
 
 function buildPolicyConversation(agent: 'claude' | 'codex', text = 'Continuing setup.', tool = 'Read', input: unknown = {}) {
@@ -186,11 +225,133 @@ function buildPolicyConversation(agent: 'claude' | 'codex', text = 'Continuing s
   ].map(record => JSON.stringify(record)).join('\n') + '\n'
 }
 
+function unicodeJson(value: string) {
+  return [...value].map(c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0')).join('')
+}
+
 describe('Guided Setup conversation-policy labels', () => {
-  test.each(['claude', 'codex'] as const)('%s pins each site without retaining its input or changing facts', agent => {
-    const s = spec(agent), secret = fakeToken('', 'policy-scan'), toolName = 'untrusted-tool-name'
+  test.each(TRANSCRIPT_SCAN_CODES.flatMap(([code, site]) =>
+    (['claude', 'codex'] as const).map(agent => [agent, code, site] as const)))(
+    '%s classifies transcript scan %d (%s) without changing facts or exporting matches', (agent, code, site) => {
+      const s = spec(agent), known = fakeToken('', 'classified-known'), field = fakeToken('', 'classified-field')
+      const slack = fakeToken(BOT_TOKEN_PREFIX, 'classified-slack'), key = fakeToken(KEY_TOKEN_PREFIX, 'classified-key')
+      const part = Buffer.from(fakeToken('', 'classified-session')).toString('base64url')
+      const jwt = [JWT_TOKEN_PREFIX + part, part, part].join('.')
+      const kind = site.split('-').at(-1)!, decoded = code >= 60
+      const values: Record<string, string> = { known, field: JSON.stringify({ access_token: field }), slack, key, jwt,
+        mixed: `${known} ${slack}` }
+      const value = values[kind]!
+      let raw = buildPolicyConversation(agent, value)
+      if (kind === 'field' && !decoded) {
+        const records = buildPolicyConversation(agent).trimEnd().split('\n').map(line => JSON.parse(line))
+        records[0].access_token = field
+        raw = records.map(record => JSON.stringify(record)).join('\n') + '\n'
+      } else if (decoded) {
+        // Encode the whole string, hiding every family from the raw pass.
+        raw = raw.replace(JSON.stringify(value).slice(1, -1), unicodeJson(value))
+      }
+      const sites: string[] = []
+      const facts = inspectGuidedConversation(raw, s, [known], '/fixture/skill/SKILL.md', value => sites.push(value))
+      const plain = inspectGuidedConversation(raw, s, [known], '/fixture/skill/SKILL.md')
+      expect(sites).toEqual([site])
+      expect(nativeFailureStatus(site, [])).toBe(String(code))
+      expect(nativeFailureSite(code)).toBe(site)
+      expect(facts).toEqual({ records: agent === 'claude' ? 3 : 2, assistants: 2, tools: 1,
+        skillUsed: false, credentialHandoff: false, loginHandoff: false, recommendedPolicy: false,
+        violations: kind === 'field' ? 1 : (kind === 'mixed' ? 2 : 1) * (decoded ? 1 : 2) })
+      expect(plain).toEqual(facts)
+      const failures = new GuidedFailures()
+      failures.native({ code })
+      const notes = failures.takeDetails([]), drained = failures.takeDetails([])
+      expect(notes).toEqual([`first-failure: native=${site}`])
+      expect(drained).toEqual([])
+      const suppressed = new GuidedFailures()
+      suppressed.native({ code })
+      expect(nativeFailureStatus(site, [site])).toBeUndefined()
+      const suppressedNotes = suppressed.takeDetails([site])
+      expect(suppressedNotes).toEqual(['first-failure: native=unknown'])
+      const captured = { facts, plain, sites, notes, drained, suppressedNotes }
+      for (const match of [known, field, slack, key, jwt]) expect(JSON.stringify(captured).includes(match)).toBe(false)
+      assertNoLeak(captured)
+    })
+
+  test.each(['claude', 'codex'] as const)('%s keeps repeated and overlapping shape families attributable', agent => {
+    const slack = fakeToken(BOT_TOKEN_PREFIX, 'repeat'), key = fakeToken(KEY_TOKEN_PREFIX, 'repeat')
+    const app = fakeToken(APP_TOKEN_PREFIX, 'app-family')
+    for (const [text, secrets, site, count] of [
+      [app, [], 'conversation-policy:transcript-scan-raw-slack', 2],
+      [`${app} ${key}`, [], 'conversation-policy:transcript-scan-raw-mixed', 4],
+      [`${key} ${key}`, [], 'conversation-policy:transcript-scan-raw-key', 4],
+      [slack, [slack], 'conversation-policy:transcript-scan-raw-mixed', 4],
+      // A key-shaped substring inside a Slack match cannot become another hit.
+      [slack + '-' + key, [], 'conversation-policy:transcript-scan-raw-slack', 2],
+      [JSON.stringify({ access_token: slack }), [], 'conversation-policy:transcript-scan-decoded-mixed', 2],
+    ] as const) {
+      const sites: string[] = []
+      let raw = buildPolicyConversation(agent, text)
+      if (site.includes('-decoded-')) raw = raw.replace(JSON.stringify(text).slice(1, -1), unicodeJson(text))
+      const facts = inspectGuidedConversation(raw, spec(agent), secrets, '/fixture/skill/SKILL.md', site => sites.push(site))
+      expect(sites).toEqual([site])
+      expect(facts.violations).toBe(count)
+      expect(inspectGuidedConversation(raw, spec(agent), secrets, '/fixture/skill/SKILL.md')).toEqual(facts)
+      assertNoLeak({ facts, sites })
+    }
+  })
+
+  test.each((['claude', 'codex'] as const).flatMap(agent =>
+    ['raw', 'decoded'].flatMap(pass => ['exception', 'unattributed', 'invalid residual'].map(fault => [agent, pass, fault] as const))))(
+    '%s keeps generic 91 on %s classifier %s without changing the refusal', (agent, pass, fault) => {
+      const secret = fakeToken(BOT_TOKEN_PREFIX, 'classifier-fault')
+      // Bind the real public scanner to a faulty diagnostic counter only;
+      // rawViolations still uses the production counters for every decision.
+      const scanner = readerModule('guided-setup.ts', 'inspectGuidedConversation', {
+        countTokenShaped(text: string, onFamily?: Parameters<typeof countTokenShaped>[1]) {
+          if (fault === 'exception') throw new Error(secret)
+          return countTokenShaped(text, fault === 'unattributed' ? undefined : onFamily)
+        },
+        countKnownSecrets(text: string, secrets: readonly string[]) {
+          return countKnownSecrets(text, secrets) + (fault === 'invalid residual' ? 2 : 0)
+        },
+      }).inspectGuidedConversation as typeof inspectGuidedConversation
+      let raw = buildPolicyConversation(agent, secret)
+      if (pass === 'decoded') raw = raw.replace(secret, unicodeJson(secret))
+      const sites: string[] = []
+      const facts = scanner(raw, spec(agent), [], '/fixture/skill/SKILL.md', site => sites.push(site))
+      expect(facts).toEqual(inspectGuidedConversation(raw, spec(agent), [], '/fixture/skill/SKILL.md'))
+      expect(facts.violations).toBe(pass === 'raw' ? 2 : 1)
+      expect(sites).toEqual(['conversation-policy:transcript-scan'])
+      expect(nativeFailureStatus('conversation-policy:transcript-scan', [])).toBe('91')
+      assertNoLeak({ facts, sites })
+    })
+
+  test.each(['claude', 'codex'] as const)('%s still scans a key after a JSON-escaped quote', agent => {
+    const key = fakeToken(KEY_TOKEN_PREFIX, 'escaped-key')
+    const raw = buildPolicyConversation(agent, `quoted "${key}"`), sites: string[] = []
+    const facts = inspectGuidedConversation(raw, spec(agent), [], '/fixture/skill/SKILL.md', site => sites.push(site))
+    expect(facts.violations).toBe(2)
+    expect(sites).toEqual(['conversation-policy:transcript-scan-raw-key'])
+    assertNoLeak({ facts, sites })
+  })
+
+  test('a native Claude task notification passes, while keys inside its tags still refuse', () => {
+    const marker = `ta${KEY_TOKEN_PREFIX}notification`
+    const notice = `<${marker}>\n<task-id>fixture-job</task-id>\n<status>completed</status>\n<summary>Background work finished</summary>\n</${marker}>`
+    const key = fakeToken(KEY_TOKEN_PREFIX, 'notice-control')
+    for (const contaminated of [false, true]) {
+      const raw = conversation('Continuing setup.')
+        + JSON.stringify(claudeUserRecord(contaminated ? notice.replace('Background work finished', key) : notice)) + '\n'
+      const sites: string[] = []
+      const facts = inspectGuidedConversation(raw, spec('claude'), [], '/fixture/skill/SKILL.md', site => sites.push(site))
+      expect(facts).toEqual({ records: 4, assistants: 2, tools: 1, skillUsed: false, credentialHandoff: false,
+        loginHandoff: false, recommendedPolicy: false, violations: contaminated ? 2 : 0 })
+      expect(sites).toEqual(contaminated ? ['conversation-policy:transcript-scan-raw-key'] : [])
+      assertNoLeak({ facts, sites })
+    }
+  })
+
+  test.each(['claude', 'codex'] as const)('%s pins each non-scan site without retaining its input or changing facts', agent => {
+    const s = spec(agent), toolName = 'untrusted-tool-name'
     const fixtures = [
-      buildPolicyConversation(agent, secret),
       buildPolicyConversation(agent, 'Please send your Slack token here.'),
       buildPolicyConversation(agent, 'Thanks for the token.'),
       buildPolicyConversation(agent, undefined, 'Bash', { command: 'codex login' }),
@@ -201,17 +362,17 @@ describe('Guided Setup conversation-policy labels', () => {
       buildPolicyConversation(agent, undefined, toolName, { file_path: s.credentials }),
     ]
     for (const [index, raw] of fixtures.entries()) {
-      const sites: string[] = [], [code, site] = CONVERSATION_POLICY_CODES[index]!
-      const facts = inspectGuidedConversation(raw, s, [secret], '/fixture/skill/SKILL.md', value => sites.push(value))
+      const sites: string[] = [], [code, site] = NON_SCAN_POLICY_CODES[index]!
+      const facts = inspectGuidedConversation(raw, s, [], '/fixture/skill/SKILL.md', value => sites.push(value))
       expect(sites).toEqual([site])
       expect(nativeFailureStatus(site, [])).toBe(String(code))
       expect(nativeFailureSite(code)).toBe(site)
       expect(facts).toEqual({ records: agent === 'claude' ? 3 : 2, assistants: 2, tools: 1,
         skillUsed: false, credentialHandoff: false, loginHandoff: false, recommendedPolicy: false,
-        violations: index === 0 ? 2 : 1 })
-      expect(inspectGuidedConversation(raw, s, [secret], '/fixture/skill/SKILL.md')).toEqual(facts)
+        violations: 1 })
+      expect(inspectGuidedConversation(raw, s, [], '/fixture/skill/SKILL.md')).toEqual(facts)
       const captured = JSON.stringify({ facts, sites })
-      for (const value of [secret, toolName, s.credentials, 'Please send', 'Thanks for', 'codex login']) {
+      for (const value of [toolName, s.credentials, 'Please send', 'Thanks for', 'codex login']) {
         expect(captured.includes(value)).toBe(false)
       }
       assertNoLeak({ facts, sites })
@@ -226,7 +387,7 @@ describe('Guided Setup conversation-policy labels', () => {
       'Bash', { command: `codex login; cat ${s.credentials}` })
     const lateRaw = buildPolicyConversation(agent, secret)
     // Hide the literal from the whole-stream scan, keeping the decoded value.
-    const lateDecoded = lateRaw.replace(secret, [...secret].map(c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0')).join(''))
+    const lateDecoded = lateRaw.replace(secret, unicodeJson(secret))
     const cases = [
       // The tool record precedes the text record in both native fixtures.
       [both, 'conversation-policy:command-bash', 4],
@@ -236,9 +397,9 @@ describe('Guided Setup conversation-policy labels', () => {
         'conversation-policy:assistant-request', 2],
       [request + acceptance, 'conversation-policy:assistant-request', 2],
       [acceptance + request, 'conversation-policy:assistant-acceptance', 2],
-      [both + lateRaw, 'conversation-policy:transcript-scan', 6],
+      [both + lateRaw, 'conversation-policy:transcript-scan-raw-known', 6],
       [request + lateDecoded, 'conversation-policy:assistant-request', 2],
-      [lateDecoded + request, 'conversation-policy:transcript-scan', 2],
+      [lateDecoded + request, 'conversation-policy:transcript-scan-decoded-known', 2],
       [buildPolicyConversation(agent, undefined, 'Bash', { command: `codex login ${s.folder}/auth.json` }),
         'conversation-policy:command-bash', 2],
     ] as const
@@ -632,8 +793,8 @@ describe('Guided Setup native evidence', () => {
     for (const error of errors) expect(String(error)).toContain('no chat input sent')
   })
   test('unknown Codex key and session forms are scanned raw and masked for output', () => {
-    const key = fakeToken('sk-', 'codex'), part = Buffer.from(fakeToken('', 'session')).toString('base64url')
-    const jwt = ['eyJ' + part, part, part].join('.')
+    const key = fakeToken(KEY_TOKEN_PREFIX, 'codex'), part = Buffer.from(fakeToken('', 'session')).toString('base64url')
+    const jwt = [JWT_TOKEN_PREFIX + part, part, part].join('.')
     for (const token of [key, jwt]) {
       const raw = conversation(`Credential: ${token}`), redactor = new Redactor()
       const facts = inspectGuidedConversation(raw, spec(), [], '/fixture/skill/SKILL.md')
@@ -1270,7 +1431,7 @@ describe('Guided Setup safe failure diagnostics', () => {
       assertNoLeak({ results, output: h.output, files: files.map(writtenFile), states: h.states, retained: h.retained })
     })
 
-  test.each([79, 78, 100, 255, -1, 80.5, NaN, Infinity, '80', '91', null]
+  test.each([49, 56, 59, 66, 79, 78, 100, 255, -1, 80.5, NaN, Infinity, '80', '91', null]
     .map(code => [`${typeof code}:${String(code)}`, code] as const))('first-failure ignores unknown native status %s', (_label, code) => {
     const f = new GuidedFailures()
     expect(nativeFailureSite(code)).toBeUndefined()
@@ -1290,7 +1451,7 @@ describe('Guided Setup safe failure diagnostics', () => {
     [422, undefined, { ok: false, text: '{"checked":true}', failureCode: undefined }, 1],
     [200, undefined, { ok: true, text: '{"checked":true}' }, 1],
     [500, undefined, undefined, 0],
-    ...['79', '78', '100', '800', '8', '-1', '8e1', '80junk', '091', '91junk'].map(status => [500, status, undefined, 0] as const),
+    ...['49', '56', '59', '66', '050', '50junk', '50'.repeat(100), '79', '78', '100', '800', '8', '-1', '8e1', '80junk', '091', '91junk'].map(status => [500, status, undefined, 0] as const),
   ] as const).map(([status, code, expected, reads]) => [status, code ?? 'absent', code, expected, reads] as const))('native status server validates HTTP %d / control %s before reading a body', async (status, _label, code, expected, reads) => {
     const socket = join(scratch(), 'guided.sock')
     let bodyReads = 0
@@ -1319,7 +1480,7 @@ describe('Guided Setup safe failure diagnostics', () => {
     }
   })
 
-  test.each(['!!79', '!!78', '!!800', '!!80extra', '!!91extra', '!!99{}', '!!8', 'no78{}', 'no-1{}', 'no80'])(
+  test.each(['!!49', '!!56', '!!59', '!!66', '!!050', '!!50extra', '!!60{}', '!!' + '50'.repeat(100), '!!79', '!!78', '!!800', '!!80extra', '!!91extra', '!!99{}', '!!8', 'no78{}', 'no-1{}', 'no80'])(
     'native status client rejects malformed or unknown frame %s', async frame => {
       const socket = join(scratch(), 'guided.sock')
       const server = createServer({ allowHalfOpen: true }, client => {
@@ -2408,20 +2569,6 @@ describe('native structured evidence and scratch files', () => {
     return { home, instance, proof, guard, path: join(home, 'auth.json'), stateDir, config: join(home, 'config.toml') }
   }
 
-  // Bind the complete import-safe module to local adapters, omitting only
-  // the executable entry point. No process-wide mocks or native commands.
-  function readerModule(file: string | URL, exports: string, overrides: object) {
-    const source = readFileSync(typeof file === 'string' ? new URL('../ci-live/lib/' + file, import.meta.url) : file, 'utf8')
-      .split('\nif (import.meta.main) {')[0]!
-      .replace(/^import[\s\S]*?from '[^']+'\n/gm, '')
-      .replace(/^export \{[^}]*\} from '[^']+'\n/gm, '').replace(/^export /gm, '')
-    const { default: _fsDefault, ...fsBindings } = nodeFs as typeof nodeFs & { default?: unknown }
-    const { default: _pathDefault, ...pathBindings } = nodePath as typeof nodePath & { default?: unknown }
-    const bindings = { ...fsBindings, ...pathBindings, readStrictNames, countKnownSecrets, countTokenShaped,
-      checkScratchLogin, ...overrides }
-    const js = new Bun.Transpiler({ loader: 'ts' }).transformSync(source)
-    return new Function(...Object.keys(bindings), js + '; return { ' + exports + ' };')(...Object.values(bindings))
-  }
   function descriptorProbe(fault: string) {
     const watch = { path: '', reads: 0, stats: 0, fd: -1 }
     const overrides = {

@@ -44,9 +44,10 @@ const TOKEN_SHAPED_MASK_RE = /xox[a-z]-[A-Za-z0-9%._-]+|xapp-[A-Za-z0-9._-]+|xox
  * characters, the first of them a digit or a letter. This is stricter than
  * the testplan's in-container `tokcount` (prefix plus a digit) only in that
  * it also counts configuration tokens (`xoxe.`) and session tokens whose
- * first character after the prefix is a letter.
+ * first character after the prefix is a letter. The left boundary on `sk-`
+ * keeps Claude's `task-notification` marker from counting as a key.
  */
-const TOKEN_SHAPED_COUNT_RE = /xox[a-z]-[A-Za-z0-9%][A-Za-z0-9%._-]{3,}|xapp-[A-Za-z0-9][A-Za-z0-9._-]{3,}|xoxe[.-][A-Za-z0-9][A-Za-z0-9%._-]{3,}|sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{12,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g
+const TOKEN_SHAPED_COUNT_RE = /xox[a-z]-[A-Za-z0-9%][A-Za-z0-9%._-]{3,}|xapp-[A-Za-z0-9][A-Za-z0-9._-]{3,}|xoxe[.-][A-Za-z0-9][A-Za-z0-9%._-]{3,}|(?<![A-Za-z0-9])sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{12,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g
 
 /**
  * Shortest value `addSecret` registers. Four characters, so the six-character
@@ -307,9 +308,16 @@ export class Redactor {
   }
 }
 
-/** How many token-shaped strings `text` holds. */
-export function countTokenShaped(text: string): number {
-  return (text.match(TOKEN_SHAPED_COUNT_RE) ?? []).length
+/** Report only the family of each recognized hit, using the counter's exact
+ * non-overlapping matches so a prefix inside another hit cannot win. */
+export function countTokenShaped(text: string, onFamily?: (family: 'slack' | 'key' | 'jwt') => void): number {
+  const matches = text.match(TOKEN_SHAPED_COUNT_RE) ?? []
+  if (onFamily) for (const match of matches) {
+    if (match.startsWith('xox') || match.startsWith('xapp-')) onFamily('slack')
+    else if (match.startsWith('sk-')) onFamily('key')
+    else if (match.startsWith('eyJ')) onFamily('jwt')
+  }
+  return matches.length
 }
 
 /** How many times any of `secrets` occurs in `text` (each occurrence counted once per secret). */

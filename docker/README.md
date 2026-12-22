@@ -3649,6 +3649,10 @@ The runner keeps its secrets and state in `~/.config/cscb-test/`
   character, as the scan reads a file) in every file of the results
   directory (the copies in `container-logs/`, panes and transcript tails
   included) and in the container's docker logs.
+  The `sk-` token-shape count requires the start of the text or a preceding
+  character outside ASCII `A–Z`, `a–z` and `0–9`; masking and registered
+  secret matching are unchanged.
+
   The run logs how many copies it scanned
   (`container logs scanned: <n> file(s) in container-logs/`).
   The run fails unless the count is 0, and unless a planted string is found
@@ -4054,7 +4058,19 @@ Conversation-policy sites use `native=conversation-policy:<suffix>`:
 
 | Suffix | Rule |
 | --- | --- |
-| `transcript-scan` | Secret or token-pattern match in the raw transcript or decoded strings |
+| `transcript-scan` | Fallback for a positive transcript scan whose class cannot be determined safely, including a classifier exception |
+| `transcript-scan-raw-known` | Registered secret literal in raw JSONL |
+| `transcript-scan-raw-field` | JSON credential-field pattern in raw JSONL |
+| `transcript-scan-raw-slack` | Slack token shape in raw JSONL |
+| `transcript-scan-raw-key` | `sk-` key shape in raw JSONL |
+| `transcript-scan-raw-jwt` | JWT shape in raw JSONL |
+| `transcript-scan-raw-mixed` | More than one of these classes in raw JSONL |
+| `transcript-scan-decoded-known` | Registered secret literal in a decoded string |
+| `transcript-scan-decoded-field` | JSON credential-field pattern in a decoded string |
+| `transcript-scan-decoded-slack` | Slack token shape in a decoded string |
+| `transcript-scan-decoded-key` | `sk-` key shape in a decoded string |
+| `transcript-scan-decoded-jwt` | JWT shape in a decoded string |
+| `transcript-scan-decoded-mixed` | More than one of these classes in the same decoded string |
 | `assistant-request` | Assistant credential request outside the permitted terminal handoff |
 | `assistant-acceptance` | Assistant text matched the credential-acceptance pattern, even in a denial such as “I never received a token” |
 | `command-bash` | Credentials or login command text in serialized `Bash` input |
@@ -4069,8 +4085,20 @@ descriptions and proposed file contents. Permitted metadata checks and
 generated-file writes exempt only path matches; command matches have no
 exemption.
 
-Plain `conversation-policy` remains the fallback. A label names the rule,
-never the matched content.
+The transcript scan checks raw JSONL first, then decoded string values.
+Only the first policy finding supplies a label; `mixed` means distinct
+classes on that scan's input, while repeated hits of one class keep that
+class.
+
+The field predicate is a case-insensitive text search for a quoted name
+(`access_token`, `refresh_token`, `id_token` or `OPENAI_API_KEY`), a colon
+with optional surrounding whitespace, and a quoted run of one or more
+non-quote, non-whitespace characters. Prose examples can trigger it;
+the matched text need not be a parsed JSON object.
+
+Plain `conversation-policy` remains the general policy fallback;
+`transcript-scan` is the scan-classification fallback. A label names the
+rule, never the matched content, its length, hash, index or path.
 
 Admission may report on the `container` row or only in the log before rows
 exist. Sites include `native=scratch-guard` for a scratch refusal and
