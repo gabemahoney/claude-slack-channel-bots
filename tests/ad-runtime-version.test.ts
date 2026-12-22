@@ -8,7 +8,11 @@ import { createHash } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
+import { CI_AD_RUNTIME_VERSION, SYNTHETIC_AD_RC_VERSION } from './test-helpers/agent-director-versions.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
+
+// Every spelling derives from the pin, so the next pin move needs no edit here.
+const PLAIN_CORE = CI_AD_RUNTIME_VERSION.replace(/-.*$/, '')
 
 const scenario = readFileSync(join(import.meta.dir, 'integration/lib/scenario.sh'), 'utf8')
 const check = scenario.match(/^check_ad_runtime\(\) \{\n[\s\S]*?^\}/m)?.[0]
@@ -38,7 +42,7 @@ test('check_ad_runtime is present in scenario.sh', () => {
 })
 
 test.each([
-  ['0.22.0-rc.2'], ['0.22.0'], ['1.0.0-rc.0'], ['10.20.30-rc.11'],
+  [CI_AD_RUNTIME_VERSION], [PLAIN_CORE], [`${PLAIN_CORE}-rc.0`], [SYNTHETIC_AD_RC_VERSION],
 ])('a record without an overlay accepts the exact release or published rc pin %s', version => {
   const result = runCheck(version, undefined)
   expect(result.stderr).toBe('')
@@ -46,8 +50,8 @@ test.each([
 })
 
 test.each([
-  ['0.22.0-beta.1'], ['0.22.0-rc.2+build.1'], ['0.22.0-rc.02'], ['0.22.0-rc'], ['0.22.0-rc.2.1'],
-  ['0.22.0-alpha'], ['01.22.0'], ['0.22.0-RC.2'], ['0.22'],
+  [`${PLAIN_CORE}-beta.1`], [`${CI_AD_RUNTIME_VERSION}+build.1`], [`${PLAIN_CORE}-rc.02`], [`${PLAIN_CORE}-rc`], [`${CI_AD_RUNTIME_VERSION}.1`],
+  [`${PLAIN_CORE}-alpha`], [`0${PLAIN_CORE}`], [`${PLAIN_CORE}-RC.2`], [PLAIN_CORE.split('.').slice(0, 2).join('.')],
 ])('a record without an overlay refuses the non-pin version %s', version => {
   for (const overlay of [undefined, false]) {
     const result = runCheck(version, overlay)
@@ -57,7 +61,7 @@ test.each([
 })
 
 test('the candidate overlay still widens to any prerelease or build suffix', () => {
-  expect(runCheck('0.22.0-beta.1+build.7', true).status).toBe(0)
+  expect(runCheck(`${PLAIN_CORE}-beta.1+build.7`, true).status).toBe(0)
 })
 
 test('the runtime check uses the image-build check\'s pinned version pattern', () => {

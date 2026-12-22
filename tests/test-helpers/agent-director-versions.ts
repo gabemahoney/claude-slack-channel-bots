@@ -111,6 +111,11 @@ export const AD_FIXTURE_OTHER_VERSION = '0.18.7'
 export const AD_FIXTURE_NEWER_VERSION = '0.22.1'
 /** Inert CLI probe identity for the busy-send candidate decoder controls. */
 export const BUSY_SEND_AD_CANDIDATE_VERSION = '0.19.0-rc.kii.e2'
+/** Synthetic published-rc identity with multi-digit parts and rc number, for
+ * version-form controls and gate harness runs; no real release, independent of every pin and floor. */
+export const SYNTHETIC_AD_RC_VERSION = '10.20.30-rc.11'
+/** The plain release of SYNTHETIC_AD_RC_VERSION. */
+export const SYNTHETIC_AD_VERSION = SYNTHETIC_AD_RC_VERSION.replace(/-.*$/, '')
 export const CI_AD_BINARY_SHA256 = 'bc837ded62f093cfcf21a9f70e047def43760004a478af876d1bf177df782cac'
 export const CI_AD_ADMIN_SHA256 = '9ca81342698d51253977682b6d8fda124025f37a3307d3c0129eace6cd4d84db'
 export const CI_AD_INSTALLER_SHA256 = '1c07ff25ffaaf78c5196cc7e79dfe8543ed382e51d4b1d4d5db915f19bcf2423'

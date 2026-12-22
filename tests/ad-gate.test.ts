@@ -146,7 +146,10 @@ import {
 } from '../scripts/ad-gate/ad-gate.ts'
 import { AD_RELEASE_VERSION_PATTERN, AD_RELEASE_VERSION_SOURCE } from '../scripts/ad-gate/template/filter-setup.ts'
 import { BURST_DRIVER_SCRIPTS, CPUS_PER_SHARD, DRIVER_CPUS, DURATION_TABLE_HEADER, DURATION_TABLE_PATH, durationLineIgnoredNote, durationTableMissingNote, sortCanonical } from '../scripts/ci-run.ts'
-import { AD_FIXTURE_NEWER_VERSION, BUSY_SEND_AD_CANDIDATE_VERSION, CI_AD_CLIENT_VERSION, CI_AD_RUNTIME_COMMIT, CI_AD_RUNTIME_VERSION } from './test-helpers/agent-director-versions.ts'
+import {
+  AD_FIXTURE_NEWER_VERSION, BUSY_SEND_AD_CANDIDATE_VERSION, CI_AD_CLIENT_VERSION, CI_AD_RUNTIME_COMMIT, CI_AD_RUNTIME_VERSION,
+  LEGACY_DISPLAYED_STATE_AD_VERSION, OLD_AD_VERSION, SYNTHETIC_AD_RC_VERSION, SYNTHETIC_AD_VERSION,
+} from './test-helpers/agent-director-versions.ts'
 import { hostSafeChildEnv, resolveToolDir } from './test-helpers/host-safe-env.ts'
 
 // --- Fixtures ---
@@ -1939,7 +1942,7 @@ describe("the AD gate's version policy", () => {
     ['a v prefix', `v${PLAIN_CORE}`],
     ['empty', ''],
   ] as const
-  const ACCEPTED: string[] = [CI_AD_RUNTIME_VERSION, CI_AD_CLIENT_VERSION, PLAIN_CORE, AD_FIXTURE_NEWER_VERSION, `${PLAIN_CORE}-rc.0`, '10.20.30-rc.11']
+  const ACCEPTED: string[] = [CI_AD_RUNTIME_VERSION, CI_AD_CLIENT_VERSION, PLAIN_CORE, AD_FIXTURE_NEWER_VERSION, `${PLAIN_CORE}-rc.0`, SYNTHETIC_AD_RC_VERSION]
   const argv = (version: string, ...extra: string[]): string[] =>
     ['--candidate-dist', '/nonexistent/dist', '--candidate-version', version, '--channel', 'C0TEST', '--out', '/nonexistent/out', ...extra]
 
@@ -2218,7 +2221,7 @@ describe("prepare.sh's downgrade fixture", () => {
   const PATTERN_LINE = /^export const BURST_DRIVER_SCRIPTS = \/.*\/$/m
   /** A tag's ci-run.ts before the split (v0.18.x): it declares no DRIVER_CPUS. */
   const PRE_SPLIT_CI_RUN = CI_RUN.replace(DRIVER_LINE, '')
-  const AD_PIN = '1.2.3'
+  const AD_PIN = SYNTHETIC_AD_RC_VERSION
   let work = ''
   let serve = ''
   let stubBin = ''
@@ -2294,7 +2297,7 @@ describe("prepare.sh's downgrade fixture", () => {
     const inputs = join(work, `run-${version}`, 'inputs')
     const result = run([
       'bash', join(REPO_ROOT, 'scripts', 'ad-gate', 'prepare.sh'), '--inputs', inputs, '--cscb-version', version,
-      '--ad-dist', adDist, '--ad-install-sh', join(adDist, 'install.sh'), '--ad-expected-version', '9.9.1',
+      '--ad-dist', adDist, '--ad-install-sh', join(adDist, 'install.sh'), '--ad-expected-version', SYNTHETIC_AD_VERSION,
       '--ad-role', 'cand', '--cscb-repo', cscbRepo, '--ad-repo', adRepo,
     ], work)
     return { ...result, inputs }
@@ -2335,16 +2338,19 @@ describe("prepare.sh's downgrade fixture", () => {
     for (const name of ['agent-director', 'agent-director-admin']) writeFileSync(join(adDist, name), Buffer.concat([elfHeader(), Buffer.from(`fixture ${name}\n`)]))
     writeFileSync(join(adDist, 'install.sh'), 'fixture installer (never run)\n')
     servePackage('agent-director', AD_PIN, AD_PIN)
-    servePackage('agent-director', '0.10.0', '0.10.0')
+    // prepare.sh fetches the last release before Phase 1 (its AD_010_VERSION) and the legacy
+    // displayed-state release (its LEGACY_TAG); the fixture module names both.
+    const legacyTag = `v${LEGACY_DISPLAYED_STATE_AD_VERSION}`
+    servePackage('agent-director', OLD_AD_VERSION, OLD_AD_VERSION)
     servePackage('claude-slack-channel-bots', '0.10.0', '0.10.0')
-    serveAsset('v0.10.0', 'agent-director-linux-amd64', 'fixture 0.10.0\n')
-    const legacy = ['agent-director-linux-amd64', 'agent-director-admin-linux-amd64'].map((asset) => `${sha256(serveAsset('v0.17.0', asset, `fixture legacy ${asset}\n`))}  ${asset}`)
-    writeFileSync(join(serve, 'gh', 'v0.17.0', 'SHA256SUMS'), `${legacy.join('\n')}\n`)
+    serveAsset(`v${OLD_AD_VERSION}`, 'agent-director-linux-amd64', `fixture ${OLD_AD_VERSION}\n`)
+    const legacy = ['agent-director-linux-amd64', 'agent-director-admin-linux-amd64'].map((asset) => `${sha256(serveAsset(legacyTag, asset, `fixture legacy ${asset}\n`))}  ${asset}`)
+    writeFileSync(join(serve, 'gh', legacyTag, 'SHA256SUMS'), `${legacy.join('\n')}\n`)
     writeFileSync(join(adRepo, 'skills', 'install-agent-director', 'install.sh'), 'fixture legacy installer (never run)\n')
     must(['git', 'init', '-q', adRepo])
     must(['git', '-C', adRepo, 'add', '-A'])
     must(['git', '-C', adRepo, '-c', 'user.name=ad-gate test', '-c', 'user.email=ad-gate-test@example.invalid', 'commit', '-q', '-m', 'ad'])
-    must(['git', '-C', adRepo, 'tag', 'v0.17.0'])
+    must(['git', '-C', adRepo, 'tag', legacyTag])
 
     downgradeSha = sha256(servePackage('claude-slack-channel-bots', '0.18.0', '0.18.0'))
     // Its file name says 0.18.1, its package.json 0.18.0.
@@ -2596,7 +2602,7 @@ function printf(format: string, args: readonly string[]): string {
   return format.replace(/%[sd]/g, () => args[next++]).replace(/\\n$/, '')
 }
 
-const SUBJECT = 'claude-slack-channel-bots 9.8.7 vs agent-director 9.9.1 (0123456789ab)'
+const SUBJECT = `claude-slack-channel-bots 9.8.7 vs agent-director ${SYNTHETIC_AD_VERSION} (0123456789ab)`
 
 /** One script line as parseRunLog reads it. */
 function lineOf(file: string, outcome: ScriptOutcome, seconds: number | null, reason: string | null): ScriptLine[] {
@@ -2773,8 +2779,9 @@ const FIXTURE_DIR = join(import.meta.dir, 'fixtures', 'ad-gate')
 const CSCB_VERSION = '9.8.7'
 /** A second CSCB release, tagged on the same commit, for the runs gating two releases together. */
 const SECOND_CSCB_VERSION = '9.8.6'
-const CANDIDATE_VERSION = '9.9.1'
-const REFERENCE_TAG = 'v9.9.0'
+const CANDIDATE_VERSION = SYNTHETIC_AD_VERSION
+/** The release candidate before CANDIDATE_VERSION. */
+const REFERENCE_TAG = `v${SYNTHETIC_AD_RC_VERSION}`
 
 /**
  * The fake tag: three units the gate runs (test-2 and test-3, test-5, test-6),

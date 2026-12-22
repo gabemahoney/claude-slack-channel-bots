@@ -19,7 +19,9 @@ of the retained Phase 1 floor `0.12.0` and additional Agent Delivery serving
 floor (see [the floor reference](../docs/agent-director.md#delivery-and-reconnect-compatibility)). Runtime provenance is release commit
 `e420dd8ecb0ec605f7347c6febb22245048a4345`, verified binary/admin/installer
 hashes and the npm client's separate tarball hash/integrity. The legacy
-`0.17.0` fixture fetches and verifies its own installer. See [the base records](../docker/README.md#what-the-base-holds)
+`0.17.0` fixture fetches and verifies its own installer.
+
+See [the base records](../docker/README.md#what-the-base-holds)
 and [pinned-release failure codes/recovery](../docker/README.md#pinned-agent-director-release-check).
 Every `/ci` admission and prepare recheck FAILs lookup, pin, digest or cached
 base drift without an offline path or override; candidate uses the same v19
@@ -749,8 +751,9 @@ tests/
                                    # at most one refused plain collision probe is separate from the actual worker Launch; reuse flags are rejected
                                    # test-1 prerequisite, Scheduler Lane 1, no model: stopped-Source adoption, ordinary/no-replay/own-ID controls,
                                    # genuine live-Source refusal (ErrSessionInUse) with one ordinary fallback; independent session/worker/MCP/log/CLI evidence;
-                                   # handoff server calls, poll reads and statuses included, match the ordinary restart; only poll ticks and
-                                   # retries after a shim-recorded native ErrStoreBusy are set aside; one unique AD move inside the successful resume
+                                   # handoff server calls, poll reads and statuses included, are recorded against the ordinary restart (match=yes|no),
+                                   # setting aside only poll ticks and retries after a shim-recorded native ErrStoreBusy; a mismatch fails nothing
+                                   # (limits: docs/testing-guide.md#busy-send-integration-and-candidate-ad); one unique AD move inside the successful resume
     test-73-fmk-busy-kill-resume.sh # AD-only covered busy kill/resume: 20 delays over 0–500 ms (legacy watch registration / matcher first poll), fixed 200 ms kill; 10 ms wake stat, 30 s of verbatim lookup evidence;
                                    # one force probe plus 20 s of lookups if non-final; fails missing delivery before force; no model/CSCB server, Leg B deferred
     test-74-fmk-agent-delivery-switch.sh # one real AD/stub-worker conversation across Busy Send -> Typed -> Busy Send;
@@ -3548,7 +3551,9 @@ Tests 42 and 43 depend on test-1 and use fresh fmk HOME, store and tmux socket.
 Test 42 selects the image’s current runtime (committed base 0.22.0-rc.3; a candidate
 overlay when one is given). Test 43 selects separately verified off-PATH
 0.17.0 through `SCENARIO_AD_START=0.17.0`, without downgrading the current store
-or changing the installed candidate client. Both check the default image and
+or changing the installed candidate client.
+
+Both check the default image and
 selected runtime against their version/commit/digest records. The frozen-RC run
 must prove both displayed-state paths; retain code/package identity, the candidate
 client and each selected runtime's version/commit/digest, plus each invocation's
@@ -4062,6 +4067,7 @@ The agent-director shim (`fixtures/agent-director-shim.sh`):
   `stop` (reserved for `stub-claude.sh`). Every verb reaching the normal exec
   path is eligible for asynchronous exit observation, including input and
   reconnect calls; optional end records use the separate `.ends` sidecar.
+
   A scenario that creates the opt-in `.errors` sidecar (Test 72) also gets
   each `get`'s native AD error name there, never its description, and when
   that answer ended.
@@ -4112,9 +4118,9 @@ Each change to the install goes through one helper:
 - `install.sh` leaves a regular binary or a versioned link at each entry, so
   every `install.sh` run is followed by `reshim_ad`, which puts the shim back
   at the standard path, and at the admin path when agent-director-admin is
-  installed, and re-checks it. `install_ad_release` does this itself; a
-  runbook step that runs its own install command calls `reshim_ad` after it.
-  A dangling admin link is checked and refused too. Test 0's
+  installed, and re-checks it, refusing a dangling admin link too.
+  `install_ad_release` does this itself; a
+  runbook step that runs its own install command calls `reshim_ad` after it. Test 0's
   `versioned_reshim` leg builds a private versioned runtime/admin fixture
   from the image's release artifacts, so both the 0.22.0-rc.3 base and candidate
   images exercise re-shimming this layout.
@@ -4696,7 +4702,7 @@ These hold for every fmk script:
   scenario 10, 20 (Test 23) or 24 (Test 26), which write a `[tmux]` table with
   `write_ad_settings`. Test 0, the harness's
   self-check rather than a scenario, writes one once its re-fire legs are
-  done, for its finished-row kill (see Layout). Tests 42/43 set only the
+  done, for its finished-row kill (see Layout), and Tests 42/43 set only the
   `[state]` timeouts described above through the same guarded writer.
 - It runs with both shims: `tmux-shim.sh` first on the PATH of its CSCB
   processes, in `log` mode unless the scenario sets `fail-kill` (whole, or
@@ -5200,7 +5206,9 @@ The committed base holds the 0.22.0-rc.3 runtime and separate 0.17.0 and 0.10.0
 fixtures. Candidate qualification overlays the selected current runtime/client, while
 23a still uses the stand-in reporting `<next-patch-above-floor>-rc.1`, the form
 8d's passing wrapper reports, to test prerelease comparison. That stand-in is
-not the actual-old-runtime refusal proof. `dev` is not a CSCB constant: the script quotes it, citing
+not the actual-old-runtime refusal proof.
+
+`dev` is not a CSCB constant: the script quotes it, citing
 and HO §7 scenario 23.
 
 Matched values, each printed by `fixtures/fmk-texts.ts` from the installed

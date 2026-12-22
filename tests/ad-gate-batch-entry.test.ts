@@ -3,6 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { parseRunLog } from '../scripts/ad-gate/ad-gate.ts'
+import { SYNTHETIC_AD_VERSION } from './test-helpers/agent-director-versions.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 
 const repo = resolve(import.meta.dir, '..')
@@ -46,7 +47,7 @@ GATE_FILTER=0
 FILTER_LINE='FILTER-REGRESSION SKIPPED: fixture'
 FILTER_OUTCOME=skipped
 FILTER_PASS=1
-AD_JSON='{"version":"0.0.0","commit":"fixture"}'
+AD_JSON='{"version":"${SYNTHETIC_AD_VERSION}","commit":"fixture"}'
 SUBJECT=fixture
 say() { printf 'ad-gate: %s\\n' "\$*"; }
 setup_fail() { printf 'AD-GATE FAIL: setup: %s\\n' "\$*"; exit 2; }

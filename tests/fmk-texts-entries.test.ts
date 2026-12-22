@@ -55,6 +55,7 @@ import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { makeFifo, mkfifoAvailable } from './test-helpers/fifo.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
+import { runInFakeHome, type FakeHomeRunResult } from './test-helpers/fake-home-subprocess.ts'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import ts from 'typescript'
@@ -975,6 +976,20 @@ function sharedPrinterEvidence() {
   })
   return { value, call, wrap, files, methods, scan: () => assertNoLeak(captured, 'shared printer results and errors') }
 }
+/** Runs a printer control script in a fake-home Bun child with no tools. The
+ * child must observe `home`, leak nothing and exit 0 with empty stderr within
+ * `timeoutMs`; returns its stdout without the helper's home line. */
+function runPrinterChild(opts: { home: string; scriptPath: string; env: Record<string, string>; stateDir?: string; timeoutMs: number }): string {
+  let result: FakeHomeRunResult
+  try {
+    result = runInFakeHome({ home: opts.home, scriptPath: opts.scriptPath, env: opts.env, tools: [], timeoutMs: opts.timeoutMs,
+      ...(opts.stateDir === undefined ? {} : { stateDir: opts.stateDir }) })
+  } catch (error) { assertNoLeak(error); throw error }
+  expect(result.observedHomedir).toBe(opts.home)
+  assertNoLeak(result)
+  expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: '' })
+  return result.payloadStdout
+}
 async function sharedPrinterControl(run: (fixture: {
   scratch: string; pkg: string; body: string; printer: any; evidence: ReturnType<typeof sharedPrinterEvidence>; variant?: string
 }) => Promise<void>, isolated = false, variant?: string) {
@@ -1020,14 +1035,9 @@ async function sharedPrinterControl(run: (fixture: {
         `try { await evidence.call(() => (${run.toString()})({ scratch, pkg, body, printer, evidence, variant: ${JSON.stringify(variant)} })) } finally { evidence.scan() }`,
         "console.log('recovery/content controls complete')",
       ].join('\n'))
-      const result = spawnSync(process.execPath, ['--preload', join(REPO_ROOT, 'tests/test-helpers/host-safety-preload.ts'), control], {
-        env: hostSafeChildEnv(home, { tools: [], extras: { TMPDIR: scratch, SCENARIO_ROOT: scenario, SLACK_STATE_DIR: join(home, 'state') } }),
-        encoding: 'utf8', timeout: 4000,
-      })
-      assertNoLeak({ stdout: result.stdout, stderr: result.stderr, error: result.error })
-      expect(result.error).toBeUndefined(); expect(result.signal).toBeNull()
-      expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: '' })
-      expect(result.stdout).toBe('recovery/content controls complete\n')
+      const stdout = runPrinterChild({ home, scriptPath: control, stateDir: join(home, 'state'),
+        env: { TMPDIR: scratch, SCENARIO_ROOT: scenario }, timeoutMs: 4000 })
+      expect(stdout).toBe('recovery/content controls complete\n')
     } else {
       process.env.SCENARIO_ROOT = scratch
       const evidence = sharedPrinterEvidence()
@@ -1194,14 +1204,8 @@ test('Test 72 handoff evidence needs the native holder refusal and one server re
   // limit ends a stuck child inside Bun's default 5 s test timeout, with room
   // for the printer build above.
   const HANDOFF_CHILD_TIMEOUT_MS = 3000
-  const result = spawnSync(process.execPath, ['--preload', join(REPO_ROOT, 'tests/test-helpers/host-safety-preload.ts'), control], {
-    env: hostSafeChildEnv(home, { tools: [], extras: { TMPDIR: scratch, SCENARIO_ROOT: scratch } }),
-    encoding: 'utf8', timeout: HANDOFF_CHILD_TIMEOUT_MS,
-  })
-  assertNoLeak({ stdout: result.stdout, stderr: result.stderr, error: result.error })
-  expect(result.error).toBeUndefined(); expect(result.signal).toBeNull()
-  expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: '' })
-  const verdicts = JSON.parse(result.stdout) as Array<{ value?: string; exitCode?: number; message?: string }>
+  const stdout = runPrinterChild({ home, scriptPath: control, env: { TMPDIR: scratch, SCENARIO_ROOT: scratch }, timeoutMs: HANDOFF_CHILD_TIMEOUT_MS })
+  const verdicts = JSON.parse(stdout) as Array<{ value?: string; exitCode?: number; message?: string }>
   expect(verdicts).toHaveLength(cases.length)
   expect(JSON.parse(verdicts[0]!.value!)).toEqual({ request, kind: 'failed', completed: false, logs: 2 })
   expect(JSON.parse(verdicts[1]!.value!)).toEqual({ request, kind: 'accepted', completed: true, logs: 2 })
@@ -1308,15 +1312,10 @@ describe('shared scenario printer evidence contracts', () => {
       assertNoLeak({ result, error });
       if (error?.exitCode !== 1) process.exit(2);
     `)
-    const child = spawnSync(process.execPath, [probe], { encoding: 'utf8', timeout: 2000,
-      env: hostSafeChildEnv(scratch, { tools: [], extras: {
-        SCENARIO_ROOT: scratch, SLACK_STATE_DIR: join(scratch, 'state'),
-        ENTRY_ARGS: JSON.stringify([fifo, intent.operationId, fact.channel, JSON.stringify(fact.stamp), 'unresolved']),
-      } }),
-    })
-    assertNoLeak({ stdout: child.stdout, stderr: child.stderr, error: child.error })
-    expect(child.error).toBeUndefined(); expect(child.signal).toBeNull()
-    expect({ status: child.status, stderr: child.stderr }).toEqual({ status: 0, stderr: '' })
+    runPrinterChild({ home: scratch, scriptPath: probe, stateDir: join(scratch, 'state'), timeoutMs: 2000, env: {
+      SCENARIO_ROOT: scratch,
+      ENTRY_ARGS: JSON.stringify([fifo, intent.operationId, fact.channel, JSON.stringify(fact.stamp), 'unresolved']),
+    } })
   }), 5000)
   test('cancellation requires the exact current durable request and cleared review', () => sharedPrinterControl(async ({ scratch, pkg, body, printer, evidence }) => {
     const { entryValue: print, ENTRIES, sharedOwnPostState, membershipRetryDelay } = printer
