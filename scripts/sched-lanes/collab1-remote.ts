@@ -83,14 +83,25 @@ export const MATRIX_FAILURE_SITES = Object.freeze([
 export const MATRIX_WITHHOLD_PATHS = Object.freeze([
   'discard-after-lease-close', 'final-scan-match', 'log-ownership', 'none',
 ] as const)
+export const MATRIX_TRIAL_OUTCOMES = Object.freeze([
+  'frame-refused', 'approve-refused', 'timeout', 'fail',
+] as const)
+// The standalone verifier cannot import the archived runner's plan.
+export const MATRIX_TRIAL_LABELS = Object.freeze([
+  'none', 'ac11:1', 'ac11:2', 'ac11:3', 'ac12:1', 'ac12:2', 'ac12:3',
+  'ac15:1', 'ac15:2', 'ac15:3', 'ac20:1', 'ac20:2', 'ac20:3', 'ac106:1', 'ac106:2', 'ac106:3',
+] as const)
 export interface MatrixFailure {
   site: typeof MATRIX_FAILURE_SITES[number]
   withhold: typeof MATRIX_WITHHOLD_PATHS[number]
   login?: typeof CODEX_LOGIN_FAILURE_SITES[number]
+  trial?: typeof MATRIX_TRIAL_LABELS[number]
+  outcome?: typeof MATRIX_TRIAL_OUTCOMES[number]
 }
 
-function failureFields({ site, withhold, login }: MatrixFailure): string {
+function failureFields({ site, withhold, login, trial, outcome }: MatrixFailure): string {
   return `${site} withhold=${withhold}` + (login ? ` login=${login}` : '')
+    + (trial ? ` trial=${trial} outcome=${outcome}` : '')
 }
 
 export function matrixFailureLine(failure: MatrixFailure | null): string {
@@ -118,8 +129,8 @@ export function safeMatrixFailure(failure: MatrixFailure | null | undefined, mas
     // Even the null fallback would publish the key when the callback stayed silent.
     if (unsafe('heavySite')) return undefined
     if (failure) {
-      const { site, withhold, login } = failure
-      const candidate = login && !unsafe('login') && !unsafe(login) ? failure : { site, withhold }
+      const { login, ...required } = failure
+      const candidate = login && !unsafe('login') && !unsafe(login) ? failure : required
       const words = [matrixFailureLine(candidate), 'SCHED-LANES-COLLAB1 FAIL', commit ?? '',
         collabFailureReason(candidate, 'operator'), collabFailureReason(candidate, 'merge')]
         .flatMap(fragment => fragment.match(/[A-Za-z0-9_-]+/g) ?? [])
@@ -136,15 +147,26 @@ function checkedHeavySite(value: unknown): MatrixFailure {
     throw new Error('collab1 manifest missing or malformed')
   }
   const hasLogin = Object.hasOwn(value, 'login')
-  const { site, withhold } = value as MatrixFailure
-  if (Reflect.ownKeys(value).length !== (hasLogin ? 3 : 2) ||
+  const hasTrial = Object.hasOwn(value, 'trial')
+  const { site, withhold, login, trial, outcome } = value as MatrixFailure
+  if (hasTrial !== Object.hasOwn(value, 'outcome') ||
+      Reflect.ownKeys(value).length !== 2 + Number(hasLogin) + (hasTrial ? 2 : 0) ||
       !MATRIX_FAILURE_SITES.includes(site) || !MATRIX_WITHHOLD_PATHS.includes(withhold)) {
     throw new Error('collab1 manifest missing or malformed')
   }
-  if (!hasLogin) return { site, withhold }
-  const { login } = value as MatrixFailure
-  if (login === undefined || !CODEX_LOGIN_FAILURE_SITES.includes(login)) throw new Error('collab1 manifest missing or malformed')
-  return { site, withhold, login }
+  const checked: MatrixFailure = { site, withhold }
+  if (hasLogin) {
+    if (login === undefined || !CODEX_LOGIN_FAILURE_SITES.includes(login)) throw new Error('collab1 manifest missing or malformed')
+    checked.login = login
+  }
+  // Older runners omit both fields. A partial pair cannot identify a trial failure.
+  if (hasTrial) {
+    if (site !== 'trials' || trial === undefined || !MATRIX_TRIAL_LABELS.includes(trial) ||
+        outcome === undefined || !MATRIX_TRIAL_OUTCOMES.includes(outcome)) throw new Error('collab1 manifest missing or malformed')
+    checked.trial = trial
+    checked.outcome = outcome
+  }
+  return checked
 }
 
 export interface CollabManifest {

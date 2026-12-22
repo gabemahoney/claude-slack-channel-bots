@@ -17,7 +17,7 @@ import {
   createCodexTrialApproval, stageMatrixInputs, CODEX_AI_CRITERIA, localCodexExtension, assertCodexJobComplete, codexMatrixDockerArgs,
   type MatrixJob, type MatrixResult, type MatrixLoginIO,
 } from '../scripts/real-agent-matrix.ts'
-import { MATRIX_FAILURE_SITES, MATRIX_WITHHOLD_PATHS, type MatrixFailure } from '../scripts/sched-lanes/collab1-remote.ts'
+import { MATRIX_FAILURE_SITES, MATRIX_TRIAL_LABELS, MATRIX_TRIAL_OUTCOMES, MATRIX_WITHHOLD_PATHS, matrixFailureLine, type MatrixFailure } from '../scripts/sched-lanes/collab1-remote.ts'
 import { CODEX_RELEASE, CPUS_PER_SHARD, SHARD_MEMORY_CAP_BYTES, SHARD_PIDS_LIMIT } from '../scripts/ci-run.ts'
 import * as ciRunner from '../scripts/ci-run.ts'
 import { assertNoLeak, fakeToken, formEncodedJsonToken, writtenFile } from './test-helpers/credentials.ts'
@@ -680,10 +680,12 @@ describe('heavy execution with fake children', () => {
   interface HeldTrial {
     result(bytes?: Buffer): void
     eof(): void
+    failStdout(): void
+    closeStderr(): void
     stderr(bytes?: Buffer): void
     reads: { stdout: number; stderr: number }
   }
-  let holdFirstTrial: ((pipes: HeldTrial) => void) | undefined
+  let heldTrial: { index: number; hold(pipes: HeldTrial): void } | undefined
   let driver: ReturnType<typeof fakeLoginDriver> | undefined
   let refresh: string | undefined, inspectionFault: ((row: ReturnType<typeof inspection>) => void) | undefined
   const retained = new Set<string>()
@@ -706,16 +708,18 @@ describe('heavy execution with fake children', () => {
     const specs = codexExtension().invocations
     const frames = (attachment.text ?? codexLog()).match(/[\s\S]*?^real-agent-result: .*\n/gm) ?? []
     let out!: ReadableStreamDefaultController<Uint8Array>, err!: ReadableStreamDefaultController<Uint8Array>
-    let finish!: (code: number) => void, ended = false
+    let finish!: (code: number) => void, ended = false, stdoutFailed = false, stderrClosed = false
     const exited = new Promise<number>(resolve => { finish = resolve })
     const reads = { stdout: 0, stderr: 0 }
     function end(code: number) {
       if (ended) return
       ended = true
-      out.close(); err.close(); finish(code)
+      if (!stdoutFailed) out.close()
+      if (!stderrClosed) err.close()
+      finish(code)
     }
     emitTrial = owner => {
-      if (ended) return
+      if (ended || stdoutFailed || stderrClosed) return
       const index = acks.length, spec = specs[index]
       if (!spec || !frames[index]) {
         owner.session.seal()
@@ -734,8 +738,10 @@ describe('heavy execution with fake children', () => {
         handoffs++
       }
       const fence = Buffer.from(attachment.stderr ?? `cscb-trial-end ${script}:${trial}\n`)
-      if (index === 0 && holdFirstTrial) {
-        holdFirstTrial({ reads, result: (bytes = Buffer.from(frames[index]!)) => out.enqueue(bytes),
+      if (index === heldTrial?.index) {
+        heldTrial.hold({ reads, result: (bytes = Buffer.from(frames[index]!)) => out.enqueue(bytes),
+          failStdout() { stdoutFailed = true; out.error(new Error('synthetic read failure')) },
+          closeStderr() { stderrClosed = true; err.close() },
           stderr: (bytes = fence) => err.enqueue(bytes), eof: () => end(0) })
         return
       }
@@ -783,7 +789,7 @@ describe('heavy execution with fake children', () => {
     latestResponse = async () => new Response('2.1.999\n')
     restore = []; failures = []
     driver = undefined; inspectionFault = undefined; refresh = undefined; handoffs = 0; acks = []; retained.clear()
-    holdFirstTrial = undefined
+    heldTrial = undefined
     activations.length = 0
     release = () => {}
     const open = ciRunner.openLockFile
@@ -911,6 +917,9 @@ describe('heavy execution with fake children', () => {
   test('failure vocabulary is closed and every site has an execution case', () => {
     expect(MATRIX_FAILURE_SITES).toEqual(failureSites)
     expect(MATRIX_WITHHOLD_PATHS).toEqual(['discard-after-lease-close', 'final-scan-match', 'log-ownership', 'none'])
+    expect(MATRIX_TRIAL_OUTCOMES).toEqual(['frame-refused', 'approve-refused', 'timeout', 'fail'])
+    const labels = CODEX_AI_CRITERIA.flatMap(ac => [1, 2, 3].map(n => `ac${ac}:${n}`))
+    expect(['none', ...labels]).toEqual([...MATRIX_TRIAL_LABELS])
   })
 
   function installFailureSite(site: typeof failureSites[number], io: MatrixLoginIO, signalHandlers: ReturnType<typeof process.listeners>) {
@@ -1011,7 +1020,10 @@ describe('heavy execution with fake children', () => {
       if (stage && site !== 'stage-changed') expect(stageGoneAtReport).toBe(true)
       const login = site === 'lease-acquire' ? 'mode'
         : site === 'lease-postcheck' || site === 'lease-close' ? 'json-or-grant' : undefined
-      expect(Object.keys(failures[0]!).sort()).toEqual(login ? ['login', 'site', 'withhold'] : ['site', 'withhold'])
+      if (site === 'trials') {
+        expect(acks).toHaveLength(15)
+        expect(failures).toEqual([{ site, withhold: 'discard-after-lease-close', trial: 'none', outcome: 'fail' }])
+      } else expect(Object.keys(failures[0]!).sort()).toEqual(login ? ['login', 'site', 'withhold'] : ['site', 'withhold'])
       expect(failures[0]!.login).toBe(login)
       expect(MATRIX_WITHHOLD_PATHS).toContain(failures[0]!.withhold)
       expect(JSON.stringify(failures)).not.toContain(root)
@@ -1102,11 +1114,11 @@ describe('heavy execution with fake children', () => {
     expect(child.stderr).not.toContain(collision)
   })
 
-  test.each((['bad frame', 'EOF'] as const).flatMap(damage => [false, true].map(connected => [damage, connected] as const)))(
-    '%s is a trials failure whether connect has finished (%s)', async (damage, connected) => {
+  test.each((['bad frame', 'EOF', 'read error'] as const).flatMap(damage => ['before', 'after'].map(when => [damage, when] as const)))(
+    '%s on the first trial keeps its failure site %s connect', async (damage, when) => {
       let pipes: HeldTrial | undefined, releaseConnect!: () => void
       const connect = new Promise<void>(resolve => { releaseConnect = resolve })
-      holdFirstTrial = held => { pipes = held }
+      heldTrial = { index: 0, hold(held) { pipes = held } }
       const pending = run(false, true, false, undefined, { async serve(control) {
         driver = fakeLoginDriver(control, codex.auth, root)
         emitTrial(driver)
@@ -1116,17 +1128,96 @@ describe('heavy execution with fake children', () => {
       try {
         for (let i = 0; i < 100 && !pipes; i++) await clock.flush()
         expect(pipes).toBeDefined()
-        if (connected) { releaseConnect(); for (let i = 0; i < 5; i++) await clock.flush() }
+        if (when === 'after') { releaseConnect(); for (let i = 0; i < 5; i++) await clock.flush() }
         if (damage === 'EOF') pipes!.eof()
+        else if (damage === 'read error') pipes!.failStdout()
         else pipes!.stderr(Buffer.from('not-a-trial-frame\n'))
         for (let i = 0; i < 100 && !kills.includes('SIGKILL'); i++) await clock.flush()
         expect(kills).toContain('SIGKILL')
       } finally { releaseConnect(); await pending }
       expect(await pending).toBe(false)
-      expect(failures).toHaveLength(1)
-      expect(failures[0]!.site).toBe('trials')
+      expect(failures).toEqual([damage === 'read error' && when === 'before'
+        ? { site: 'container-start', withhold: 'discard-after-lease-close' }
+        : { site: 'trials', withhold: 'discard-after-lease-close', trial: 'ac11:1',
+            outcome: damage === 'read error' ? 'fail' : 'frame-refused' }])
       expect(acks).toEqual([])
       expectWithheld()
+    })
+
+  test.each([
+    [0, 'fence first', 'ac11:1'],
+    [7, 'matching fence', 'ac15:2'],
+    [7, 'bad fence', 'ac15:2'],
+    [7, 'approval refusal', 'ac15:2'],
+    [7, 'EOF', 'ac15:2'],
+    [7, 'EOF first', 'ac15:2'],
+    [14, 'fence first', 'ac106:3'],
+  ] as const)(
+    'trial read error after %i approvals racing %s keeps trial=%s', async (index, race, trial) => {
+      let pipes!: HeldTrial
+      heldTrial = { index, hold(held) { pipes = held } }
+      if (race === 'approval refusal') {
+        const rows = codexResults()
+        rows[index]!.model = 'wrong-model'
+        response = argv => argv[1] === 'create' ? { text: codexLog(rows) } : {}
+      }
+      const pending = run(false, true)
+      for (let i = 0; i < 100 && !pipes; i++) await clock.flush()
+      await clock.flush()
+      const before = pipes.reads.stdout
+      pipes.result()
+      await clock.flush()
+      // Both readers are waiting. Deliver the two events in the same turn.
+      const reads = pipes.reads.stdout, grants = acks.length
+      if (race === 'EOF first') pipes.closeStderr()
+      else if (race === 'fence first') pipes.stderr()
+      pipes.failStdout()
+      if (race === 'EOF') pipes.closeStderr()
+      else if (race === 'bad fence') pipes.stderr(Buffer.from('bad fence\n'))
+      else if (race === 'matching fence' || race === 'approval refusal') pipes.stderr()
+      expect(await pending).toBe(false)
+      expect(reads).toBe(before + 1)
+      expect(grants).toBe(index)
+      expect(acks).toHaveLength(race === 'matching fence' || race === 'fence first' ? index + 1 : index)
+      expectWithheld()
+      expect(failures).toEqual([{ site: 'trials', withhold: 'discard-after-lease-close', trial,
+        outcome: race === 'EOF first' ? 'frame-refused' : 'fail' }])
+    })
+
+  test.each([[0, 'none'], [7, 'ac15:2']] as const)('bridge abort after %i approvals keeps trial=%s through EOF and close', async (index, trial) => {
+    let pipes: HeldTrial | undefined, abort!: () => void
+    heldTrial = { index, hold(held) { pipes = held } }
+    const pending = run(false, true, false, undefined, { async serve(control, _root, io) {
+      driver = fakeLoginDriver(control, codex.auth, root)
+      emitTrial(driver)
+      abort = () => io.onAbort!('bridge-unclean-close')
+      return { async close() { throw new Error('secondary close fault') } }
+    } })
+    for (let i = 0; i < 100 && !pipes; i++) await clock.flush()
+    await clock.flush()
+    abort()
+    pipes!.eof()
+    expect(await pending).toBe(false)
+    expect(acks).toHaveLength(index)
+    expect(failures).toEqual([{ site: 'trials', withhold: 'discard-after-lease-close', trial, outcome: 'fail' }])
+    expectWithheld()
+  })
+
+  test.each(['different planned row', 'foreign script', 'masked outcome'] as const)(
+    'approval refusal uses the eighth planned invocation despite a %s', async kind => {
+      const rows = codexResults(), planned = rows[7]!
+      const forged = kind === 'foreign script' ? { ...planned, script: fakeToken('', 'untrusted-script') } : rows[14]!
+      const text = codexLog(rows).replace(resultLine(planned), resultLine(forged))
+      response = argv => argv[1] === 'create' ? { text } : {}
+      const masked = kind === 'masked outcome'
+      expect(await run(false, true, false, undefined, { priorSecrets: new Set(masked ? ['approve-refused'] : []) })).toBe(false)
+      expect(acks).toHaveLength(7)
+      expectWithheld()
+      expect(failures).toEqual(masked ? [] : [
+        { site: 'trials', withhold: 'discard-after-lease-close', trial: 'ac15:2', outcome: 'approve-refused' },
+      ])
+      expect(matrixFailureLine(failures[0] ?? null)).toBe(masked ? 'FAIL: real-agent-matrix'
+        : 'FAIL: real-agent-matrix: site=trials withhold=discard-after-lease-close trial=ac15:2 outcome=approve-refused')
     })
 
   test('a failed Claude debug copy and throwing fallback writer report before successful removal', async () => {
@@ -1922,14 +2013,15 @@ describe('heavy execution with fake children', () => {
       refresh = 'private'
       const secret = Buffer.from(fakeCodexGrant(refresh).json.tokens.id_token)
       let first: HeldTrial | undefined, settled = false
-      holdFirstTrial = pipes => { first = pipes }
+      heldTrial = { index: 0, hold(pipes) { first = pipes } }
       const pending = run(false, true).finally(() => { settled = true })
       for (let i = 0; i < 100 && !first; i++) await clock.flush()
       const { script, trial } = codexExtension().invocations[0]!
       const count = codexConsumers(script, trial).length
-      expect(activations).toEqual(Array(count).fill(true))
       const pipes = first!
-      expect(pipes.reads).toEqual({ stdout: 1, stderr: 1 })
+      const snapshot = () => ({ reads: { ...pipes.reads }, grants: acks.length, activations: [...activations], settled })
+      const initial = snapshot()
+      let waiting: ReturnType<typeof snapshot> | undefined
       const valid = kind === 'delayed fence'
       if (kind === 'unterminated before result') {
         pipes.stderr(secret)
@@ -1937,10 +2029,7 @@ describe('heavy execution with fake children', () => {
       } else {
         pipes.result()
         await clock.flush()
-        expect(pipes.reads).toEqual({ stdout: 2, stderr: 1 })
-        expect(acks).toEqual([])
-        expect(activations).toHaveLength(count)
-        expect(settled).toBe(false)
+        waiting = snapshot()
         if (valid) pipes.stderr()
         else if (kind === 'split secret') {
           const split = Math.floor(secret.length / 2)
@@ -1953,6 +2042,8 @@ describe('heavy execution with fake children', () => {
       const finishedWithoutTimeout = settled
       if (!settled) await clock.advance(MATRIX_TIMEOUT_MS + 1000)
       expect(await pending).toBe(valid)
+      expect(initial).toEqual({ reads: { stdout: 1, stderr: 1 }, grants: 0, activations: Array(count).fill(true), settled: false })
+      if (kind !== 'unterminated before result') expect(waiting).toEqual({ ...initial, reads: { stdout: 2, stderr: 1 } })
       expect(finishedWithoutTimeout).toBe(true)
       expect(acks).toEqual(valid ? Array(15).fill('next\n') : [])
       expect(activations).toEqual(Array(valid ? 75 : count).fill(true))
@@ -2476,6 +2567,11 @@ describe('heavy execution with fake children', () => {
       return { text: codexLog(rows) }
     }
     expect(await run(false, codexOnly)).toBe(false)
+    if (kind === 'missing' || kind === 'duplicate-result-row') {
+      expect(failures).toEqual([{ site: 'trials', withhold: 'discard-after-lease-close', trial: 'ac106:3',
+        outcome: kind === 'missing' ? 'frame-refused' : 'approve-refused' }])
+    }
+    if (kind === 'failed') expect(failures).toEqual([{ site: 'job-results', withhold: 'none' }])
     expect(jobsRun()).toHaveLength(codexOnly ? 0 : 3)
     expect(codexRuns()).toHaveLength(1)
     expect(existsSync(join(output, 'job-codex.json'))).toBe(false)
@@ -2540,6 +2636,9 @@ describe('heavy execution with fake children', () => {
     if (kind === 'timeout') await clock.advance(MATRIX_TIMEOUT_MS)
     else interruptMatrix(before)
     expect(await pending).toBe(false)
+    expect(failures).toEqual(kind === 'timeout'
+      ? [{ site: 'trials', withhold: 'discard-after-lease-close', trial: 'ac11:1', outcome: 'timeout' }]
+      : [{ site: 'interrupted', withhold: 'discard-after-lease-close' }])
     expect(jobsRun()).toHaveLength(codexOnly ? 0 : 3)
     expect(codexRuns()).toHaveLength(1)
     expect(probeFlock(join(codex.home, 'codex-login.lock'))).toBe('held')

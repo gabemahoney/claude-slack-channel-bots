@@ -1628,15 +1628,37 @@ label from the 14-entry `CODEX_LOGIN_FAILURE_SITES` list in
 It is tracked independently of the matrix site and withholding path,
 so cleanup can supply it without replacing an earlier matrix failure.
 
+For `site=trials`, the line appends ` trial=<trial> outcome=<outcome>`
+after any login label. For example, `trial=ac15:2 outcome=approve-refused`
+means the host refused the second planned trial of criterion 15.
+
+The host uses the next invocation awaiting approval in its own plan.
+Only criteria 11, 12, 15, 20 and 106 and trials 1 through 3 are valid.
+Container output cannot supply the label.
+
+| Outcome | What the host observed |
+|---|---|
+| `frame-refused` | The trial output or end marker was invalid, or a stream ended early. |
+| `approve-refused` | The host rejected a complete frame during its per-trial checks. |
+| `timeout` | The Codex attachment reached the matrix time limit. |
+| `fail` | Another trial-stage operation failed, such as a bridge or final collection check. |
+
+`trial=none` means the host could not assign the failure to a trial.
+Examples include a bridge abort before the first frame and a close failure
+after the last approval. A completed job with failing results still uses
+`site=job-results` without trial fields.
+
 The site is the first failing operation observed by the coordinator;
 later cleanup failures do not replace it. It identifies neither the root
 cause nor whether evidence is safe to retain or transfer.
 
 Before publication, labels and their rendered forms are checked against
-retained masks and known values. An unsafe optional `login` is omitted;
-if the required record cannot be certified safe, the callback is suppressed.
+retained masks and known values. An unsafe optional `login` is omitted.
+An unsafe required field, including either trial field when present,
+suppresses the callback.
+
 The final CLI diagnostic line then becomes `FAIL: real-agent-matrix` without
-fields; existing preflight refusal and verdict lines remain.
+fields. Existing preflight refusal and verdict lines remain.
 
 A retained mask containing a boundary separator (braces, brackets, double
 quote, comma, colon, space, newline, equals sign, parentheses, slash or
@@ -4590,7 +4612,8 @@ says PASS. Check the merge report (`report.md`) for the specific refusal.
 
 When the checked manifest carries a matrix failure record, the
 `SCHED-LANES-COLLAB1 FAIL` line appends `heavySite=<site> withhold=<withhold>`.
-If `heavySite.login` is present, it also appends ` login=<site>`.
+It appends ` login=<site>` when `heavySite.login` is present, followed by
+` trial=<trial> outcome=<outcome>` when the record carries trial details.
 Merge includes that same detail in its failure reason, final stdout and
 `report.md`.
 
@@ -5321,14 +5344,20 @@ normally ended dedicated shards, with test-1 first in each.
 
 Its optional `heavySite` holds a safe heavy matrix failure record or `null`,
 for example `{"site":"container-create","withhold":"discard-after-lease-close"}`.
-The record requires `site` and `withhold` and permits only one extra field,
-the optional `login`.
+The record requires `site` and `withhold` and allows an optional `login`.
+Only `site: "trials"` may also carry `trial` and `outcome`.
 
-All three use the [closed vocabularies](#matrix-failure-diagnostics);
-malformed or unknown values fail closed. Omit `login` when no login failure
-site was reported; a present `null` or `"none"` is invalid.
+Readers accept earlier records without that pair and reject a lone field.
+The nested `outcome` describes the trial failure. The manifest's own
+`outcome` must be `"FAIL"`.
+
+All fields use the [closed vocabularies](#matrix-failure-diagnostics).
+Malformed or unknown values fail closed.
 Duplicate decoded keys, including escaped spellings, are refused in the
 manifest and nested `heavySite` before projection or validation.
+
+Omit `login` when no login failure site was reported. A present `null`
+or `"none"` is invalid.
 
 The record is allowed only with outcome FAIL, `laneExit: 0`,
 `reportExit: 3`, `heavyExit: 1` or `null` (a rejected matrix call), and

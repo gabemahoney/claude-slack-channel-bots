@@ -2506,7 +2506,7 @@ certification withholds the batch even if the log name returns.
 
 CLI failures emit the [matrix failure diagnostics](../docker/README.md#matrix-failure-diagnostics)
 on stderr even when output is withheld. `MatrixLoginIO.onFailure` receives
-the same `{site, withhold, login?}` record at most once after cleanup, before `runMatrix`
+the same `{site, withhold, login?, trial?, outcome?}` record at most once after cleanup, before `runMatrix`
 returns false or propagates a rejection; success emits no callback.
 A throwing or rejecting callback preserves the original outcome.
 
@@ -2514,6 +2514,18 @@ The optional `login` is the first reported Codex login failure site, omitted
 when absent; the CLI appends ` login=<site>` only when present.
 The first matrix failure, withholding path and login failure are independent,
 fixed labels; they certify neither a root cause nor safe evidence.
+
+For `site=trials`, the CLI appends the first failure's `trial` and `outcome`
+after any `login` field. The host takes the trial from its plan, even if the
+container reports a different script or trial.
+
+For example, `trial=ac15:2` identifies the second trial of criterion 15.
+When no trial is current, such as during bridge close after all approvals,
+the host reports `trial=none`.
+
+The outcomes are `frame-refused`, `approve-refused`, `timeout` and `fail`.
+An early stream end after a timeout cannot replace the timeout label.
+An unsafe trial or outcome suppresses the whole diagnostic record.
 
 The [publication checks](../docker/README.md#matrix-failure-diagnostics)
 can omit an unsafe login label or suppress the callback entirely when the
@@ -2720,9 +2732,12 @@ config contents or starting jobs. Full runs use `REAL-AGENT-VERDICT` or
 `REAL-AGENT-PLAN`, and neither plan establishes acceptance.
 
 For collab1, the checked manifest's optional `heavySite` carries the failure
-record, including optional `heavySite.login`, outside the heavy output.
-Its [manifest and FAIL output rules](../docker/README.md#resume-and-combined-verdict)
-also apply when the output directory is empty; the labels grant no transfer
+record outside the heavy output. The FAIL line and merge reason include
+any `heavySite.login` and the `heavySite.trial` and `heavySite.outcome` pair
+when present. Only a `trials` failure can carry the pair.
+
+The [manifest and FAIL output rules](../docker/README.md#resume-and-combined-verdict)
+also apply when the output directory is empty. The labels grant no transfer
 authority and do not replace the required native evidence.
 
 | Codex heavy script | Required completed native evidence in each trial |

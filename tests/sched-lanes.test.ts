@@ -19,7 +19,7 @@ import { mergeVerdict, laneProblems, type Evidence } from '../scripts/sched-lane
 import { burstIntegrityProblems } from '../scripts/sched-lanes/integrity.ts'
 import { type CollabEvidence, type CollabManifest, CODEX_CI_ARGS, collectCollab, readCollabEvidence, proveCollabCommit, remoteDirectory, scanCopiedFiles, sshArgs, stageCollabKit, startCollab } from '../scripts/sched-lanes/collab1.ts'
 import { COLLAB_PROOF_PATHS } from '../scripts/sched-lanes/collab-proof.ts'
-import { assertExportableEvidence, buildBase, checkedManifest, readManifest, collabFailureReason, safeMatrixFailure, MATRIX_FAILURE_SITES, MATRIX_WITHHOLD_PATHS, remoteFailureReason, requireKeylessEnvironment, remoteChildEnvironment, verifyModel } from '../scripts/sched-lanes/collab1-remote.ts'
+import { assertExportableEvidence, buildBase, checkedManifest, readManifest, collabFailureReason, matrixFailureLine, safeMatrixFailure, MATRIX_FAILURE_SITES, MATRIX_TRIAL_LABELS, MATRIX_TRIAL_OUTCOMES, MATRIX_WITHHOLD_PATHS, remoteFailureReason, requireKeylessEnvironment, remoteChildEnvironment, verifyModel } from '../scripts/sched-lanes/collab1-remote.ts'
 import { runCollabPart } from '../scripts/sched-lanes/collab1-part.ts'
 import { makeFakeCodexHome, fakeAuthLines, fakeCodexGrant, makeResults, makeStatus, writeStatus } from './test-helpers/ci-run.ts'
 import { withLoginReadSpies } from './test-helpers/login-read-spies.ts'
@@ -39,18 +39,20 @@ const expectedLoginSites = [
   'link-count', 'mode', 'stamp', 'json-or-grant', 'history', 'mount',
   'write-back', 'scratch-home', 'container-verification',
 ] as const
-const duplicateKeys = ['heavySite', 'outcome', 'site', 'withhold', 'login'] as const
+const trialFailure = { site: 'trials', withhold: 'discard-after-lease-close', trial: 'ac15:2', outcome: 'approve-refused' } as const
+const duplicateKeys = ['heavySite', 'outcome', 'site', 'withhold', 'login', 'trial', 'trial-outcome'] as const
 const duplicateCases = duplicateKeys.flatMap(key => [false, true].map(escaped => [`${key}-${escaped ? 'escaped' : 'plain'}`, key, escaped] as const))
 function duplicatedManifest(base: CollabManifest, name: string): string {
-  const [, key, escaped] = duplicateCases.find(([label]) => label === name)!
+  const [, field, escaped] = duplicateCases.find(([label]) => label === name)!
+  const key = field === 'trial-outcome' ? 'outcome' : field
   const spelling = escaped ? `\\u${key.charCodeAt(0).toString(16).padStart(4, '0')}${key.slice(1)}` : key
-  if (key === 'heavySite' || key === 'outcome') {
+  if (field === 'heavySite' || field === 'outcome') {
     const pass = { ...base, outcome: 'PASS', laneExit: 0, reportExit: 3, heavyExit: 0,
       exportHash: base.exportHash ?? 'a'.repeat(64), heavySite: null }
     const first = key === 'heavySite' ? '{"site":"build","withhold":"none"}' : '"FAIL"'
     return `{"${spelling}":${first},${JSON.stringify(pass).slice(1)}`
   }
-  const fields = { site: 'container-create', withhold: 'discard-after-lease-close', login: 'config' }
+  const fields = { ...trialFailure, login: 'config' }
   const nested = `{"${spelling}":${JSON.stringify(fakeToken(BOT_TOKEN_PREFIX, 'shadowed'))},${JSON.stringify(fields).slice(1)}`
   return JSON.stringify({ ...base, outcome: 'FAIL', laneExit: 0, reportExit: 3, heavyExit: 1,
     exportHash: null, heavySite: null }).replace('"heavySite":null', `"heavySite":${nested}`)
@@ -6488,6 +6490,8 @@ test('driver concludes only terminal submissions; interrupted runs remain resuma
 
 describe('collab1 heavy failure diagnostics', () => {
   const pair = { site: 'container-create', withhold: 'discard-after-lease-close' } as const
+  const records = [pair, { ...pair, login: 'config' }, trialFailure, { ...trialFailure, login: 'config' },
+    { ...trialFailure, trial: 'none', outcome: 'fail' }] as const
   function failedHeavy(): CollabManifest {
     return { ...goodCollab.manifest!, outcome: 'FAIL', heavyExit: 1, exportHash: null,
       reason: 'untrusted remote error', heavySite: pair }
@@ -6505,6 +6509,29 @@ describe('collab1 heavy failure diagnostics', () => {
 
   test('login vocabulary matches the independent fourteen-label pin', () => {
     expect(CODEX_LOGIN_FAILURE_SITES).toEqual(expectedLoginSites)
+  })
+
+  test('every planned trial and closed outcome survives projection on a returned or rejected heavy run', () => {
+    for (const trial of MATRIX_TRIAL_LABELS) {
+      for (const outcome of MATRIX_TRIAL_OUTCOMES) {
+        const heavySite = { ...trialFailure, trial, outcome }
+        for (const heavyExit of [1, null]) {
+          expect(checkedManifest(JSON.stringify({ ...failedHeavy(), heavyExit, heavySite })).heavySite).toEqual(heavySite)
+        }
+      }
+    }
+  })
+
+  test('login suppression preserves safe trial fields and rechecks each part of the label', () => {
+    const failure = { ...trialFailure, login: 'config' } as const
+    expect(safeMatrixFailure(failure, ['config'])).toEqual(trialFailure)
+    expect(matrixFailureLine(failure)).toBe('FAIL: real-agent-matrix: site=trials withhold=discard-after-lease-close login=config trial=ac15:2 outcome=approve-refused')
+    for (const mask of ['ac15', '2', 'approve-refused', 'outcome', 'trial']) {
+      expect(safeMatrixFailure(failure, [mask])).toBeNull()
+    }
+    for (const mask of ['ac15:2', 'ac15%3A2', '2 outcome=approve-refused', '"trial":"ac15:2"']) {
+      expect(safeMatrixFailure(failure, [mask])).toBeUndefined()
+    }
   })
 
   test.each(['{', '}', '[', ']', '"', ',', ':', ' ', '\n', '=', '(', ')', '/', ';'])(
@@ -6565,6 +6592,20 @@ describe('collab1 heavy failure diagnostics', () => {
     ['login is a value', { ...pair, login: fakeToken(BOT_TOKEN_PREFIX, 'login') }],
     ['login is a path', { ...pair, login: '/private/login/config.toml' }],
     ['extra login detail', { ...pair, login: 'config', error: fakeToken(BOT_TOKEN_PREFIX, 'login-detail') }],
+    ['trial on another site', { ...trialFailure, site: 'job-results' }],
+    ['trial without outcome', { ...trialFailure, outcome: undefined }],
+    ['outcome without trial', { ...trialFailure, trial: undefined }],
+    ['unplanned criterion', { ...trialFailure, trial: 'ac23:1' }],
+    ['unplanned ordinal', { ...trialFailure, trial: 'ac15:4' }],
+    ['padded ordinal', { ...trialFailure, trial: 'ac15:02' }],
+    ['trial with suffix', { ...trialFailure, trial: 'ac15:2\n' }],
+    ['null trial', { ...trialFailure, trial: null }],
+    ['array trial', { ...trialFailure, trial: ['ac15:2'] }],
+    ['trial is a value', { ...trialFailure, trial: fakeToken('', 'trial') }],
+    ['unknown trial outcome', { ...trialFailure, outcome: 'PASS' }],
+    ['trial outcome is a value', { ...trialFailure, outcome: fakeToken('', 'outcome') }],
+    ['null trial outcome', { ...trialFailure, outcome: null }],
+    ['extra trial detail', { ...trialFailure, login: 'config', script: 'private' }],
   ] as const
   async function expectRawManifestRefusal(raw: string) {
     expect(() => checkedManifest(raw)).toThrow('collab1 manifest missing or malformed')
@@ -6603,12 +6644,12 @@ describe('collab1 heavy failure diagnostics', () => {
     ['uncertified lane', { reportExit: 1 }], ['successful heavy', { heavyExit: 0 }],
     ['other heavy exit', { heavyExit: 2 }], ['certified export', { exportHash: 'a'.repeat(64) }],
   ])('refuses a failure pair with %s', (_label, fields) => {
-    for (const heavySite of [pair, { ...pair, login: 'config' }]) {
+    for (const heavySite of records) {
       expect(() => checkedManifest(JSON.stringify({ ...failedHeavy(), ...fields, heavySite }))).toThrow('collab1 manifest identity differs')
     }
   })
 
-  test.each([pair, { ...pair, login: 'config' as const }])('in-memory PASS with failure %j cannot bypass the manifest parser', heavySite => {
+  test.each([...records])('in-memory PASS with failure %j cannot bypass the manifest parser', heavySite => {
     const output = scratch(), p = plan(), rows = evidence(p, output)
     expect(mergeVerdict(output, p, rows, modules, goodCollab, identity(p)).outcome).toBe('PASS')
     const collab = { ...goodCollab, manifest: { ...goodCollab.manifest!, heavySite } }
@@ -6617,7 +6658,7 @@ describe('collab1 heavy failure diagnostics', () => {
     expect(verdict.reasons).toContain('collab1 native Codex evidence missing or inconsistent')
   })
 
-  test.each([pair, { ...pair, login: 'config' as const }])('collector retains safe labels without evidence; merge and operator FAIL outputs name them (%j)', async heavySite => {
+  test.each([...records])('collector retains safe labels without evidence; merge and operator FAIL outputs name them (%j)', async heavySite => {
     const output = scratch(), p = plan(), calls: string[][] = []
     const secret = fakeToken(BOT_TOKEN_PREFIX, 'remote-message')
     const raw = JSON.stringify({ ...failedHeavy(), heavySite, reason: secret, extra: secret })
@@ -6629,7 +6670,9 @@ describe('collab1 heavy failure diagnostics', () => {
     expect(readManifest(join(output, 'collab1'))).toEqual(m)
     assertNoLeak({ m, copied: writtenFile(join(output, 'collab1')) })
     const collab = await readCollabEvidence(output, p, modules, repo)
-    const detail = `heavySite=${pair.site} withhold=${pair.withhold}` + ('login' in heavySite ? ` login=${heavySite.login}` : '')
+    const detail = `heavySite=${heavySite.site} withhold=${heavySite.withhold}`
+      + ('login' in heavySite ? ` login=${heavySite.login}` : '')
+      + ('trial' in heavySite ? ` trial=${heavySite.trial} outcome=${heavySite.outcome}` : '')
     expect(collab.problems).toContain('collab1 runner/report failed or not run ' + detail)
     const rows = evidence(p, output), verdict = mergeVerdict(output, p, rows, modules, collab, identity(p))
     expect(verdict.outcome).toBe('FAIL')
@@ -6684,7 +6727,7 @@ describe('keyless collab1 and explicit proof merge', () => {
     'encoded token': ['log', foreign.replace('sk-', '%73%6b%2d')],
   }
   const remoteFailureMasks: Record<string, {
-    value: string; late?: boolean; login?: boolean; silent?: boolean; site?: 'output-claim'
+    value: string; late?: boolean; login?: boolean; silent?: boolean; site?: 'output-claim'; trials?: boolean
     expected: 'null' | 'omit' | 'required' | 'record'
   }> = {
     'matrix-mask-prior': { value: 'container-create', expected: 'null' },
@@ -6694,6 +6737,10 @@ describe('keyless collab1 and explicit proof merge', () => {
     'matrix-mask-pretty': { value: JSON.stringify({ heavySite: { site: 'container-create', withhold: 'discard-after-lease-close' } }, null, 2), expected: 'omit' },
     'matrix-mask-operator': { value: `SCHED-LANES-COLLAB1 FAIL ${sha} runner or setup failed (see collab1 manifest) heavySite=container-create withhold=discard-after-lease-close`, expected: 'omit' },
     'matrix-mask-login': { value: 'json-or-grant', login: true, expected: 'required' },
+    'matrix-mask-trial-clear': { value: 'unrelatedControl9', trials: true, expected: 'record' },
+    'matrix-mask-trial-late': { value: 'ac15', trials: true, late: true, expected: 'null' },
+    'matrix-mask-trial-boundary': { value: 'ac15:2', trials: true, expected: 'omit' },
+    'matrix-mask-outcome-late': { value: 'approve-refused', trials: true, late: true, expected: 'null' },
     'matrix-mask-login-field': { value: 'login=json-or-grant', login: true, expected: 'omit' },
     'matrix-mask-comma': { value: ',"heavySite":{"site":"output-claim"', site: 'output-claim', expected: 'omit' },
     'matrix-mask-neighbour': { value: '"exportHash":null,"heavySite":{', expected: 'omit' },
@@ -6947,7 +6994,8 @@ describe('keyless collab1 and explicit proof merge', () => {
             io.retainSecrets([collision.value])
             if (!io.priorSecrets.has(collision.value)) throw new Error('prior generation was not retained')
           }
-          if (!collision.silent) io.onFailure({ site: collision.site ?? 'container-create', withhold: 'discard-after-lease-close',
+          if (collision.trials) io.onFailure(${JSON.stringify(trialFailure)})
+          else if (!collision.silent) io.onFailure({ site: collision.site ?? 'container-create', withhold: 'discard-after-lease-close',
             ...(collision.login ? { login: 'json-or-grant' } : {}) })
           if (collision.late) io.retainSecrets([collision.value])
           return false
@@ -7126,7 +7174,7 @@ describe('keyless collab1 and explicit proof merge', () => {
     } else if (remoteFailureMasks[scenario]) {
       const row = remoteFailureMasks[scenario]!
       const expected: CollabManifest['heavySite'] = row.expected === 'omit' ? undefined : row.expected === 'null' ? null
-        : { site: row.site ?? 'container-create', withhold: 'discard-after-lease-close',
+        : row.trials ? trialFailure : { site: row.site ?? 'container-create', withhold: 'discard-after-lease-close',
           ...(row.expected === 'record' && row.login ? { login: 'json-or-grant' } : {}) }
       expect(manifest).toMatchObject({ outcome: 'FAIL', laneExit: 0, reportExit: 3, heavyExit: 1, exportHash: null })
       expect(manifest.heavySite).toEqual(expected)

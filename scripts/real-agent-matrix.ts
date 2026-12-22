@@ -13,7 +13,7 @@ import { codexTrialFrames, MATRIX_BUFFER_BYTES } from './codex-trial-frame.ts'
 import { verifyCodexAuth } from './codex-auth-evidence.ts'
 import { copyCheckedFile, readCheckedFile, requireInputFiles, stageAuthProof, stageCodexLoginHelpers, stageTestTree, strictNames } from './sched-lanes/context.ts'
 import { CODEX_AUTH_PROOF, CODEX_LOGIN_HELPERS } from './sched-lanes/collab-proof.ts'
-import { matrixFailureLine, safeMatrixFailure, type MatrixFailure } from './sched-lanes/collab1-remote.ts'
+import { MATRIX_TRIAL_LABELS, matrixFailureLine, safeMatrixFailure, type MatrixFailure } from './sched-lanes/collab1-remote.ts'
 import { checkBuildInputs, CODEX_TMPFS, CONTAINER_ID_PATTERN, verifiedCodexStorage, trackCodexConsumers } from './ci-run.ts'
 import { CODEX_LOGIN_RECOVERY, codexLoginPids, serveCodexLogin, type LoginBridge, acquireCodexLogin, realCodexLoginDeps, assertCodexMounts, assertNoCodexLoginContainers, codexLoginContainerListArgs, isCodexScript, CODEX_LOGIN_CONTAINER_LABEL, CODEX_LOGIN_TARGET, CODEX_EXTRA_MEMORY_BYTES, CODEX_VERSION, CODEX_HOST_CONFIG_KEYS_ENV, type CodexLoginLease } from './codex-login.ts'
 import { openLockFile, secretScan, withholdBatch, CODEX_RELEASE, IMAGE_ID_PATTERN, codexProbeArgs, parseCodexProbe, isCodexImageProof, type CodexImageProof } from './ci-run.ts'
@@ -40,8 +40,11 @@ function qualifiedHeavyScript(version: string, script: string): boolean {
 export const AI_CRITERIA = [11, 12, 15, 20, 23, 91, 106] as const
 export const AI_VERSION = MATRIX_VERSIONS[1]
 export const CODEX_AI_CRITERIA = [11, 12, 15, 20, 106] as const
+function codexScript(ac: number) {
+  return `real-agent/test-${100 + ac}-fmk-real-codex-ai-ac${ac}.sh`
+}
 export function localCodexExtension(names: readonly string[]): LocalAgentExtension {
-  const invocations = CODEX_AI_CRITERIA.flatMap(ac => [1, 2, 3].map(trial => ({ script: `real-agent/test-${100 + ac}-fmk-real-codex-ai-ac${ac}.sh`, trial, model: 'default' as const })))
+  const invocations = CODEX_AI_CRITERIA.flatMap(ac => [1, 2, 3].map(trial => ({ script: codexScript(ac), trial, model: 'default' as const })))
   if (invocations.some(item => !names.includes(basename(item.script)))) throw new Error('Required local Codex AI scenarios are absent')
   return { agent: 'codex', localOnly: true, invocations }
 }
@@ -55,7 +58,7 @@ export function codexMatrixDockerArgs(name: string, image: string, extension: Lo
 }
 export function assertCodexJobComplete(extension: LocalAgentExtension, results: readonly MatrixResult[], model: string, imageId = results[0]?.codexNative?.imageId): void {
   if (extension.agent !== 'codex' || extension.invocations.length !== 15 || results.length !== 15) throw new Error('Codex job omitted required scenarios/trials')
-  const expected = new Set(CODEX_AI_CRITERIA.flatMap(ac => [1, 2, 3].map(trial => `real-agent/test-${100 + ac}-fmk-real-codex-ai-ac${ac}.sh:${trial}`)))
+  const expected = new Set(CODEX_AI_CRITERIA.flatMap(ac => [1, 2, 3].map(trial => `${codexScript(ac)}:${trial}`)))
   for (const [index, result] of results.entries()) {
     const planned = extension.invocations[index]!
     const key =  `${result.script}:${result.trial}`
@@ -261,9 +264,21 @@ class MatrixFailures {
   private first?: MatrixFailure['site']
   private withhold: MatrixFailure['withhold'] = 'none'
   private login?: MatrixFailure['login']
+  private trial: MatrixFailure['trial'] = 'none'
+  private outcome: MatrixFailure['outcome'] = 'fail'
 
   recordLogin = (site: typeof CODEX_LOGIN_FAILURE_SITES[number]) => {
     if (CODEX_LOGIN_FAILURE_SITES.includes(site)) this.login ??= site
+  }
+
+  recordTrial(outcome: NonNullable<MatrixFailure['outcome']>, planned?: MatrixInvocation) {
+    if (this.first) return
+    this.record('trials')
+    this.outcome = outcome
+    if (planned) {
+      const ac = CODEX_AI_CRITERIA.find(ac => codexScript(ac) === planned.script)
+      this.trial = MATRIX_TRIAL_LABELS.find(label => label === `ac${ac}:${planned.trial}`) ?? 'none'
+    }
   }
 
   record(site = this.step, withhold: MatrixFailure['withhold'] = 'none'): false {
@@ -276,6 +291,10 @@ class MatrixFailures {
     try {
       const candidate: MatrixFailure = { site: this.first ?? this.step, withhold: this.withhold }
       if (this.login !== undefined) candidate.login = this.login
+      if (candidate.site === 'trials') {
+        candidate.trial = this.trial
+        candidate.outcome = this.outcome
+      }
       const failure = safeMatrixFailure(candidate, masks)
       if (!failure) return
       const result = io.onFailure?.(failure)
@@ -385,6 +404,8 @@ export interface MatrixLoginIO {
 
 interface TrialControl {
   frames: ReturnType<typeof codexTrialFrames>
+  current(): MatrixInvocation | undefined
+  recordFailure(): void
   connect(): Promise<void>
   approve(text: string, line: string): void
 }
@@ -422,7 +443,9 @@ export function createCodexTrialApproval(input: {
     trial++
     offset = text.length
   }
-  return { approve, complete: () => trial === invocations.length }
+  // Only a successful approval advances the host's planned position. Never
+  // use the result row or the incoming fence to identify a failed trial.
+  return { approve, current: () => invocations[trial], complete: () => trial === invocations.length }
 }
 
 interface MatrixInspection {
@@ -634,7 +657,11 @@ async function executeMatrix(options: MatrixOptions, io: MatrixLoginIO, failure:
     const stop = () => terminate('SIGTERM', 143)
     const previousStop = terminateActive
     terminateActive = stop
-    const timer = setTimeout(() => terminate('SIGKILL', 124), timeoutMs)
+    const timer = setTimeout(() => {
+      // Killing the producer can itself deliver a premature EOF on either pipe.
+      if (trials) failure.recordTrial('timeout', trials.current())
+      terminate('SIGKILL', 124)
+    }, timeoutMs)
     let output = '', bufferedBytes = 0
     const account = (bytes: number) => {
       bufferedBytes += bytes
@@ -645,7 +672,7 @@ async function executeMatrix(options: MatrixOptions, io: MatrixLoginIO, failure:
     const readers: ReadableStreamDefaultReader<Uint8Array>[] = []
     function refuseFrame(): never {
       // Both pipes can deliver a bad frame before the bridge connects.
-      failure.record('trials')
+      failure.recordTrial('frame-refused', trials?.current())
       throw new Error(CODEX_LOGIN_RECOVERY)
     }
     const consume = async (stream: ReadableStream<Uint8Array>, stdout = false) => {
@@ -663,7 +690,11 @@ async function executeMatrix(options: MatrixOptions, io: MatrixLoginIO, failure:
               await connected
               if (!consuming || forced || stopped || !child.stdin || typeof child.stdin === 'number') throw new Error(CODEX_LOGIN_RECOVERY)
               output += read.frame.text
-              trials.approve(output, read.frame.result)
+              try { trials.approve(output, read.frame.result) }
+              catch (error) {
+                failure.recordTrial('approve-refused', trials.current())
+                throw error
+              }
               child.stdin.write('next\n')
               await child.stdin.flush()
             }
@@ -685,6 +716,10 @@ async function executeMatrix(options: MatrixOptions, io: MatrixLoginIO, failure:
         account(Buffer.byteLength(tail))
         pending += tail
         if (consuming && pending) { if (!privateOutput) say(pending); if (collect) { account(1); output += pending + '\n' } else bufferedBytes -= Buffer.byteLength(pending) }
+      } catch (error) {
+        // The other pipe can advance the plan before Promise.all rejects.
+        trials?.recordFailure()
+        throw error
       } finally { reader.releaseLock() }
     }
     let drainTimer: ReturnType<typeof setTimeout> | undefined
@@ -694,7 +729,7 @@ async function executeMatrix(options: MatrixOptions, io: MatrixLoginIO, failure:
     // A stream failure must kill the producer immediately, even when its
     // process has not exited and its wall-time limit is hours away.
     const streamFailure = streams.then(() => new Promise<never>(() => {}), error => {
-      if (trials) failure.record()
+      trials?.recordFailure()
       consuming = false
       killGroup(child, 'SIGKILL')
       for (const reader of readers) void reader.cancel().catch(() => {})
@@ -715,7 +750,7 @@ async function executeMatrix(options: MatrixOptions, io: MatrixLoginIO, failure:
       if (trials && (forced || !drained || !trials.frames.complete())) throw new Error(CODEX_LOGIN_RECOVERY)
       return { code: forced ? (stopped ? 143 : 124) : code, text: output }
     } catch (error) {
-      if (trials) failure.record()
+      trials?.recordFailure()
       killGroup(child, 'SIGKILL')
       throw error
     } finally {
@@ -885,6 +920,10 @@ async function executeMatrix(options: MatrixOptions, io: MatrixLoginIO, failure:
       let bridge: LoginBridge | undefined
       const approval = createCodexTrialApproval({ login, consumers, invocations: extension.invocations,
         proof: codexNative, masks, secrets, cancelled: () => stopped })
+      function recordAttachmentFailure(current: MatrixInvocation | undefined) {
+        if (failure.step !== 'trials') return failure.record()
+        failure.recordTrial('fail', current)
+      }
       const inspect = async () => {
         const result = await safeDockerInspect(['docker', 'container', 'inspect', codexContainer!],
           { cwd: options.repo, env: checkedMatrixEnv(childEnv, codexValues, secrets), timeoutMs: 5000, signal: aborted.signal })
@@ -893,6 +932,8 @@ async function executeMatrix(options: MatrixOptions, io: MatrixLoginIO, failure:
       }
       const trials: TrialControl = {
         frames: codexTrialFrames(extension.invocations),
+        current: approval.current,
+        recordFailure: () => recordAttachmentFailure(approval.current()),
         async connect() {
           // docker start and the first inspect race. Never trust an unrelated
           // process just because it is a same-uid Bun process.
@@ -910,7 +951,12 @@ async function executeMatrix(options: MatrixOptions, io: MatrixLoginIO, failure:
               return codexLoginPids(top.text)
             },
             cancelled: () => stopped, now: Date.now, sleep: ms => Bun.sleep(ms),
-            onAbort: () => failure.record(),
+            onAbort() {
+              // The bridge can abort before the first frame. Only a prior
+              // approval tells us which trial the host granted to the bridge.
+              const current = approval.current()
+              recordAttachmentFailure(current === first ? undefined : current)
+            },
           })
           failure.step = 'trials'
         },
