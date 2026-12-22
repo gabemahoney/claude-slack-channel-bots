@@ -34,7 +34,7 @@ export async function runEnabledReconnectBranch(options: {
   const [open, close] = balancedAfter(source, start, '{', '}')
   const { key, row, life, client } = options
   const deps = {
-    options: {}, DeliveryBudgetWait, OwnRowSettleCancelled,
+    handoff: { requestId: undefined }, options: {}, DeliveryBudgetWait, OwnRowSettleCancelled,
     PersonaEligibilityChanged, isSupportedPersona, deliveryLaunchFailureNameOf, launchWithBusySendTiming, isLaunchTimeoutError,
     ownRowRetryReadGoes, current: () => ownRowRetryReadGoes(key) && options.appliedPersona(key) !== undefined,
     configuredPersonaForDelivery: options.appliedPersona,
@@ -59,7 +59,7 @@ export async function runEnabledReconnectBranch(options: {
   // Evaluate the real call-time selector/builder too; the supplied lookup is the
   // fixture's applied authority, never the row's coverage or a fixed delivery.
   // The resume's one Persona comes from the real `appliedPersonaForResume`.
-  const builders = ['currentLaunchDelivery', 'callWithBusySendTiming', 'buildCurrentResumeParams', 'appliedPersonaForResume'].map(name => {
+  const builders = ['currentLaunchDelivery', 'callWithBusySendTiming', 'buildCurrentResumeParams', 'appliedPersonaForResume', 'resumeWithHandoff'].map(name => {
     const start = source.search(new RegExp(`\\bfunction ${name}(?:<[^>]+>)?\\(`))
     if (start < 0) throw new Error(`session-manager ${name} absent`)
     const [, end] = balancedAfter(source, start, '{', '}')

@@ -25,6 +25,8 @@ import { coveredPairs, coveredPairId, coveredCanComplete, coveredFrontier, cover
 /** Conditional pause additionally requires the matching client and binary. */
 export const COVERED_RECONNECT_ONLY_IF_WAITING = true
 export const COVERED_RECONNECT_MIN_VERSION = '0.19.0'
+/** Resume From is gated per handoff, independently of the startup floors. */
+export const RESUME_FROM_MIN_VERSION = '0.22.0'
 export const COVERED_ROUTE_RECONNECT_LOG = 'route_unavailable: requesting conditional covered reconnect'
 export function supportsCoveredReconnect(client: BusySendClient & { binaryVersion?: string }): boolean {
   return typeof client.getDelivery === 'function' && meetsAdFeatureVersion(client.binaryVersion, COVERED_RECONNECT_MIN_VERSION)
@@ -877,7 +879,7 @@ export function createCoveredReconnect(options: { onlyIfWaiting?: boolean } = {}
     connection?(): { connected: boolean } | undefined
     /** Report native completion before a wrapper's post-call guards can reject. */
     pause(onCompleted: () => void): Promise<unknown>
-    resume(): Promise<unknown>; ready(): boolean
+    resume(continuation: CoveredReconnectRun, ready: () => boolean): Promise<unknown>; ready(): boolean
     /** The initiating operation's lifetime, independent of a newer route request. */
     current?(): boolean
     onPauseRefused?(cause: string): void
@@ -955,11 +957,11 @@ export function createCoveredReconnect(options: { onlyIfWaiting?: boolean } = {}
     continuation.replacementLaunch = undefined
     const resumeAttempt = continuation.resumeAttempt = { instance: row.instance_id, rowStartedAt: row.started_at,
       pausedAt: row.ended_at ?? row.state_changed_at, connection: continuation.priorConnection, unknown: true }
-    try { await input.resume() }
+    try { await input.resume(continuation, ready) }
     catch (error) {
       if (error instanceof DeliveryBudgetWait || error instanceof OwnRowSettleCancelled) {
-        // No native resume ran. Keep the accepted pause, without inventing
-        // uncertainty or overwriting a later attempt's records.
+        // The pending call (possibly the ordinary fallback) did not run.
+        // Keep its kind and the accepted pause, without inventing uncertainty.
         if (continuation.resumeAttempt === resumeAttempt) {
           continuation.resumeAttempt = priorResumeAttempt
           continuation.replacementLaunch = priorReplacementLaunch

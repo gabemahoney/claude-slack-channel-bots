@@ -41,8 +41,8 @@ import {
   ErrUnknownErrorName,
   ErrSubmissionUnconfirmed,
 } from 'agent-director'
-import type { UnreachableReason } from 'agent-director'
-import { ErrCantSend, ErrDeliveryMissing, ErrDeliveryUnsupported, ErrStoreBusy } from '../../src/agent-director-errors.ts'
+import type { NotResumableDetails, ResumeFromDetails, ResumeFromMismatchDetails, SessionInUseDetails, UnreachableReason } from 'agent-director'
+import { ErrCantSend, ErrDeliveryMissing, ErrDeliveryUnsupported, ErrResumeFromMismatch, ErrSessionInUse, ErrStoreBusy } from '../../src/agent-director-errors.ts'
 import type {
   ClientOptions,
   Confirmation,
@@ -374,7 +374,7 @@ export const STATUS_RESULT_FIELDS = {
   launch_started_at: true, readiness_unavailable: true, agent_defaults: true, delivery: true,
 } satisfies Record<keyof StatusResult, true>
 
-/** AD 0.21.1 dist/types.d.ts:658-742: status has no raw-change timestamp.
+/** AD 0.22.0-rc.3 dist/types.d.ts:659-776: status has no raw-change timestamp.
  * Check runtime objects too: structural typing permits a get row as an override. */
 export function assertStatusResultFields(row: Partial<StatusResult>): void {
   if (Object.hasOwn(row, 'state_changed_at')) throw new Error('status fixture carries get-only state_changed_at')
@@ -668,16 +668,16 @@ export function errJsonlNeverWritten(): ErrJsonlNeverWritten {
   )
 }
 
-/** Unknown resume names arrive as this base envelope with the pinned client. */
+/** Native resume refusal by default; the unknown envelope retains legacy coverage. */
 export function errSessionInUse(
   details: unknown = { session_id: 'shared-conversation', holder_instance_id: 'cscb_holder', holder_state: 'waiting' },
-  form: 'base' | 'unknown' = 'base',
+  form: 'native' | 'unknown' = 'native',
 ): AgentDirectorError {
   const description = 'another live row records this session; no launch was made'
   if (form === 'unknown') return new ErrUnknownErrorName('ErrSessionInUse', {
     err_name: 'ErrSessionInUse', err_description: description, err_details: details,
   })
-  return new AgentDirectorError('resume', 'ErrSessionInUse', description, details as Readonly<Record<string, unknown>> | null)
+  return new ErrSessionInUse('resume', 'ErrSessionInUse', description, details as Readonly<Record<string, unknown>> | null)
 }
 
 /** Ordinary text, deliberately not token-shaped: redaction must not satisfy exclusion checks. */
@@ -693,6 +693,35 @@ export function markedSessionInUse(): AgentDirectorError {
     holder_instance_id: SESSION_IN_USE_DIAGNOSTIC_MARKERS.holder_instance_id,
     holder_state: 'waiting',
   }), { errDescription: SESSION_IN_USE_DIAGNOSTIC_MARKERS.description })
+}
+
+/** Native refusals for the selected Source. Omitting the marker gives the ordinary Target error. */
+export function errResumeFromMismatch(resume_from: string, description = 'source differs'): ErrResumeFromMismatch {
+  const details = { resume_from, differs: ['cwd'] } satisfies ResumeFromMismatchDetails
+  return new ErrResumeFromMismatch('resume', 'ErrResumeFromMismatch', description, details)
+}
+
+export function errResumeNotResumable(details: NotResumableDetails): ErrSpawnNotResumable {
+  return new ErrSpawnNotResumable('resume', 'ErrSpawnNotResumable', 'resume refused', { ...details })
+}
+
+export function errSourceSessionInUse(resume_from: string): AgentDirectorError {
+  const { session_id, holder_instance_id } = SESSION_IN_USE_DIAGNOSTIC_MARKERS
+  return errSessionInUse({
+    session_id, holder_instance_id, holder_state: 'waiting', resume_from,
+  } satisfies SessionInUseDetails)
+}
+
+export const RESUME_LOOKUP_ERRORS = [
+  ['ErrSpawnNotFound', ErrSpawnNotFound],
+  ['ErrJsonlMissing', ErrJsonlMissing],
+  ['ErrJsonlNeverWritten', ErrJsonlNeverWritten],
+] as const
+
+export function errResumeLookup(name: typeof RESUME_LOOKUP_ERRORS[number][0], source?: string): AgentDirectorError {
+  const [, ErrorClass] = RESUME_LOOKUP_ERRORS.find(([kind]) => kind === name)!
+  const details = source === undefined ? undefined : { resume_from: source } satisfies ResumeFromDetails
+  return new ErrorClass('resume', name, 'lookup failed', details)
 }
 
 /** Build an ErrSpawnNotResumable (resume / collision-recovery). */
@@ -1267,11 +1296,9 @@ export function errUnknownErrorName(
 }
 
 /**
- * Build the released client's `ErrSchemaMismatch`: an
- * `ErrUnknownErrorName` whose `unknownName` is `ErrSchemaMismatch` and whose
- * envelope carries `description`, by default that the store could not be
- * opened. `ErrSchemaMigrationRequired` and `ErrStoreOpen` are built with
- * `errUnknownErrorName`.
+ * Build a native `ErrSchemaMismatch` for `get`. The default description
+ * says the store could not be opened. The classifier tests use
+ * `errUnknownErrorName` for `ErrSchemaMigrationRequired` and `ErrStoreOpen`.
  */
 export function errSchemaMismatch(
   description: string = 'the store could not be opened: its schema does not match this binary; nothing was done',
@@ -1280,9 +1307,7 @@ export function errSchemaMismatch(
 }
 
 /**
- * Build the released client's `ErrInternal`: an
- * `ErrUnknownErrorName` whose `unknownName` is `ErrInternal` and whose
- * envelope carries `description`.
+ * Build a native `ErrInternal` for `get` with `description` as its `errDescription`.
  */
 export function errInternal(description: string = 'the store could not be read'): ErrInternal {
   return new ErrInternal('get', 'ErrInternal', description)
@@ -1338,9 +1363,8 @@ export type UnusableNameFault = 'empty' | 'control-character' | 'stored-differen
 export const UNUSABLE_NAME_FAULTS: readonly UnusableNameFault[] = ['empty', 'control-character', 'stored-differently']
 
 /**
- * Build the unusable-recorded-name `ErrInternal` (an `ErrUnknownErrorName`
- * whose `unknownName` is `ErrInternal`) for `fault`; each description
- * carries "the recorded tmux session name".
+ * Build a native `ErrInternal` for the recorded-name fault. Each description
+ * includes "the recorded tmux session name".
  */
 export function errUnusableName(fault: UnusableNameFault = 'empty'): ErrInternal {
   const text: Record<UnusableNameFault, string> = {
@@ -1352,14 +1376,10 @@ export function errUnusableName(fault: UnusableNameFault = 'empty'): ErrInternal
 }
 
 /**
- * Build the released client's `ErrConfigMalformed`: an
- * `ErrUnknownErrorName` whose `unknownName` is `ErrConfigMalformed` and whose
- * envelope description names a `[tmux]` key, its value and its safe minimum
- * in agent-director's form: `config <path>: refused [tmux] values: [tmux]
- * <key> = <value>, below its safe minimum <minimum> <unit>. A missing key, or
- * 0, gives the default.` The default is `starting_session_seconds` = 30 below
- * its safe minimum 60 s; `unit` is agent-director's symbol, `s` (seconds) or
- * `ms` (milliseconds).
+ * Build a native `ErrConfigMalformed` for `get`. Its description names the
+ * refused `[tmux]` key, value and safe minimum. The default fixture sets
+ * `starting_session_seconds` to 30, below its minimum of 60 seconds.
+ * The unit is `s` (seconds) or `ms` (milliseconds).
  */
 export function errConfigMalformed(
   key: string = 'starting_session_seconds',
@@ -1528,7 +1548,7 @@ export function cannedListRow(overrides: Partial<FullListRow>, persona?: CannedR
 
 /**
  * The fields a list row carried before agent-director 0.21.1's Light Row,
- * which 0.21.1 keeps only on `get`: 0.19.1's `ListRow` less the Light Row.
+ * which 0.22.0-rc.3 keeps only on `get`: 0.19.1's `ListRow` less the Light Row.
  * `get` types them as 0.19.1's `ListRow` did, required or optional alike.
  */
 type PreLightListField =
@@ -1552,7 +1572,7 @@ export type StubListRow = ListRow & Partial<Pick<GetResult, PreLightListField>>
 /** A stub `list` answer whose rows may be full list fixtures. */
 export type StubListResult = Omit<ListResult, 'spawns'> & { spawns: StubListRow[] }
 
-/** The Light Row agent-director 0.21.1's `list` answers for `row`: only the `ListRow` fields. */
+/** The Light Row agent-director 0.22.0-rc.3's `list` answers for `row`: only the `ListRow` fields. */
 export function lightRowOf(row: ListRow): ListRow {
   const { integration_mode, instance_id, parent_id, state, displayed_state, family_state, agent, labels, state_changed_at, prompt_marker } = row
   return omitUndefined(
@@ -1635,7 +1655,7 @@ export type PersonaGetResultOverrides =
 
 /**
  * The native released-client row. Canned rows leave out eight fields
- * agent-director 0.21.1 types as required, unless a case gives them:
+ * agent-director 0.22.0-rc.3 types as required, unless a case gives them:
  * `row_version`, `transcript_status`, `prior_sessions`, `notes`,
  * `outstanding_prompts`, `family_outstanding_prompts`, `last_turn_errored`
  * and `busy_send`. That is on purpose: src treats each as absent (a missing
@@ -1649,7 +1669,7 @@ export type CannedGetResult = GetResult
 /**
  * A `prior_sessions` entry with no `recorded_at`, for a case of history with
  * no archive time, which CSCB never takes as pre-send (docs/architecture.md:
- * a missing bound keeps existing history required). agent-director 0.21.1
+ * a missing bound keeps existing history required). agent-director 0.22.0-rc.3
  * types `recorded_at` as required, so this deliberate malformed entry is cast
  * here, at its builder.
  */

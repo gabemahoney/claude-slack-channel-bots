@@ -49,6 +49,7 @@ import {
   indicesOf,
   insideMain,
   loadedConfigName,
+  objectProperties,
   onlyCallArguments,
   splitTopLevel,
   startResolution,
@@ -130,13 +131,16 @@ describe('server.ts wires the persona start sweep', () => {
     )
   })
 
-  test('code calls the sweep exactly once, awaited, with the loaded persona config, the production kill-retry clock and a shutdown query reading `shuttingDown` when asked', () => {
+  test('awaits one sweep with the loaded config, production kill-retry clock, live shutdown query and the same handoff outcome sink as reload', () => {
     expect(indicesOf(ANY_SWEEP_CALL, SERVER_CODE)).toHaveLength(1)
     expect(indicesOf(AWAITED_SWEEP_CALL, SERVER_CODE)).toHaveLength(1)
+    const sink = objectProperties(onlyCallArguments(SERVER_CODE, 'createReloadController')).get('handoffOutcomeSink')
+    if (sink === undefined) throw new Error('createReloadController is missing its handoff outcome sink')
     expect(splitTopLevel(onlyCallArguments(SERVER_CODE, 'reconcileOrphans'))).toEqual([
       loadedConfigName(SERVER_CODE),
       PRODUCTION_CLOCK,
       LIVE_SHUTDOWN_QUERY,
+      sink,
     ])
   })
 

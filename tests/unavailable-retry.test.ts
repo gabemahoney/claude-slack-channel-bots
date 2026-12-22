@@ -153,6 +153,7 @@ import {
   scheduleRestart,
   type RestartRetryOutcome,
 } from '../src/restart.ts'
+import { handoffAcceptedLine, handoffNotAppliedLine } from '../src/handoff-outcome.ts'
 import { OLD_LIFE_HOLD_CAUSE_APPLY_STEP_1, OLD_LIFE_HOLD_CAUSE_START_SWEEP_KILL } from '../src/retired-keys.ts'
 import { _buildIsSessionAliveAdapter, deferPendingRow } from '../src/server.ts'
 import { _resetConfigDirFs, _setConfigDirFs, isLaunchInFlight, KILL_CONTEXT_TEARDOWN, killPersonaInstance, launchSession, noteOldLifeRowRead, OLD_LIFE_ROW_READ_STATE, reconcileOrphans, retryPersonaKill, SEQUENCE_WAITING_CAUSE_OLD_LIFE_HOLD, SPAWN_ACTION_FRESH_RETIRED, SPAWN_ACTION_RETRYING, spawnForPersona, startupSessionManager, stopLiveRowSequence, sweepDeadTmuxChannel, uncoveredPendingRowLine, type SpawnPersonaResult } from '../src/session-manager.ts'
@@ -334,6 +335,8 @@ import {
   LATE_KILL_ANSWERS,
   launchThroughSequence,
   makeRecoveryHarness,
+  bindHandoff,
+  expectHandoffLines,
   callCountsSince,
   ownRowsLiveThenMissing,
   pastSampleGrace,
@@ -1153,6 +1156,31 @@ function expectOnlyThePendingOnlyWatch(h: RecoveryHarness, key: string, pendingR
 }
 
 describe('unavailable retry: what arms the timer', () => {
+  test.each([false, true])('a pre-resume failure finalizes the binding only after retry conversion (armed=%s)', async armed => {
+    const h = launchHarness({ ...RETRY_TIMER_ONLY, harnessNow: true })
+    const key = h.keys[0]!, persona = personaOf(h, key)
+    const binding = bindHandoff(h, key, 'retry', waitMs(0) + 1)
+    const ended = { state: 'ended' as const, session_id: 'retry-session' }
+    h.script({ spawnError: armed ? errTmuxUnresponsive('spawn') : new ErrCwdNotFound('spawn', 'ErrCwdNotFound', 'cwd not found'),
+      getResult: personaRow(h, key, ended) })
+    const first = await h.launch(key)
+    assertNoLeak({ first, captured: h.captured() })
+    expect(first.action).toBe(armed ? SPAWN_ACTION_RETRYING : 'failed')
+    expect(h.stub.calls.resumeCalls).toEqual([])
+    expect(h.retiredKeys.handoffBinding(key)).toEqual(armed ? binding : undefined)
+    if (!armed) {
+      expectNothingArmed(h)
+      expectHandoffLines(h, handoffNotAppliedLine(key, binding, { action: 'failed' }, h.clock.now()))
+      return
+    }
+    expectHandoffLines(h)
+    expectArmedOnce(h, key, UNAVAILABLE_RETRY_CAUSE_UNAVAILABLE)
+    h.script({ ...collided(h, persona, ended), spawnError: undefined, statusResult: cannedStatusResult({ state: 'ended' }) })
+    await retryNow(h, key)
+    expect(h.stub.calls.resumeCalls.map(c => c.resume_from)).toEqual([binding.fromAgent])
+    expectHandoffLines(h, handoffAcceptedLine(key, binding))
+  })
+
   const unavailableCross = UNAVAILABLE_VALUES.flatMap(([what, make, kind]) =>
     LAUNCH_SITES.map((site) => [what, site.name, site.verb, make, kind, site] as const),
   )

@@ -128,7 +128,7 @@ export const PHASE1_FLOOR_VERSION = '0.12.0'
 export const AGENT_DELIVERY_FLOOR_VERSION = '0.19.0'
 
 /** The released install pair, bound by tests to the exact agent-director client pin. */
-export const AGENT_DELIVERY_INSTALL_PAIR_VERSION = '0.21.1'
+export const AGENT_DELIVERY_INSTALL_PAIR_VERSION = '0.22.0-rc.3'
 
 /** The joint CSCB and agent-director install instructions. */
 export const AGENT_DELIVERY_RUNBOOK_DOC = 'docs/migration.md'

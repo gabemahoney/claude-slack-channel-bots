@@ -698,8 +698,10 @@ describe('retired-keys-unreadable', () => {
     mkdirSync(path)
     const logs: string[] = []
 
-    expect(readRetiredKeysAtStart(stateDir, { log: (line) => logs.push(line), recordStartupError: recorderInto(logDir) })).toEqual({ kind: 'refused', path })
+    const outcome = readRetiredKeysAtStart(stateDir, { log: (line) => logs.push(line), recordStartupError: recorderInto(logDir) })
 
+    assertNoLeak({ outcome, logs, file: writtenFile(join(logDir, LOG_NAME)) })
+    expect(outcome).toEqual({ kind: 'refused', path })
     expect(onlyEntry(logDir, RETIRED_KEYS_UNREADABLE_LABEL)).toBe(retiredKeysUnreadableMessage(path, configReadFailurePredicate('EISDIR')))
     expect(logs).toEqual([])
   })

@@ -9,7 +9,7 @@
 # AD binary and admin tool, CSCB's own pinned AD npm client).
 #
 # Usage (from anywhere):
-#   prepare.sh --inputs DIR [--cscb-version VERSION] --ad-tag vX.Y.Z
+#   prepare.sh --inputs DIR [--cscb-version VERSION] --ad-tag vX.Y.Z[-rc.N]
 #   prepare.sh --inputs DIR [--cscb-version VERSION] --ad-dist DIR
 #              (--ad-install-sh FILE | --ad-commit SHA) [--ad-client-tgz FILE]
 #
@@ -18,7 +18,8 @@
 #   --cscb-version   the published CSCB version to test; default: npm's latest.
 #                    Its tests come from the CSCB checkout's tag v<VERSION>,
 #                    and the manifest's burst_driver from its scripts/ci-run.ts.
-#   --ad-tag         a published AD release: agent-director-linux-amd64,
+#   --ad-tag         a published AD release, vX.Y.Z or vX.Y.Z-rc.N:
+#                    agent-director-linux-amd64,
 #                    agent-director-admin-linux-amd64 and the client tgz from
 #                    the release's public download URLs, checked against its
 #                    SHA256SUMS; install.sh from the AD checkout at the tag.
@@ -51,6 +52,10 @@ AD_REPO="${HOME}/projects/agent-director-project/agent-director-main"
 AD_GH="https://github.com/gabemahoney/agent-director/releases/download"
 AD_010_VERSION=0.10.0
 CSCB_010_VERSION=0.10.0
+# The one published AD version form: X.Y.Z or a published X.Y.Z-rc.N, no
+# leading zeros (docker/ad-client-check.sh's VERSION_RE; tests/ad-gate.test.ts
+# pins the two equal). The pin and --ad-tag checks below both use it.
+AD_RELEASE_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$'
 
 CSCB_VERSION=''
 AD_TAG=''
@@ -107,7 +112,9 @@ CSCB_COMMIT="$(git -C "${CSCB_REPO}" rev-parse "v${CSCB_VERSION}^{commit}")"
 PKG_VERSION="$(tar -xOzf "${CSCB_TGZ}" package/package.json | jq -r .version)"
 [[ "${PKG_VERSION}" == "${CSCB_VERSION}" ]] || die "the packed CSCB is ${PKG_VERSION}, not ${CSCB_VERSION}"
 AD_PIN="$(tar -xOzf "${CSCB_TGZ}" package/package.json | jq -r '.dependencies["agent-director"]')"
-[[ "${AD_PIN}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "CSCB ${CSCB_VERSION} pins agent-director '${AD_PIN}', not an exact version"
+# An exact pin, as docker/ad-client-check.sh accepts.
+[[ "${AD_PIN}" =~ ${AD_RELEASE_RE} ]] \
+    || die "CSCB ${CSCB_VERSION} pins agent-director '${AD_PIN}', not an exact X.Y.Z or X.Y.Z-rc.N"
 
 # The tag's burst-driver shards (b.ya4). A tag whose docker/entrypoint.sh
 # splits a burst-driver shard's CPU (split_driver_cpu, v0.19.0 on) declares
@@ -154,7 +161,7 @@ fetch_release_asset() { # tag name dest
     curl -fsSL --retry 3 -o "$3" "${AD_GH}/$1/$2" || die "could not download $2 from release $1"
 }
 if [[ -n "${AD_TAG}" ]]; then
-    [[ "${AD_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || die "--ad-tag '${AD_TAG}' is not vX.Y.Z"
+    [[ "${AD_TAG}" == v* && "${AD_TAG#v}" =~ ${AD_RELEASE_RE} ]] || die "--ad-tag '${AD_TAG}' is not vX.Y.Z or vX.Y.Z-rc.N"
     AD_CAND_VERSION="${AD_TAG#v}"
     fetch_release_asset "${AD_TAG}" SHA256SUMS "${INPUTS}/ad/SHA256SUMS"
     fetch_release_asset "${AD_TAG}" agent-director-linux-amd64 "${INPUTS}/ad/agent-director"

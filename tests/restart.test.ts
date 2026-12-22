@@ -27,9 +27,12 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { markResumeIntentionallyStopped, AMBIGUOUS_RESUME_HOLD_AFTER, requestResumeConnectionRead, resumeConnectionReadFailedLine } from '../src/session-manager.ts'
+import { handoffAcceptedLine } from '../src/handoff-outcome.ts'
+import { markResumeIntentionallyStopped, AMBIGUOUS_RESUME_HOLD_AFTER, requestResumeConnectionRead, resumeConnectionReadFailedLine, unreportedResumeFallbackFor } from '../src/session-manager.ts'
 import { LATCH_CASE_RESUME_OUTCOME_UNOBSERVED, LATCH_CASE_LAUNCH_START_NOT_RECORDED, REFUSED_OPERATION_NONE, resumeOutcomeUnobservedNoticeText } from '../src/conflict-latch.ts'
-import { handleNamedRestart, NAMED_RESTART_ROUTE } from '../src/clean-restart-intent.ts'
+import { handleNamedRestart, NAMED_RESTART_ROUTE, HANDOFF_RESTART_RESUME_DISABLED_REASON, HANDOFF_RESTART_UNREPORTED_REASON, HANDOFF_RESTART_WRITE_FAILED_REASON, type NamedRestartDeps } from '../src/clean-restart-intent.ts'
+import { RESUME_FROM_MIN_VERSION } from '../src/covered-delivery.ts'
+import type { HandoffBinding } from '../src/handoff-binding.ts'
 import { AD_ERROR_CLASS_UNAVAILABLE, AD_ERROR_CLASS_UNCLASSIFIED, CSCB_UNKNOWN_ERROR_NAME } from '../src/ad-error-class.ts'
 import { installAdVersionRecheck, RECHECK_OUTCOME_PASS, RECHECK_OUTCOME_STOP, resetAdVersionRecheckForTests } from '../src/ad-version-gate.ts'
 import {
@@ -295,6 +298,8 @@ import {
   killFailureNotice,
   killFailureRecoveryEntry,
   makeRecoveryHarness,
+  bindHandoff,
+  expectHandoffLines,
   personaCallCounts,
   personaOf,
   personaRow,
@@ -9249,6 +9254,84 @@ describe('a resumed launch counts once its row reports in, and resumes that end 
     return outcome
   }
 
+  /** Observe memory only, with all verbs (including non-persona probes) in the budget. */
+  function resumeSnapshot({ h, p, q }: ResumeLoop) {
+    return {
+      calls: Object.fromEntries(Object.entries(h.stub.calls).map(([verb, calls]) => [verb, calls.length])),
+      timers: h.clock.pending(),
+      failures: [getFailureCount(p), getFailureCount(q)],
+      latches: [h.latch.record(p), h.latch.record(q)],
+      rechecks: [h.latchRecheck.isArmed(p), h.latchRecheck.isArmed(q)],
+      watches: [h.controller.view(p), h.controller.view(q)],
+      sessions: [getSessionByPersona(p), getSessionByPersona(q)],
+      lines: [...h.lines],
+      errors: [...h.errors],
+      notices: [...h.notices, ...h.episodeNotices],
+      triggers: [...h.triggers],
+    }
+  }
+
+  function expectFallback(loop: ResumeLoop, p: boolean, q = false): void {
+    const before = resumeSnapshot(loop)
+    for (let read = 0; read < 3; read++) {
+      expect(unreportedResumeFallbackFor(loop.p)).toBe(p)
+      expect(unreportedResumeFallbackFor(loop.q)).toBe(q)
+    }
+    expect(resumeSnapshot(loop)).toEqual(before)
+  }
+
+  /** Narrow storage seam: persistence is covered by the handler/store suites. */
+  function namedRestartDeps(loop: ResumeLoop, options: { ordinary?: boolean; failedPut?: boolean; resumeDisabled?: boolean } = {}): NamedRestartDeps {
+    const bindings = new Map<string, HandoffBinding>()
+    const handoffFacts: string[] = []
+    const fact = <T>(name: string, value: T): T => { handoffFacts.push(name); return value }
+    return {
+      getPersonaConfig: () => loop.h.config,
+      isShuttingDown: () => false,
+      getBinaryVersion: () => fact('version', options.ordinary ? undefined : RESUME_FROM_MIN_VERSION),
+      getHandoffSettings: () => fact('settings', { ...loop.h.config, resume_enabled: !(options.ordinary || options.resumeDisabled) }),
+      isRetiredKey: () => fact('retired', options.ordinary === true),
+      unreportedResumeFallbackFor: key => fact('fallback', options.ordinary ? true : unreportedResumeFallbackFor(key)),
+      handoffStore: {
+        handoffBinding: key => bindings.get(key),
+        putHandoffBinding: (key, binding) => {
+          expect(options.ordinary).not.toBe(true)
+          if (options.failedPut) return { outcome: 'failed', failureLine: 'injected handoff write failure' }
+          const previous = bindings.get(key)
+          bindings.set(key, binding)
+          return { outcome: 'written', previous }
+        },
+        removeHandoffBinding: () => { throw new Error('unexpected clear in mark-accounting fixture') },
+      },
+      markIntentionallyStopped: key => {
+        if (options.ordinary) expect(handoffFacts).toEqual([])
+        else expect(bindings.has(key)).toBe(true) // the committed put precedes the real mark
+        markResumeIntentionallyStopped(key)
+      },
+      handoffOutcomeSink: line => loop.h.errors.push(line),
+      now: loop.h.clock.now,
+    }
+  }
+
+  async function acknowledge(loop: ResumeLoop, deps: NamedRestartDeps, handoff = false): Promise<{ status: number; body: unknown }> {
+    const before = resumeSnapshot(loop)
+    const response = await handleNamedRestart(new Request(`http://localhost${NAMED_RESTART_ROUTE}`, {
+      method: 'POST', body: JSON.stringify({ persona: loop.p, ...(handoff ? { from_agent: 'source-agent' } : {}) }),
+    }), '127.0.0.1', deps)
+    // No setup/observation awaits belong in the acknowledgement's zero-call window.
+    const after = resumeSnapshot(loop)
+    expect(after.calls).toEqual(before.calls)
+    expect(after.timers).toEqual(before.timers)
+    expect(after.failures).toEqual(before.failures)
+    expect(after.latches).toEqual(before.latches)
+    expect(after.rechecks).toEqual(before.rechecks)
+    expect(after.watches).toEqual(before.watches)
+    expect(after.sessions).toEqual(before.sessions)
+    const result = { status: response.status, body: await response.json() }
+    assertNoLeak(result)
+    return result
+  }
+
   /** Admit through the production promotion, with registry and resume bookkeeping intact. */
   async function promoteConnection(loop: ResumeLoop, key = loop.p, admitted = true): Promise<void> {
     const { h } = loop
@@ -9316,26 +9399,29 @@ describe('a resumed launch counts once its row reports in, and resumes that end 
       if (hold) { hold = false; await new Promise<void>(resolve => { release = resolve }) }
       return get(params)
     }
+    const deps = namedRestartDeps(loop, { ordinary: true })
     recordFailure(p)
-    for (let i = 0; i < N + 2; i++) {
-      row = MISSING
-      expect(await launchPersonaSession(p, h.config)).toBe(LAUNCH_RESUMED_UNREPORTED)
-      row = mode === 'refused' ? errCallTimeout('get') : AGENT_DIRECTOR_PENDING_STATE
-      hold = mode === 'late'
-      await promoteConnection(loop)
-      for (let duplicate = 0; duplicate < 2; duplicate++) {
-        const response = await handleNamedRestart(new Request(`http://localhost${NAMED_RESTART_ROUTE}`, {
-          method: 'POST', body: JSON.stringify({ persona: p }),
-        }), '127.0.0.1', { getPersonaConfig: () => h.config, isShuttingDown: () => false, markIntentionallyStopped: markResumeIntentionallyStopped })
-        expect(response.status).toBe(200)
+    try {
+      for (let i = 0; i < N + 2; i++) {
+        row = MISSING
+        expect(await launchPersonaSession(p, h.config)).toBe(LAUNCH_RESUMED_UNREPORTED)
+        row = mode === 'refused' ? errCallTimeout('get') : AGENT_DIRECTOR_PENDING_STATE
+        hold = mode === 'late'
+        await promoteConnection(loop)
+        for (let duplicate = 0; duplicate < 2; duplicate++) {
+          expect(await acknowledge(loop, deps)).toEqual({ status: 200, body: { ok: true, persona: p } })
+        }
+        row = 'ended'
+        unregisterSession(p)
+        await readPersonaOwnRow(p, { site: 'named restart', what: 'terminal read' })
+        release?.(); release = undefined
+        await h.clock.flush()
+        expect(getFailureCount(p)).toBe(1) // neither failure nor synthetic success
+        expect(h.latch.isLatched(p)).toBe(false)
       }
-      row = 'ended'
-      unregisterSession(p)
-      await readPersonaOwnRow(p, { site: 'named restart', what: 'terminal read' })
-      release?.(); release = undefined
+    } finally {
+      release?.()
       await h.clock.flush()
-      expect(getFailureCount(p)).toBe(1) // neither failure nor synthetic success
-      expect(h.latch.isLatched(p)).toBe(false)
     }
     expect(h.stub.calls.resumeCalls).toHaveLength(N + 2)
     expect(h.reuseSpawns()).toEqual([])
@@ -9344,8 +9430,11 @@ describe('a resumed launch counts once its row reports in, and resumes that end 
 
   test.each([false, true])('a named ACK before the resume reply exempts that call only (MCP admitted=%s)', async admitted => {
     let row: StatusResult['state'] = MISSING
-    const loop = buildResumeLoop(() => row, { harness: { latchRecheck: true } })
+    const loop = buildResumeLoop(() => row, { harness: { latchRecheck: true, harnessNow: true } })
     const { h, p, q } = loop
+    const deps = namedRestartDeps(loop, { ordinary: true })
+    // The first call adopts. The remaining ordinary controls must not inherit its mark.
+    const binding = bindHandoff(h, p)
     const resume = h.stub.client.resume.bind(h.stub.client)
     for (let i = 0; i <= AMBIGUOUS_RESUME_HOLD_AFTER; i++) {
       row = MISSING
@@ -9362,10 +9451,7 @@ describe('a resumed launch counts once its row reports in, and resumes that end 
         row = AGENT_DIRECTOR_PENDING_STATE
         if (admitted) await promoteConnection(loop)
         const before = personaCallCounts(h, p)
-        const ack = await handleNamedRestart(new Request(`http://localhost${NAMED_RESTART_ROUTE}`, {
-          method: 'POST', body: JSON.stringify({ persona: p }),
-        }), '127.0.0.1', { getPersonaConfig: () => h.config, isShuttingDown: () => false, markIntentionallyStopped: markResumeIntentionallyStopped })
-        expect(ack.status).toBe(200)
+        expect(await acknowledge(loop, deps)).toEqual({ status: 200, body: { ok: true, persona: p } })
         expect(callCountsSince(personaCallCounts(h, p), before)).toEqual({})
         row = 'ended'
       } finally { reply.resolve() }
@@ -9376,6 +9462,8 @@ describe('a resumed launch counts once its row reports in, and resumes that end 
       expect(getFailureCount(p)).toBe(0)
       expect(h.latch.isLatched(p)).toBe(false)
     }
+    expect(h.stub.calls.resumeCalls.map(c => c.resume_from)).toEqual([binding.fromAgent, ...Array(AMBIGUOUS_RESUME_HOLD_AFTER).fill(undefined)])
+    expectHandoffLines(h, handoffAcceptedLine(p, binding))
     h.stub.client.resume = resume
     // A later call receives no old exemption, with or without MCP on the
     // acknowledged calls. No live answer or fresh spawn resets history.
@@ -9421,6 +9509,159 @@ describe('a resumed launch counts once its row reports in, and resumes that end 
     expect(personaCallCounts(h, q)).toEqual({})
   })
 
+  test.each(['pending call', 'returned record'] as const)('a handoff ACK marks only its %s and preserves the earlier silent streak', async phase => {
+    let row: StatusResult['state'] = 'waiting'
+    const loop = buildResumeLoop(() => row)
+    const { h, p, q } = loop
+    await launchPersonaSession(q, h.config)
+    await promoteConnection(loop, q)
+    const peer = getSessionByPersona(q)
+    const peerCalls = personaCallCounts(h, q)
+    row = MISSING
+    for (let n = 1; n < N; n++) {
+      await launchPersonaSession(p, h.config)
+      await readPersonaOwnRow(p, { site: 'before handoff', what: 'silent end' })
+    }
+    expect(getFailureCount(p)).toBe(N - 1)
+    expectFallback(loop, false)
+
+    const resume = h.stub.client.resume.bind(h.stub.client)
+    const kill = h.stub.client.kill.bind(h.stub.client)
+    const entered = Promise.withResolvers<void>(), reply = Promise.withResolvers<void>()
+    const killEntered = Promise.withResolvers<void>(), killReply = Promise.withResolvers<void>()
+    let olderKill: Promise<KillSessionResult> | undefined
+    let launch: Promise<unknown> | undefined
+    try {
+      if (phase === 'pending call') {
+        expect(await launchPersonaSession(p, h.config)).toBe(LAUNCH_RESUMED_UNREPORTED)
+        row = AGENT_DIRECTOR_PENDING_STATE
+        // Keep the older record genuinely unsettled through the production
+        // own-kill scope while the next resume starts. No history setter.
+        h.script({ killQueue: [cannedOk(cannedKillResult(true))] })
+        h.stub.client.kill = async params => {
+          const result = await kill(params)
+          killEntered.resolve()
+          await killReply.promise
+          return result
+        }
+        olderKill = _buildKillSessionAdapter(undefined, h.clock)(p, LIVENESS_READING_DEAD_ENDED)
+        await killEntered.promise
+        h.stub.client.resume = async params => {
+          const result = await resume(params)
+          entered.resolve()
+          await reply.promise
+          return result
+        }
+      }
+      row = MISSING
+      launch = launchPersonaSession(p, h.config)
+      if (phase === 'pending call') await entered.promise
+      else expect(await launch).toBe(LAUNCH_RESUMED_UNREPORTED)
+      const deps = namedRestartDeps(loop)
+      for (let duplicate = 0; duplicate < 2; duplicate++) {
+        const ack = await acknowledge(loop, deps, true)
+        expect(ack.status).toBe(200)
+      }
+      // Finishing the old kill removes only its own record. The ACK must
+      // already belong to the pending call, not that older record.
+      killReply.resolve()
+      if (olderKill) expect(await olderKill).toEqual(KILL_SUCCEEDED)
+      reply.resolve()
+      expect(await launch).toBe(LAUNCH_RESUMED_UNREPORTED)
+      await h.clock.flush()
+      await readPersonaOwnRow(p, { site: 'handoff ACK', what: 'intentional end' })
+      expect(getFailureCount(p)).toBe(N - 1)
+      expectFallback(loop, false)
+      expect(h.latch.isLatched(p)).toBe(false)
+    } finally {
+      killReply.resolve(); reply.resolve()
+      await olderKill; await launch
+      h.stub.client.kill = kill
+      h.stub.client.resume = resume
+    }
+
+    // No success was invented and no exemption transfers to the next call.
+    expect(await launchPersonaSession(p, h.config)).toBe(LAUNCH_RESUMED_UNREPORTED)
+    await readPersonaOwnRow(p, { site: 'after handoff', what: 'unmarked end' })
+    expect(getFailureCount(p)).toBe(N)
+    expectFallback(loop, true)
+    expect(h.reuseSpawns()).toEqual([])
+    expect(await restartRun(loop, p)).toBe(RESTART_OUTCOME_LAUNCHED)
+    expect(h.reuseSpawns()).toEqual([reuseSpawnOf(h, p)])
+    expect(h.stub.calls.resumeCalls.filter(call => call.instance_id === personaInstanceId(p))).toHaveLength(N + (phase === 'pending call' ? 2 : 1))
+    expectFallback(loop, false)
+    expect(getFailureCount(p)).toBe(0)
+    expect(personaCallCounts(h, q)).toEqual(peerCalls)
+    expect(getSessionByPersona(q)).toBe(peer)
+    expect(peer?.connected).toBe(true)
+  })
+
+  test.each([
+    ['admission refusal', { resumeDisabled: true }, 409, HANDOFF_RESTART_RESUME_DISABLED_REASON],
+    ['failed put', { failedPut: true }, 500, HANDOFF_RESTART_WRITE_FAILED_REASON],
+  ] as const)('a handoff %s grants no exemption to the pending resume or the next call', async (_name, options, status, reason) => {
+    const loop = buildResumeLoop(() => MISSING)
+    const { h, p, q } = loop
+    const resume = h.stub.client.resume.bind(h.stub.client)
+    const entered = Promise.withResolvers<void>(), reply = Promise.withResolvers<void>()
+    h.stub.client.resume = async params => {
+      const result = await resume(params)
+      entered.resolve()
+      await reply.promise
+      return result
+    }
+    const launch = launchPersonaSession(p, h.config)
+    try {
+      await entered.promise
+      expect(await acknowledge(loop, namedRestartDeps(loop, options), true)).toEqual({ status, body: { error: reason } })
+    } finally {
+      reply.resolve()
+      expect(await launch).toBe(LAUNCH_RESUMED_UNREPORTED)
+      h.stub.client.resume = resume
+    }
+    await readPersonaOwnRow(p, { site: 'refused handoff', what: 'unmarked end' })
+    expect(getFailureCount(p)).toBe(1)
+    for (let n = 1; n < N; n++) {
+      expect(await launchPersonaSession(p, h.config)).toBe(LAUNCH_RESUMED_UNREPORTED)
+      await readPersonaOwnRow(p, { site: 'after refused handoff', what: 'later unmarked end' })
+    }
+    expect(getFailureCount(p)).toBe(N)
+    expectFallback(loop, true)
+    expect(h.latch.isLatched(p)).toBe(false)
+    expect(h.reuseSpawns()).toEqual([])
+    expect(personaCallCounts(h, q)).toEqual({})
+  })
+
+  test.each(['live read', 'fresh spawn', 'forget', 'reset'] as const)('populated fallback facts are per-key and cleared by %s', async boundary => {
+    let row: StatusResult['state'] = MISSING
+    const loop = buildResumeLoop(() => row)
+    const { h, p, q } = loop
+    for (const key of [p, q]) {
+      for (let n = 0; n < N; n++) {
+        await launchPersonaSession(key, h.config)
+        await readPersonaOwnRow(key, { site: 'fallback facts', what: 'silent end' })
+      }
+    }
+    expectFallback(loop, true, true)
+    expect(await acknowledge(loop, namedRestartDeps(loop), true)).toEqual({ status: 409, body: { error: HANDOFF_RESTART_UNREPORTED_REASON } })
+    expectFallback(loop, true, true)
+    const peerBefore = personaCallCounts(h, q)
+    if (boundary === 'live read') {
+      row = 'waiting'
+      await readPersonaOwnRow(p, { site: 'fallback facts', what: 'live success' })
+      row = MISSING
+    } else if (boundary === 'fresh spawn') {
+      h.script({ spawnFn: params => params.instance_id === personaInstanceId(p) ? cannedSpawnResult(params.instance_id, 'ok') : undefined })
+      expect(await h.launch(p)).toEqual({ key: p, action: 'spawned' })
+      h.script({ spawnFn: () => errInstanceIdCollision() })
+    } else if (boundary === 'forget') forgetLaunchCalls(p)
+    else _resetInFlightLaunches()
+    expectFallback(loop, false, boundary !== 'reset')
+    expect(await h.launch(p)).toEqual({ key: p, action: 'resumed' })
+    expect(h.reuseSpawns()).toEqual([])
+    expect(personaCallCounts(h, q)).toEqual(peerBefore)
+  })
+
   test.each([['silent', 'ambiguous', 'silent'], ['ambiguous', 'silent', 'ambiguous']] as const)('mixed unresolved history %s/%s/%s holds and never authorizes reuse', async (...history) => {
     let row: StatusResult['state'] = MISSING
     const loop = buildResumeLoop(() => row, { harness: { latchRecheck: true } })
@@ -9435,12 +9676,18 @@ describe('a resumed launch counts once its row reports in, and resumes that end 
       row = 'ended'
       unregisterSession(p)
       await readPersonaOwnRow(p, { site: 'mixed history', what: 'terminal read' })
+      expectFallback(loop, false)
     }
     expect(h.latch.record(p)?.latchCase).toBe(LATCH_CASE_RESUME_OUTCOME_UNOBSERVED)
     expect(h.latchRecheck.isArmed(p)).toBe(false)
+    // An ambiguity hold is not the server's silent-fallback refusal.
+    const ack = await acknowledge(loop, namedRestartDeps(loop), true)
+    expect(ack.status).toBe(200)
+    expect(h.latch.record(p)?.latchCase).toBe(LATCH_CASE_RESUME_OUTCOME_UNOBSERVED)
     const before = personaCallCounts(h, p)
     expect(await h.launch(p)).toEqual({ key: p, action: 'latched' })
     await h.advance(60_000)
+    expectFallback(loop, false)
     expect(callCountsSince(personaCallCounts(h, p), before)).toEqual({})
     expect(h.reuseSpawns()).toEqual([])
     expect(personaCallCounts(h, q)).toEqual({})
@@ -9520,7 +9767,9 @@ describe('a resumed launch counts once its row reports in, and resumes that end 
       await readPersonaOwnRow(p, { site: 'hold', what: 'terminal read' })
     }
     row = 'waiting'
+    expectFallback(loop, false)
     await readPersonaOwnRow(p, { site: 'hold', what: 'incidental live read' })
+    expectFallback(loop, false)
     expect(await h.launch(p)).toEqual({ key: p, action: 'latched' })
     row = MISSING
     expect(await h.latchRecheck.clearByHand(p)).toBe(true)
@@ -9531,6 +9780,7 @@ describe('a resumed launch counts once its row reports in, and resumes that end 
     await readPersonaOwnRow(p, { site: 'after clear', what: 'silent terminal read' })
     expect(getFailureCount(p)).toBe(1)
     expect(h.latch.isLatched(p)).toBe(false)
+    expectFallback(loop, false)
   })
 
   test('operator clear resets a populated mixed history without an intervening live answer', async () => {
@@ -9550,12 +9800,14 @@ describe('a resumed launch counts once its row reports in, and resumes that end 
     expect(getFailureCount(p)).toBe(2)
     expect(h.latch.record(p)?.latchCase).toBe(LATCH_CASE_RESUME_OUTCOME_UNOBSERVED)
     expect(h.reuseSpawns()).toEqual([])
+    expectFallback(loop, false)
     row = MISSING
     expect(await h.latchRecheck.clearByHand(p)).toBe(true)
     await h.serializer.whenIdle(p); await h.settle()
     expect(getFailureCount(p)).toBe(0)
     expect(h.latch.isLatched(p)).toBe(false)
     expect(h.stub.calls.resumeCalls).toHaveLength(4)
+    expectFallback(loop, false)
     // The clear's recovery resumed the existing transcript; its first new
     // silent end is the start of a new streak and does not re-hold it.
     await readPersonaOwnRow(p, { site: 'after mixed clear', what: 'first silent end' })
@@ -9569,6 +9821,7 @@ describe('a resumed launch counts once its row reports in, and resumes that end 
     expect(getFailureCount(p)).toBe(1)
     expect(h.latch.isLatched(p)).toBe(false)
     expect(h.stub.calls.resumeCalls).toHaveLength(5)
+    expectFallback(loop, false)
     expect(h.reuseSpawns()).toEqual([])
     expect(h.stub.calls.deleteCalls).toEqual([])
     expect(personaCallCounts(h, q)).toEqual({})
@@ -9625,8 +9878,9 @@ describe('a resumed launch counts once its row reports in, and resumes that end 
   })
 
   test.each([false, true])('MCP connection before the resume reply requests no read until success, then one get (resume refuses=%s)', async refuses => {
-    const loop = buildResumeLoop(() => 'waiting')
+    const loop = buildResumeLoop(() => 'waiting', { harness: { harnessNow: true } })
     const { h, p } = loop
+    const binding = refuses ? undefined : bindHandoff(h, p)
     const entered = Promise.withResolvers<void>(), reply = Promise.withResolvers<void>()
     const resume = h.stub.client.resume.bind(h.stub.client)
     h.stub.client.resume = async params => {
@@ -9648,6 +9902,10 @@ describe('a resumed launch counts once its row reports in, and resumes that end 
       reply.resolve()
       await launch
       await h.clock.flush()
+      if (binding) {
+        expect(h.stub.calls.resumeCalls[0]?.resume_from).toBe(binding.fromAgent)
+        expectHandoffLines(h, handoffAcceptedLine(p, binding))
+      }
       expect(callCountsSince(personaCallCounts(h, p), before)).toEqual(refuses ? {} : { getCalls: 1 })
       expect(getFailureCount(p)).toBe(refuses ? 1 : 0)
       await promoteConnection(loop)
@@ -9820,10 +10078,13 @@ describe('a resumed launch counts once its row reports in, and resumes that end 
     const ref = loop.refOf(p)
     const answers: unknown[] = []
     const counts: number[] = []
+    expectFallback(loop, false)
 
     for (let launch = 0; launch <= N; launch++) {
+      expectFallback(loop, launch === N)
       answers.push(await entry.launch(loop))
       counts.push(getFailureCount(p))
+      expectFallback(loop, launch === N - 1)
     }
 
     expect(answers).toEqual([...entry.answers(p)])
@@ -9850,11 +10111,17 @@ describe('a resumed launch counts once its row reports in, and resumes that end 
     }
 
     await run()
+    expectFallback(loop, N <= 1)
     await run()
+    expectFallback(loop, false)
     crashedAfterReportingIn = true
-    for (let i = 0; i < N; i++) await run()
+    for (let i = 0; i < N; i++) {
+      await run()
+      expectFallback(loop, i + 1 === N)
+    }
     expect(h.reuseSpawns()).toEqual([])
     await run()
+    expectFallback(loop, false)
 
     expect(counts).toEqual([1, 0, ...RUN, 0])
     // One counted line per resume that ended before reporting in; none for the one that reported in.
@@ -9876,8 +10143,10 @@ describe('a resumed launch counts once its row reports in, and resumes that end 
     const { h, p } = loop
     const ref = loop.refOf(p)
     for (let i = 0; i < N; i++) expect(await restartRun(loop, p)).toBe(RESTART_OUTCOME_LAUNCHED)
+    expectFallback(loop, true)
 
     expect(await restartRun(loop, p)).toBe(outcome)
+    expectFallback(loop, true)
 
     expect(getFailureCount(p)).toBe(count)
     expect(h.reuseSpawns()).toHaveLength(failures.length)
@@ -9886,6 +10155,7 @@ describe('a resumed launch counts once its row reports in, and resumes that end 
     expect(h.triggers.some((t) => t.key === p && t.kind === UNAVAILABLE_RETRY_CAUSE_COLLISION)).toBe(collisionArmed)
 
     expect(await restartRun(loop, p)).toBe(RESTART_OUTCOME_LAUNCHED)
+    expectFallback(loop, false)
 
     expect(h.stub.calls.resumeCalls).toHaveLength(N)
     expect(h.reuseSpawns()).toEqual([...failures, undefined].map(() => reuseSpawnOf(h, p)))

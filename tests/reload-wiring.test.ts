@@ -21,6 +21,7 @@ import { makePersonaConfig } from './test-helpers/persona-config.ts'
 import {
   atMainTopLevel,
   balancedAfter,
+  callArguments,
   callsOf,
   importSource,
   indicesOf,
@@ -31,6 +32,7 @@ import {
   onlyCallArguments,
   shutdownBody,
   splitTopLevel,
+  srcModules,
   startResolution,
   stripComments,
 } from './test-helpers/source-audit.ts'
@@ -56,6 +58,45 @@ function onlyMethodCall(method: string): { at: number; receiver: string } {
 function controllerProps(): Map<string, string> {
   return objectProperties(onlyCallArguments(SERVER_CODE, 'createReloadController'))
 }
+
+describe('handoff diagnostics at reload and recovery boundaries', () => {
+  const reload = stripComments(readFileSync(new URL('../src/reload.ts', import.meta.url), 'utf8'))
+  const recovery = stripComments(readFileSync(new URL('../src/reload-recovery.ts', import.meta.url), 'utf8'))
+
+  test('each startup recovery call receives the controller’s same store and outcome sink', () => {
+    expect(importSource(reload, 'runStartupRecovery')).toBe('./reload-recovery.ts')
+    const consumers = [...srcModules()].filter(([file, code]) =>
+      file !== 'reload-recovery.ts' && /\b(?:runStartupRecovery|ReloadRecoveryDeps)\b/.test(code))
+    expect(consumers.map(([file]) => file)).toEqual(['reload.ts'])
+    const calls = callsOf(reload, 'runStartupRecovery')
+    expect(calls.length).toBeGreaterThan(0)
+    for (const at of calls) {
+      const props = objectProperties(callArguments(reload, at))
+      expect(props.get('retiredKeys')).toBe('deps.retiredKeys')
+      expect(props.get('handoffOutcomeSink')).toBe('deps.handoffOutcomeSink')
+    }
+  })
+
+  // A synchronous failed apply cannot acquire a conflicting new binding between its
+  // record and restore. Protect both failure closures here and drive real conflicts
+  // on the interrupted paths, where another server life can supply the binding.
+  test.each([
+    ['ordinary', reload, ['restored', 'restore', 'recorded']],
+    ['reviewed replacement', recovery, ['restored', 'restored', 'recorded']],
+  ] as const)('%s reports each record and restore result before a failure can return', (_label, code, results) => {
+    expect(importSource(code, 'reportHandoffDiscards')).toBe('./handoff-outcome.ts')
+    const reports = callsOf(code, 'reportHandoffDiscards')
+    expect(reports.map(at => splitTopLevel(callArguments(code, at)))).toEqual(
+      results.map(name => ['deps.handoffOutcomeSink', name + '.removedHandoffs']),
+    )
+    const restores = callsOf(code, 'restoreReviewedRetirement')
+    expect(restores).toHaveLength(2)
+    for (const at of restores) {
+      const [, end] = balancedAfter(code, at, '(', ')')
+      expect(code.slice(end + 1)).toMatch(/^\s*(?::\s*undefined\s*)?(?:if\s*\(restore\)\s*)?reportHandoffDiscards\(/)
+    }
+  })
+})
 
 /** Offsets of every plain assignment `<name> = <value>` (not `==`, not a declaration's type). */
 function assignmentsOf(name: string, value: string): number[] {

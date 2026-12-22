@@ -2601,12 +2601,12 @@ function baseLayoutProblems(text: string): string[] {
   if (instructions.some((i) => i.includes('SHA256SUMS'))) problems.push('a SHA256SUMS is read')
 
   const version = args.AD_VERSION ?? ''
-  if (!PLAIN_RELEASE.test(version)) problems.push(`AD_VERSION ${version || '(none)'} is not a plain major.minor.patch release`)
+  if (semver.valid(version) !== version || semver.parse(version)?.build.length !== 0) problems.push(`AD_VERSION ${version || '(none)'} is not an exact version without build metadata`)
   else if (version !== CI_AD_RUNTIME_VERSION || !meetsPhase1Floor(version)) {
     problems.push(`AD_VERSION ${version} is not the release-gate runtime ${CI_AD_RUNTIME_VERSION}`)
   }
   const clientVersion = args.AD_CLIENT_VERSION ?? ''
-  if (!PLAIN_RELEASE.test(clientVersion) || clientVersion !== packageAdPin() || !meetsPhase1Floor(clientVersion)) {
+  if (semver.valid(clientVersion) !== clientVersion || semver.parse(clientVersion)?.build.length !== 0 || clientVersion !== packageAdPin() || !meetsPhase1Floor(clientVersion)) {
     problems.push(`AD_CLIENT_VERSION ${clientVersion || '(none)'} is not the released package.json pin (${packageAdPin()}) at or above the host floor`)
   }
   if (!/^[0-9a-f]{40}$/.test(args.AD_COMMIT ?? '')) problems.push('AD_COMMIT is not a 40-hex commit')
@@ -2769,12 +2769,6 @@ const RC_LAYOUT_NAMES: ReadonlyArray<readonly [string, RegExp]> = [
   ['a release-candidate pin', /\bAD_RC_\w+/],
 ]
 
-/** What the images left behind of the release candidate: its old layout names, or a release-candidate version. */
-const RC_LEFTOVERS: ReadonlyArray<readonly [string, RegExp]> = [
-  ...RC_LAYOUT_NAMES,
-  ['a release-candidate version', /(?:\d+\.\d+\.\d+)?-rc\.\d+\b/],
-]
-
 /** Each of `leftovers` that `text` names, with its first match. */
 const leftoversIn = (text: string, leftovers: ReadonlyArray<readonly [string, RegExp]>): string[] => leftovers.flatMap(([what, re]) => {
   const m = re.exec(text)
@@ -2789,14 +2783,21 @@ const leftoversIn = (text: string, leftovers: ReadonlyArray<readonly [string, Re
 const rcLayoutProblems = (text: string): string[] => leftoversIn(text, RC_LAYOUT_NAMES)
 
 /**
- * What in `text` pins a release candidate: one of {@link RC_LEFTOVERS}, or a
+ * What in `text` pins a release candidate: an unapproved prerelease or one of {@link RC_LAYOUT_NAMES}, or a
  * commit other than `releaseCommit` (the release's, `AD_COMMIT`), except
  * the one reviewed `AD_LEGACY_COMMIT` ARG in the base Dockerfile. The contract's
  * release-candidate-counts wording (`<P1>-rc.N` counts as `<P1>`) names no
  * release candidate's version and passes.
  */
 function rcPinProblems(text: string, releaseCommit: string, file: string): string[] {
-  const leftovers = leftoversIn(text, RC_LEFTOVERS)
+  const leftovers = leftoversIn(text, RC_LAYOUT_NAMES)
+  // Permit only the exact published pins; scan every candidate token so an
+  // approved one cannot hide an appended, different or suffixed prerelease.
+  for (const match of text.matchAll(/(?:\d+\.\d+\.\d+)?-rc\.\d+[\w.+-]*/g)) {
+    if (match[0] !== CI_AD_RUNTIME_VERSION && match[0] !== CI_AD_CLIENT_VERSION) {
+      leftovers.push(`a release-candidate version: ${match[0]}`)
+    }
+  }
   // Only the reviewed base ARG may name the legacy release commit. Strip
   // exactly one whole line, never globally allowlist that hash in other code.
   const audited = file === BASE_DOCKERFILE
@@ -2858,32 +2859,32 @@ describe('the /ci images (source audit)', () => {
     return [...files].flatMap(([name, text]) => [
       ...(!FROM_CONSUMERS.includes(name) ? [`unlisted base consumer: ${name}`] : []),
       ...[...text.matchAll(/^\s*FROM\s+(?:--\S+\s+)*(cscb-ci-base:[\w.-]+)/gim)]
-        .filter(match => match[1] !== 'cscb-ci-base:v18').map(match => `${name}: ${match[1]}`),
+        .filter(match => match[1] !== 'cscb-ci-base:v19').map(match => `${name}: ${match[1]}`),
     ])
   }
 
-  test('b.bvq: every FROM consumer is discovered, including candidate, and uses v18', () => {
+  test('b.bvq: every FROM consumer is discovered, including candidate, and uses v19', () => {
     const files = discoverBaseConsumers()
     expect([...files.keys()].sort()).toEqual(FROM_CONSUMERS)
     expect(consumerProblems(files)).toEqual([])
-    expect(BASE_IMAGE).toBe('cscb-ci-base:v18')
+    expect(BASE_IMAGE).toBe('cscb-ci-base:v19')
   })
 
-  test('b.jjf: current base builders and live diagnostics agree on v18', () => {
+  test('b.jjf: current base builders and live diagnostics agree on v19', () => {
     for (const file of [CI_BASE_BUILD_STEP, 'scripts/real-agent-matrix.ts', 'ci-live/lib/docker.ts', 'docker/Dockerfile.live']) {
       const tags = repoFile(file).match(/cscb-ci-base:v[0-9]+/g) ?? []
       expect(tags.length, file).toBeGreaterThan(0)
-      expect([...new Set(tags)], file).toEqual(['cscb-ci-base:v18'])
+      expect([...new Set(tags)], file).toEqual(['cscb-ci-base:v19'])
     }
   })
 
-  test('b.bvq: discovery rejects a new unlisted consumer even on v18', () => {
+  test('b.bvq: discovery rejects a new unlisted consumer even on v19', () => {
     const files = discoverBaseConsumers()
-    files.set('docker/Dockerfile.unlisted', 'FROM cscb-ci-base:v18\n')
+    files.set('docker/Dockerfile.unlisted', 'FROM cscb-ci-base:v19\n')
     expect(consumerProblems(files)).toContain('unlisted base consumer: docker/Dockerfile.unlisted')
   })
 
-  test.each(['v9', 'v10', 'v11', 'v12', 'v13', 'v14', 'v15', 'v16', 'v17'])('b.bvq: an obsolete %s FROM is refused', tag => {
+  test.each(['v9', 'v10', 'v11', 'v12', 'v13', 'v14', 'v15', 'v16', 'v17', 'v18'])('b.bvq: an obsolete %s FROM is refused', tag => {
     const file = FROM_CONSUMERS[0]!
     expect(consumerProblems(new Map([[file, `FROM cscb-ci-base:${tag}\n`]]))).toContain(`${file}: cscb-ci-base:${tag}`)
   })
@@ -2981,7 +2982,7 @@ describe('the /ci images (source audit)', () => {
   test.each<[string, (text: string) => string, string]>([
     ['the release-candidate context back', (t) => planted(planted(t, `FROM ubuntu:22.04 AS ${INSTALL_CONTEXT}`, `FROM ubuntu:22.04 AS agent-director-rc\nFROM ubuntu:22.04 AS ${INSTALL_CONTEXT}`), `--mount=type=bind,from=${INSTALL_CONTEXT},`, `--mount=type=bind,from=agent-director-rc,target=/mnt/agent-director-rc \\\n    --mount=type=bind,from=${INSTALL_CONTEXT},`), 'the named contexts are ["agent-director-rc","agent-director-install"]'],
     ['a SHA256SUMS check', (t) => planted(t, '    STAGE=$(mktemp -d); \\', '    sha256sum -c "${INSTALL_CTX}/SHA256SUMS"; \\\n    STAGE=$(mktemp -d); \\'), 'a SHA256SUMS is read'],
-    ["a release candidate's version pin", (t) => planted(t, /^ARG AD_VERSION=\S+$/m, `ARG AD_VERSION=${PHASE1_RC_VERSION}`), `AD_VERSION ${PHASE1_RC_VERSION} is not a plain major.minor.patch release`],
+    ["a release candidate's version pin", (t) => planted(t, /^ARG AD_VERSION=\S+$/m, `ARG AD_VERSION=${PHASE1_RC_VERSION}`), `AD_VERSION ${PHASE1_RC_VERSION} is not the release-gate runtime`],
     ['the old runtime instead of the release gate\'s', (t) => planted(t, /^ARG AD_VERSION=\S+$/m, `ARG AD_VERSION=${OLD_AD_VERSION}`), `AD_VERSION ${OLD_AD_VERSION} is not the release-gate runtime`],
     ['a foreign runtime commit', (t) => planted(t, /^ARG AD_COMMIT=\S+$/m, `ARG AD_COMMIT=${'0'.repeat(40)}`), 'AD_COMMIT is not the release-gate runtime\'s commit'],
     ['install.sh unchecked', (t) => planted(t, '!= "${AD_INSTALL_SH_SHA256}"', '= ""'), 'install.sh is not checked against AD_INSTALL_SH_SHA256'],
@@ -3033,11 +3034,20 @@ describe('the /ci images (source audit)', () => {
     expect(ciLiveSkillProblems(planted(skill, `--dry-run ${AGENT_DIRECTOR_BINARY_OPTION} <AD_BIN>`, `--dry-run ${AGENT_DIRECTOR_BINARY_OPTION} "\${CSCB_AD_RC_DIR}/agent-director-linux-amd64"`))[0]).toContain('not the downloaded <AD_BIN>')
   })
 
-  test("no image file, ci-live/lib module or skill pins a release candidate: no release-candidate version, context, directory variable, SHA256SUMS, swap helper or pin, and no commit but the release's AD_COMMIT", () => {
+  test("image files, ci-live/lib modules and skills allow only the exact approved published prerelease and no candidate layout or foreign commit", () => {
     const files = rcAuditFiles()
     for (const rel of [BASE_DOCKERFILE, LIVE_DOCKERFILE, AD_CLIENT_CHECK_SOURCE, join('ci-live', 'lib', 'docker.ts'), CI_BASE_BUILD_STEP, CI_SKILL, CI_LIVE_SKILL, DEBUG_SKILL_PATH]) expect(files).toContain(rel)
     const commit = baseImage().args.AD_COMMIT!
     expect(files.flatMap((rel) => rcPinProblems(repoFile(rel), commit, rel).map((p) => `${rel}: ${p}`))).toEqual([])
+  })
+
+  test('the approved published prerelease cannot hide a different or suffixed candidate pin', () => {
+    const base = repoFile(BASE_DOCKERFILE), commit = baseImage().args.AD_COMMIT!
+    expect(rcPinProblems(base, commit, BASE_DOCKERFILE)).toEqual([])
+    for (const version of [`${CI_AD_CLIENT_VERSION}0`, `${CI_AD_CLIENT_VERSION}.extra`, `${CI_AD_CLIENT_VERSION}-other`]) {
+      expect(rcPinProblems(`${base}\nARG OTHER_VERSION=${version}\n`, commit, BASE_DOCKERFILE))
+        .toContain(`a release-candidate version: ${version}`)
+    }
   })
 
   test('legacy displayed-state fixture has its own release identity and remains off PATH', () => {
@@ -3341,7 +3351,8 @@ function candidateClientInstallProblems(text: string): string[] {
   const required = [
     '[[ -f /etc/cscb-ci-image && $# == 1 ]] || exit 70',
     'record=/opt/agent-director/client/release.json',
-    '[[ "$(jq -r \'.candidate_overlay // false\' "${record}")" == true ]] || exit 0',
+    // Only a boolean candidate_overlay is an overlay, as docker/ad-client-check.sh and check_ad_runtime read it.
+    '[[ "$(jq \'.candidate_overlay == true\' "${record}")" == true ]] || exit 0',
     '[[ "$1" == /test-repo/node_modules/claude-slack-channel-bots ]] || exit 70',
     'target=$1/node_modules/agent-director',
     'tar -xzf /opt/agent-director/client/candidate.tgz -C "${target}" --strip-components=1 --no-same-owner',
@@ -3418,10 +3429,11 @@ describe('the client under test (source audit)', () => {
     expect(candidateClientInstallProblems(repoFile('tests/integration/fixtures/install-candidate-client.sh'))).toEqual([])
   })
 
-  test('candidate exception refuses a missing no-op guard, an ordinary client target and a replacement source', () => {
+  test('candidate exception refuses a missing no-op guard, a guard that takes a string "true" as an overlay, an ordinary client target and a replacement source', () => {
     const source = repoFile('tests/integration/fixtures/install-candidate-client.sh')
     for (const mutated of [
       source.replace('== true ]] || exit 0', '== true ]] || true'),
+      source.replace("jq '.candidate_overlay == true'", () => "jq -r '.candidate_overlay // false'"),
       source.replace('target=$1/node_modules/agent-director', 'target=/test-repo/node_modules/agent-director'),
       source.replace('/opt/agent-director/client/candidate.tgz', '/tmp/unrecorded.tgz'),
     ]) expect(candidateClientInstallProblems(mutated).length).toBeGreaterThan(0)

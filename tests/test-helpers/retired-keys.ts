@@ -8,19 +8,22 @@
  * literal of the record, never the file name typed as a string. A test that
  * needs a malformed record alters what the serialiser wrote.
  *
- * - `writeRetiredKeysRecord(stateDir, entries)`: the entries by key, each
+ * - `writeRetiredKeysRecord(stateDir, entries, handoffs?)`: the entries by key, each
  *   with its cause and, optionally, its `retired_at` and its
  *   `new_life_begun_at` (a mark, or none). Unset times come from the samples
  *   this module exports (`SAMPLE_RETIRED_AT`, and `SAMPLE_NEW_LIFE_BEGUN_AT`
- *   for a mark), never typed per test. Answers the record's path.
+ *   for a mark), never typed per test. Optional handoffs are a map of
+ *   persona keys to bindings. Answers the record's path.
  * - `readRetiredKeysRecord(stateDir)`: the record parsed by the module's
  *   parser, or `null` when there is no file, so an absent file is told apart
  *   from an empty record. A file the parser refuses throws, naming the
  *   parser's problem (which carries no file content).
+ * - The binding reader returns only the handoffs map or null. The log
+ *   reader returns the clean restart lines without their timestamps.
  * - `RFC3339_UTC`: the form the server writes a time in, to match a
  *   `retired_at` or a mark the server wrote.
  *
- * Isolation: both take the state directory explicitly and
+ * Isolation: file helpers take the state directory explicitly and
  * never resolve a default one; the writer writes only the record in that
  * directory, and refuses the real home and any directory not under the OS
  * temp directory. No module-scope state, no process started.
@@ -29,8 +32,10 @@
  */
 
 import { readFileSync, writeFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 
+import { HANDOFF_OUTCOME_LOG_FILE_NAME } from '../../src/handoff-outcome.ts'
+import type { HandoffBinding, HandoffBindingRecord } from '../../src/handoff-binding.ts'
 import {
   parseRetiredKeys,
   retiredKeysPath,
@@ -49,6 +54,22 @@ export const SAMPLE_NEW_LIFE_BEGUN_AT = '2026-05-24T12:05:00.000Z'
 
 /** RFC 3339 UTC, written with `T` and ending in `Z`, as the server writes a record's times. */
 export const RFC3339_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/
+
+/** Distinct request and source IDs, with the acknowledgement on the caller's wall clock. */
+export function handoffBindingFor(id: string, at: number, windowMs = 60_000): HandoffBinding {
+  return { fromAgent: 'agent-' + id, requestId: 'request-' + id, acknowledgedAt: new Date(at).toISOString(), windowMs }
+}
+
+/** Read the sink's actual append, removing only the logger's timestamp. */
+export function handoffLines(stateDir: string): string[] {
+  try {
+    return readFileSync(join(stateDir, HANDOFF_OUTCOME_LOG_FILE_NAME), 'utf8').trimEnd().split('\n')
+      .map(line => line.replace(/^\[[^\]]+\] /, ''))
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return []
+    throw err
+  }
+}
 
 /** One entry to seed. */
 export interface RetiredKeySeed {
@@ -78,7 +99,9 @@ export function retiredKeysRecordOf(entries: Readonly<Record<string, RetiredKeyS
  * serialiser, and answer its path. Throws, writing nothing, when `stateDir`
  * is the real home or is not under the OS temp directory.
  */
-export function writeRetiredKeysRecord(stateDir: string, entries: Readonly<Record<string, RetiredKeySeed>>): string {
+export function writeRetiredKeysRecord(
+  stateDir: string, entries: Readonly<Record<string, RetiredKeySeed>>, handoffs?: HandoffBindingRecord,
+): string {
   const dir = resolve(stateDir)
   const tempDir = osTempDir()
   if (isRealHome(dir)) throw new Error('writeRetiredKeysRecord: refusing the real home; pass a mkdtempSync state directory')
@@ -86,7 +109,7 @@ export function writeRetiredKeysRecord(stateDir: string, entries: Readonly<Recor
     throw new Error('writeRetiredKeysRecord: the state directory must be a directory under the OS temp directory')
   }
   const path = retiredKeysPath(dir)
-  writeFileSync(path, serializeRetiredKeys(retiredKeysRecordOf(entries)))
+  writeFileSync(path, serializeRetiredKeys(retiredKeysRecordOf(entries), handoffs))
   return path
 }
 
@@ -95,6 +118,15 @@ export function writeRetiredKeysRecord(stateDir: string, entries: Readonly<Recor
  * there is no file. Throws when the parser refuses the file.
  */
 export function readRetiredKeysRecord(stateDir: string): RetiredKeyRecord | null {
+  return readImage(stateDir)?.record ?? null
+}
+
+/** The other projection of the same file. A missing file differs from an empty section. */
+export function readHandoffBindings(stateDir: string): HandoffBindingRecord | null {
+  return readImage(stateDir)?.handoffs ?? null
+}
+
+function readImage(stateDir: string) {
   const path = retiredKeysPath(resolve(stateDir))
   let bytes: Buffer
   try {
@@ -105,5 +137,5 @@ export function readRetiredKeysRecord(stateDir: string): RetiredKeyRecord | null
   }
   const parsed = parseRetiredKeys(bytes)
   if (!parsed.ok) throw new Error(`readRetiredKeysRecord: "${path}" ${parsed.problem}`)
-  return parsed.record
+  return parsed
 }

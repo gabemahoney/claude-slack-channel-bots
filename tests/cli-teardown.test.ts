@@ -12,9 +12,9 @@
  * (lines printed, `server.log` lines and at most one startup-errors entry,
  * whose `cli-teardown-failed` message is the failure line,
  *); `clean_restart`'s not-restarted alert and its class,
- * its answer check's line and its restart lines; both
+ * its answer check's line, its restart lines and its handoff diagnostics; both
  * commands' initialization-failed line (step 1); and the bounds of
- * the precheck's and the teardown's cost. The precheck
+ * the precheck, a handoff get and the teardown. The precheck
  * runner, the teardown's tries, poll and kill on the CLI's injected clock,
  * both commands' order, where each report line goes, and `clean_restart`'s
  * answer check and the routes of its not-restarted alert are
@@ -64,10 +64,12 @@ import {
 } from '../src/ad-error-class.ts'
 import { AD_SETTINGS_RELATIVE_PATH } from '../src/ad-settings.ts'
 import {
+  ERR_INTERNAL_NAME,
   ERR_SCHEMA_MIGRATION_REQUIRED_NAME,
   ERR_SCHEMA_MISMATCH_NAME,
   ERR_SPAWN_NOT_FOUND_NAME,
   ERR_STORE_OPEN_NAME,
+  ERR_TMUX_UNRESPONSIVE_NAME,
   STORE_OPEN_ERR_NAMES,
 } from '../src/agent-director-errors.ts'
 import {
@@ -84,6 +86,7 @@ import {
 } from '../src/checked-kill.ts'
 import {
   AD_CONFIG_FILE_DISPLAY_NAME,
+  CLEAN_RESTART_FROM_AGENT_FLAG,
   CLEAN_RESTART_NOT_RESTARTED_LABEL,
   CLEAN_RESTART_NAMED_BOTS_LINE,
   CLEAN_RESTART_NOT_STARTED_SENTENCE,
@@ -93,6 +96,7 @@ import {
   CLI_COMMAND_CLEAN_RESTART,
   CLI_COMMAND_STOP_BOTS,
   CLI_TEARDOWN_FAILED_LABEL,
+  HANDOFF_NOT_SUPPORTED_LINE,
   PAUSE_VERDICT_DONE,
   PAUSE_VERDICT_ESCALATE,
   PAUSE_VERDICT_FAIL,
@@ -139,6 +143,13 @@ import {
   cleanRestartStartingAfterFailedTeardownLine,
   cleanRestartUnknownBotLine,
   exitTimeoutMsOf,
+  handoffGetBoundMs,
+  handoffRefusalLine,
+  handoffRequestLine,
+  handoffResultOf,
+  handoffServerRefusalLine,
+  handoffBindingWindowMs,
+  handoffUncertainLine,
   onlyServerStoppedLine,
   pauseVerdictAfterLastTry,
   pauseVerdictOf,
@@ -163,6 +174,8 @@ import {
   type CleanRestartFailedPersona,
   type CliTeardownCommand,
   type CliTeardownPersona,
+  type HandoffObservation,
+  type HandoffRefusal,
   type PauseVerdict,
   type PersonaTeardownOutcome,
   type PrecheckCall,
@@ -179,6 +192,7 @@ import {
   MAX_AGENT_DIRECTOR_CALL_TIMEOUT_MS,
   MIN_AGENT_DIRECTOR_CALL_TIMEOUT_MS,
 } from '../src/config.ts'
+import { RESUME_FROM_MIN_VERSION } from '../src/covered-delivery.ts'
 import {
   KILL_FAILURE_ORDINARY_CLI_TEARDOWN_CLOSING,
   KILL_FAILURE_SURVIVOR_CLI_TEARDOWN_CLOSING,
@@ -208,7 +222,16 @@ import {
   type KillRetryResult,
 } from '../src/kill-retry.ts'
 import { AGENT_DIRECTOR_DEAD_STATES, AGENT_DIRECTOR_LIVE_STATES, AGENT_DIRECTOR_PENDING_STATE } from '../src/liveness-reading.ts'
-import { personaInstanceId, personaKey, personaTmuxSessionName, renderPersonaRef } from '../src/persona-identity.ts'
+import { MAX_LOGGED_MESSAGE_LENGTH, renderLogMessageText } from '../src/persona-connection-errors.ts'
+import {
+  EFFORT_LABEL_KEY,
+  MODEL_LABEL_KEY,
+  SERVICE_LABEL,
+  personaInstanceId,
+  personaKey,
+  personaTmuxSessionName,
+  renderPersonaRef,
+} from '../src/persona-identity.ts'
 import {
   CONFLICT_CASES,
   KILL_FAILED_DESCRIPTIONS,
@@ -249,8 +272,18 @@ import {
   unknownNote,
 } from './test-helpers/agent-director-stub.ts'
 import { UNKNOWN_STATE, cliAlertLine, teardownKillFailedDescription } from './test-helpers/cli-teardown.ts'
-import { BOT_TOKEN_PREFIX, REDACTED_SENTINEL_TAIL, assertNoLeak, fakeToken, sentinelInMessage } from './test-helpers/credentials.ts'
+import {
+  APP_TOKEN_PREFIX,
+  BOT_TOKEN_PREFIX,
+  LEAK_SENTINEL,
+  REDACTED_SENTINEL_TAIL,
+  assertNoLeak,
+  fakeToken,
+  sentinelInMessage,
+  withoutName,
+} from './test-helpers/credentials.ts'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
+import { sessionEndingCommandsIn } from './test-helpers/session-ending-commands.ts'
 import { forbiddenServerLoads, importedSpecifiers, stripComments } from './test-helpers/source-audit.ts'
 
 const SOURCE = join(import.meta.dir, '..', 'src', 'cli-teardown.ts')
@@ -1432,11 +1465,175 @@ describe('clean_restart <bot>…: the server flag, the relaunch wait, the next-l
   })
 })
 
+describe('clean_restart --from-agent diagnostics', () => {
+  const ref = renderPersonaRef(REPORT_PERSONA.name, REPORT_PERSONA.key)
+  const refused = `clean_restart: --from-agent refused for persona ${ref}: `
+
+  test.each<[string, HandoffRefusal]>([
+    [`requires agent-director ${RESUME_FROM_MIN_VERSION} or later`, { kind: 'feature', minimum: RESUME_FROM_MIN_VERSION }],
+    ['agent-director found no row for the source agent ID', { kind: 'source-absent' }],
+    [`the source row is labelled ${SERVICE_LABEL}`, { kind: 'source-managed' }],
+    ['the persona has no agent-director row', { kind: 'original-absent' }],
+    ['the persona row lacks tag_prompt=1', { kind: 'tag-prompt-missing' }],
+    ['the working_directory check was deferred', { kind: 'cwd-deferred' }],
+    ['the persona row does not match working_directory', { kind: 'cwd-mismatch' }],
+    ['claude_config_dir could not be resolved', { kind: 'config-dir-unresolved' }],
+    ['resume_enabled is false', { kind: 'resume-disabled' }],
+    ['the persona row does not match claude_config_dir', { kind: 'config-dir-mismatch' }],
+    [`Start Values differ: ${EFFORT_LABEL_KEY}`, { kind: 'start-values-differ', differing: [EFFORT_LABEL_KEY] }],
+    [`Start Values differ: ${MODEL_LABEL_KEY}, ${EFFORT_LABEL_KEY}`, { kind: 'start-values-differ', differing: [MODEL_LABEL_KEY, EFFORT_LABEL_KEY] }],
+    ['resume blocked by retired-key', { kind: 'retired-key' }],
+    ['resume blocked by ambiguity-hold', { kind: 'ambiguity-hold' }],
+    ['resume blocked by unreported-resume-fallback', { kind: 'unreported-resume-fallback' }],
+  ])('names the refusal cause: %s', (reason, cause) => {
+    const line = handoffRefusalLine(REPORT_PERSONA, cause)
+    assertNoLeak(line)
+    expect(line).toBe(`${refused}${reason}. Nothing was stopped.`)
+    expect(sessionEndingCommandsIn(line)).toEqual([])
+  })
+
+  test('names the other configured persona even when its name resembles a token, omitting private fields', () => {
+    const name = fakeToken(BOT_TOKEN_PREFIX, 'other-persona')
+    const persona = { name, key: personaKey(name), credentials_file: LEAK_SENTINEL }
+    const line = handoffRefusalLine(REPORT_PERSONA, { kind: 'configured-persona', persona })
+    assertNoLeak(withoutName(line, name, persona.key))
+    expect(line).toBe(`${refused}the agent ID belongs to persona ${renderPersonaRef(name, persona.key)}. Nothing was stopped.`)
+    expect(sessionEndingCommandsIn(line)).toEqual([])
+  })
+
+  test.each<[string, (message: string) => Error, AdErrorClass, string]>([
+    [ERR_TMUX_UNRESPONSIVE_NAME, (message) => errTmuxUnresponsive(PRECHECK_CALL_GET, message), AD_ERROR_CLASS_UNAVAILABLE, ` after ${PRECHECK_TRIES} tries`],
+    [ERR_INTERNAL_NAME, errInternal, AD_ERROR_CLASS_UNCLASSIFIED, ''],
+  ])('source get keeps the class and quoted, redacted %s description', (name, make, errorClass, tries) => {
+    const message = `refused "tmux kill-session"\r\n\t${sentinelInMessage('get')}`
+    const error = Object.assign(make(message), { original: LEAK_SENTINEL, data: { body: LEAK_SENTINEL } })
+    const failure = teardownErrorReportOf(error)
+    const line = handoffRefusalLine(REPORT_PERSONA, { kind: 'source-read', failure })
+    assertNoLeak({ failure, line })
+    const description = `${name} message=${JSON.stringify(`refused "tmux kill-session" \t${REDACTED_SENTINEL_TAIL}`)}`
+    expect(failure).toEqual({ errorClass, description })
+    const quote = JSON.stringify(description)
+    expect(line).toBe(`${refused}source get failed${tries}: ${errorClass}: ${quote}. Nothing was stopped.`)
+    // Only AD's quotation may name a session-ending command.
+    expect(sessionEndingCommandsIn(line.replace(quote, ''))).toEqual([])
+  })
+
+  test('the request and server refusal quote untrusted input on one line; only the legacy reply gives the server remedy', () => {
+    const input = `agent "A"\r\nline\u2028two\u2029\u0000\t${sentinelInMessage('handoff', APP_TOKEN_PREFIX)}`
+    const quote = JSON.stringify(`agent "A" line two \u0000\t${REDACTED_SENTINEL_TAIL}`)
+    const lines = [
+      handoffRequestLine(REPORT_PERSONA, input), handoffServerRefusalLine(REPORT_PERSONA, input), HANDOFF_NOT_SUPPORTED_LINE, handoffUncertainLine(REPORT_PERSONA),
+    ]
+    assertNoLeak(lines)
+    expect(CLEAN_RESTART_FROM_AGENT_FLAG).toBe('--from-agent')
+    expect(lines).toEqual([
+      `[slack] clean_restart: requesting --from-agent ${quote} for persona ${ref}`,
+      `clean_restart: the running server refused --from-agent for persona ${ref}: ${quote}. Nothing was stopped.`,
+      "clean_restart: the running server does not support --from-agent. Nothing was stopped. Run clean_restart --server from a terminal outside the bot's session.",
+      `clean_restart: the running server did not confirm --from-agent for persona ${ref}. ` +
+        "Teardown did not start, but the server may have saved the request, so a relaunch within its Binding Window can still resume the Successor AD's Conversation. " +
+        "Read the Original AD's get and clean_restart.log before you retry or restart anything.",
+    ])
+    // The uncertain line never advises a server restart, because the server may hold the saved request.
+    expect(lines[3]).not.toContain('--server')
+    expect(lines.flatMap(sessionEndingCommandsIn)).toEqual([])
+  })
+
+  test('the agent ID, source description and server reason are redacted before the display cap', () => {
+    const input = `check ${sentinelInMessage('long')}\n${'x'.repeat(MAX_LOGGED_MESSAGE_LENGTH)} tail`
+    const rendered = renderLogMessageText(input)
+    const lines = [
+      handoffRequestLine(REPORT_PERSONA, input),
+      handoffRefusalLine(REPORT_PERSONA, { kind: 'source-read', failure: { errorClass: AD_ERROR_CLASS_CONFLICT, description: input } }),
+      handoffServerRefusalLine(REPORT_PERSONA, input),
+    ]
+    assertNoLeak({ rendered, lines })
+    expect(rendered).toHaveLength(MAX_LOGGED_MESSAGE_LENGTH)
+    expect(rendered).toStartWith(`check ${REDACTED_SENTINEL_TAIL} x`)
+    expect(rendered).toEndWith('…')
+    for (const line of lines) {
+      expect(line).toContain(JSON.stringify(rendered))
+      expect(line).not.toMatch(/[\r\n\u2028\u2029]|tail/)
+    }
+  })
+
+  const observation: HandoffObservation = {
+    originalSessionId: 'before', sourceSessionId: 'after', seenLive: true,
+    final: { row: { state: 'waiting', session_id: 'after' } }, outcome: undefined,
+  }
+  const incomplete = `clean_restart: handoff was not seen to complete for persona ${ref}. `
+  const missing = 'No matching server line was found.'
+  const later = " Check the Original AD's get later because a slow relaunch may still complete."
+
+  test('the two result lines identify the persona, missing evidence and safe next step', () => {
+    const success = `clean_restart: handoff completed for persona ${ref}. It came back in the Successor AD's Conversation with session_id="after".`
+    const row = 'Original AD get returned state="waiting" session_id="after". '
+    const same = "The Original AD already recorded the Successor AD's session at precheck. "
+    const outcome = { kind: 'failed', requestId: 'request', detail: 'refused' } as const
+    const results = [
+      handoffResultOf(REPORT_PERSONA, observation),
+      handoffResultOf(REPORT_PERSONA, { ...observation, outcome: { ...outcome, kind: 'accepted' } }),
+      handoffResultOf(REPORT_PERSONA, { ...observation, originalSessionId: 'after' }),
+      handoffResultOf(REPORT_PERSONA, { ...observation, originalSessionId: 'after', outcome }),
+      handoffResultOf(REPORT_PERSONA, { ...observation, seenLive: false, final: { row: null } }),
+    ]
+    assertNoLeak(results)
+    expect(results).toEqual([
+      { completed: true, line: `${success} ${missing}` },
+      { completed: true, line: success },
+      { completed: false, line: incomplete + row + same + missing + later },
+      { completed: false, line: incomplete + row + same + 'Server reported failed ("refused").' + later },
+      { completed: false, line: incomplete + 'Original AD get found no row. The restart did not see the persona live again. ' + missing + later },
+    ])
+    expect(results.flatMap(({ line }) => sessionEndingCommandsIn(line))).toEqual([])
+  })
+
+  test('a final read failure quotes only the described AD reason and keeps its retry count and class', () => {
+    const message = `refused "tmux kill-session"\r\n${sentinelInMessage('final')}`
+    const error = Object.assign(errTmuxUnresponsive(PRECHECK_CALL_GET, message), { data: LEAK_SENTINEL, original: LEAK_SENTINEL })
+    const failure = teardownErrorReportOf(error)
+    const result = handoffResultOf(REPORT_PERSONA, { ...observation, final: { failure } })
+    assertNoLeak({ failure, result })
+    const safe = JSON.stringify(`refused "tmux kill-session" ${REDACTED_SENTINEL_TAIL}`)
+    const quote = JSON.stringify(`${ERR_TMUX_UNRESPONSIVE_NAME} message=${safe}`)
+    expect(result.line).toBe(incomplete +
+      `Original AD get failed after ${PRECHECK_TRIES} tries: ${AD_ERROR_CLASS_UNAVAILABLE}: ${quote}. ` +
+      missing + later)
+    expect(sessionEndingCommandsIn(result.line.replace(quote, ''))).toEqual([])
+  })
+
+  test('render untrusted session, state, parsed server detail and final description again at the display boundary', () => {
+    const name = fakeToken(BOT_TOKEN_PREFIX, 'display')
+    const persona = { name, key: personaKey(name) }
+    const hostile = (label: string) => `${label} ${sentinelInMessage(label)}\r\n"\u001b\u2028\u2029${'x'.repeat(MAX_LOGGED_MESSAGE_LENGTH)} tail`
+    const session = hostile('session'), state = hostile('state'), detail = hostile('detail'), description = hostile('failure')
+    const outcome = { kind: 'unknown', requestId: fakeToken(APP_TOKEN_PREFIX, 'request'), detail } as const
+    const results = [
+      handoffResultOf(persona, { ...observation, sourceSessionId: session, final: { row: { state: 'working', session_id: session } } }),
+      handoffResultOf(persona, { ...observation, final: { row: { state, session_id: session } }, outcome }),
+      handoffResultOf(persona, { ...observation, final: { failure: { errorClass: AD_ERROR_CLASS_CONFLICT, description } } }),
+    ]
+    assertNoLeak(withoutName(results, name, persona.key))
+    for (const [i, fields] of [[session], [state, session, detail], [description]].entries()) {
+      const { line } = results[i]!
+      expect(line).toContain(renderPersonaRef(name, persona.key))
+      expect(line).not.toMatch(/[\r\n\u001b\u2028\u2029]| tail/)
+      for (const field of fields) {
+        const safe = renderLogMessageText(field)
+        expect(safe).toHaveLength(MAX_LOGGED_MESSAGE_LENGTH)
+        expect(safe).toContain(REDACTED_SENTINEL_TAIL)
+        expect(line).toContain(JSON.stringify(safe))
+      }
+      expect(sessionEndingCommandsIn(line)).toEqual([])
+    }
+  })
+})
+
 // ---------------------------------------------------------------------------
 // Bounded cost
 // ---------------------------------------------------------------------------
 
-describe('the precheck\'s and the teardown\'s bounds', () => {
+describe('the precheck, handoff get and teardown bounds', () => {
   const CALL_TIMEOUTS = [0, MIN_AGENT_DIRECTOR_CALL_TIMEOUT_MS, DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS, MAX_AGENT_DIRECTOR_CALL_TIMEOUT_MS] as const
   const EXIT_TIMEOUTS = [0, 1, 5] as const
   /** The precheck's calls of one persona, each with its own tries: its get, then its read-pane. */
@@ -1450,8 +1647,9 @@ describe('the precheck\'s and the teardown\'s bounds', () => {
     expect(exitTimeoutMsOf(seconds)).toBe(0)
   })
 
-  test.each([...CALL_TIMEOUTS])('precheckBoundMs(%p): each of its calls\' PRECHECK_TRIES calls, PRECHECK_TRY_SPACING_MS apart, each taking the call timeout', (callMs) => {
+  test.each([...CALL_TIMEOUTS, 123.5])('handoffGetBoundMs(%p) covers one get with waits only between tries, precheckBoundMs also covers read-pane', (callMs) => {
     const oneCall = PRECHECK_TRIES * callMs + (PRECHECK_TRIES - 1) * PRECHECK_TRY_SPACING_MS
+    expect(handoffGetBoundMs(callMs)).toBe(oneCall)
     expect(precheckBoundMs(callMs)).toBe(PRECHECK_CALLS.length * oneCall)
   })
 
@@ -1472,8 +1670,33 @@ describe('the precheck\'s and the teardown\'s bounds', () => {
     expect(precheckBoundMs(callMs + 1)).toBeGreaterThan(precheckBoundMs(callMs))
   })
 
-  test.each([-1, Number.NaN, Number.POSITIVE_INFINITY])('a call timeout of %p counts as 0 in both bounds', (callMs) => {
+  test.each([-1, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY])('a call timeout of %p counts as 0 in all three bounds', (callMs) => {
+    expect(handoffGetBoundMs(callMs)).toBe((PRECHECK_TRIES - 1) * PRECHECK_TRY_SPACING_MS)
     expect(precheckBoundMs(callMs)).toBe(precheckBoundMs(0))
     expect(teardownBoundMs(1, callMs)).toBe(teardownBoundMs(1, 0))
+  })
+
+  test.each(EXIT_TIMEOUTS.flatMap((e) => CALL_TIMEOUTS.map((c) => [e, c] as const)))(
+    'handoffBindingWindowMs(%p, %p, delay): whole-millisecond settings give the teardown bound plus the relaunch wait unchanged',
+    (exitTimeoutS, callMs) => {
+      for (const delayS of [0, 11, 61]) {
+        const sum = teardownBoundMs(exitTimeoutS, callMs) + cleanRestartRelaunchWaitMs(delayS)
+        if (!Number.isInteger(sum)) continue
+        expect(handoffBindingWindowMs(exitTimeoutS, callMs, delayS)).toBe(sum)
+      }
+    },
+  )
+
+  // Each case adds about half a millisecond to a whole-ms sum, so rounding up adds exactly one.
+  test.each([
+    ['exit_timeout', 120.0005, 1234, 11, teardownBoundMs(120, 1234) + cleanRestartRelaunchWaitMs(11) + 1],
+    ['session_restart_delay', 7, 1234, 61.0005, teardownBoundMs(7, 1234) + cleanRestartRelaunchWaitMs(61) + 1],
+  ] as const)('a fractional %s rounds the window up once to a positive safe integer', (_name, exitTimeoutS, callMs, delayS, expected) => {
+    const window = handoffBindingWindowMs(exitTimeoutS, callMs, delayS)
+    expect(window).toBe(expected)
+    expect(Number.isSafeInteger(window)).toBe(true)
+    const unrounded = teardownBoundMs(exitTimeoutS, callMs) + cleanRestartRelaunchWaitMs(delayS)
+    expect(window - unrounded).toBeGreaterThan(0)
+    expect(window - unrounded).toBeLessThan(1)
   })
 })

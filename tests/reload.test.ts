@@ -1,8 +1,11 @@
 import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 import { readAppliedPersonaConfig } from '../src/reload.ts'
 import { requireSupportedPersona } from './test-helpers/persona-config.ts'
-import { reviewLedger, reviewOutcomeLine, RELOAD_REVIEW_OUTCOME } from '../src/reload-review.ts'
-import { applicationState, withIndependentDestination } from './test-helpers/shared-channels.ts'
+import { reviewLedger, reviewRecoveryLine, reviewOutcomeLine, RELOAD_REVIEW_OUTCOME } from '../src/reload-review.ts'
+import { HANDOFF_NOT_APPLIED_PREFIX, HANDOFF_OUTCOME_LOG_FILE_NAME, handoffNotAppliedLine } from '../src/handoff-outcome.ts'
+import { parseSharedChannelState } from '../src/shared-channels.ts'
+import { handoffBindingFor, handoffLines, readHandoffBindings, retiredKeysRecordOf, writeRetiredKeysRecord } from './test-helpers/retired-keys.ts'
+import { activationRecord, applicationState, configBytes, sharedRecoveryRequest, withIndependentDestination } from './test-helpers/shared-channels.ts'
 import { queueRetentionClause, RECOVERY_PRESERVATION } from '../src/reload-preview-clauses.ts'
 import { sharedRecoveryLine } from '../src/reload-recovery.ts'
 import { recoveryHash } from '../src/shared-recovery.ts'
@@ -135,7 +138,10 @@ import { composePendingFile, PENDING_FILE_HEADER, reloadFingerprint } from '../s
 import { createReloadTickDriver } from '../src/reload-timer.ts'
 import { channelDeliveryDeclarativeRefusal } from '../src/registry.ts'
 import { DESTRUCTIVE_PREFIX, DESTRUCTIVE_RETIRED_CLAUSE, MODE_SWITCH_SETTING, nextLaunchClause, REMOVED_RETIRED_CLAUSE } from '../src/reload-plan.ts'
-import { OLD_LIFE_HOLD_LOG_PREFIX, RETIRED_KEYS_LOG_PREFIX } from '../src/retired-keys.ts'
+import {
+  HANDOFF_REMOVALS_HELD, OLD_LIFE_HOLD_LOG_PREFIX, RETIRED_KEY_CAUSE_REMOVED, RETIRED_KEYS_LOG_PREFIX,
+  serializeRetiredKeys,
+} from '../src/retired-keys.ts'
 import {
   APP_TOKEN_PREFIX,
   assertNoLeak,
@@ -2975,6 +2981,190 @@ async function pendingRemoval(names: string[], opts?: ReloadRunOptions) {
   expect(h.pendingHeader()).toBe(previewHeader({ removed: 1 }))
   return { ...started, configBytes, fingerprint: h.pendingFingerprint()! }
 }
+
+describe('handoffs across server lives and reviewed retirement', () => {
+  const disk = () => parseSharedChannelState(h.readRecord()!, h.paths.lastApplied)!
+  const outcomes = (run: ReloadRun) => run.logs.filter(line => line.startsWith(HANDOFF_NOT_APPLIED_PREFIX))
+  const storeLines = (run: ReloadRun) => run.logs.filter(line => line.startsWith(RETIRED_KEYS_LOG_PREFIX))
+  function checkRun(run: ReloadRun, personas: PersonaInput[]): void {
+    expectNoPostNoLeak(run)
+    assertNoLeak(h.serverSideFiles(h.paths.config, ...personas.map(p => p.credentials_file)))
+  }
+
+  test.each(['stop', 'crash'] as const)('simulated %s and reopen preserve a live binding without any outcome', async end => {
+    const { run, personas } = await running(['alpha', 'bravo'])
+    const binding = handoffBindingFor('bravo', run.clock.now())
+    expect(run.retiredKeys.putHandoffBinding('bravo', binding).outcome).toBe('written')
+    const before = readHandoffBindings(h.stateDir)
+    const cp = run.checkpoint()
+    await run[end]()
+    expect(run.since(cp).writes.filter(w => w.path === h.retiredKeysFile)).toEqual([])
+    expect(outcomes(run)).toEqual([])
+    checkRun(run, personas)
+    const next = await h.start()
+    expectOutcomeConfigIsStartPass(next, 'alpha', 'bravo')
+    expect(next.retiredKeys.handoffBinding('bravo')).toEqual(binding)
+    expect(next.retiredKeys.discardHandoffBindingsAtStart(new Set(next.appliedKeys()), next.clock.now())).toEqual({
+      outcome: 'unchanged', discarded: [],
+    })
+    expect(readHandoffBindings(h.stateDir)).toEqual(before)
+    expect(outcomes(next)).toEqual([])
+    expect(handoffLines(h.stateDir)).toEqual([])
+    checkRun(next, personas)
+  })
+
+  /** A real rejected start stages a cold replacement. Confirm only after checking the pending evidence. */
+  async function confirmReplacement(personas: PersonaInput[]) {
+    const input = h.writeConfig(configOf(...personas))
+    const damage = h.writeRecordBytes('damaged authority')
+    const request = sharedRecoveryRequest('handoff-replacement', damage, input)
+    h.writeRequestBytes(configBytes(request))
+    const stage = await h.start()
+    expectNothingApplied(stage)
+    const fingerprint = h.pendingFingerprint()!
+    expect(reviewLedger(disk())!.active!.fingerprint).toBe(fingerprint)
+    expect(disk().recovery).toMatchObject({ phase: 'review', request })
+    checkRun(stage, personas)
+    await stage.stop()
+    h.confirm()
+    return { input, request, fingerprint, confirmation: h.readApply()! }
+  }
+
+  test.each(['success', 'outcome append failed', 'record failed', 'activation failed', 'restore unresolved'] as const)(
+    'reviewed replacement reports the discarded binding before leaving activation — %s',
+    async mode => {
+      const personas = materialized('bravo')
+      const binding = handoffBindingFor('bravo', 0)
+      const peer = handoffBindingFor('peer', 0)
+      writeRetiredKeysRecord(h.stateDir, {}, new Map([['bravo', binding], ['peer', peer]]))
+      const { input, request, fingerprint, confirmation } = await confirmReplacement(personas)
+      const appendFails = mode === 'outcome append failed'
+      const logPath = join(h.stateDir, HANDOFF_OUTCOME_LOG_FILE_NAME)
+      if (appendFails) h.replaceWithDirectory(logPath)
+      if (mode === 'record failed' || mode === 'restore unresolved') {
+        h.failWrites({ path: h.retiredKeysFile, step: 'openSync', call: mode === 'record failed' ? 1 : undefined })
+      }
+      const run = await h.start({ beforeWrite(path, bytes) {
+        if (mode === 'activation failed' && path === h.paths.lastApplied && activationRecord(bytes, path)) {
+          h.failWrites({ path, step: 'openSync', call: 1 })
+        }
+      } })
+      h.clearWriteFailure()
+      const expected = handoffNotAppliedLine('bravo', binding, 'persona-state-torn-down', run.clock.now())
+      expect(outcomes(run)).toEqual([expected])
+      if (appendFails) expect(statSync(logPath).isDirectory()).toBe(true)
+      else expect(handoffLines(h.stateDir)).toEqual([expected])
+      expect(run.retiredKeys.handoffBinding('bravo')).toBeUndefined()
+      expect(run.retiredKeys.handoffBinding('peer')).toEqual(peer)
+      const state = disk()
+      const ledger = reviewLedger(state)!
+      const unresolved = mode === 'restore unresolved'
+      if (mode === 'success' || appendFails) {
+        expectOutcomeConfigIsStartPass(run, 'bravo')
+        expect(run.controller.repairActivated()).toBe(true)
+        expect(state.recovery?.phase).toBe('active')
+        expect(ledger.outcomes[fingerprint]?.status).toBe('consumed')
+        expect(run.retiredKeys.isRecorded('bravo')).toBe(true)
+        expect(storeLines(run)).toHaveLength(1)
+        expect(h.applyExists()).toBe(false)
+      } else {
+        expectNothingApplied(run)
+        expect(state.recovery).toMatchObject({ phase: 'review', request })
+        expect(h.readConfig()).toEqual(input)
+        expect(h.readApply()).toEqual(confirmation)
+        expect(ledger.outcomes[fingerprint]?.status).toBe(unresolved ? 'attempted' : 'rejected')
+        expect(ledger.retirement?.fingerprint).toBe(unresolved ? fingerprint : undefined)
+        expect(run.retiredKeys.isRecorded('bravo')).toBe(false)
+        expect(storeLines(run)).toHaveLength(2)
+        if (mode !== 'activation failed') expect(storeLines(run)[0]).toEndWith(HANDOFF_REMOVALS_HELD)
+        expect(run.logs.indexOf(expected)).toBeLessThan(run.logs.indexOf(storeLines(run)[1]!))
+        expect(run.logs.some(line => line.startsWith(sharedRecoveryLine(unresolved ? 'durability unresolved' : 'confirmation not activated')))).toBe(true)
+      }
+      expect(readHandoffBindings(h.stateDir)?.get('bravo')).toEqual(unresolved ? binding : undefined)
+      expect(run.retiredKeys.putHandoffBinding('peer', peer).outcome).toBe('written')
+      expect(readHandoffBindings(h.stateDir)).toEqual(new Map([['peer', peer]]))
+      expect(outcomes(run)).toEqual([expected])
+      if (appendFails) expect(statSync(logPath).isDirectory()).toBe(true)
+      else expect(handoffLines(h.stateDir)).toEqual([expected])
+      checkRun(run, personas)
+    },
+  )
+
+  test.each(['ordinary', 'replacement'].flatMap(path => [false, true].map(fail => ({ path, fail }))))(
+    'a real interrupted $path journal re-retires a newly bound key before recovery returns (restore fails=$fail)',
+    async ({ path, fail }) => {
+      const prior = { bravo: { cause: RETIRED_KEY_CAUSE_REMOVED, mark: true } } as const
+      const peer = handoffBindingFor('alpha', 0)
+      writeRetiredKeysRecord(h.stateDir, prior, new Map([['alpha', peer]]))
+      const stopBeforeWrite = (file: string, bytes: Uint8Array) => file === h.paths.lastApplied && activationRecord(bytes, file)
+      let interrupted: ReloadRun, personas: PersonaInput[], fingerprint: string
+      if (path === 'ordinary') {
+        const pending = await pendingRemoval(['alpha', 'bravo'], { stopBeforeWrite })
+        ;({ run: interrupted, personas, fingerprint } = pending)
+        checkRun(interrupted, personas)
+        h.confirm()
+        await interrupted.ticks.tick()
+      } else {
+        personas = materialized('bravo')
+        fingerprint = (await confirmReplacement(personas)).fingerprint
+        interrupted = await h.start({ stopBeforeWrite })
+      }
+      expect(interrupted.stoppedBeforeWrite).toBe(true)
+      checkRun(interrupted, personas)
+      await interrupted.stop()
+      const journal = reviewLedger(disk())!.retirement!
+      expect(journal).toEqual({ fingerprint, recovery: {
+        keys: ['bravo'], beforeBase64: Buffer.from(serializeRetiredKeys(retiredKeysRecordOf(prior))).toString('base64'),
+      } })
+      // Keep the interrupted authority intact. A later life has cleared the
+      // retirement and acquired a new binding under that same key.
+      const binding = handoffBindingFor('new-life', 0)
+      const live = new Map([['alpha', peer], ['bravo', binding]])
+      writeRetiredKeysRecord(h.stateDir, {}, live)
+      if (fail) h.failWrites({ path: h.retiredKeysFile, step: 'openSync' })
+      const run = await h.start()
+      const expected = handoffNotAppliedLine('bravo', binding, 'persona-state-torn-down', run.clock.now())
+      expect(outcomes(run)).toEqual([expected])
+      expect(handoffLines(h.stateDir)).toEqual([expected])
+      expect(storeLines(run)).toHaveLength(1)
+      if (fail) expect(storeLines(run)[0]).toEndWith(HANDOFF_REMOVALS_HELD)
+      expect(run.retiredKeys.handoffBinding('bravo')).toBeUndefined()
+      expect(run.retiredKeys.handoffBinding('alpha')).toEqual(peer)
+      expect(run.retiredKeys.isMarked('bravo')).toBe(!fail)
+      const kept = new Map([['alpha', peer]])
+      expect(readHandoffBindings(h.stateDir)).toEqual(fail ? live : kept)
+      const ledger = reviewLedger(disk())!
+      expect(ledger.retirement).toEqual(fail ? journal : undefined)
+      expect(ledger.outcomes[fingerprint]?.status).toBe(fail ? 'attempted' : 'rejected')
+      if (path === 'ordinary') {
+        expect(run.logs).toContain(reviewRecoveryLine(fail ? 'unresolved' : 'recovered'))
+        expect(run.appliedKeys()).toEqual(['alpha', 'bravo'])
+        expect(run.lifecycle.startPasses.map(p => p.personas.map(persona => persona.key))).toEqual([fail ? ['alpha'] : ['alpha', 'bravo']])
+        expect(run.lifecycle.keys('launch')).toEqual(fail ? ['alpha'] : ['alpha', 'bravo'])
+      } else {
+        expectNothingApplied(run)
+        expect(disk().recovery?.phase).toBe('review')
+        expect(run.logs.some(line => line.startsWith(sharedRecoveryLine(fail ? 'durability unresolved' : 'confirmation not activated')))).toBe(true)
+      }
+      checkRun(run, personas)
+      h.clearWriteFailure()
+      if (fail && path === 'ordinary') {
+        expect(run.startDetection()).toBe(true)
+        await run.ticks.tick()
+        await until(() => run.lifecycle.keys('launch').includes('bravo'))
+        expect(run.lifecycle.keys('launch')).toEqual(['alpha', 'bravo'])
+        expect(reviewLedger(disk())!.retirement).toBeUndefined()
+        expect(run.retiredKeys.isMarked('bravo')).toBe(true)
+      } else {
+        expect(run.retiredKeys.putHandoffBinding('alpha', peer).outcome).toBe('written')
+      }
+      expect(readHandoffBindings(h.stateDir)).toEqual(kept)
+      expect(outcomes(run)).toEqual([expected])
+      expect(handoffLines(h.stateDir)).toEqual([expected])
+      checkRun(run, personas)
+    },
+  )
+})
 
 describe('confirmation and apply', () => {
   test('one rename of the pending file applies a removal: the record becomes the config bytes, the applied set shrinks, the confirmation is gone, nothing is pending and one reload-applied line is logged', async () => {

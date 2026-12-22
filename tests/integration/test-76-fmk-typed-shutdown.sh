@@ -261,7 +261,7 @@ cp "${EVIDENCE}/queue.jsonl" "${EVIDENCE}/at-server-exit.jsonl"
 t76_finish_stop
 bun "${PROOF}" shutdown "${EVIDENCE}" "${LIFECYCLE}" "${ID}" "${SID}" "${TS}" "${OLD_SERVER}" timeout "${SETTLE_MS}" \
     || fail 'timeout lost its bound/open original or sent Enter'
-# AD 0.21.1 refuses to pause this uncovered working row and types nothing
+# AD 0.22.0-rc.3 refuses to pause this uncovered working row and types nothing
 # (ErrSpawnNotPausable; its C-c and /exit go only to a waiting typed row),
 # then the CLI kills that worker. Its state read retains the conversation for
 # real resume.

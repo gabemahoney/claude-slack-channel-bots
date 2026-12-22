@@ -116,6 +116,7 @@ import { SocketModeClient } from '@slack/socket-mode'
 import { WebClient } from '@slack/web-api'
 import { spawnSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
+import type { ClientRequest, IncomingMessage } from 'node:http'
 import {
   appendFileSync,
   existsSync,
@@ -123,12 +124,13 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 import {
   AD_ERROR_CLASS_CONFIG,
@@ -183,6 +185,8 @@ import {
 } from '../src/clear-latch.ts'
 import {
   AD_CONFIG_FILE_DISPLAY_NAME,
+  CLEAN_RESTART_FROM_AGENT_FLAG,
+  CLEAN_RESTART_NAMED_BOTS_LINE,
   CLEAN_RESTART_NOT_RESTARTED_LABEL,
   CLEAN_RESTART_NOT_STARTED_SENTENCE,
   CLEAN_RESTART_RELAUNCH_WAIT_MS,
@@ -190,6 +194,7 @@ import {
   CLI_COMMAND_CLEAN_RESTART,
   CLI_COMMAND_STOP_BOTS,
   CLI_TEARDOWN_FAILED_LABEL,
+  HANDOFF_NOT_SUPPORTED_LINE,
   PAUSE_VERDICT_ESCALATE,
   PAUSE_VERDICT_FAIL,
   PAUSE_VERDICT_RETRY,
@@ -217,6 +222,12 @@ import {
   teardownNextLifeAfterPauseLine,
   teardownNextLifeBetweenKillTriesLine,
   exitTimeoutMsOf,
+  handoffGetBoundMs,
+  handoffRefusalLine,
+  handoffRequestLine,
+  handoffResultOf,
+  handoffServerRefusalLine,
+  handoffUncertainLine,
   onlyServerStoppedLine,
   precheckBoundMs,
   precheckFailureLine,
@@ -231,6 +242,8 @@ import {
   type CleanRestartFailedPersona,
   type CliTeardownCommand,
   type CliTeardownPersona,
+  type HandoffObservation,
+  type HandoffRefusal,
   type PrecheckCall,
   type PrecheckFailure,
   type PrecheckRow,
@@ -254,6 +267,7 @@ import {
   createDirectorOps,
   initProductionClient,
   type CliDeps,
+  type CliGetRow,
   type DaemonSpawnOptions,
   type DirectorClient,
   type DirectorOps,
@@ -273,6 +287,17 @@ import {
   type PersonaConfigFs,
   type PersonaConfigInput,
 } from '../src/config.ts'
+import { RESUME_FROM_MIN_VERSION } from '../src/covered-delivery.ts'
+import {
+  HANDOFF_OUTCOME_LOG_FILE_NAME,
+  handoffAcceptedLine,
+  handoffFailedLine,
+  handoffNotAppliedLine,
+  handoffUnknownLine,
+  parseHandoffOutcomeLine,
+  type HandoffOutcome,
+} from '../src/handoff-outcome.ts'
+import { freshStartLine } from '../src/live-row-sequence.ts'
 import { AD_BELOW_AGENT_DELIVERY_FLOOR, AD_BELOW_PHASE1_FLOOR, AD_SYSTEM_INSTALL_NOT_FOUND, AD_SYSTEM_INSTALL_TOO_OLD } from '../src/install-check.ts'
 import {
   KILL_FAILURE_ORDINARY_CLI_TEARDOWN_CLOSING,
@@ -306,8 +331,9 @@ import {
 import { AGENT_DIRECTOR_DEAD_STATES, AGENT_DIRECTOR_LIVE_STATES, AGENT_DIRECTOR_PENDING_STATE } from '../src/liveness-reading.ts'
 import { appendLogLine } from '../src/logging.ts'
 import { PROBE_PANE_READ_LINES } from '../src/pane-read.ts'
-import { describeThrownValue } from '../src/persona-connection-errors.ts'
-import { SERVICE_LABEL, personaInstanceId, personaKey, personaTmuxSessionName, renderPersonaRef } from '../src/persona-identity.ts'
+import { describeThrownValue, MAX_LOGGED_MESSAGE_LENGTH, renderLogMessageText } from '../src/persona-connection-errors.ts'
+import { TAG_UPGRADE_WHY } from '../src/session-manager.ts'
+import { SERVICE_LABEL, cscbServerLabelValue, personaInstanceId, personaKey, personaTmuxSessionName, renderPersonaRef } from '../src/persona-identity.ts'
 import { readAppliedPersonaConfig } from '../src/reload.ts'
 import type * as RetiredKeysModule from '../src/retired-keys.ts'
 import { RETIRED_KEY_CAUSE_DESTRUCTIVE_MODIFY, RETIRED_KEY_CAUSE_REMOVED, retiredKeysPath } from '../src/retired-keys.ts'
@@ -322,6 +348,7 @@ import {
   STUB_TMUX_SOCKET_PATH,
   UNAVAILABLE_FORMS,
   UNUSABLE_NAME_FAULTS,
+  cannedErr,
   cannedGetResult,
   cannedKillResult,
   cannedListRow,
@@ -331,6 +358,7 @@ import {
   errConfigMalformed,
   errCwdNotFound,
   errGeneric,
+  errInstanceIdCollision,
   errInternal,
   errInvalidFlags,
   errPauseTimeout,
@@ -358,6 +386,7 @@ import {
   makeStubCreateClient,
   provenanceNote,
   stubCallCount,
+  type CannedGetResult,
   type StubClientOptions,
   type StubCreateClientOptions,
 } from './test-helpers/agent-director-stub.ts'
@@ -376,22 +405,28 @@ import {
   writtenFile,
 } from './test-helpers/credentials.ts'
 import { createFakeClock, type FakeClock } from './test-helpers/fake-clock.ts'
+import { runInFakeHomeTestCase } from './test-helpers/fake-home-subprocess.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { reloadFilePaths } from '../src/reload.ts'
 import {
   makeMultiPersonaConfig,
   makePersona,
   makePersonaConfigInput,
+  refusedPersona,
+  requireSupportedPersona,
   writeConfigFile,
 } from './test-helpers/persona-config.ts'
+import { makeRecoveryHarness, personaRow as harnessRow } from './test-helpers/recovery-harness.ts'
+import { onFirstCall, startLabelsOf } from './test-helpers/start-values.ts'
+import { treeSnapshot } from './test-helpers/tree-snapshot.ts'
 import { reloadTermsIn } from './test-helpers/reload-terms.ts'
-import { writeRetiredKeysRecord } from './test-helpers/retired-keys.ts'
+import { handoffBindingFor, writeRetiredKeysRecord } from './test-helpers/retired-keys.ts'
 import {
   balancedAfter,
   callArguments,
   callsOf,
-  importedSpecifiers,
   importSource,
+  importedSpecifiers,
   indicesOf,
   objectProperties,
   onlyCallArguments,
@@ -591,12 +626,15 @@ interface Overrides {
   initLogging?: (path: string) => void
   /** Answers each `initClient` call, given the call timeout and the gate options it received. */
   initClient?: (callTimeoutMs: number, gateOptions?: InitClientGateOptions) => Promise<void>
-  /** The precheck get, also used by teardown when no teardownRead script is given. */
-  directorGet?: (id: string) => Promise<PrecheckRow | null>
+  directorClient?: CliDeps['directorClient']
+  /** Precheck and handoff gets, also used by teardown when no teardownRead script is given. */
+  directorGet?: CliDeps['directorGet']
   /** The precheck's `read-pane`; default a pane ({@link FAKE_PANE}). */
   directorReadPane?: (id: string, nLines: number) => Promise<void>
   /** Script shared by teardown's initial get and later status reads. */
   teardownRead?: (id: string) => Promise<PrecheckRow | null>
+  /** Further gets of the same Original after teardown's single get. */
+  finalGet?: CliDeps['directorGet']
   /** Production adapter, when composing createDirectorOps. */
   directorStatus?: CliDeps['directorStatus']
   directorPause?: (id: string) => Promise<void>
@@ -642,7 +680,9 @@ interface Overrides {
   dialNamedRestart?: CliDeps['dialNamedRestart']
 }
 
-import { handleNamedRestart, namedRestartNotAcknowledgedLine, NAMED_RESTART_WAIT_MS } from '../src/clean-restart-intent.ts'
+import {
+  dialNamedRestart, handleNamedRestart, HANDOFF_RESTART_WRITE_FAILED_REASON, namedRestartNotAcknowledgedLine, NAMED_RESTART_WAIT_MS,
+} from '../src/clean-restart-intent.ts'
 
 interface Bundle {
   deps: CliDeps
@@ -656,9 +696,9 @@ interface Bundle {
   closedFds: number[]
   logInits: string[]
   loadPaths: string[]
-  /** The id of each `get`, in call order (precheck and teardown). */
+  /** The id of each `get`, in call order (precheck, teardown and final observation). */
   getCalls: string[]
-  /** Only precheck gets, including retries. */
+  /** Gets before teardown, including handoff source reads and retries. */
   precheckGetCalls: string[]
   /** Teardown get and subsequent status reads, with matching start times. */
   stateReadCalls: string[]
@@ -693,6 +733,7 @@ interface Bundle {
   unlinked: string[]
   /** Each `dialClearLatch` call as `[port, persona]`, in call order, the default's included. */
   dialCalls: Array<[port: number, persona: string]>
+  restartDials: Array<[port: number, key: string, fromAgent: string | undefined, at: number]>
   readonly startServerCalled: boolean
 }
 
@@ -738,6 +779,7 @@ function makeDeps(o: Overrides = {}): Bundle {
   const credentialsEnvs: Bundle['credentialsEnvs'] = []
   const unlinked: string[] = []
   const dialCalls: Bundle['dialCalls'] = []
+  const restartDials: Bundle['restartDials'] = []
   let startServerCalled = false
   if (o.serverPid !== undefined) {
     writeFileSync(pidPath, `${o.serverPid}\n`)
@@ -832,11 +874,13 @@ function makeDeps(o: Overrides = {}): Bundle {
           },
         }
       : {}),
+    directorClient: o.directorClient,
     directorGet: async (id) => {
       getCalls.push(id)
       const at = clock.now()
       await directorCall(`${PRECHECK_CALL_GET}:${id}`)
       if (prechecked.has(id)) {
+        if (o.finalGet && stateReadCalls.includes(id)) return o.finalGet(id)
         stateReadCalls.push(id)
         stateReadCallTimes.push(at)
         return o.teardownRead ? o.teardownRead(id) : o.directorGet ? o.directorGet(id) : null
@@ -878,7 +922,11 @@ function makeDeps(o: Overrides = {}): Bundle {
       return o.directorList ? o.directorList() : []
     },
     dialAbandonMessage: async () => { throw new Error('precondition: no command in this fixture dials abandon-message') },
-    dialNamedRestart: async (port, key) => o.dialNamedRestart ? o.dialNamedRestart(port, key) : { status: 200, body: JSON.stringify({ ok: true, persona: key }) },
+    dialNamedRestart: async (port, key, fromAgent) => {
+      restartDials.push([port, key, fromAgent, clock.now()])
+      events.push('dialNamedRestart')
+      return o.dialNamedRestart ? o.dialNamedRestart(port, key, fromAgent) : { status: 200, body: JSON.stringify({ ok: true, persona: key }) }
+    },
     dialClearLatch: async (port, persona) => {
       dialCalls.push([port, persona])
       events.push('dialClearLatch')
@@ -890,7 +938,7 @@ function makeDeps(o: Overrides = {}): Bundle {
   return {
     deps, clock, exitCodes, exitTimes, spawnCalls, daemonSpawns, logOpens, closedFds, logInits, loadPaths,
     getCalls, precheckGetCalls, stateReadCalls, stateReadCallTimes, readPaneCalls, directorCallTimes, statusCalls, pauseCalls, killCalls,
-    serverSignals, events, initClientCalls, initClientGates, configFileLoads, credentialsRuns, credentialsEnvs, unlinked, dialCalls,
+    serverSignals, events, initClientCalls, initClientGates, configFileLoads, credentialsRuns, credentialsEnvs, unlinked, dialCalls, restartDials,
     get startServerCalled() { return startServerCalled },
   }
 }
@@ -1270,6 +1318,7 @@ describe('shared config path', () => {
     expect(props.get('resolveStateDir')).toBe('() => resolveCliStateDir()')
     expect(props.get('resolveConfigPath')).toBe('() => resolveCliConfigPath()')
     expect(props.get('loadConfig')).toBe('(path) => readAppliedPersonaConfig(path)')
+    expect(props.get('directorClient')).toBe('getClient')
     expect(code).toMatch(/import\s*\{[^}]*\breadAppliedPersonaConfig\b[^}]*\}\s*from\s*'\.\/reload\.ts'/)
   })
 
@@ -2206,6 +2255,7 @@ describe('start — server.log descriptor', () => {
     expect(props.get('openLogAppend')).toBe("(path) => openSync(path, 'a')")
     expect(props.get('closeFd')).toBe('(fd) => closeSync(fd)')
     expect(props.get('initLogging')).toBe('initLogging')
+    expect(props.get('appendCleanRestartLine')).toBe('appendLogLine')
     expect(code).toMatch(/import\s*\{[^}]*\binitLogging\b[^}]*\}\s*from\s*'\.\/logging\.ts'/)
   })
 })
@@ -2686,12 +2736,13 @@ describe('clean_restart', () => {
 })
 
 // ---------------------------------------------------------------------------
-// clean_restart's two forms: `--server` restarts the server and every bot;
+// clean_restart: `--server` restarts the server and every bot;
 // `<bot>…` pauses only the named bots and leaves the running server to
-// relaunch them. Anything else is the usage error, which stops nothing.
+// relaunch them. A single named bot can request another agent's conversation.
 // ---------------------------------------------------------------------------
 
-describe('clean_restart — --server or the named bots', () => {
+const NAMED_RESTART_SUITE = 'clean_restart — --server or the named bots'
+describe(NAMED_RESTART_SUITE, () => {
   const OTHER_BOT = 'other_bot'
   const CALLER_BOT = 'caller_bot'
   const otherId = (): string => personaInstanceId(personaKey(OTHER_BOT))
@@ -2766,6 +2817,17 @@ describe('clean_restart — --server or the named bots', () => {
         }), '127.0.0.1', {
           getPersonaConfig: () => twoBots(), isShuttingDown: () => false,
           markIntentionallyStopped: key => { marked.push(key) },
+          getBinaryVersion: () => { throw new Error('ordinary restart queried version') },
+          getHandoffSettings: () => { throw new Error('ordinary restart queried handoff settings') },
+          isRetiredKey: () => { throw new Error('ordinary restart queried retirement') },
+          unreportedResumeFallbackFor: () => { throw new Error('ordinary restart queried fallback') },
+          handoffStore: {
+            handoffBinding: () => undefined,
+            putHandoffBinding: () => { throw new Error('ordinary restart put a binding') },
+            removeHandoffBinding: () => { throw new Error('empty slot was removed') },
+          },
+          handoffOutcomeSink: () => { throw new Error('empty slot emitted an outcome') },
+          now: () => { throw new Error('empty slot queried handoff time') },
         })
         return { status: answer.status, body: await answer.text() }
       },
@@ -2866,6 +2928,9 @@ describe('clean_restart — --server or the named bots', () => {
     expect(b.initClientCalls).toEqual([])
     expect(b.loadPaths).toEqual([])
     expect(b.configFileLoads).toEqual([])
+    expect(b.restartDials).toEqual([])
+    expect(b.logInits).toEqual([])
+    expect(b.logOpens).toEqual([])
   }
 
   test.each([
@@ -2876,7 +2941,28 @@ describe('clean_restart — --server or the named bots', () => {
     ['an unknown flag', ['--all']],
     ['a bot and an unknown flag', [CALLER_BOT, '--all']],
     ['an empty argument', ['']],
-  ])('%s: the usage line naming both forms on stderr and exit 2; nothing loaded, built or stopped', async (_label, args) => {
+    ['missing agent ID', [CALLER_BOT, '--from-agent']],
+    ['empty agent ID', [CALLER_BOT, '--from-agent', '']],
+    ['no bot', ['--from-agent', 'source']],
+    ['empty bot', ['', '--from-agent', 'source']],
+    ['two bots', [OTHER_BOT, CALLER_BOT, '--from-agent', 'source']],
+    ['duplicate bot', [OTHER_BOT, OTHER_BOT, '--from-agent', 'source']],
+    ['trailing bot', [OTHER_BOT, '--from-agent', 'source', CALLER_BOT]],
+    ['flag before bot', ['--from-agent', 'source', OTHER_BOT]],
+    ['server with source', ['--server', '--from-agent', 'source']],
+    ['server as ID', [CALLER_BOT, '--from-agent', '--server']],
+    ['option as ID', [CALLER_BOT, '--from-agent', '--from-agent']],
+    ['joined option as ID', [CALLER_BOT, '--from-agent', '--from-agent=source']],
+    ['repeated option', [CALLER_BOT, '--from-agent', 'one', '--from-agent', 'two']],
+    ['empty joined agent ID', [CALLER_BOT, '--from-agent=']],
+    ['joined option alone', ['--from-agent=source']],
+    ['joined option before bot', ['--from-agent=source', CALLER_BOT]],
+    ['joined option with an ID after it', [CALLER_BOT, '--from-agent=one', 'two']],
+    ['repeated joined option', [CALLER_BOT, '--from-agent=one', '--from-agent=two']],
+    ['joined and separate options', [CALLER_BOT, '--from-agent=one', '--from-agent', 'two']],
+    ['joined option after server', ['--server', '--from-agent=source']],
+    ['flag-like bot with joined option', ['-bot', '--from-agent=source']],
+  ])('%s: usage on stderr and exit 2; nothing loaded, built or stopped', async (_label, args) => {
     const b = bundle()
 
     await settled(createCli(b.deps).clean_restart(args))
@@ -2886,10 +2972,11 @@ describe('clean_restart — --server or the named bots', () => {
     expect(stderr).toEqual([CLEAN_RESTART_USAGE])
   })
 
-  test('the usage line naming both forms, exactly (pinned once)', () => {
+  test('the usage line naming all three forms, exactly (pinned once)', () => {
     expect(CLEAN_RESTART_USAGE).toBe(
-      'Usage: claude-slack-channel-bots clean_restart --server, or ' +
-        'claude-slack-channel-bots clean_restart <bot name or key> [<bot name or key>…]',
+      'Usage: claude-slack-channel-bots clean_restart --server, ' +
+        'claude-slack-channel-bots clean_restart <bot name or key> [<bot name or key>…], or ' +
+        'claude-slack-channel-bots clean_restart <bot name or key> --from-agent <agent id>',
     )
   })
 
@@ -2966,6 +3053,1062 @@ describe('clean_restart — --server or the named bots', () => {
     expectOnePrecheckEach(b, [otherId(), callerId()])
     expect(b.exitCodes).toEqual([])
     expect(stderr).toContain('[slack] clean_restart: done')
+  })
+
+  const target = personaOf(OTHER_BOT)
+  const sourceId = 'external-agent'
+  const handoffArgs = (id = sourceId, bot = OTHER_BOT) => [bot, CLEAN_RESTART_FROM_AGENT_FLAG, id]
+  const originalGet = `get:${otherId()}`
+  const livePrecheck = [originalGet, `read-pane:${otherId()}`]
+  const withSource = [...livePrecheck, `get:${sourceId}`]
+  const teardown = [originalGet, `pause:${otherId()}`, `status:${otherId()}`, `status:${otherId()}`]
+  const sourceSession = 'source-session'
+  const adopted = { state: 'waiting', session_id: sourceSession }
+  const observed: HandoffObservation = {
+    originalSessionId: 'original-session', sourceSessionId: sourceSession,
+    seenLive: true, final: { row: adopted }, outcome: undefined,
+  }
+  const sourceRow = (id = sourceId) => cannedGetResult({
+    instance_id: id, state: 'working', labels: { service: 'external' }, session_id: sourceSession,
+  })
+  const ack = (id = sourceId) => ({ ok: true, persona: target.key, from_agent: id, request_id: crypto.randomUUID() })
+  const answer = (body: unknown, status = 200) => ({ status, body: JSON.stringify(body) })
+  const untrusted = (label: string) =>
+    `${label} (${sentinelInMessage(label.replaceAll(' ', ''))})\r\nquoted "\u001b" ${'z'.repeat(MAX_LOGGED_MESSAGE_LENGTH)} tail`
+  const [major, minor, patch] = RESUME_FROM_MIN_VERSION.split('.').map(Number)
+  const below = patch > 0 ? `${major}.${minor}.${patch - 1}` : `${major}.${minor - 1}.99`
+  const later = `${major}.${minor}.${patch + 1}`
+
+  const currentLog = () => join(stateDir, HANDOFF_OUTCOME_LOG_FILE_NAME)
+  type Kind = HandoffOutcome['kind']
+  function serverLine(kind: Kind, requestId: string) {
+    const binding = { ...handoffBindingFor(requestId, 0), requestId, fromAgent: sourceId }
+    switch (kind) {
+      case 'accepted': return handoffAcceptedLine(target.key, binding)
+      case 'failed': return handoffFailedLine(target.key, binding, 'adoption refused', 'adoption-refusal')
+      case 'unknown': return handoffUnknownLine(target.key, binding)
+      case 'not applied': return handoffNotAppliedLine(target.key, binding, 'replaced', 0)
+    }
+  }
+  const record = (kind: Kind, id: string) => `${serverLine(kind, id)}\n`
+
+  // The parser supplies only the builder's detail text. The expected kind,
+  // selected file and verdict come from each case, independently of the CLI.
+  function evidence(kind: Kind, requestId: string, line = serverLine(kind, requestId)) {
+    const parsed = parseHandoffOutcomeLine(line, requestId)
+    expect(parsed?.kind).toBe(kind)
+    return parsed!
+  }
+
+  // Use the production projection for the precheck and Source. Neither a
+  // teardown get nor a status poll consumes an answer from the final script.
+  function handoffBundle(options: {
+    version?: string
+    original?: CannedGetResult | Error
+    source?: CannedGetResult | Error
+    overrides?: Overrides
+  } = {}) {
+    const config = options.overrides?.config ?? twoBots()
+    const original = options.original ?? cannedGetResult({ session_id: 'original-session' },
+      requireSupportedPersona(config.personas[0]), homedir())
+    const calls = makeStubCallLog()
+    const client = makeStubClient({
+      ...calls, binaryVersion: options.version ?? RESUME_FROM_MIN_VERSION,
+      getFn: ({ instance_id }) => instance_id === personaInstanceId(config.personas[0].key) ? original : options.source ?? sourceRow(instance_id),
+      readPaneResults: [cannedReadPaneResult(FAKE_PANE)],
+    })
+    const ops = createDirectorOps(() => client as unknown as DirectorClient)
+    const reply = ack()
+    const b = bundle({
+      ...relaunchingRows().overrides, config,
+      directorGet: ops.directorGet, directorReadPane: ops.directorReadPane,
+      directorClient: () => client,
+      dialNamedRestart: async () => answer(reply),
+      finalGet: scripted(adopted),
+      ...options.overrides,
+    })
+    // Untrusted input is separate from both the redirected output and the
+    // scratch files inspected by assertNoLeak. Unscripted files really miss.
+    const files = new Map<string, string | Error | (() => string)>()
+    const read = b.deps.readFileSync
+    b.deps.readFileSync = path => {
+      const input = files.get(path)
+      if (input instanceof Error) throw input
+      return typeof input === 'function' ? input() : input ?? read(path)
+    }
+    return { b, calls, files, requestId: reply.request_id }
+  }
+
+  /** Capture the public routes separately from deliberately poisoned get and POST inputs. */
+  async function restart(b: Bundle, args = handoffArgs(), logging: boolean | 'write' | 'reopen' | 'throw' | 'no writer' = true) {
+    const log: string[] = [], rawLog: unknown[][] = [], stdout: unknown[][] = []
+    const appends: Array<Parameters<typeof appendLogLine>> = []
+    const start = stderr.length
+    const terminal = console.error
+    const print = console.log
+    const init = b.deps.initLogging
+    const retained = () => treeSnapshot(stateDir, { extended: true }).slice(1)
+      .filter(entry => ![logPath, startupErrorsPath()].some(path => entry.startsWith(`${basename(path)}:`)))
+    const before = retained()
+    const reads: string[] = []
+    const timeline: Array<[string, number]> = []
+    const mark = (event: string) => { timeline.push([event, b.clock.now()]) }
+    const file = (op: string, path: string) => {
+      if (path === pidPath || path === serverPortFilePath(stateDir)) return
+      reads.push(`${op}:${path}`)
+      mark(`${op}:${path}`)
+    }
+    const cli = createCli({
+      ...b.deps,
+      existsSync: path => { file('exists', path); return b.deps.existsSync(path) },
+      readFileSync: path => { file('read', path); return b.deps.readFileSync(path) },
+      readFileFrom: (path, at) => { file('tail', path); return b.deps.readFileFrom(path, at) },
+      fileSize: path => { file('size', path); return b.deps.fileSize(path) },
+      directorGet: async id => {
+        mark(`get:${id}`)
+        try { return await b.deps.directorGet(id) } finally { mark('get settled') }
+      },
+      directorStatus: async id => {
+        try { return await b.deps.directorStatus(id) } finally { mark('status settled') }
+      },
+      dialNamedRestart: async (...args) => {
+        const reply = await b.deps.dialNamedRestart(...args)
+        mark('answered')
+        return reply
+      },
+      dialAbandonMessage: (...args) => { mark('abandon'); return b.deps.dialAbandonMessage(...args) },
+      sleep: ms => { mark(`sleep:${ms}`); return b.deps.sleep(ms) },
+      exit: code => { mark('exit'); return b.deps.exit(code) },
+      appendCleanRestartLine: logging === 'no writer' ? undefined : (...args) => {
+        appends.push(args)
+        mark('append')
+        if (typeof logging === 'string') {
+          const error = Object.assign(new Error(sentinelInMessage(logging)), {
+            code: logging === 'write' ? 'ENOSPC' : 'ENOENT', data: LEAK_SENTINEL,
+          })
+          if (logging === 'throw') throw error
+          return { written: false, error }
+        }
+        log.push(args[1])
+        return { written: true }
+      },
+      initLogging: path => {
+        init(path)
+        if (!logging) throw Object.assign(new Error(sentinelInMessage('log')), { data: LEAK_SENTINEL })
+        const fallback = console.error
+        redirectTo(log, rawLog)()
+        const redirected = console.error
+        console.error = (...args) => {
+          // Like the production redirect, a broken writer echoes to the
+          // terminal itself. Mirroring such a write would duplicate it.
+          if (typeof logging === 'string' && reads.length) return fallback(...args)
+          mark('log')
+          redirected(...args)
+        }
+      },
+    })
+    try {
+      console.error = (...args) => { mark('terminal'); terminal(...args) }
+      console.log = (...args: unknown[]) => { stdout.push(args) }
+      await settled(cli.clean_restart(args))
+    } catch (error) {
+      assertNoLeak(error)
+      throw error
+    } finally {
+      console.error = terminal
+      console.log = print
+      assertNoLeak({ stderr, stdout, args: errorSpy.mock.calls, log, rawLog, appends, exits: b.exitCodes, files: writtenFile(stateDir) })
+    }
+    expect(stdout).toEqual([])
+    expect(b.logInits).toEqual([currentLog()])
+    if (!b.restartDials[0]?.[2] || !b.stateReadCalls.length) expect([reads, appends]).toEqual([[], []])
+    expect(timeline.some(([op]) => op === 'abandon')).toBe(false)
+    expect([b.logOpens, b.closedFds, b.spawnCalls, b.daemonSpawns, b.serverSignals, b.unlinked]).toEqual([[], [], [], [], [], []])
+    expect(b.startServerCalled).toBe(false)
+    expect(b.clock.pending()).toEqual([])
+    expect(retained()).toEqual(before)
+    return { b, terminal: stderr.slice(start), log, reads, timeline, logging, appends }
+  }
+
+  type Restart = Awaited<ReturnType<typeof restart>>
+  const trace = (b: Bundle) => b.directorCallTimes.map(([call]) => call)
+  function expectRefused(run: Restart, calls: string[], ...lines: string[]) {
+    const { b } = run
+    expect(b.exitCodes).toEqual([1])
+    expect(trace(b)).toEqual(calls)
+    expect([b.restartDials, b.pauseCalls, b.killCalls, b.stateReadCalls]).toEqual([[], [], [], []])
+    expect(run.terminal).toEqual(lines)
+    expect(run.log).toEqual(lines)
+  }
+
+  interface ExpectedResult {
+    completed: boolean
+    observation?: Partial<HandoffObservation>
+    persona?: CliTeardownPersona
+    rotated?: boolean
+    tries?: number
+    callMs?: number
+    failure?: ExpectedReport
+  }
+
+  // Assert the effect boundary independently of the total AD budget. Only
+  // the final get can retry here. Even zero-cost calls must settle in order.
+  function expectResult(run: Restart, expected: ExpectedResult) {
+    const { b, timeline, logging } = run
+    const { completed, observation, persona = target, tries = 1, callMs = 0, failure } = expected
+    const facts = { ...observed, ...observation }
+    const result = handoffResultOf(persona, facts)
+    assertNoLeak(result)
+    expect(result.completed).toBe(completed)
+    const { line } = result
+    const summary = failure ? [teardownNotStoppedLine(CLI_COMMAND_CLEAN_RESTART, 1)] : []
+    const output = [...(failure?.lines ?? []), line, ...summary]
+    const done = '[slack] clean_restart: done'
+    const tail: Array<typeof done> = completed ? [done] : []
+    if (logging) expect(run.terminal).toEqual(logging === true ? output : [...output, ...tail])
+    else expect(run.log).toEqual([])
+    expect(run.terminal.filter(l => l === line)).toEqual([line])
+    expect(run.log.filter(l => l === line)).toEqual(logging === true ? [line] : [])
+    const destination = logging === true ? run.log : run.terminal
+    expect(destination.slice(-(output.length + tail.length))).toEqual([...output, ...tail])
+    expect([...run.log, ...run.terminal].filter(l => l === done)).toEqual(tail)
+    expect(b.exitCodes).toEqual(completed ? [] : [1])
+    expect(serverLogTexts(timeline.at(-1)![1])).toEqual(failure ? [...failure.lines] : [])
+    expect(startupErrorEntries()).toEqual(failure ? [failure.entry] : [])
+
+    const paths = [currentLog()]
+    if (expected.rotated ?? !facts.outcome) paths.push(`${currentLog()}.1`)
+    const lookups = paths.map(path => `read:${path}`)
+    expect(run.reads).toEqual(lookups)
+    const get = `get:${personaInstanceId(persona.key)}`
+    const ops = timeline.map(([op]) => op)
+    const ackAt = ops.indexOf('answered')
+    expect(ackAt).toBeGreaterThan(-1)
+    expect(ops[ackAt + 1]).toBe(get)
+    const start = ops.lastIndexOf('status settled') + 1
+    const index = failure ? ops.lastIndexOf(get) : start
+    expect(index).toBeGreaterThan(ackAt + 1)
+    const at = timeline[index]![1]
+    if (!failure) expect(at).toBe(timeline[index - 1]![1])
+    const end = at + tries * callMs + (tries - 1) * PRECHECK_TRY_SPACING_MS
+    const suffix: Array<[string, number]> = []
+    for (let i = 0; i < tries; i++) {
+      const tick = at + i * (callMs + PRECHECK_TRY_SPACING_MS)
+      if (i) suffix.push([`sleep:${PRECHECK_TRY_SPACING_MS}`, tick - PRECHECK_TRY_SPACING_MS])
+      suffix.push([get, tick], ['get settled', tick + callMs])
+    }
+    for (const read of lookups) suffix.push([read, end])
+    const finalLines = [line, ...summary, ...tail]
+    const attemptsAppend = logging && logging !== 'no writer'
+    expect(run.appends).toEqual(attemptsAppend ? finalLines.map(text => [currentLog(), text, end]) : [])
+    for (const text of finalLines) {
+      if (attemptsAppend) suffix.push(['append', end])
+      if (text !== done || logging !== true) suffix.push(['terminal', end])
+    }
+    if (!completed) suffix.push(['exit', end])
+    expect(timeline.slice(index)).toEqual(suffix)
+    expect(timeline.at(-1)![1] - at).toBeLessThanOrEqual(handoffGetBoundMs(callMs))
+    expect(b.exitTimes).toEqual(completed ? [] : [end])
+    expect(b.directorCallTimes.slice(-tries)).toEqual(suffix.filter(([op]) => op === get))
+    return line
+  }
+
+  function expectDispatch(run: Restart, id: string, before: string[], verdict: string | ExpectedResult = { completed: true }) {
+    const { b, terminal, log } = run
+    const progress = run.logging ? log : terminal
+    expect(b.restartDials.map(([port, key, from]) => [port, key, from])).toEqual([[23456, target.key, id]])
+    const sent = handoffRequestLine(target, id)
+    expect(progress.slice(0, 2)).toEqual([CLEAN_RESTART_NAMED_BOTS_LINE, sent])
+    expect(progress.filter(line => line === sent)).toHaveLength(1)
+    const refused = typeof verdict === 'string'
+    const after = refused ? [] : [...teardown, ...Array(verdict.tries ?? 1).fill(originalGet)]
+    expect(trace(b)).toEqual([...before, ...after])
+    expect(b.events.filter(e => e !== 'sleep')).toEqual(['initLogging', 'loadConfig', 'initClient', ...before, 'dialNamedRestart', ...after])
+    expect(b.pauseCalls).toEqual(refused ? [] : [otherId()])
+    expect(b.killCalls).toEqual([])
+    if (!refused) return expectResult(run, verdict)
+    expect(b.exitCodes).toEqual([1])
+    expect(terminal).toEqual([verdict])
+    expect(log).toEqual([CLEAN_RESTART_NAMED_BOTS_LINE, sent, verdict])
+  }
+
+  test.each(['relaunch', 'precheck failure', 'old server refusal', 'teardown failure'] as const)(
+    'own ID is an ordinary named restart on older AD, including the POST body and exit — %s', async scenario => {
+      async function run(args: string[]) {
+        const bodies: string[] = []
+        const { b, calls } = handoffBundle({
+          version: below,
+          original: scenario === 'precheck failure' ? errConfigMalformed() : undefined,
+          overrides: {
+            ...(scenario === 'teardown failure' ? { directorPause: scripted<void>(thrown(errConfigMalformed())) } : {}),
+            dialNamedRestart: (port, key, id) => dialNamedRestart(port, key, (_options, respond) => {
+              const request = Object.assign(new EventEmitter(), { end(bytes: Buffer) {
+                bodies.push(bytes.toString())
+                const response = Object.assign(new EventEmitter(), { statusCode: scenario === 'old server refusal' ? 409 : 200 })
+                respond(response as unknown as IncomingMessage)
+                response.emit('data', JSON.stringify({ ok: true, persona: key }))
+                response.emit('end')
+              } })
+              return request as unknown as ClientRequest
+            }, id),
+          },
+        })
+        const { terminal, log } = await restart(b, args)
+        expect(calls.versionCalls).toEqual([])
+        expect(bodies).toEqual(scenario === 'precheck failure' ? [] : [JSON.stringify({ persona: target.key })])
+        expect(b.exitCodes).toEqual(scenario === 'relaunch' ? [] : [1])
+        expect(b.pauseCalls).toEqual(scenario === 'relaunch' || scenario === 'teardown failure' ? [otherId()] : [])
+        expect(b.killCalls).toEqual([])
+        if (scenario === 'relaunch') {
+          expect(trace(b)).toEqual([...livePrecheck, ...teardown])
+          expect(terminal).toEqual([cleanRestartRelaunchedLine(target)])
+        }
+        if (scenario === 'old server refusal') expect(terminal).toEqual([namedRestartNotAcknowledgedLine()])
+        return { bodies, terminal, log, events: b.events, calls: b.directorCallTimes, exits: b.exitCodes }
+      }
+      const ordinary = await run([OTHER_BOT])
+      expect(await run(handoffArgs(otherId()))).toEqual(ordinary)
+    },
+  )
+
+  test.each(['unknown', 'refused', 'no server', 'delay zero', 'startup gate', 'get', 'read-pane'] as const)(
+    'ordinary %s failure precedes the handoff floor and configured source', async failure => {
+      const config = twoBots({ session_restart_delay: failure === 'delay zero' || failure === 'no server' ? 0 : 1 })
+      const o: Overrides = { config }
+      const lines: string[] = [], expected: string[] = []
+      if (failure === 'unknown') lines.push(cleanRestartUnknownBotLine(1, config.personas))
+      if (failure === 'refused') {
+        const refused = refusedPersona(requireSupportedPersona(config.personas[0]))
+        config.personas[0] = refused
+        lines.push(refused.refusal.message)
+      }
+      if (failure === 'no server') {
+        o.isProcessRunning = () => false
+        lines.push(cleanRestartNoServerLine())
+      }
+      if (failure === 'delay zero') lines.push(cleanRestartRestartDisabledLine())
+      if (failure === 'startup gate') {
+        const gate = await wholeGateRefusal(REFUSAL_KIND_BELOW_PHASE1_FLOOR)
+        o.initClient = scripted<void>(thrown(gate))
+        lines.push(agentDirectorInitFailedLine(CLI_COMMAND_CLEAN_RESTART, gate.message), precheckNothingStoppedLine(CLI_COMMAND_CLEAN_RESTART))
+      }
+      if (failure === 'get' || failure === 'read-pane') {
+        const error = errConfigMalformed()
+        const verdict = precheckVerdictOf({ call: failure, error })
+        if (!('errorClass' in verdict)) throw new Error('expected a failed precheck')
+        lines.push(precheckFailureLine(CLI_COMMAND_CLEAN_RESTART, target, verdict), precheckNothingStoppedLine(CLI_COMMAND_CLEAN_RESTART))
+        if (failure === 'get') o.directorGet = scripted<CliGetRow>(thrown(error))
+        else o.directorReadPane = scripted<void>(thrown(error))
+        expected.push(...(failure === 'get' ? [originalGet] : livePrecheck))
+      }
+      const { b } = handoffBundle({ version: below, original: sourceRow(otherId()), overrides: o })
+      const run = await restart(b, handoffArgs(callerId(), failure === 'unknown' ? UNDECLARED : OTHER_BOT))
+      expectRefused(run, expected, ...lines)
+      expect(b.initClientGates).toEqual(failure === 'startup gate' || expected.length ? [undefined] : [])
+    },
+  )
+
+  test.each([below, DEV_UNPARSEABLE_VERSION])('cached version %s fails before configured-persona and source checks', async version => {
+    const { b, calls } = handoffBundle({ version })
+    const line = handoffRefusalLine(target, { kind: 'feature', minimum: RESUME_FROM_MIN_VERSION })
+    expectRefused(await restart(b, handoffArgs(callerId())), livePrecheck, line)
+    expect(line).toContain(RESUME_FROM_MIN_VERSION)
+    expect(stubCallCount(calls)).toBe(livePrecheck.length)
+  })
+
+  test.each([RESUME_FROM_MIN_VERSION, `${RESUME_FROM_MIN_VERSION}-rc.1`, later])(
+    'cached version %s admits one source get and an exact ACK before ordinary teardown', async version => {
+      const { b, calls } = handoffBundle({ version })
+      expectDispatch(await restart(b), sourceId, withSource)
+      expect(calls.getCalls).toEqual([{ instance_id: otherId() }, { instance_id: sourceId }])
+      expect(calls.readPaneCalls).toEqual([{ instance_id: otherId(), n_lines: PROBE_PANE_READ_LINES }])
+      expect(stubCallCount(calls)).toBe(withSource.length)
+    },
+  )
+
+  test.each([false, true])('another configured persona (refused=%s) blocks before any Source get', async refused => {
+    const config: PersonaConfig = makeMultiPersonaConfig([{ name: OTHER_BOT }, { name: OPS_NAME }], root)
+    const peer = requireSupportedPersona(config.personas[1])
+    if (refused) config.personas[1] = refusedPersona(peer)
+    const { b } = handoffBundle({ overrides: { config }, source: errConfigMalformed() })
+    const run = await restart(b, handoffArgs(personaInstanceId(peer.key)))
+    expectRefused(run, livePrecheck, handoffRefusalLine(target, { kind: 'configured-persona', persona: peer }))
+  })
+
+  test.each([
+    ['unknown conversation ID', crypto.randomUUID(), errSpawnNotFound()],
+    ['local bot', sourceId, 'local'],
+    ['foreign server', sourceId, 'foreign'],
+    ['removed persona', personaInstanceId('retired'), 'retired'],
+  ] as const)('Source %s refuses before a missing Original, from its get alone', async (_label, id, verdict) => {
+    const managed = typeof verdict === 'string'
+    const source = managed ? cannedGetResult({
+      instance_id: id, state: 'ended',
+      labels: { service: 'cscb', persona: verdict === 'retired' ? 'retired' : target.key,
+        cscb_server: cscbServerLabelValue(verdict === 'foreign' ? join(root, 'elsewhere') : stateDir), private: LEAK_SENTINEL },
+    }) : verdict
+    const { b, calls } = handoffBundle({ original: errSpawnNotFound(), source })
+    const run = await restart(b, handoffArgs(id))
+    expectRefused(run, [originalGet, `get:${id}`], handoffRefusalLine(target, { kind: managed ? 'source-managed' : 'source-absent' }))
+    expect(calls.getCalls).toEqual([{ instance_id: otherId() }, { instance_id: id }])
+  })
+
+  test.each([['null', null], ['ErrSpawnNotFound', thrown(errSpawnNotFound())]] as const)(
+    'a Source get returning %s refuses before checking the Original labels', async (_label, missing) => {
+      const { b } = handoffBundle({ overrides: { directorGet: scripted<CliGetRow | null>(LIVE_ROW, missing) } })
+      expectRefused(await restart(b), withSource, handoffRefusalLine(target, { kind: 'source-absent' }))
+    },
+  )
+
+  test('a passed Source cannot replace a missing Original, even with resume disabled', async () => {
+    const { b } = handoffBundle({ original: errSpawnNotFound(), overrides: { config: twoBots({ resume_enabled: false }) } })
+    expectRefused(await restart(b), [originalGet, `get:${sourceId}`], handoffRefusalLine(target, { kind: 'original-absent' }))
+  })
+
+  const terminalGetErrors = [
+    [AD_ERROR_CLASS_CONFIG, () => errConfigMalformed()],
+    [AD_ERROR_CLASS_CONFLICT, () => errTmuxSessionConflict('get', 'not-this-launch')],
+    [AD_ERROR_CLASS_ENVIRONMENT, () => errTmuxNotAvailable(undefined, 'get')],
+    [AD_ERROR_CLASS_UNUSABLE_NAME, () => errUnusableName()],
+    [AD_ERROR_CLASS_STATE, () => errSpawnNotInteractive('get')],
+    [AD_ERROR_CLASS_GONE, () => errTmuxCaptureFailed(opsSession(), 'get')],
+    [AD_ERROR_CLASS_LAUNCH_FAILURE, () => errTmuxSessionCreate('get')],
+    [AD_ERROR_CLASS_DIRECTORY, () => errCwdNotFound('get')],
+    [AD_ERROR_CLASS_UNCLASSIFIED, () => Object.assign(errGeneric('get', ERR_SPAWN_NOT_FOUND_NAME,
+      `not the class (${sentinelInMessage('lookup')})\nsecond line`), { data: LEAK_SENTINEL })],
+  ] as const
+  test.each(terminalGetErrors)('Source get %s is terminal with its own class and safe description', async (errorClass, make) => {
+    const error = make()
+    const failure = teardownErrorReportOf(error)
+    expect(failure.errorClass).toBe(errorClass)
+    const { b } = handoffBundle({ source: error, overrides: { callMs: DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS } })
+    const run = await restart(b)
+    expectRefused(run, withSource, handoffRefusalLine(target, { kind: 'source-read', failure }))
+    expect(b.exitTimes).toEqual([withSource.length * DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS])
+    expect(b.events).not.toContain('sleep')
+    if (errorClass === AD_ERROR_CLASS_UNCLASSIFIED) {
+      expect(run.terminal[0]).toContain(ERR_SPAWN_NOT_FOUND_NAME)
+      expect(run.terminal[0]).toContain(REDACTED_SENTINEL_TAIL)
+      expect(run.terminal[0]).toContain('second line')
+    }
+  })
+
+  test.each(['recovers', 'exhausted', 'then CONFIG'] as const)(
+    'one bounded Source get at full call cost — UNAVAILABLE %s, no trailing sleep', async outcome => {
+      const call = DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS
+      const count = outcome === 'then CONFIG' ? 2 : PRECHECK_TRIES
+      const last = outcome === 'then CONFIG' ? errConfigMalformed()
+        : Object.assign(errTmuxUnresponsive('get', untrusted('busy')), { detail: LEAK_SENTINEL })
+      const attempts = Array.from({ length: count - 1 }, () => thrown(errCallTimeout('get')))
+      const config = twoBots()
+      const original = cannedGetResult({}, requireSupportedPersona(config.personas[0]), homedir())
+      const read = scripted<CliGetRow>(original, ...attempts, outcome === 'recovers' ? sourceRow() : thrown(last))
+      const { b } = handoffBundle({ overrides: { config, callMs: call, directorGet: read } })
+      const run = await restart(b)
+      const expected = [...livePrecheck, ...Array(count).fill(`get:${sourceId}`)]
+      const start = livePrecheck.length * call
+      const ends = start + count * call + (count - 1) * PRECHECK_TRY_SPACING_MS
+      expect(start).toBeLessThanOrEqual(precheckBoundMs(call))
+      expect(callTimesOf(b, 'get', sourceId)).toEqual(Array.from({ length: count }, (_, i) =>
+        start + i * (call + PRECHECK_TRY_SPACING_MS)))
+      const observedEnd = b.restartDials[0]?.[3] ?? b.exitTimes[0]!
+      expect(observedEnd).toBe(ends)
+      expect(observedEnd - start).toBeLessThanOrEqual(handoffGetBoundMs(call))
+      const beforeDispatch = b.events.slice(0, b.restartDials.length ? b.events.indexOf('dialNamedRestart') : undefined)
+      expect(beforeDispatch.filter(e => e === 'sleep')).toHaveLength(count - 1)
+      if (outcome === 'recovers') expectDispatch(run, sourceId, expected, { completed: true, callMs: call })
+      else {
+        const failure = teardownErrorReportOf(last)
+        expect(failure.errorClass).toBe(outcome === 'then CONFIG' ? AD_ERROR_CLASS_CONFIG : AD_ERROR_CLASS_UNAVAILABLE)
+        expectRefused(run, expected, handoffRefusalLine(target, { kind: 'source-read', failure }))
+        if (outcome === 'exhausted') {
+          expect(run.terminal[0]).toContain('ErrTmuxUnresponsive')
+          expect(run.terminal[0]).toContain(REDACTED_SENTINEL_TAIL)
+          expect(run.terminal[0]).not.toMatch(/[\r\n\u001b]| tail/)
+        }
+      }
+    },
+  )
+
+  test('a returned non-CSCB Source needs no local eligibility, session or transcript proof', async () => {
+    const source = cannedGetResult({
+      instance_id: sourceId, state: 'pending', agent: 'codex', cwd: join(root, 'elsewhere'),
+      session_id: '', transcript_status: 'no_session', labels: { account: 'other', private: LEAK_SENTINEL },
+    })
+    const row = { state: 'waiting', session_id: '' }
+    const { b, files, requestId } = handoffBundle({ source, overrides: { finalGet: scripted(row) } })
+    files.set(currentLog(), record('accepted', requestId))
+    expectDispatch(await restart(b), sourceId, withSource, {
+      completed: false, observation: { sourceSessionId: '', final: { row }, outcome: evidence('accepted', requestId) },
+    })
+  })
+
+  test('check 5 uses the successful Original get and session after a retry, never pane data or a fresh get', async () => {
+    const config = twoBots()
+    const original = cannedGetResult({ session_id: 'conversation' }, requireSupportedPersona(config.personas[0]), homedir())
+    Object.assign(original.labels, startLabelsOf({ effort: 'high' }), { private: LEAK_SENTINEL })
+    const log = makeStubCallLog()
+    const client = makeStubClient({ ...log, binaryVersion: RESUME_FROM_MIN_VERSION,
+      getFn: ({ instance_id }) => {
+        if (instance_id === sourceId) return sourceRow()
+        if (log.getCalls.length === 1) return errCallTimeout('get')
+        return log.getCalls.length === 2 ? original : { ...original, session_id: '' }
+      },
+      readPaneResults: [cannedReadPaneResult(LEAK_SENTINEL)],
+    })
+    const ops = createDirectorOps(() => client as unknown as DirectorClient)
+    const { b } = handoffBundle({ overrides: { config, directorGet: ops.directorGet, directorReadPane: ops.directorReadPane } })
+    const run = await restart(b)
+    expectRefused(run, [originalGet, ...withSource], handoffRefusalLine(target, { kind: 'start-values-differ', differing: ['effort'] }))
+    expect(log.getCalls.map(c => c.instance_id)).toEqual([otherId(), otherId(), sourceId])
+    expect(log.readPaneCalls).toEqual([{ instance_id: otherId(), n_lines: PROBE_PANE_READ_LINES }])
+  })
+
+  // Both adapters get the very same finished row and applied persona. Use an
+  // absolute config dir so the harness home and CLI home resolve it identically.
+  // Change paths during the collision get, after the server's launch checks.
+  const differing = ['model', 'effort'] as const
+  interface RowFacts {
+    noTag?: boolean
+    cwd?: 'elsewhere' | 'both missing' | 'same missing'
+    configDir?: 'dangling' | 'changed'
+    disabled?: boolean
+    session?: 'absent' | 'empty'
+    oldStart?: boolean
+  }
+  type ParityCase = readonly [string, RowFacts, { cause?: HandoffRefusal; action: string; reason?: string }]
+  const parity: readonly ParityCase[] = [
+    ['no tag beats wrong cwd and disabled', { noTag: true, cwd: 'elsewhere', disabled: true },
+      { cause: { kind: 'tag-prompt-missing' }, action: 'spawned', reason: TAG_UPGRADE_WHY }],
+    ['wrong cwd beats disabled', { cwd: 'elsewhere', disabled: true },
+      { cause: { kind: 'cwd-mismatch' }, action: 'spawned', reason: 'differs from working_directory=' }],
+    ['both cwd paths unresolved', { cwd: 'both missing', oldStart: true },
+      { cause: { kind: 'cwd-deferred' }, action: 'failed', reason: 'keeping its row' }],
+    ['lexically equal unresolved cwd', { cwd: 'same missing' }, { action: 'resumed' }],
+    ['dangling config dir', { configDir: 'dangling', oldStart: true },
+      { cause: { kind: 'config-dir-unresolved' }, action: 'deferred' }],
+    ['disabled beats stale config dir', { disabled: true, configDir: 'changed' },
+      { cause: { kind: 'resume-disabled' }, action: 'spawned', reason: 'resume_enabled=false' }],
+    ['stale config dir and empty session', { configDir: 'changed', session: 'empty', oldStart: true },
+      { cause: { kind: 'config-dir-mismatch' }, action: 'spawned', reason: 'config_dir label changed' }],
+    ['old Start Values', { oldStart: true }, { cause: { kind: 'start-values-differ', differing },
+      action: 'spawned', reason: freshStartLine(renderPersonaRef(target.name, target.key), differing) }],
+    ['old Start Values without session', { oldStart: true, session: 'absent' }, { action: 'resumed' }],
+    ['old Start Values with empty session', { oldStart: true, session: 'empty' }, { action: 'resumed' }],
+  ]
+  test.each(parity)('CLI and server first blocker agree — %s', async (_label, facts, { cause, action, reason }) => {
+    const dir = join(root, 'config-dir')
+    const config = makeMultiPersonaConfig([{ name: OTHER_BOT, claude_config_dir: dir }, { name: CALLER_BOT }], root,
+      { resume_enabled: !facts.disabled })
+    const h = makeRecoveryHarness({ appliedConfig: () => config })
+    let original: CannedGetResult
+    try {
+      original = harnessRow(h, target.key, { state: 'ended', session_id: 'saved' })
+      if (facts.noTag) delete original.labels.tag_prompt
+      if (facts.cwd === 'elsewhere') original.cwd = root
+      if (facts.cwd === 'both missing' || facts.cwd === 'same missing') {
+        const work = original.cwd
+        if (facts.cwd === 'both missing') original.cwd = join(root, 'missing')
+        onFirstCall(h, 'get', () => renameSync(work, join(root, 'moved')))
+      }
+      if (facts.configDir === 'dangling') onFirstCall(h, 'get', () => symlinkSync(join(root, 'missing'), dir))
+      if (facts.configDir === 'changed') original.labels.config_dir = '000000000000'
+      if (facts.session === 'empty') original.session_id = ''
+      if (facts.session === 'absent') Reflect.deleteProperty(original, 'session_id')
+      if (facts.oldStart) Object.assign(original.labels, startLabelsOf({ model: 'Margay', effort: 'high' }))
+      h.script({ spawnQueue: [cannedErr(errInstanceIdCollision())], getResult: original })
+      const result = await h.drive(h.launch(target.key))
+      expect(result).toMatchObject({ key: target.key, action })
+      if (action === 'deferred') expect(result).toMatchObject({ deferredBy: { step: 'claude-config-dir' } })
+      if (reason) expect(h.errors.join('\n')).toContain(reason)
+      const c = h.stub.calls
+      expect(c.getCalls.map(p => p.instance_id)).toEqual([otherId()])
+      expect(c.resumeCalls.map(p => p.instance_id)).toEqual(action === 'resumed' ? [otherId()] : [])
+      expect(c.spawnCalls.map(p => [p.instance_id, p.reuse_finished])).toEqual(
+        action === 'spawned' ? [[otherId(), undefined], [otherId(), true]] : [[otherId(), undefined]])
+      expect([c.killCalls, c.deleteCalls]).toEqual([[], []])
+      assertNoLeak({ result, captured: h.captured() })
+    } finally { h.cleanup() }
+
+    const { b } = handoffBundle({ original, overrides: { config } })
+    const run = await restart(b)
+    const reads = [originalGet, `get:${sourceId}`]
+    if (cause) expectRefused(run, reads, handoffRefusalLine(target, cause))
+    else expectDispatch(run, sourceId, reads)
+  })
+
+  test.each([true, false])('applied resume_enabled=%s beats config.json; no reload or retired state changes', async enabled => {
+    const files = reloadFilePaths(configPath)
+    const raw = makePersonaConfigInput({ personas: [makePersona({ name: OTHER_BOT }, root)], resume_enabled: enabled }, root)
+    writeFileSync(files.lastApplied, JSON.stringify(raw))
+    writeConfigFile(stateDir, { ...raw, resume_enabled: !enabled })
+    writeFileSync(files.pending, 'pending preview')
+    writeFileSync(files.apply, 'apply bytes')
+    writeRetiredKeysRecord(stateDir, { [target.key]: { mark: true, cause: RETIRED_KEY_CAUSE_DESTRUCTIVE_MODIFY } })
+    const { b } = handoffBundle({ overrides: { config: appliedLoader(configPath), loadConfig: appliedLoader } })
+    const before = treeSnapshot(stateDir, { extended: true })
+    const run = await restart(b)
+    expect(b.loadPaths).toEqual([configPath])
+    expect(b.configFileLoads).toEqual([])
+    if (enabled) expectDispatch(run, sourceId, withSource)
+    else expectRefused(run, withSource, handoffRefusalLine(target, { kind: 'resume-disabled' }))
+    expect(treeSnapshot(stateDir, { extended: true })).toEqual(before)
+  })
+
+  const homeCase = 'handoff default config_dir uses the OS home, independent of the state directory'
+  test(homeCase, async () => {
+    await runInFakeHomeTestCase({
+      testPath: import.meta.path, name: `${NAMED_RESTART_SUITE} ${homeCase}`, timeoutMs: 3500,
+    }, async () => {
+      const config = twoBots()
+      const persona = requireSupportedPersona(config.personas[0])
+      expect(persona.claude_config_dir).toBeUndefined()
+      const current = cannedGetResult({}, persona, homedir())
+      const elsewhere = cannedGetResult({}, persona, root)
+      expect(current.labels.config_dir).not.toBe(elsewhere.labels.config_dir)
+      const matched = handoffBundle({ original: current, overrides: { config } })
+      expectDispatch(await restart(matched.b), sourceId, withSource)
+      const mismatch = handoffBundle({ original: elsewhere, overrides: { config } })
+      expectRefused(await restart(mismatch.b), withSource, handoffRefusalLine(target, { kind: 'config-dir-mismatch' }))
+    })
+  })
+
+  test('handoff old key-only success gives the server restart remedy, never a stop', async () => {
+    const { b } = handoffBundle({ overrides: { dialNamedRestart: async () => answer({ ok: true, persona: target.key }) } })
+    const run = await restart(b)
+    expectDispatch(run, sourceId, withSource, HANDOFF_NOT_SUPPORTED_LINE)
+    expect(run.terminal[0]).toContain(`clean_restart ${CLEAN_RESTART_SERVER_FLAG}`)
+  })
+
+  // A server that saved the request can answer any of these, so none advises a server restart.
+  const uncertain: ReadonlyArray<readonly [string, () => ClearLatchDialAnswer]> = [
+    ['missing echo', () => answer({ ...ack(), from_agent: undefined })],
+    ['different source', () => answer(ack('different-agent'))],
+    ['missing key', () => answer({ ...ack(), persona: undefined })],
+    ['different key', () => answer({ ...ack(), persona: personaKey(CALLER_BOT) })],
+    ['missing request ID', () => answer({ ...ack(), request_id: undefined })],
+    ['invalid request ID', () => answer({ ...ack(), request_id: LEAK_SENTINEL })],
+    ['missing ok', () => answer({ ...ack(), ok: undefined })],
+    ['false ok', () => answer({ ...ack(), ok: false })],
+    ['wrong status', () => answer(ack(), 202)],
+    ['missing status', () => ({ body: JSON.stringify(ack()) } as ClearLatchDialAnswer)],
+    ['missing body', () => ({ status: 200 } as ClearLatchDialAnswer)],
+    ['malformed body', () => ({ status: 200, body: LEAK_SENTINEL })],
+    ['non-200 answer without a reason', () => answer({ error: '' }, 409)],
+    ['unexpected failure after the save', () => answer({ error: 'Internal Server Error' }, 500)],
+    ['transport error', () => { throw Object.assign(new Error(sentinelInMessage('dial')), { body: LEAK_SENTINEL }) }],
+  ]
+  test.each(uncertain)('handoff %s gives the uncertain line, never a stop or a server restart', async (_label, reply) => {
+    const { b } = handoffBundle({ overrides: { dialNamedRestart: async () => reply() } })
+    const run = await restart(b)
+    expectDispatch(run, sourceId, withSource, handoffUncertainLine(target))
+    expect(run.terminal[0]).toContain("Original AD's get and clean_restart.log")
+    expect(run.terminal[0]).not.toContain(CLEAN_RESTART_SERVER_FLAG)
+  })
+
+  test.each(['missing port', 'stale PID'] as const)('handoff %s prevents dispatch and its request log', async problem => {
+    const { b } = handoffBundle()
+    if (problem === 'missing port') rmSync(serverPortFilePath(stateDir))
+    else writeServerPortRecord(serverPortFilePath(stateDir), { pid: SERVER_PID + 1, port: 23456 })
+    const run = await restart(b)
+    expect(b.restartDials).toEqual([])
+    expect(trace(b)).toEqual(withSource)
+    expect(b.pauseCalls).toEqual([])
+    expect(b.exitCodes).toEqual([1])
+    expect(run.terminal).toEqual([namedRestartNotAcknowledgedLine()])
+    expect(run.log).toEqual([CLEAN_RESTART_NAMED_BOTS_LINE, namedRestartNotAcknowledgedLine()])
+  })
+
+  test('lost answer times out once with the uncertain line; a late valid handoff ACK cannot start teardown', async () => {
+    const late = Promise.withResolvers<ClearLatchDialAnswer>()
+    const { b } = handoffBundle({ overrides: { dialNamedRestart: () => late.promise } })
+    const run = await restart(b)
+    expect(b.exitTimes).toEqual([NAMED_RESTART_WAIT_MS])
+    late.resolve(answer(ack()))
+    await b.clock.flush()
+    expectDispatch(run, sourceId, withSource, handoffUncertainLine(target))
+    expect(stderr).toEqual(run.terminal)
+    assertNoLeak([stderr, errorSpy.mock.calls, run.log, writtenTeardownLogs()])
+  })
+
+  // Each refusal comes before the server saves anything, so the CLI prints its reason.
+  test.each([
+    ['changed persona', 404, 'Persona not found in the applied config'],
+    ['server shutting down', 503, 'Server is shutting down'],
+    ['request error', 400, 'Missing or invalid persona key'],
+    ['failed write', 500, HANDOFF_RESTART_WRITE_FAILED_REASON],
+  ] as const)('handoff %s refusal prints its reason, never a stop', async (_label, status, reason) => {
+    const { b } = handoffBundle({ overrides: { dialNamedRestart: async () => answer({ error: reason }, status) } })
+    const run = await restart(b)
+    expectDispatch(run, sourceId, withSource, handoffServerRefusalLine(target, reason))
+  })
+
+  test('interleaved handoffs cannot borrow the other command’s acknowledgement', async () => {
+    const blocked = Promise.withResolvers<ClearLatchDialAnswer>()
+    const wait = Promise.withResolvers<void>()
+    const { b: first, files } = handoffBundle({ overrides: { dialNamedRestart: () => blocked.promise, sleep: () => wait.promise } })
+    let firstLookups = 0
+    files.set(currentLog(), () => { firstLookups++; return '' })
+    const secondId = 'second-agent'
+    const second = handoffBundle({ overrides: { dialNamedRestart: async () => answer(ack(secondId)) } }).b
+    const reason = 'already bound'
+    // No global redirect while the two commands overlap.
+    const pending = settled(createCli(first.deps).clean_restart(handoffArgs()))
+    try {
+      await first.clock.flush()
+      expect(first.restartDials).toEqual([[23456, target.key, sourceId, 0]])
+      expect(trace(first)).toEqual(withSource)
+      await settled(createCli(second.deps).clean_restart(handoffArgs(secondId)))
+      expect(second.restartDials).toEqual([[23456, target.key, secondId, 0]])
+      expect(trace(second)).toEqual([...livePrecheck, `get:${secondId}`, ...teardown, originalGet])
+      const result = handoffResultOf(target, observed)
+      expect(result.completed).toBe(true)
+      expect(stderr.filter(line => line === result.line)).toEqual([result.line])
+      expect(second.exitCodes).toEqual([])
+      expect(trace(first)).toEqual(withSource)
+    } finally {
+      blocked.resolve(answer({ error: reason }, 409))
+      try { await pending } finally { wait.resolve(); await first.clock.flush() }
+    }
+    expect(firstLookups).toBe(0)
+    expect(first.exitCodes).toEqual([1])
+    expect(trace(first)).toEqual(withSource)
+    expect(stderr.at(-1)).toBe(handoffServerRefusalLine(target, reason))
+    for (const b of [first, second]) {
+      expect([b.spawnCalls, b.daemonSpawns, b.serverSignals, b.clock.pending()]).toEqual([[], [], [], []])
+    }
+    assertNoLeak({ stderr, raw: errorSpy.mock.calls, exits: [first.exitCodes, second.exitCodes], files: writtenTeardownLogs() })
+  })
+
+  test.each([true, false])('untrusted ID is sent intact; request and server refusal are safe with logging=%s', async logging => {
+    const id = untrusted('source')
+    const reason = untrusted('fresh start pending')
+    const { b, calls } = handoffBundle({ overrides: {
+      dialNamedRestart: async () => answer({ error: reason, row: { data: LEAK_SENTINEL } }, 409),
+    } })
+    const run = await restart(b, handoffArgs(id), logging)
+    const refused = handoffServerRefusalLine(target, reason)
+    const request = handoffRequestLine(target, id)
+    expect(calls.getCalls).toEqual([{ instance_id: otherId() }, { instance_id: id }])
+    expect(b.restartDials).toEqual([[23456, target.key, id, 0]])
+    const reads = [...livePrecheck, `get:${id}`]
+    if (logging) expectDispatch(run, id, reads, refused)
+    else {
+      expect(run.log).toEqual([])
+      expect(run.terminal).toEqual([CLEAN_RESTART_NAMED_BOTS_LINE, request, refused])
+      expect(trace(b)).toEqual(reads)
+      expect(b.exitCodes).toEqual([1])
+    }
+    for (const [line, raw] of [[request, id], [refused, reason]]) {
+      expect(line).toContain(JSON.stringify(renderLogMessageText(raw)))
+      expect(line).toContain(REDACTED_SENTINEL_TAIL)
+      expect(line).not.toMatch(/[\r\n\u001b]| tail/)
+    }
+    expect(refused).toContain('fresh start pending')
+  })
+
+  // An agent-director ID may start with '-' or equal a clean_restart flag.
+  test.each([
+    ['a leading dash', handoffArgs('-abc'), '-abc'],
+    ['a leading double dash', handoffArgs('--abc'), '--abc'],
+    ['an equals sign', handoffArgs('-a=b'), '-a=b'],
+    ['the joined form', [OTHER_BOT, `${CLEAN_RESTART_FROM_AGENT_FLAG}=${sourceId}`], sourceId],
+    ['the joined form for the server flag', [OTHER_BOT, `${CLEAN_RESTART_FROM_AGENT_FLAG}=${CLEAN_RESTART_SERVER_FLAG}`], CLEAN_RESTART_SERVER_FLAG],
+    ['the joined form for the option itself', [OTHER_BOT, `${CLEAN_RESTART_FROM_AGENT_FLAG}=${CLEAN_RESTART_FROM_AGENT_FLAG}`], CLEAN_RESTART_FROM_AGENT_FLAG],
+    ['the joined form keeping later equals signs', [OTHER_BOT, `${CLEAN_RESTART_FROM_AGENT_FLAG}==x=`], '=x='],
+  ])('an agent ID given with %s reaches the Source lookup and the acknowledgement exactly', async (_label, args, id) => {
+    const bodies: string[] = []
+    const { b, calls } = handoffBundle({ overrides: {
+      // The real dial, so the POST body is the one a server reads.
+      dialNamedRestart: (port, key, from) => dialNamedRestart(port, key, (_options, respond) => {
+        const request = Object.assign(new EventEmitter(), { end(bytes: Buffer) {
+          bodies.push(bytes.toString())
+          const response = Object.assign(new EventEmitter(), { statusCode: 200 })
+          respond(response as unknown as IncomingMessage)
+          response.emit('data', JSON.stringify(ack(id)))
+          response.emit('end')
+        } })
+        return request as unknown as ClientRequest
+      }, from),
+    } })
+    const run = await restart(b, args)
+    expect(calls.getCalls.slice(0, 2)).toEqual([{ instance_id: otherId() }, { instance_id: id }])
+    expect(b.restartDials).toEqual([[23456, target.key, id, 0]])
+    expect(bodies.map(body => JSON.parse(body))).toEqual([{ persona: target.key, from_agent: id }])
+    expectDispatch(run, id, [...livePrecheck, `get:${id}`])
+  })
+
+  test.each(['check refusal', 'legacy answer'] as const)('%s reaches the terminal once when logging fails', async failure => {
+    const absent = failure === 'check refusal'
+    const { b } = handoffBundle({ source: absent ? errSpawnNotFound() : sourceRow(),
+      overrides: { dialNamedRestart: async () => answer({ ok: true, persona: target.key }) } })
+    const run = await restart(b, handoffArgs(), false)
+    expect(trace(b)).toEqual(withSource)
+    expect(b.exitCodes).toEqual([1])
+    expect(b.restartDials).toHaveLength(absent ? 0 : 1)
+    expect(run.log).toEqual([])
+    expect(run.terminal).toEqual(absent ? [handoffRefusalLine(target, { kind: 'source-absent' })]
+      : [CLEAN_RESTART_NAMED_BOTS_LINE, handoffRequestLine(target, sourceId), HANDOFF_NOT_SUPPORTED_LINE])
+  })
+
+  test('ordinary multi-bot restart cannot stop the first bot when the second ACK fails', async () => {
+    const b = bundle({
+      ...relaunchingRows().overrides,
+      dialNamedRestart: async (_port, key) => answer({ ok: key === target.key, persona: key }),
+    })
+    const run = await restart(b, [CALLER_BOT, OTHER_BOT])
+    expect(b.restartDials.map(([, key, id]) => [key, id])).toEqual([[target.key, undefined], [personaKey(CALLER_BOT), undefined]])
+    expectOnePrecheckEach(b, [otherId(), callerId()])
+    expect([b.stateReadCalls, b.pauseCalls, b.killCalls, listTimesOf(b)]).toEqual([[], [], [], []])
+    expect(run.terminal).toEqual([namedRestartNotAcknowledgedLine()])
+    expect(b.exitCodes).toEqual([1])
+  })
+
+  test.each([OPS_NAME, OPS_PERSONA.key])('handoff for %s sends and checks the applied key', async bot => {
+    const { b } = handoffBundle({ overrides: {
+      config: opsConfig(), dialNamedRestart: async () => answer({ ...ack(), persona: OPS_PERSONA.key }),
+    } })
+    const run = await restart(b, handoffArgs(sourceId, bot))
+    expect(b.restartDials).toEqual([[23456, OPS_PERSONA.key, sourceId, 0]])
+    expect(b.getCalls).toEqual([opsId(), sourceId, opsId(), opsId()])
+    expect(b.pauseCalls).toEqual([opsId()])
+    expect(b.killCalls).toEqual([])
+    expectResult(run, { completed: true, persona: OPS_PERSONA })
+    expect(run.log).toContain(handoffRequestLine(OPS_PERSONA, sourceId))
+    expect(b.exitCodes).toEqual([])
+  })
+
+  test('after handoff ACK a live poll protects the next life before the final get and lookup', async () => {
+    const { b } = handoffBundle({ overrides: { teardownRead: scripted(WAITING_ROW, NEXT_LIFE_PENDING_ROW, WAITING_ROW) } })
+    const run = await restart(b)
+    expectDispatch(run, sourceId, withSource)
+    expect(run.log).toContain(teardownNextLifeAfterPauseLine(target, TEARDOWN_POLL_FIRST_WAIT_MS))
+  })
+
+  test('after handoff ACK a failed teardown keeps the ordinary report and skips relaunch', async () => {
+    const error = errConfigMalformed()
+    const { b, files, requestId } = handoffBundle({ overrides: { directorPause: scripted<void>(thrown(error)) } })
+    files.set(currentLog(), record('accepted', requestId))
+    const run = await restart(b)
+    const failure = failedReport(CLI_COMMAND_CLEAN_RESTART, target, error, AD_ERROR_CLASS_CONFIG)
+    expect(trace(b)).toEqual([...withSource, originalGet, `pause:${otherId()}`, originalGet])
+    expectResult(run, { completed: false, failure, observation: { seenLive: false, outcome: evidence('accepted', requestId) } })
+    expect(run.log.filter(line => line === handoffRequestLine(target, sourceId))).toHaveLength(1)
+    expect(startupErrorEntries()).toEqual([failure.entry])
+    expect(b.exitCodes).toEqual([1])
+  })
+
+  test('after handoff ACK the ordinary deadline and exit 1 stand even if the final get shows late adoption', async () => {
+    const { b, files, requestId } = handoffBundle({ overrides: { teardownRead: scripted(WAITING_ROW, ENDED_ROW) } })
+    files.set(currentLog(), record('accepted', requestId))
+    const run = await restart(b)
+    const wait = cleanRestartRelaunchWaitMs(twoBots().session_restart_delay)
+    expect(b.getCalls).toEqual([otherId(), sourceId, otherId(), otherId()])
+    expect(b.pauseCalls).toEqual([otherId()])
+    expect(b.killCalls).toEqual([])
+    expect(b.statusCalls.every(id => id === otherId())).toBe(true)
+    expect(b.exitTimes).toEqual([callTimesOf(b, 'status', otherId())[1]! + wait])
+    expectResult(run, { completed: false, observation: { seenLive: false, outcome: evidence('accepted', requestId) } })
+    expect(b.exitCodes).toEqual([1])
+  })
+
+  // SR-7.8: the before/after comparison below is against the saved precheck,
+  // even when the intervening teardown get says exactly the opposite.
+  test.each<[string, Kind | undefined, boolean]>([
+    ['different', 'accepted', true],
+    ['different', 'failed', false],
+    ['different', 'not applied', false],
+    ['different', 'unknown', true],
+    ['different', undefined, true],
+    ['same', 'accepted', true],
+    ['same', 'failed', false],
+    ['same', 'not applied', false],
+    ['same', 'unknown', false],
+    ['same', undefined, false],
+  ])('saved Original and Source %s, outcome %p, completed and exits zero = %p', async (before, kind, completed) => {
+    const config = twoBots()
+    const originalSessionId = before === 'same' ? sourceSession : 'other-session'
+    const original = cannedGetResult({ session_id: originalSessionId }, requireSupportedPersona(config.personas[0]), homedir())
+    const intervening = { ...WAITING_ROW, session_id: before === 'same' ? 'other-session' : sourceSession }
+    const { b, files, requestId } = handoffBundle({ original, overrides: {
+      config, teardownRead: scripted<PrecheckRow>(intervening, ENDED_ROW, WAITING_ROW),
+    } })
+    if (kind) files.set(currentLog(), record(kind, requestId))
+    const outcome = kind && evidence(kind, requestId)
+    expectDispatch(await restart(b), sourceId, withSource, { completed, observation: { originalSessionId, outcome } })
+  })
+
+  test('after a precheck retry only the successful Original session counts for a repeated handoff', async () => {
+    const config = twoBots()
+    const original = cannedGetResult({ session_id: sourceSession }, requireSupportedPersona(config.personas[0]), homedir())
+    const { b } = handoffBundle({ overrides: {
+      config, directorGet: scripted<CliGetRow>(thrown(errCallTimeout('get')), original, sourceRow()),
+    } })
+    expectDispatch(await restart(b), sourceId, [originalGet, ...withSource], {
+      completed: false, observation: { originalSessionId: sourceSession },
+    })
+  })
+
+  test('absent Source and final sessions cannot prove adoption even with an accepted line', async () => {
+    const source = sourceRow()
+    Reflect.deleteProperty(source, 'session_id')
+    const { b, requestId, files } = handoffBundle({ source, overrides: { finalGet: scripted(WAITING_ROW) } })
+    files.set(currentLog(), record('accepted', requestId))
+    expectDispatch(await restart(b), sourceId, withSource, { completed: false, observation: {
+      sourceSessionId: undefined, final: { row: WAITING_ROW }, outcome: evidence('accepted', requestId),
+    } })
+  })
+
+  test.each<[string, CliGetRow | null, boolean]>([
+    ...[...AGENT_DIRECTOR_LIVE_STATES].filter(state => state !== AGENT_DIRECTOR_PENDING_STATE)
+      .map((state): [string, CliGetRow, boolean] => [state, { ...adopted, state }, true]),
+    ...[AGENT_DIRECTOR_PENDING_STATE, ...AGENT_DIRECTOR_DEAD_STATES, UNKNOWN_STATE]
+      .map((state): [string, CliGetRow, boolean] => [state, { ...adopted, state }, false]),
+    ['wrong session', { ...WAITING_ROW, session_id: 'unrelated' }, false],
+    ['empty session', { ...WAITING_ROW, session_id: '' }, false],
+    ['no session', WAITING_ROW, false],
+    ['null', null, false],
+    ['ErrSpawnNotFound', null, false],
+  ])('accepted does not replace the final Original get — %s', async (label, row, completed) => {
+    const finalGet = scripted<CliGetRow | null>(label === 'ErrSpawnNotFound' ? thrown(errSpawnNotFound()) : row)
+    const { b, requestId, files } = handoffBundle({ overrides: { finalGet } })
+    files.set(currentLog(), record('accepted', requestId))
+    expectDispatch(await restart(b), sourceId, withSource, {
+      completed, observation: { final: { row }, outcome: evidence('accepted', requestId) },
+    })
+  })
+
+  test.each(terminalGetErrors)('final Original get %s stops on that call, reports the class and never refuses', async (errorClass, make) => {
+    const error = make()
+    const failure = teardownErrorReportOf(error)
+    expect(failure.errorClass).toBe(errorClass)
+    const callMs = DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS
+    const { b, files, requestId } = handoffBundle({ overrides: { callMs, finalGet: scripted<CliGetRow>(thrown(error)) } })
+    files.set(currentLog(), record('accepted', requestId))
+    const line = expectDispatch(await restart(b), sourceId, withSource, {
+      completed: false, callMs, observation: { final: { failure }, outcome: evidence('accepted', requestId) },
+    })!
+    expect(line).toContain(errorClass)
+    expect(line).toContain(JSON.stringify(renderLogMessageText(failure.description)))
+    if (errorClass === AD_ERROR_CLASS_UNCLASSIFIED) expect(line).toContain(REDACTED_SENTINEL_TAIL)
+  })
+
+  test.each(['recovers', 'exhausted', 'then CONFIG'] as const)(
+    'final Original get at full configured cost — UNAVAILABLE %s, no trailing sleep', async scenario => {
+      const callMs = MIN_AGENT_DIRECTOR_CALL_TIMEOUT_MS
+      const config = twoBots({ agent_director_call_timeout_ms: callMs })
+      const tries = scenario === 'then CONFIG' ? 2 : PRECHECK_TRIES
+      const completed = scenario === 'recovers'
+      const last = scenario === 'then CONFIG' ? errConfigMalformed()
+        : Object.assign(errTmuxUnresponsive('get', untrusted('final')), { data: LEAK_SENTINEL })
+      const unavailable = Array.from({ length: tries - 1 }, () => thrown(errCallTimeout('get')))
+      const finalGet = scripted<CliGetRow>(...unavailable, completed ? adopted : thrown(last))
+      const { b, files, requestId } = handoffBundle({ overrides: { config, callMs, finalGet } })
+      files.set(currentLog(), record('accepted', requestId))
+      const run = await restart(b)
+      expect(b.initClientCalls).toEqual([callMs])
+      const final = completed ? { row: adopted } : { failure: teardownErrorReportOf(last) }
+      const line = expectDispatch(run, sourceId, withSource, {
+        completed, tries, callMs, observation: { final, outcome: evidence('accepted', requestId) },
+      })!
+      const start = callTimesOf(b, 'status', otherId()).at(-1)! + callMs
+      const elapsed = b.clock.now() - start
+      expect(elapsed).toBe(tries * callMs + (tries - 1) * PRECHECK_TRY_SPACING_MS)
+      expect(elapsed).toBeLessThanOrEqual(handoffGetBoundMs(callMs))
+      if (scenario === 'exhausted') {
+        expect(line).toContain(AD_ERROR_CLASS_UNAVAILABLE)
+        expect(line).toContain(REDACTED_SENTINEL_TAIL)
+        expect(line).not.toMatch(/[\r\n\u001b]| tail/)
+      }
+      if (scenario === 'then CONFIG') expect(line).toContain(AD_ERROR_CLASS_CONFIG)
+    },
+  )
+
+  test.each([false, 'write', 'reopen', 'throw', 'no writer'] as const)(
+    'one terminal result with unchanged exit when logging fails (initial open = false) — %p', async logging => {
+      for (const kind of ['accepted', 'failed'] as const) {
+        const { b, files, requestId } = handoffBundle()
+        files.set(currentLog(), record(kind, requestId))
+        const run = await restart(b, handoffArgs(), logging)
+        expectDispatch(run, sourceId, withSource, {
+          completed: kind === 'accepted', observation: { outcome: evidence(kind, requestId) },
+        })
+      }
+    },
+  )
+
+  type LogInput = Kind | 'wrong request' | 'malformed' | 'unreadable' | 'absent'
+  test.each<[string, LogInput, LogInput, Kind | undefined, boolean, boolean]>([
+    ['current acceptance wins', 'accepted', 'failed', 'accepted', false, true],
+    ['current failure wins', 'failed', 'accepted', 'failed', false, false],
+    ['wrong current request', 'wrong request', 'failed', 'failed', true, false],
+    ['malformed current', 'malformed', 'not applied', 'not applied', true, false],
+    ['no current file', 'absent', 'failed', 'failed', true, false],
+    ['current read fails', 'unreadable', 'accepted', 'accepted', true, true],
+    ['no matching ID', 'wrong request', 'wrong request', undefined, true, true],
+    ['neither readable', 'unreadable', 'unreadable', undefined, true, true],
+    ['rotation absent', 'malformed', 'absent', undefined, true, true],
+  ])('one lookup for this ACK — %s', async (_label, current, rotation, selected, rotated, completed) => {
+    const { b, files, requestId } = handoffBundle()
+    function supply(path: string, input: LogInput) {
+      switch (input) {
+        case 'absent': return
+        case 'wrong request': return files.set(path, record('failed', crypto.randomUUID()))
+        case 'malformed': return files.set(path, `${serverLine('accepted', requestId).slice(0, -1)}\n`)
+        case 'unreadable': return files.set(path, Object.assign(new Error(sentinelInMessage('read')), { data: LEAK_SENTINEL }))
+        default: return files.set(path, `ordinary progress\n${record(input, requestId)}more progress\n`)
+      }
+    }
+    supply(currentLog(), current)
+    supply(`${currentLog()}.1`, rotation)
+    files.set(`${currentLog()}.2`, record('failed', requestId))
+    const outcome = selected && evidence(selected, requestId)
+    expectDispatch(await restart(b), sourceId, withSource, { completed, rotated, observation: { outcome } })
+  })
+
+  test.each(['complete rotation', 'partial rotation'] as const)(
+    'ignore an unterminated action even when its prefix parses — %s', async rotation => {
+      const config = twoBots()
+      const original = cannedGetResult({ session_id: sourceSession }, requireSupportedPersona(config.personas[0]), homedir())
+      const { b, files, requestId } = handoffBundle({ original, overrides: { config } })
+      const binding = { ...handoffBindingFor(requestId, 0), requestId, fromAgent: sourceId }
+      const partial = handoffNotAppliedLine(target.key, binding, { action: 'spawned' }, 0).slice(0, -'pawned'.length)
+      // A nonempty action is valid in isolation. Only the file reader knows
+      // that a writer has yet to finish this record.
+      expect(parseHandoffOutcomeLine(partial, requestId)?.kind).toBe('not applied')
+      files.set(currentLog(), `${record('failed', crypto.randomUUID())}${partial}`)
+      const complete = rotation === 'complete rotation'
+      files.set(`${currentLog()}.1`, serverLine('accepted', requestId) + (complete ? '\r\n' : ''))
+      const outcome = complete ? evidence('accepted', requestId) : undefined
+      expectDispatch(await restart(b), sourceId, withSource, {
+        completed: complete, rotated: true, observation: { originalSessionId: sourceSession, outcome },
+      })
+    },
+  )
+
+  test('a repeated handoff cannot rely on a late line after a failed rotation read', async () => {
+    const config = twoBots()
+    const original = cannedGetResult({ session_id: sourceSession }, requireSupportedPersona(config.personas[0]), homedir())
+    const { b, files, requestId } = handoffBundle({ original, overrides: { config } })
+    files.set(`${currentLog()}.1`, () => {
+      files.set(currentLog(), record('accepted', requestId))
+      throw new Error(sentinelInMessage('rotation'))
+    })
+    expectDispatch(await restart(b), sourceId, withSource, { completed: false, observation: { originalSessionId: sourceSession } })
+    expect(files.has(currentLog())).toBe(true)
+  })
+
+  test('a matching line with unsanitized detail is quoted, redacted and capped again before both writes', async () => {
+    const { b, files, requestId } = handoffBundle()
+    const hostile = untrusted('quoted AD reason').replace(/\r\n/g, ' ')
+    const raw = serverLine('failed', requestId).replace('adoption refused', () => hostile)
+    const outcome = evidence('failed', requestId, raw)
+    expect(outcome.detail).toContain(LEAK_SENTINEL)
+    files.set(currentLog(), `${raw}\r\n`)
+    const line = expectDispatch(await restart(b), sourceId, withSource, { completed: false, observation: { outcome } })!
+    expect(line).toContain(JSON.stringify(renderLogMessageText(outcome.detail)))
+    expect(line).toContain(REDACTED_SENTINEL_TAIL)
+    expect(line).not.toMatch(/[\r\n\u001b]| tail/)
   })
 
   /** A status read error during the relaunch wait. */
@@ -3211,6 +4354,83 @@ describe('clean_restart — --server or the named bots', () => {
   /** The old life's `pending` row with its launch start, as read before the pause. */
   const OLD_PENDING_ROW: PrecheckRow = Object.freeze({ state: AGENT_DIRECTOR_PENDING_STATE, launch_started_at: SAMPLE_LAUNCH_START_DEFAULT })
   const KILL_SENT = (): KillCase['kills'] => [cannedKillResult(true)]
+
+  const afterKill = (reads: KillCase['reads'], tries = 1) => killCaseOverrides(BOTS_KILL_PATHS[0]![1](),
+    stops([...Array.from({ length: tries - 1 }, () => thrown(errTmuxUnresponsive(KILL_VERB))), ...KILL_SENT()],
+      [tries, tries - 1], reads))
+  type RestartVerdict = 'launched' | 'relaunched' | 'missed' | 'failed'
+  test.each<[string, () => Overrides, RestartVerdict]>([
+    ['already finished', () => ({ teardownRead: scripted(ENDED_ROW, WAITING_ROW) }), 'launched'],
+    ['no row', () => ({ teardownRead: scripted<PrecheckRow | null>(null, WAITING_ROW) }), 'launched'],
+    ['pause succeeded, next life', () => rowsAfterPause({ [otherId()]: [NEXT_LIFE_PENDING_ROW, WAITING_ROW] }), 'relaunched'],
+    ['pause refused', () => ({ directorPause: scripted<void>(thrown(errConfigMalformed())) }), 'failed'],
+    ['pause underway, launch changed', () => ({
+      teardownRead: scripted(OLD_PENDING_ROW, OLD_PENDING_ROW, NEXT_LIFE_PENDING_ROW, WAITING_ROW),
+      directorPause: scripted<void>(thrown(errSpawnNotPausable('pause', 'pause_in_progress'))),
+    }), 'relaunched'],
+    ['pause retries to the last slot', () => ({
+      teardownRead: scripted(WAITING_ROW, ENDED_ROW, WAITING_ROW),
+      directorPause: scripted<void>(...Array.from({ length: PRECHECK_TRIES - 1 }, () => thrown(errCallTimeout('pause'))), undefined),
+    }), 'relaunched'],
+    ['checked kill retries to the last slot', () => afterKill([
+      ...Array.from({ length: KILL_RETRY_TRIES - 1 }, () => WAITING_ROW), ENDED_ROW, WAITING_ROW,
+    ], KILL_RETRY_TRIES), 'relaunched'],
+    ['kill retry sees a changed launch', () => killCaseOverrides(BOTS_KILL_PATHS[0]![1](),
+      stops([thrown(errTmuxUnresponsive(KILL_VERB))], [1, 1], [NEXT_LIFE_PENDING_ROW])), 'relaunched'],
+    ['killed row stays stale live', () => afterKill([WAITING_ROW]), 'missed'],
+    ['killed row stale until finished', () => afterKill([WAITING_ROW, ENDED_ROW, WAITING_ROW]), 'relaunched'],
+    ['status failure then relaunch', () => rowsAfterPause({ [otherId()]: [ENDED_ROW, thrown(READ_ERROR), WAITING_ROW] }), 'relaunched'],
+    ['status failures to deadline', () => rowsAfterPause({ [otherId()]: [ENDED_ROW, thrown(READ_ERROR)] }), 'missed'],
+  ])('ACK with matching final session and acceptance preserves Named Restart — %s', async (_label, make, verdict) => {
+    const alerts: string[] = [], entries: StartupErrorEntry[] = []
+    // Both start from the same eligible precheck. Give each a fresh copy
+    // of the stop/wait script and keep the reference's alerts in memory.
+    const stopScript = () => {
+      const { directorGet: _precheck, ...stop } = make()
+      return stop
+    }
+    const reference = handoffBundle({ overrides: {
+      ...stopScript(),
+      dialNamedRestart: async (_port, key) => answer({ ok: true, persona: key }),
+      appendServerLogLine: line => { alerts.push(line); return { written: true } },
+      recordStartupErrorEntry: (classLabel, message) => { entries.push({ classLabel, message }) },
+    } })
+    const ordinary = await restart(reference.b, [OTHER_BOT])
+    const { b, files, requestId } = handoffBundle({ overrides: stopScript() })
+    files.set(currentLog(), record('accepted', requestId))
+    const run = await restart(b)
+    const completed = verdict === 'launched' || verdict === 'relaunched'
+    const failure = verdict === 'failed'
+      ? failedReport(CLI_COMMAND_CLEAN_RESTART, target, errConfigMalformed(), AD_ERROR_CLASS_CONFIG) : undefined
+    const result = expectResult(run, {
+      completed, failure, observation: { seenLive: completed, outcome: evidence('accepted', requestId) },
+    })
+    const common = (bundle: Bundle) => bundle.events.slice(bundle.events.indexOf('dialNamedRestart'))
+    expect(common(b)).toEqual([...common(ordinary.b), originalGet])
+    // Capture the reference's actual publication/exit time. The losing
+    // HTTP timeout can advance its fake clock after the command returns.
+    const ordinaryEnd = ordinary.timeline.at(-1)![1]
+    expect(b.directorCallTimes.slice(withSource.length)).toEqual([
+      ...ordinary.b.directorCallTimes.slice(livePrecheck.length), [originalGet, ordinaryEnd],
+    ])
+    expect(trace(b).slice(0, withSource.length)).toEqual(withSource)
+    expect(b.restartDials).toEqual([[23456, target.key, sourceId, 0]])
+    expect(b.stateReadCalls).toEqual(ordinary.b.stateReadCalls)
+    expect(b.directorCallTimes.filter(([call]) => call.endsWith(`:${callerId()}`))).toEqual([])
+    expect(b.exitCodes).toEqual(ordinary.b.exitCodes)
+    expect(b.exitTimes).toEqual(ordinary.b.exitTimes)
+    expect(b.killCalls.length).toBeLessThanOrEqual(KILL_RETRY_TRIES)
+    expect(b.pauseCalls.length).toBeLessThanOrEqual(PRECHECK_TRIES)
+    const waitMs = cleanRestartRelaunchWaitMs(twoBots().session_restart_delay)
+    const relaunch = verdict === 'launched' ? cleanRestartNotRunningLaunchedLine(target)
+      : verdict === 'missed' ? cleanRestartNotRelaunchedLine(target, waitMs) : cleanRestartRelaunchedLine(target)
+    expect(ordinary.terminal).toEqual(failure ? [...failure.lines, teardownNotStoppedLine(CLI_COMMAND_CLEAN_RESTART, 1)] : [relaunch])
+    expect(run.log.filter(l => l !== result && l !== handoffRequestLine(target, sourceId)))
+      .toEqual(ordinary.log.filter(l => l !== relaunch))
+    expect(alerts).toEqual(serverLogTexts(ordinaryEnd))
+    expect(entries).toEqual(startupErrorEntries())
+    assertNoLeak({ alerts, entries })
+  })
 
   test.each(BOTS_KILL_PATHS.flatMap(([path, overrides]) => ([
     ['the old life\'s live state, unchanged after the kill, until the wait runs out', () => stops(KILL_SENT(), [1, 0], [WAITING_ROW]), WAITING_ROW, false],
@@ -3493,6 +4713,22 @@ describe('createDirectorOps', () => {
 
   /** The ops that read a missing row as no row. */
   const NO_ROW_OPS: ReadonlySet<keyof DirectorOps> = new Set<keyof DirectorOps>(['directorGet', 'directorStatus'])
+
+  test.each(['waiting', 'ended', 'missing'] as const)('directorGet projects a %s row’s handoff facts from one get', async state => {
+    const calls = makeStubCallLog()
+    const row = cannedGetResult({ state, session_id: 'saved-session', busy_send: 'not_covered', notes: LEAK_SENTINEL },
+      requireSupportedPersona(opsConfig().personas[0]), homedir())
+    const client = makeStubClient({ ...calls, getResult: row })
+    const projected = await createDirectorOps(() => client as unknown as DirectorClient).directorGet(opsId())
+    const expected: CliGetRow = {
+      state, cwd: row.cwd, labels: row.labels, session_id: row.session_id, busy_send: row.busy_send,
+      liveness_note: row.liveness_note, launch_started_at: row.launch_started_at,
+    }
+    assertNoLeak({ projected, calls })
+    expect(projected).toStrictEqual(expected)
+    expect(calls.getCalls).toEqual([{ instance_id: opsId() }])
+    expect(stubCallCount(calls)).toBe(1)
+  })
 
   test.each(OPS.flatMap((op) => OP_ERRORS.map(([label, make, missingRow]) => [op, label, make, missingRow] as const)))(
     '%s when the Client throws %s: null for a missing row at get or status, else a rejection with the same value',
@@ -4092,9 +5328,13 @@ describe('precheck before anything is stopped', () => {
 
   // The CLI's clock is pinned under the kill's describe (Date.now and setTimeout only in realDeps) and its tries
   // under callWithCliTries. The stored-choice module is the server's alone too.
-  test('src/cli.ts imports nothing from the session manager, the conflict latch, the retired-key record module or the stored-choice module (static)', () => {
+  test('src/cli.ts imports resume blockers directly and no session manager, conflict latch, retired-key or stored-choice module (static)', () => {
     const code = stripComments(readFileSync(CLI_SOURCE, 'utf-8'))
     const banned = ['./session-manager.ts', './conflict-latch.ts', './retired-keys.ts', './channel-delivery.ts']
+    for (const name of ['compareRowToPersona', 'findCollisionResumeBlocker', 'findResumePointBlocker']) {
+      expect(importSource(code, name)).toBe('./resume-blockers.ts')
+    }
+    expect(code).not.toMatch(/\b(retiredKeyRecorded|ambiguityHold|unreportedResumeFallback)\b/)
     expect(importedSpecifiers(code).filter((s) => banned.includes(s))).toEqual([])
   })
 
@@ -6979,22 +8219,30 @@ const runActing = (run: (b: Bundle) => Promise<void>, b: Bundle): Promise<void> 
 
 describe('no CLI command writes the retired-key record', () => {
   /** What could build a store or write the record; typed against the module, so a rename fails the typecheck. */
-  const WRITING_NAMES: ReadonlyArray<keyof typeof RetiredKeysModule> = [
+  const WRITING_NAMES: ReadonlyArray<keyof typeof RetiredKeysModule | keyof RetiredKeysModule.RetiredKeyStore> = [
     'loadRetiredKeyStore',
     'readRetiredKeysAtStart',
     'serializeRetiredKeys',
+    'parseRetiredKeys',
+    'retiredKeysPath',
+    'RETIRED_KEYS_FILE_NAME',
+    'retiredReviewRecovery',
+    'restoreReviewedRetirement',
+    'putHandoffBinding',
+    'removeHandoffBinding',
+    'discardHandoffBindingsAtStart',
   ]
 
   /**
    * The record: the Ops persona's key with its mark set (its row, which the
    * stub reports live, would clear the entry on a server read), and
-   * a key with no mark. Answers the file's bytes.
+   * a key with no mark and a separate live handoff. Answers the file's bytes.
    */
   function seedRecord(): Uint8Array {
     writeRetiredKeysRecord(stateDir, {
       [personaKey(OPS_NAME)]: { cause: RETIRED_KEY_CAUSE_DESTRUCTIVE_MODIFY, mark: true },
       [personaKey('Retired Bot')]: { cause: RETIRED_KEY_CAUSE_REMOVED },
-    })
+    }, new Map([[personaKey('Live Bot'), handoffBindingFor('live', 0)]]))
     return new Uint8Array(readFileSync(retiredKeysPath(stateDir)))
   }
 
@@ -7010,10 +8258,13 @@ describe('no CLI command writes the retired-key record', () => {
     expectActed(acting, readsRows)
     const path = retiredKeysPath(stateDir)
     if (before === null) expect(existsSync(path)).toBe(false)
-    else expect(new Uint8Array(readFileSync(path)) as Uint8Array).toEqual(before)
+    else {
+      assertNoLeak(writtenFile(path))
+      expect(new Uint8Array(readFileSync(path)) as Uint8Array).toEqual(before)
+    }
   })
 
-  test('src/cli.ts names no store factory, start read or serialiser of the record module, so it imports none (static)', () => {
+  test('src/cli.ts names no retired-key loader, file, serializer, recovery writer or handoff mutation (static)', () => {
     const code = stripComments(readFileSync(CLI_SOURCE, 'utf-8'))
     for (const name of WRITING_NAMES) expect([name, indicesOf(new RegExp(`\\b${name}\\b`, 'g'), code)]).toEqual([name, []])
   })
@@ -7115,7 +8366,8 @@ function usageEntries(output: string): {
       section = line.match(/^(\S+) flags:\s*$/)?.[1]
       continue
     }
-    const name = line.match(/^\s+(\S+)/)?.[1]
+    // A joined flag entry (`--from-agent=<agent id>`) is named up to its `=`.
+    const name = line.match(/^\s+([^\s=]+=?)/)?.[1]
     if (name === undefined) continue // a blank line
     const isFlag = name.startsWith('-')
     if (section === undefined && !isFlag) listed.push(name)
@@ -7171,7 +8423,7 @@ describe('unknown subcommand', () => {
     expect(reloadTermsIn(output)).toEqual([])
   })
 
-  test('no arguments exits non-zero with usage listing exactly start, stop, clean_restart, credentials, clear-latch and abandon-message (with line), and only --stop-bots under stop and --server under clean_restart, with no reload wording', () => {
+  test('no arguments exits non-zero with exactly the public commands and flags in order, with no reload wording', () => {
     const result = runCli([])
 
     expect(result.status).not.toBe(0)
@@ -7181,15 +8433,28 @@ describe('unknown subcommand', () => {
     const usage = usageEntries(result.output)
     expect(usage.synopsis.sort()).toEqual(['abandon-message', 'clean_restart', 'clear-latch', 'credentials', 'start', 'stop'])
     expect(usage.listed.sort()).toEqual(['abandon-message', 'clean_restart', 'clear-latch', 'credentials', 'start', 'stop'])
-    expect(usage.flags).toEqual({ stop: ['--stop-bots'], clean_restart: [CLEAN_RESTART_SERVER_FLAG] })
+    expect(usage.flags).toEqual({
+      stop: ['--stop-bots'],
+      clean_restart: [CLEAN_RESTART_SERVER_FLAG, CLEAN_RESTART_FROM_AGENT_FLAG, `${CLEAN_RESTART_FROM_AGENT_FLAG}=`],
+    })
     expect(usage.unexpected).toEqual([])
-    // The second --server is the warning line's.
-    expect(usage.allFlags).toEqual(['--stop-bots', CLEAN_RESTART_SERVER_FLAG, CLEAN_RESTART_SERVER_FLAG])
+    // The second --from-agent is the joined spelling's; the second --server is the warning line's.
+    expect(usage.allFlags).toEqual([
+      '--stop-bots',
+      CLEAN_RESTART_SERVER_FLAG,
+      CLEAN_RESTART_FROM_AGENT_FLAG,
+      CLEAN_RESTART_FROM_AGENT_FLAG,
+      CLEAN_RESTART_SERVER_FLAG,
+    ])
     expect(reloadTermsIn(result.output)).toEqual([])
-    // clean_restart's two forms: the named bots in its entry, --server under its flags, then the warning naming both, last.
+    // Named bots in the entry, both options in order, then the warning last.
     expect(CLI_USAGE_LINES.filter((line) => /^\s+clean_restart\s+<bot name or key> \[<bot name or key>…\]: /.test(line))).toHaveLength(1)
     const flagsAt = CLI_USAGE_LINES.indexOf('clean_restart flags:')
     expect(CLI_USAGE_LINES[flagsAt + 1]).toStartWith(`  ${CLEAN_RESTART_SERVER_FLAG} `)
+    expect(CLI_USAGE_LINES[flagsAt + 2]).toStartWith(`  ${CLEAN_RESTART_FROM_AGENT_FLAG} <agent id>  After exactly one bot name or key:`)
+    expect(CLI_USAGE_LINES[flagsAt + 3]).toBe(
+      `  ${CLEAN_RESTART_FROM_AGENT_FLAG}=<agent id>  The same, for any ID, including one equal to a clean_restart flag`,
+    )
     const warning = CLI_USAGE_LINES.at(-1)!
     expect(warning).toStartWith('Warning: ')
     expect(warning).toContain(`clean_restart ${CLEAN_RESTART_SERVER_FLAG} run from a bot`)

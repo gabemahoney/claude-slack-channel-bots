@@ -32,6 +32,7 @@ import {
   type PersonaConfigFs,
 } from '../src/config.ts'
 import { LATCH_CASE_CONFLICTING_LABELS, latchRowStateRead, REFUSED_OPERATION_BRING_UP } from '../src/conflict-latch.ts'
+import { isHandoffBindingInWindow, type HandoffDiscard } from '../src/handoff-binding.ts'
 import { AGENT_DIRECTOR_DEAD_STATES, AGENT_DIRECTOR_LIVE_STATES, AGENT_DIRECTOR_PENDING_STATE } from '../src/liveness-reading.ts'
 import { errnoSuffix } from '../src/persona-credentials.ts'
 import { personaInstanceId, renderPersonaRef } from '../src/persona-identity.ts'
@@ -47,6 +48,7 @@ import {
   RETIRED_KEY_WRITTEN_MARK_CLEARED,
   RETIRED_KEYS_FILE_NAME,
   RETIRED_KEYS_FORMAT_VERSION,
+  RETIRED_KEYS_HANDOFF_FORMAT_VERSION,
   RETIRED_KEYS_LOG_PREFIX,
   RETIRED_KEYS_NOT_RECORDED,
   RETIRED_KEYS_REMOVED,
@@ -54,7 +56,14 @@ import {
   RETIRED_KEYS_UNREADABLE_LABEL,
   RETIRED_KEYS_WRITE_FAILED,
   RETIRED_KEYS_WRITTEN,
+  restoreReviewedRetirement,
+  retiredReviewRecovery,
   retiredKeysCannotClearLine,
+  retiredKeysCannotDiscardHandoffsAtStartLine,
+  retiredKeysCannotPutHandoffLine,
+  retiredKeysCannotRemoveHandoffLine,
+  retiredKeysHandoffsCarriedLine,
+  validateRetiredReviewRecovery,
   retiredKeysCannotMarkLine,
   retiredKeysCannotRecordLine,
   retiredKeysCannotRestoreEmptyLine,
@@ -96,7 +105,7 @@ import {
   NO_LAUNCH_START_FORMS,
   type LaunchStartReadShape,
 } from './test-helpers/conflict-cases.ts'
-import { assertNoLeak, BOT_TOKEN_PREFIX, fakeToken, writtenFile } from './test-helpers/credentials.ts'
+import { assertNoLeak, BOT_TOKEN_PREFIX, fakeToken, sentinelInMessage, writtenFile } from './test-helpers/credentials.ts'
 import { createFakeClock, type FakeClock } from './test-helpers/fake-clock.ts'
 import { makeFifo, mkfifoAvailable } from './test-helpers/fifo.ts'
 import { hostSafeChildEnv, osTempDir } from './test-helpers/host-safe-env.ts'
@@ -117,6 +126,8 @@ import {
   type TimedLaunchOptions
 } from './test-helpers/recovery-harness.ts'
 import {
+  handoffBindingFor,
+  readHandoffBindings,
   readRetiredKeysRecord,
   retiredKeysRecordOf,
   RFC3339_UTC,
@@ -139,8 +150,11 @@ let dir: string
 /** The startup-errors log directory (`recordStartupError`'s `logDir`). */
 let logDir: string
 let savedStateDirEnv: string | undefined
+/** Keep each reopened store's outputs, including attempts that never reached disk. */
+let storeOutputs: Pick<Rig, 'logs' | 'writes' | 'removes'>[]
 
 beforeEach(() => {
+  storeOutputs = []
   root = mkdtempSync(join(tmpdir(), 'cscb-retired-keys-'))
   dir = join(root, 'state')
   logDir = join(root, 'logs')
@@ -149,9 +163,16 @@ beforeEach(() => {
 })
 
 afterEach(() => {
-  if (savedStateDirEnv === undefined) delete process.env['SLACK_STATE_DIR']
-  else process.env['SLACK_STATE_DIR'] = savedStateDirEnv
-  rmSync(root, { recursive: true, force: true })
+  try {
+    // Refusal cases can put hostile input or a FIFO in dir. Only store writers
+    // produce output there. An unlink can leave just the attempted images.
+    const files = storeOutputs.some(({ writes }) => writes.length > 0) ? writtenFile(dir) : undefined
+    assertNoLeak({ storeOutputs, files })
+  } finally {
+    if (savedStateDirEnv === undefined) delete process.env['SLACK_STATE_DIR']
+    else process.env['SLACK_STATE_DIR'] = savedStateDirEnv
+    rmSync(root, { recursive: true, force: true })
+  }
 })
 
 /** An errno-style error, as `node:fs` throws. */
@@ -224,6 +245,7 @@ function openStore(opts: { write?: RetiredKeysWriter; clock?: FakeClock } = {}):
     removeFails: undefined,
     stamp: () => new Date(clock.now()).toISOString(),
   }
+  storeOutputs.push({ logs: rig.logs, writes: rig.writes, removes: rig.removes })
   const loaded = loadRetiredKeyStore(dir, {
     log: (line) => rig.logs.push(line),
     now: () => clock.now(),
@@ -260,6 +282,7 @@ const SEED: Readonly<Record<string, RetiredKeySeed>> = {
 
 describe('the record\'s fixed values', () => {
   test('pin: the file name, the format version, the three causes in the format\'s order and the startup-errors class', () => {
+    expect(RETIRED_KEYS_HANDOFF_FORMAT_VERSION).toBe(2)
     expect([RETIRED_KEYS_FILE_NAME, RETIRED_KEYS_FORMAT_VERSION, [...RETIRED_KEY_CAUSES], RETIRED_KEYS_UNREADABLE_LABEL]).toEqual([
       'retired-keys.json',
       1,
@@ -312,6 +335,61 @@ describe('where the record lives', () => {
 // ---------------------------------------------------------------------------
 
 describe('the record\'s format and round trip', () => {
+  test('wire bytes pin sorted keys, marks, unusual names, UTF-8, millisecond payloads and the final newline', () => {
+    const seeds: Record<string, RetiredKeySeed> = {
+      'é !': { cause: RETIRED_KEY_CAUSE_REMOVED },
+      ['__proto__']: { cause: RETIRED_KEY_CAUSE_DESTRUCTIVE_MODIFY, mark: true },
+    }
+    const record = retiredKeysRecordOf(seeds)
+    const handoffs = new Map([
+      ['z', handoffBindingFor('z', START_MS + 123, 317)],
+      ['constructor', handoffBindingFor('λ', START_MS + 9, 1)],
+    ])
+    const keys = `  "keys": {
+    "__proto__": {
+      "retired_at": "2026-05-24T12:00:00.000Z",
+      "cause": "destructive-modify",
+      "new_life_begun_at": "2026-05-24T12:05:00.000Z"
+    },
+    "é !": {
+      "retired_at": "2026-05-24T12:00:00.000Z",
+      "cause": "removed",
+      "new_life_begun_at": null
+    }
+  }`
+    const v1 = new TextEncoder().encode('{\n  "version": 1,\n' + keys + '\n}\n')
+    const v2 = new TextEncoder().encode('{\n  "version": 2,\n' + keys + `,
+  "handoffs": {
+    "constructor": {
+      "from_agent": "agent-λ",
+      "request_id": "request-λ",
+      "acknowledged_at": "2026-10-02T09:30:00.009Z",
+      "window_ms": 1
+    },
+    "z": {
+      "from_agent": "agent-z",
+      "request_id": "request-z",
+      "acknowledged_at": "2026-10-02T09:30:00.123Z",
+      "window_ms": 317
+    }
+  }
+}
+`)
+    expect(serializeRetiredKeys(record)).toEqual(v1)
+    expect(serializeRetiredKeys(record, new Map())).toEqual(v1)
+    expect(readHandoffBindings(dir)).toBeNull()
+    writeRetiredKeysRecord(dir, seeds, handoffs)
+    expect(fileBytes()).toEqual(v2)
+    expect(parseRetiredKeys(v2)).toEqual({ ok: true, record, handoffs })
+    expect(readRetiredKeysRecord(dir)).toEqual(record)
+    expect(readHandoffBindings(dir)).toEqual(handoffs)
+    const { store, writes } = openStore()
+    for (const [key, binding] of handoffs) expect(store.handoffBinding(key)).toEqual(binding)
+    expect(store.snapshot().entries).toEqual(record)
+    expect(writes).toEqual([])
+    assertNoLeak(writtenFile(dir))
+  })
+
   test('the parser reads back exactly what the serialiser writes: every cause, a mark and none, and keys that are no persona key', () => {
     const record = retiredKeysRecordOf({
       ...Object.fromEntries(RETIRED_KEY_CAUSES.map((cause) => [`key-${cause}`, { cause }])),
@@ -319,8 +397,8 @@ describe('the record\'s format and round trip', () => {
       ['__proto__']: { cause: RETIRED_KEY_CAUSE_REMOVED },
     })
     const parsed = parseRetiredKeys(serializeRetiredKeys(record))
-    expect(parsed).toEqual({ ok: true, record })
-    expect(parseRetiredKeys(serializeRetiredKeys(new Map()))).toEqual({ ok: true, record: new Map() })
+    expect(parsed).toEqual({ ok: true, record, handoffs: new Map() })
+    expect(parseRetiredKeys(serializeRetiredKeys(new Map()))).toEqual({ ok: true, record: new Map(), handoffs: new Map() })
   })
 
   test('the store\'s record, mark and clear read back through a fresh store and the helper: version 1, the clock\'s RFC 3339 UTC times, a new key unmarked', async () => {
@@ -390,6 +468,7 @@ describe('the record\'s format and round trip', () => {
       const path = retiredKeysPath(refused)
       const existed = existsSync(path)
       expect(() => writeRetiredKeysRecord(refused, SEED)).toThrow(writeRetiredKeysRecord.name)
+      expect(() => writeRetiredKeysRecord(refused, SEED, new Map([['p', handoffBindingFor('p', START_MS)]]))).toThrow(writeRetiredKeysRecord.name)
       expect(existsSync(path)).toBe(existed)
     }
   })
@@ -401,13 +480,16 @@ describe('the record\'s format and round trip', () => {
     const parsed = parseRetiredKeys(truncated)
     if (parsed.ok) throw new Error('the truncated record parsed')
     const refused = thrownBy(() => readRetiredKeysRecord(dir))
+    assertNoLeak({ parsed, refused })
     expect(refused.message).toContain(readRetiredKeysRecord.name)
     expect(refused.message).toContain(path)
     expect(refused.message).toContain(parsed.problem)
 
     rmSync(path)
     mkdirSync(path)
-    expect(thrownBy(() => readRetiredKeysRecord(dir)).code).toBe('EISDIR')
+    const unreadable = thrownBy(() => readRetiredKeysRecord(dir))
+    assertNoLeak(unreadable)
+    expect(unreadable.code).toBe('EISDIR')
   })
 })
 
@@ -515,7 +597,7 @@ describe('record, mark and clear', () => {
     }
     expectWithWriteDetail(rig.logs[2]!, (detail) => retiredKeysCannotClearLine('gamma', fileOf(rig), undefined, detail), failure)
 
-    const loaded = loadRetiredKeyStore(dir, { log: () => { throw new Error('log down') } })
+    const loaded = loadRetiredKeyStore(dir, { log: line => { rig.logs.push(line); throw new Error('log down') } })
     expect(loaded.kind).toBe('loaded')
     if (loaded.kind === 'loaded') expect(loaded.store.clear('gamma')).toBe(RETIRED_KEYS_WRITTEN)
   })
@@ -558,7 +640,7 @@ describe('restore puts back the record held before a batch', () => {
     expect(outcome).toBe(RETIRED_KEYS_WRITTEN)
     expect(rig.store.isMarked('alpha')).toBe(false)
 
-    expect(rig.store.restore(snapshot)).toBe(RETIRED_KEYS_WRITTEN)
+    expect(rig.store.restore(snapshot)).toEqual({ outcome: RETIRED_KEYS_WRITTEN, removedHandoffs: [] })
 
     expect(fileBytes()).toEqual(before)
     expect(rig.store.snapshot().entries).toEqual(retiredKeysRecordOf(SEED))
@@ -573,7 +655,7 @@ describe('restore puts back the record held before a batch', () => {
     const rig = openStore()
     const { snapshot } = rig.store.record([{ key: 'alpha', cause: RETIRED_KEY_CAUSE_REMOVED }])
 
-    expect(rig.store.restore(snapshot)).toBe(RETIRED_KEYS_REMOVED)
+    expect(rig.store.restore(snapshot)).toEqual({ outcome: RETIRED_KEYS_REMOVED, removedHandoffs: [] })
 
     expect(readdirSync(dir)).toEqual([])
     expect(rig.store.keys()).toEqual([])
@@ -584,7 +666,7 @@ describe('restore puts back the record held before a batch', () => {
     const { snapshot } = rig.store.record([{ key: 'alpha', cause: RETIRED_KEY_CAUSE_REMOVED }])
     rig.removeFails = errnoError('EACCES')
 
-    expect(rig.store.restore(snapshot)).toBe(RETIRED_KEYS_WRITTEN)
+    expect(rig.store.restore(snapshot)).toEqual({ outcome: RETIRED_KEYS_WRITTEN, removedHandoffs: [] })
 
     expect(readRetiredKeysRecord(dir)).toEqual(new Map())
     expect(rig.store.keys()).toEqual([])
@@ -636,7 +718,7 @@ describe('restore puts back the record held before a batch', () => {
     rig.removeFails = errnoError('EACCES')
     rig.writeFails = errnoError('EIO')
 
-    expect(rig.store.restore(snapshot)).toBe(RETIRED_KEYS_WRITE_FAILED)
+    expect(rig.store.restore(snapshot)).toEqual({ outcome: RETIRED_KEYS_WRITE_FAILED, removedHandoffs: [] })
 
     expect(rig.store.isRecorded('alpha')).toBe(true)
     expect(fileBytes()).toEqual(written)
@@ -656,7 +738,7 @@ describe('restore puts back the record held before a batch', () => {
 
     const { outcome, snapshot } = rig.store.record([{ key: 'gamma', cause: RETIRED_KEY_CAUSE_REMOVED }])
     expect(outcome).toBe(RETIRED_KEYS_WRITTEN)
-    expect(rig.store.restore(snapshot)).toBe(RETIRED_KEYS_WRITTEN)
+    expect(rig.store.restore(snapshot)).toEqual({ outcome: RETIRED_KEYS_WRITTEN, removedHandoffs: [] })
 
     const expected = new Map<string, RetiredKeyEntry>([
       ['beta', { retiredAt: SAMPLE_RETIRED_AT, cause: RETIRED_KEY_CAUSE_REMOVED, newLifeBegunAt: markedAt }],
@@ -683,19 +765,21 @@ function unreadableEntry(path: string, problem: string): StartupEntry {
 
 /** The start read over `dir`, recording through the real `recordStartupError` into the temp `logDir`. */
 function startRead(readFs?: Partial<PersonaConfigFs>, logs: string[] = []) {
-  return readRetiredKeysAtStart(dir, {
+  const outcome = readRetiredKeysAtStart(dir, {
     log: (line) => logs.push(line),
     readFs,
     recordStartupError: (classLabel, message) => recordStartupError(classLabel, message, undefined, { logDir }),
   })
+  assertNoLeak({ outcome, logs, entries: outcome.kind === 'refused' ? writtenFile(logDir) : undefined })
+  return outcome
 }
 
 /** The seed's bytes, as the serialiser writes them. */
 const seededBytes = (): Uint8Array => serializeRetiredKeys(retiredKeysRecordOf(SEED))
 
 /** The seed's serialised record, parsed, altered by `alter` (which may return a replacement) and written back as JSON. */
-function altered(alter: (doc: Record<string, any>) => unknown): Uint8Array {
-  const doc = JSON.parse(new TextDecoder().decode(seededBytes()))
+function altered(alter: (doc: Record<string, any>) => unknown, seed = seededBytes()): Uint8Array {
+  const doc = JSON.parse(new TextDecoder().decode(seed))
   const out = alter(doc)
   return new TextEncoder().encode(JSON.stringify(out === undefined ? doc : out))
 }
@@ -708,7 +792,10 @@ describe('the start read', () => {
     const logs: string[] = []
     const outcome = startRead(undefined, logs)
     expect(outcome.kind).toBe('loaded')
-    if (outcome.kind === 'loaded') expect(outcome.store.keys()).toEqual([])
+    if (outcome.kind === 'loaded') {
+      expect(outcome.store.keys()).toEqual([])
+      expect(outcome.store.handoffBinding('missing')).toBeUndefined()
+    }
     expect(readdirSync(dir)).toEqual([])
     expect(startupEntries()).toEqual([])
     expect(logs).toEqual([])
@@ -747,6 +834,7 @@ describe('the start read', () => {
     const parsed = parseRetiredKeys(bytes)
 
     // `beta` is the seed's second key, and the problem names an entry by its position.
+    assertNoLeak(parsed)
     expect(parsed).toEqual({ ok: false, problem: `is invalid: entry 2 of \`keys\` has a \`cause\` that is not one of ${causes}` })
     const path = retiredKeysPath(dir)
     writeFileSync(path, bytes)
@@ -765,7 +853,7 @@ describe('the start read', () => {
     ['a byte order mark', () => prefixed([0xef, 0xbb, 0xbf], seededBytes())],
     ['a top level that is not an object', () => altered((doc) => [doc])],
     ['no version', () => altered((doc) => { delete doc.version })],
-    ['a version other than 1', () => altered((doc) => { doc.version = RETIRED_KEYS_FORMAT_VERSION + 1 })],
+    ['an unsupported version', () => altered((doc) => { doc.version = RETIRED_KEYS_HANDOFF_FORMAT_VERSION + 1 })],
     ['a version given as a string', () => altered((doc) => { doc.version = String(doc.version) })],
     ['no keys', () => altered((doc) => { delete doc.keys })],
     ['keys that are an array', () => altered((doc) => { doc.keys = Object.values(doc.keys) })],
@@ -783,15 +871,69 @@ describe('the start read', () => {
     ['an empty key', () => altered((doc) => { doc.keys[''] = doc.keys.beta })],
   ]
 
+  const mixed = () => serializeRetiredKeys(retiredKeysRecordOf(SEED), new Map([
+    ['first', handoffBindingFor('first', START_MS)], ['live', handoffBindingFor('live', START_MS)],
+  ]))
+  const invalidImages: Array<[string, (doc: Record<string, any>) => void]> = [
+    ['v1 with a handoffs section', doc => { doc.version = RETIRED_KEYS_FORMAT_VERSION }],
+    ['v2 with no handoffs', doc => { delete doc.handoffs }],
+    ['v2 with no keys', doc => { delete doc.keys }],
+    ['v2 with null keys', doc => { doc.keys = null }],
+    ['v2 with a malformed retirement', doc => { doc.keys.alpha.cause = null }],
+    ['v2 with an unknown field', doc => { doc[sentinelInMessage('unknown')] = 1 }],
+    ['null section', doc => { doc.handoffs = null }],
+    ['array section', doc => { doc.handoffs = [] }],
+    ['empty handoff key', doc => { doc.handoffs[''] = doc.handoffs.live }],
+    ['a marked retirement in both sections', doc => { doc.handoffs.alpha = doc.handoffs.live }],
+    ['an unmarked retirement in both sections', doc => { doc.handoffs.beta = doc.handoffs.live }],
+    ['null binding', doc => { doc.handoffs.live = null }],
+    ['array binding', doc => { doc.handoffs.live = [] }],
+    ['unknown binding field', doc => { doc.handoffs.live[sentinelInMessage('field')] = 1 }],
+    ['hostile key and IDs', doc => {
+      doc.handoffs[sentinelInMessage('key')] = {
+        ...doc.handoffs.live, from_agent: sentinelInMessage('agent'), request_id: sentinelInMessage('request'), window_ms: 0,
+      }
+    }],
+  ]
+  for (const [field, values] of Object.entries({
+    from_agent: ['', 3], request_id: ['', false],
+    acknowledged_at: ['', 1, '2026-02-29T00:00:00Z', '2026-01-01T00:00:00+00:00'],
+    window_ms: ['42', 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1],
+  })) {
+    invalidImages.push(['missing ' + field, doc => { delete doc.handoffs.live[field] }])
+    for (const value of [null, ...values]) {
+      invalidImages.push([field + ' = ' + JSON.stringify(value), doc => { doc.handoffs.live[field] = value }])
+    }
+  }
+  for (const [label, change] of invalidImages) MALFORMED.push([label, () => altered(change, mixed())])
+  MALFORMED.push(['v2 invalid UTF-8', () => prefixed([0xff], mixed())], ['v2 BOM', () => prefixed([0xef, 0xbb, 0xbf], mixed())])
+
+  test('empty v2 is accepted verbatim until a successful write normalizes to v1', () => {
+    const bytes = altered(doc => { doc.handoffs = {} }, mixed())
+    writeFileSync(retiredKeysPath(dir), bytes)
+    const rig = openStore()
+    expect(readHandoffBindings(dir)).toEqual(new Map())
+    expect(rig.store.discardHandoffBindingsAtStart(new Set(), START_MS)).toEqual({ outcome: 'unchanged', discarded: [] })
+    expect(rig.writes).toEqual([])
+    rig.writeFails = errnoError('EIO')
+    expect(rig.store.clear('alpha')).toBe(RETIRED_KEYS_WRITE_FAILED)
+    expect(fileBytes()).toEqual(bytes)
+    rig.writeFails = undefined
+    expect(rig.store.clear('alpha')).toBe(RETIRED_KEYS_WRITTEN)
+    expect(fileBytes()).toEqual(serializeRetiredKeys(retiredKeysRecordOf({ beta: SEED.beta! })))
+    assertNoLeak({ logs: rig.logs, writes: rig.writes, files: writtenFile(dir) })
+  })
+
   test.each(MALFORMED)('%s: refused with exactly one retired-keys-unreadable entry whose text is the builder\'s, and no store', (_label, build) => {
     const bytes = build()
     const parsed = parseRetiredKeys(bytes)
+    assertNoLeak(parsed)
     expect(parsed.ok).toBe(false)
     const path = retiredKeysPath(dir)
     writeFileSync(path, bytes)
     const logs: string[] = []
-
-    expect(startRead(undefined, logs)).toEqual({ kind: 'refused', path })
+    const outcome = startRead(undefined, logs)
+    expect(outcome).toEqual({ kind: 'refused', path })
 
     expect(startupEntries()).toEqual([unreadableEntry(path, (parsed as { problem: string }).problem)])
     expect(logs).toEqual([])
@@ -810,8 +952,10 @@ describe('the start read', () => {
     if (!existsSync(retiredKeysPath(dir))) writeRetiredKeysRecord(dir, SEED)
     const path = retiredKeysPath(dir)
 
-    expect(startRead(readFs)).toEqual({ kind: 'refused', path })
-
+    const logs: string[] = []
+    const outcome = startRead(readFs, logs)
+    expect(outcome).toEqual({ kind: 'refused', path })
+    expect(logs).toEqual([])
     expect(startupEntries()).toEqual([unreadableEntry(path, configReadFailurePredicate(code))])
   })
 
@@ -832,9 +976,9 @@ describe('the start read', () => {
     const modulePath = join(import.meta.dir, '..', 'src', 'retired-keys.ts')
     const script = `
       const mod = await import(${JSON.stringify(modulePath)})
-      const entries = []
-      const outcome = mod.readRetiredKeysAtStart(${JSON.stringify(dir)}, { log: () => {}, recordStartupError: (c, m) => entries.push([c, m]) })
-      console.log(JSON.stringify({ outcome, entries }))
+      const entries = [], logs = []
+      const outcome = mod.readRetiredKeysAtStart(${JSON.stringify(dir)}, { log: line => logs.push(line), recordStartupError: (c, m) => entries.push([c, m]) })
+      console.log(JSON.stringify({ outcome, entries, logs }))
     `
     const child = spawnSync(process.execPath, ['-e', script], {
       timeout: 10_000,
@@ -842,9 +986,12 @@ describe('the start read', () => {
       env: hostSafeChildEnv(home, { tools: [], extras: { SLACK_STATE_DIR: join(home, 'state') } }),
     })
 
+    assertNoLeak({ stdout: child.stdout, stderr: child.stderr, error: child.error })
     expect(child.signal).toBeNull()
+    expect(child.status).toBe(0)
     expect(JSON.parse(child.stdout.trim())).toEqual({
       outcome: { kind: 'refused', path },
+      logs: [],
       entries: [[RETIRED_KEYS_UNREADABLE_LABEL, retiredKeysUnreadableMessage(path, configReadFailurePredicate(CONFIG_NOT_REGULAR_FILE_CODE))]],
     })
   }, 15_000)
@@ -860,11 +1007,9 @@ describe('the start read', () => {
     ['an invalid entry whose key is a token', () => altered((doc) => { doc.keys[fakeToken(BOT_TOKEN_PREFIX, 'key')] = doc.keys.alpha.cause })],
   ])('%s: the entry, the outcome and the log carry no file content', (_label, build) => {
     writeFileSync(retiredKeysPath(dir), build())
-    const logs: string[] = []
-    const outcome = startRead(undefined, logs)
+    const outcome = startRead()
     expect(outcome.kind).toBe('refused')
     expect(startupEntries()).toHaveLength(1)
-    assertNoLeak({ outcome, logs, entries: writtenFile(logDir) })
   })
 })
 
@@ -907,6 +1052,386 @@ function failingAt(step: Step): DurableWriteFs {
     unlinkSync: (path) => unlinkSync(path),
   }
 }
+
+/** Include all attempts, even bytes refused by the writer, alongside the durable result. */
+function checkBindingOutputs(rig: Rig, results: unknown): void {
+  assertNoLeak({ results, logs: rig.logs, writes: rig.writes, files: writtenFile(dir) })
+}
+
+describe('one-shot handoff bindings', () => {
+  test('the stored window is half-open down to the millisecond, and time alone never spends it', async () => {
+    const ack = START_MS + 137
+    const binding = handoffBindingFor('short', ack, 23)
+    const { clock, store, writes, logs } = openStore()
+    expect(store.putHandoffBinding('p', binding)).toEqual({ outcome: 'written', previous: undefined })
+    const before = fileBytes()
+    for (const [at, open] of [[ack - 1, false], [ack, true], [ack + 22, true], [ack + 23, false], [ack + 24, false]] as const) {
+      await clock.advanceTo(at)
+      expect(isHandoffBindingInWindow(store.handoffBinding('p')!, clock.now())).toBe(open)
+    }
+    expect(isHandoffBindingInWindow(binding, ack - 1)).toBe(false)
+    expect(isHandoffBindingInWindow(binding, NaN)).toBe(false)
+    for (const acknowledgedAt of ['bad', '2016-12-31T23:59:60Z']) {
+      expect(isHandoffBindingInWindow({ ...binding, acknowledgedAt }, Date.UTC(2017, 0))).toBe(false)
+    }
+    expect(clock.pending()).toEqual([])
+    expect(writes).toHaveLength(1)
+    expect(fileBytes()).toEqual(before)
+    expect(openStore().store.handoffBinding('p')).toEqual(binding)
+    expect(logs).toEqual([])
+    assertNoLeak({ logs, writes, files: writtenFile(dir) })
+  })
+
+  test('a put snapshots the payload, a committed replacement returns it, and a stale removal cannot spend the replacement', () => {
+    const rig = openStore()
+    const { store, writes, logs } = rig
+    const first = handoffBindingFor('first', START_MS)
+    const next = handoffBindingFor('next', START_MS + 1)
+    const input = { ...first }
+    expect(store.putHandoffBinding('p', input)).toEqual({ outcome: 'written', previous: undefined })
+    input.requestId = 'changed'
+    Reflect.set(store.handoffBinding('p')!, 'requestId', 'modified')
+    expect(store.handoffBinding('p')).toEqual(first)
+    const replacement = store.putHandoffBinding('p', next)
+    expect(replacement).toEqual({ outcome: 'written', previous: first })
+    if (replacement.outcome === 'written') Reflect.set(replacement.previous!, 'requestId', 'changed')
+    expect(store.removeHandoffBinding('p', first.requestId)).toEqual({ outcome: 'unchanged' })
+    expect(store.removeHandoffBinding('other', next.requestId)).toEqual({ outcome: 'unchanged' })
+    expect(writes).toHaveLength(2)
+    expect(openStore().store.handoffBinding('p')).toEqual(next)
+    const removed = store.removeHandoffBinding('p', next.requestId)
+    expect(removed).toEqual({ outcome: 'written', removed: next })
+    expect(store.handoffBinding('p')).toBeUndefined()
+    expect(readHandoffBindings(dir)).toEqual(new Map())
+    expect(fileBytes()).toEqual(serializeRetiredKeys(new Map()))
+    expect(writes).toHaveLength(3)
+    expect(logs).toEqual([])
+    checkBindingOutputs(rig, { replacement, removed })
+  })
+
+  test('invalid or retired puts and a failed membership lookup disclose no values and make no partial change', () => {
+    const binding = handoffBindingFor('current', START_MS)
+    const live = new Map([['p', binding], ['q', handoffBindingFor('q', START_MS)]])
+    writeRetiredKeysRecord(dir, SEED, live)
+    const rig = openStore()
+    const { store } = rig
+    const hostile = sentinelInMessage('invalid')
+    const failures = [
+      store.putHandoffBinding('', binding),
+      store.putHandoffBinding('alpha', binding),
+      store.putHandoffBinding('beta', binding),
+      store.putHandoffBinding(hostile, { ...binding, fromAgent: '' }),
+      store.putHandoffBinding('p', { ...binding, requestId: '' }),
+      store.putHandoffBinding('p', { ...binding, acknowledgedAt: hostile }),
+      store.putHandoffBinding('p', { ...binding, windowMs: Number.MAX_SAFE_INTEGER + 1 }),
+      store.putHandoffBinding('p', { ...binding, get fromAgent(): string { throw new Error(hostile) } }),
+    ]
+    const configured = new Set<string>()
+    configured.has = key => { if (key === 'q') throw new Error(hostile); return false }
+    const cleanup = [store.discardHandoffBindingsAtStart(configured, START_MS), store.discardHandoffBindingsAtStart(new Set(), NaN)]
+    checkBindingOutputs(rig, { failures, cleanup })
+    for (const failure of failures) expect(failure).toEqual({ outcome: 'failed', failureLine: expect.any(String) })
+    for (const result of cleanup) expect(result).toEqual({
+      outcome: 'failed', discarded: [], failureLine: retiredKeysCannotDiscardHandoffsAtStartLine(fileOf(rig)),
+    })
+    expect([rig.writes, rig.logs]).toEqual([[], []])
+    for (const [key, value] of live) expect(store.handoffBinding(key)).toEqual(value)
+    expect(readHandoffBindings(dir)).toEqual(live)
+  })
+
+  test.each(['put', 'remove', 'cleanup', 'record', 'mark', 'clear', 'restore'] as const)(
+    'a successful %s carries all failed removals, even across no-ops and a refused replacement',
+    action => {
+      const live = new Map(['p', 'q', 'r', 'peer'].map(key => [key, handoffBindingFor(key, START_MS)]))
+      writeRetiredKeysRecord(dir, SEED, live)
+      const rig = openStore()
+      const { store, writes, logs } = rig
+      const before = fileBytes()
+      const snapshot = store.snapshot()
+      rig.writeFails = Object.assign(new Error(sentinelInMessage('write')), { code: 'EIO' })
+      const removed = ['p', 'q'].map(key => {
+        const binding = live.get(key)!
+        const result = store.removeHandoffBinding(key, binding.requestId)
+        expect(result).toEqual({
+          outcome: 'failed', removed: binding,
+          failureLine: retiredKeysCannotRemoveHandoffLine(key, fileOf(rig), errnoSuffix(rig.writeFails) + '; the file is unchanged'),
+        })
+        expect(store.handoffBinding(key)).toBeUndefined()
+        expect(store.isHeldInMemory(key)).toBe(false)
+        return result
+      })
+      const put = store.putHandoffBinding('r', handoffBindingFor('refused', START_MS))
+      expect(put).toEqual({
+        outcome: 'failed', failureLine: retiredKeysCannotPutHandoffLine('r', fileOf(rig), errnoSuffix(rig.writeFails) + '; the file is unchanged'),
+      })
+      expect(store.handoffBinding('r')).toEqual(live.get('r'))
+      expect(fileBytes()).toEqual(before)
+      const reopened = openStore().store
+      for (const [key, binding] of live) expect(reopened.handoffBinding(key)).toEqual(binding)
+      rig.writeFails = undefined
+      expect(store.removeHandoffBinding('p', live.get('p')!.requestId)).toEqual({ outcome: 'unchanged' })
+      expect(store.discardHandoffBindingsAtStart(new Set(['peer', 'r']), START_MS)).toEqual({ outcome: 'unchanged', discarded: [] })
+      expect(store.mark('alpha')).toBe(RETIRED_KEYS_UNCHANGED)
+      expect(store.record([]).outcome).toBe(RETIRED_KEYS_UNCHANGED)
+      expect(writes).toHaveLength(3)
+      expect(logs).toEqual([])
+      const expected = new Map([['peer', live.get('peer')!], ['r', live.get('r')!]])
+      const keys = new Map(retiredKeysRecordOf(SEED))
+      const binding = live.get('r')!
+      switch (action) {
+        case 'put': {
+          const added = handoffBindingFor('added', START_MS)
+          expect(store.putHandoffBinding('added', added)).toEqual({ outcome: 'written', previous: undefined })
+          expected.set('added', added)
+          break
+        }
+        case 'remove':
+          expect(store.removeHandoffBinding('r', binding.requestId)).toEqual({ outcome: 'written', removed: binding })
+          expected.delete('r')
+          break
+        case 'cleanup':
+          expect(store.discardHandoffBindingsAtStart(new Set(['peer']), START_MS)).toEqual({
+            outcome: 'written', discarded: [{ key: 'r', binding, at: START_MS, reason: 'key-not-configured-at-start' }],
+          })
+          expected.delete('r')
+          break
+        case 'record':
+          expect(store.record([{ key: 'new', cause: RETIRED_KEY_CAUSE_REMOVED }])).toMatchObject({ outcome: 'written', removedHandoffs: [] })
+          keys.set('new', { cause: RETIRED_KEY_CAUSE_REMOVED, retiredAt: rig.stamp(), newLifeBegunAt: null })
+          break
+        case 'mark':
+          expect(store.mark('beta')).toBe(RETIRED_KEYS_WRITTEN)
+          keys.set('beta', { ...keys.get('beta')!, newLifeBegunAt: rig.stamp() })
+          break
+        case 'clear':
+          expect(store.clear('beta')).toBe(RETIRED_KEYS_WRITTEN)
+          keys.delete('beta')
+          break
+        case 'restore':
+          expect(store.restore(snapshot)).toEqual({ outcome: 'written', removedHandoffs: [] })
+      }
+      expect(writes.slice(3)).toEqual([serializeRetiredKeys(keys, expected)])
+      expect(fileBytes()).toEqual(writes[3]!)
+      expect(readHandoffBindings(dir)).toEqual(expected)
+      const after = openStore().store
+      expect(after.snapshot().entries).toEqual(keys)
+      for (const key of live.keys()) expect(after.handoffBinding(key)).toEqual(expected.get(key))
+      const suffix = retiredKeysCarriedSuffix(['p', 'q'])
+      expect(logs).toHaveLength(1)
+      expect(logs[0]!.endsWith(suffix)).toBe(true)
+      if (['put', 'remove', 'cleanup'].includes(action)) expect(logs[0]).toBe(retiredKeysHandoffsCarriedLine(fileOf(rig), suffix))
+      checkBindingOutputs(rig, { removed, put })
+    },
+  )
+
+  test.each([false, true])('unsynced replacement with rollback failure = %p keeps prior memory and flushes the right disk image', rollbackFails => {
+    const old = handoffBindingFor('old', START_MS)
+    const next = handoffBindingFor('new', START_MS)
+    const other = handoffBindingFor('other', START_MS)
+    writeRetiredKeysRecord(dir, SEED, new Map([['p', old], ['other', other]]))
+    const before = fileBytes()
+    const faults: Step[] = rollbackFails ? ['fsync-dir', 'rename'] : ['fsync-dir']
+    const rig = openStore({ write(path, bytes) {
+      const fault = faults.shift()
+      durableWriteFileSync(path, bytes, fault && failingAt(fault))
+    } })
+    const { store } = rig
+    rig.writeFails = errnoError('EIO')
+    const removal = store.removeHandoffBinding('other', other.requestId)
+    expect(removal.outcome).toBe('failed')
+    expect(store.record([{ key: 'held', cause: RETIRED_KEY_CAUSE_ABSENT_AT_START }]).outcome).toBe(RETIRED_KEYS_WRITE_FAILED)
+    expect(store.mark('beta')).toBe(RETIRED_KEYS_WRITE_FAILED)
+    const held = retiredKeysRecordOf({
+      ...SEED, held: { cause: RETIRED_KEY_CAUSE_ABSENT_AT_START, retiredAt: rig.stamp() },
+      beta: { ...SEED.beta!, mark: rig.stamp() },
+    })
+    expect(rig.logs).toHaveLength(2)
+    rig.writeFails = undefined
+    const result = store.putHandoffBinding('p', next)
+    checkBindingOutputs(rig, { result, removal })
+    expect(result).toEqual({ outcome: 'failed', failureLine: expect.any(String) })
+    if (result.outcome !== 'failed') throw new Error('unsynced put acknowledged')
+    expect(result.failureLine).toContain(rollbackFails ? 'the file holds the new record' : 'the previous record was written back')
+    expect(store.handoffBinding('p')).toEqual(old)
+    expect(store.handoffBinding('other')).toBeUndefined()
+    expect(store.isHeldInMemory('p')).toBe(false)
+    expect(store.isHeldInMemory('held')).toBe(true)
+    expect(store.snapshot().entries).toEqual(held)
+    expect(rig.logs).toHaveLength(2)
+    const candidate = serializeRetiredKeys(held, new Map([['p', next]]))
+    expect(rig.writes.slice(3)).toEqual([candidate, before!])
+    expect(fileBytes()).toEqual(rollbackFails ? candidate : before)
+    const restarted = openStore().store
+    expect(restarted.handoffBinding('p')).toEqual(rollbackFails ? next : old)
+    expect(isHandoffBindingInWindow(restarted.handoffBinding('p')!, START_MS)).toBe(true)
+    expect(store.mark('beta')).toBe(RETIRED_KEYS_WRITTEN)
+    const carried = retiredKeysCarriedSuffix(['other', 'held', 'beta', ...(rollbackFails ? ['p'] : [])])
+    expect(rig.logs.slice(2)).toEqual([retiredKeysMarkedLine('beta', fileOf(rig), carried)])
+    expect(store.isHeldInMemory('held')).toBe(false)
+    expect(readRetiredKeysRecord(dir)).toEqual(held)
+    expect(readHandoffBindings(dir)).toEqual(new Map([['p', old]]))
+    expect(openStore().store.handoffBinding('p')).toEqual(old)
+    checkBindingOutputs(rig, result)
+  })
+})
+
+describe('handoff cleanup and retirement recovery', () => {
+  test.each([false, true].flatMap(fail => [false, true].map(reverse => ({ fail, reverse }))))(
+    'one startup batch on either side of a live deadline (reverse=$reverse, write fails=$fail)',
+    ({ fail, reverse }) => {
+      const expired = reverse ? 'b' : 'a'
+      const valid = reverse ? 'a' : 'b'
+      const live = new Map([
+        [expired, handoffBindingFor('expired', START_MS - 4, 4)],
+        [valid, handoffBindingFor('valid', START_MS - 4, 5)],
+        ['future', handoffBindingFor('future', START_MS + 1)],
+        ['removed', handoffBindingFor('removed', START_MS)],
+      ])
+      writeRetiredKeysRecord(dir, SEED, live)
+      const rig = openStore()
+      const { store, clock } = rig
+      const configured = new Set([valid, expired, 'future'])
+      if (fail) rig.writeFails = errnoError('EIO')
+      const result = store.discardHandoffBindingsAtStart(configured, clock.now())
+      const discarded: HandoffDiscard[] = [expired, 'future', 'removed'].map(key => ({
+        key, binding: live.get(key)!, at: START_MS, reason: key === 'removed' ? 'key-not-configured-at-start' : 'past-window',
+      }))
+      expect(result).toEqual(fail ? {
+        outcome: 'failed', discarded,
+        failureLine: retiredKeysCannotDiscardHandoffsAtStartLine(fileOf(rig), errnoSuffix(rig.writeFails) + '; the file is unchanged'),
+      } : { outcome: 'written', discarded })
+      const kept = new Map([[valid, live.get(valid)!]])
+      expect(store.handoffBinding(valid)).toEqual(kept.get(valid))
+      for (const { key } of discarded) expect(store.handoffBinding(key)).toBeUndefined()
+      expect(store.discardHandoffBindingsAtStart(configured, clock.now())).toEqual({ outcome: 'unchanged', discarded: [] })
+      expect(rig.writes).toEqual([serializeRetiredKeys(retiredKeysRecordOf(SEED), kept)])
+      expect(rig.logs).toEqual([])
+      expect(readHandoffBindings(dir)).toEqual(fail ? live : kept)
+      rig.writeFails = undefined
+      expect(store.mark('beta')).toBe(RETIRED_KEYS_WRITTEN)
+      expect(readHandoffBindings(dir)).toEqual(kept)
+      expect(rig.logs).toEqual([retiredKeysMarkedLine('beta', fileOf(rig), retiredKeysCarriedSuffix(fail ? [expired, 'future', 'removed'] : []))])
+      checkBindingOutputs(rig, result)
+    },
+  )
+
+  test.each([false, true])('one mixed retirement removes each binding once, preserving cause-specific holds and generations (failure=%p)', fail => {
+    const batch = RETIRED_KEY_CAUSES.map(cause => ({ key: 'key-' + cause, cause }))
+    const peer = handoffBindingFor('peer', START_MS)
+    const live = new Map(batch.map(({ key }) => [key, handoffBindingFor(key, START_MS)]))
+    live.set('peer', peer)
+    writeRetiredKeysRecord(dir, SEED, live)
+    const rig = openStore()
+    if (fail) rig.writeFails = errnoError('EIO')
+    const { store } = rig
+    const result = store.record([...batch, batch[0]!, { key: 'alpha', cause: RETIRED_KEY_CAUSE_REMOVED }])
+    const discarded: HandoffDiscard[] = batch.map(({ key }) => ({ key, binding: live.get(key)!, reason: 'persona-state-torn-down', at: START_MS }))
+    expect(result.outcome).toBe(fail ? RETIRED_KEYS_WRITE_FAILED : RETIRED_KEYS_WRITTEN)
+    expect(result.removedHandoffs).toEqual(discarded)
+    const next = new Map(retiredKeysRecordOf(SEED))
+    for (const { key, cause } of [...batch, { key: 'alpha', cause: RETIRED_KEY_CAUSE_REMOVED } as const]) {
+      next.set(key, { cause, retiredAt: rig.stamp(), newLifeBegunAt: null })
+      expect(store.handoffBinding(key)).toBeUndefined()
+      expect(store.recordGeneration(key)).toBe(1)
+      expect(store.isHeldInMemory(key)).toBe(fail && cause === RETIRED_KEY_CAUSE_ABSENT_AT_START)
+      expect(store.isRecorded(key)).toBe(!fail || key === 'alpha' || cause === RETIRED_KEY_CAUSE_ABSENT_AT_START)
+    }
+    const kept = new Map([['peer', peer]])
+    expect(rig.writes).toEqual([serializeRetiredKeys(next, kept)])
+    expect(store.isMarked('alpha')).toBe(fail)
+    expect(readHandoffBindings(dir)).toEqual(fail ? live : kept)
+    expect(rig.logs).toHaveLength(1)
+    if (fail) {
+      const description = [...batch.map(({ key, cause }) => retiredKeyWrittenText(key, cause)),
+        retiredKeyWrittenText('alpha', RETIRED_KEY_CAUSE_REMOVED, RETIRED_KEY_WRITTEN_MARK_CLEARED)].join(', ')
+      expectWithWriteDetail(rig.logs[0]!, detail => retiredKeysCannotRecordLine(description, fileOf(rig), detail,
+        ['key-' + RETIRED_KEY_CAUSE_ABSENT_AT_START], result.removedHandoffs), rig.writeFails!)
+    }
+    rig.writeFails = undefined
+    const retry = store.record(batch)
+    expect(retry.removedHandoffs).toEqual([])
+    expect(retry.outcome).toBe(fail ? RETIRED_KEYS_WRITTEN : RETIRED_KEYS_UNCHANGED)
+    for (const { key } of batch) expect(store.recordGeneration(key)).toBe(2)
+    expect(readHandoffBindings(dir)).toEqual(kept)
+    expect(openStore().store.isMarked('alpha')).toBe(fail)
+    checkBindingOutputs(rig, { result, retry })
+  })
+
+  test('review evidence is exactly the requested v1 subset and refuses binding-bearing or empty-v2 evidence', () => {
+    const binding = handoffBindingFor('p', START_MS)
+    writeRetiredKeysRecord(dir, SEED, new Map([['p', binding]]))
+    const rig = openStore()
+    const evidence = retiredReviewRecovery(rig.store, ['p', 'alpha', 'alpha'])
+    const bytes = serializeRetiredKeys(retiredKeysRecordOf({ alpha: SEED.alpha! }))
+    expect(evidence).toEqual({ keys: ['alpha', 'p'], beforeBase64: Buffer.from(bytes).toString('base64') })
+    validateRetiredReviewRecovery(evidence)
+    const mixed = serializeRetiredKeys(retiredKeysRecordOf({ alpha: SEED.alpha! }), new Map([['p', binding]]))
+    for (const invalid of [mixed, altered(doc => { doc.handoffs = {} }, mixed), altered(doc => { doc.version = RETIRED_KEYS_FORMAT_VERSION }, mixed)]) {
+      const rejected = { ...evidence, beforeBase64: Buffer.from(invalid).toString('base64') }
+      const errors = [thrownBy(() => validateRetiredReviewRecovery(rejected)), thrownBy(() => restoreReviewedRetirement(rig.store, rejected))]
+      assertNoLeak(errors)
+    }
+    expect(rig.writes).toEqual([])
+    checkBindingOutputs(rig, evidence)
+  })
+
+  test('an empty retirement snapshot neither revives old handoffs nor unlinks newer live bindings', () => {
+    const prior = handoffBindingFor('prior', START_MS)
+    writeRetiredKeysRecord(dir, {}, new Map([['p', prior], ['q', prior]]))
+    const rig = openStore()
+    const { store } = rig
+    const { snapshot, removedHandoffs } = store.record(['p', 'q'].map(key => ({ key, cause: RETIRED_KEY_CAUSE_REMOVED })))
+    expect(snapshot).toEqual({ entries: new Map(), heldKeys: new Set(), heldMarks: new Set() })
+    expect(removedHandoffs).toHaveLength(2)
+    store.clear('p')
+    const newer = handoffBindingFor('newer', START_MS)
+    store.putHandoffBinding('p', newer)
+    const result = store.restore(snapshot)
+    expect(result).toEqual({ outcome: 'written', removedHandoffs: [] })
+    expect(rig.removes).toEqual([])
+    expect(readRetiredKeysRecord(dir)).toEqual(new Map())
+    expect(readHandoffBindings(dir)).toEqual(new Map([['p', newer]]))
+    expect(store.recordGeneration('q')).toBe(1)
+    checkBindingOutputs(rig, { result, removedHandoffs })
+  })
+
+  test.each(['snapshot', 'review'].flatMap(kind => [false, true].map(fail => ({ kind, fail }))))(
+    '$kind restore re-retiring the same key returns its new binding and keeps its removal on failure=$fail',
+    ({ kind, fail }) => {
+      const peer = handoffBindingFor('peer', START_MS)
+      writeRetiredKeysRecord(dir, SEED, new Map([['peer', peer]]))
+      const rig = openStore()
+      const { store } = rig
+      const snapshot = store.snapshot()
+      const recovery = retiredReviewRecovery(store, ['alpha'])
+      store.clear('alpha')
+      const binding = handoffBindingFor('new', START_MS)
+      store.putHandoffBinding('alpha', binding)
+      const before = fileBytes()
+      if (fail) rig.writeFails = errnoError('EIO')
+      const result = kind === 'review' ? restoreReviewedRetirement(store, recovery) : store.restore(snapshot)
+      expect(result).toEqual({
+        outcome: fail ? 'failed' : 'written',
+        removedHandoffs: [{ key: 'alpha', binding, at: START_MS, reason: 'persona-state-torn-down' }],
+      })
+      expect(store.handoffBinding('alpha')).toBeUndefined()
+      expect(store.handoffBinding('peer')).toEqual(peer)
+      expect(store.isRecorded('alpha')).toBe(!fail)
+      expect(store.isMarked('alpha')).toBe(!fail)
+      expect(store.isHeldInMemory('alpha')).toBe(false)
+      const restored = serializeRetiredKeys(retiredKeysRecordOf(SEED), new Map([['peer', peer]]))
+      expect(rig.writes.slice(2)).toEqual([restored])
+      expect(fileBytes()).toEqual(fail ? before : restored)
+      expect(rig.logs).toHaveLength(2)
+      if (fail) expectWithWriteDetail(rig.logs[1]!, detail => retiredKeysCannotRestoreLine(fileOf(rig), detail, result.removedHandoffs), rig.writeFails!)
+      rig.writeFails = undefined
+      expect(store.mark('beta')).toBe(RETIRED_KEYS_WRITTEN)
+      expect(readHandoffBindings(dir)).toEqual(new Map([['peer', peer]]))
+      expect(openStore().store.isMarked('alpha')).toBe(!fail)
+      checkBindingOutputs(rig, result)
+    },
+  )
+})
 
 describe('an interrupted write leaves the previous record', () => {
   const PRIMITIVES: Array<[string, (store: RetiredKeyStore) => string]> = [
@@ -1210,7 +1735,7 @@ describe('the record generation', () => {
     const { snapshot } = rig.store.record([{ key: 'gamma', cause: RETIRED_KEY_CAUSE_REMOVED }])
     expect(rig.store.recordGeneration('gamma')).toBe(1)
 
-    expect(rig.store.restore(snapshot)).toBe(RETIRED_KEYS_REMOVED)
+    expect(rig.store.restore(snapshot)).toEqual({ outcome: RETIRED_KEYS_REMOVED, removedHandoffs: [] })
     expect([rig.store.isRecorded('gamma'), rig.store.recordGeneration('gamma')]).toEqual([false, 1])
 
     rig.store.record([{ key: 'gamma', cause: RETIRED_KEY_CAUSE_REMOVED }])

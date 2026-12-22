@@ -74,6 +74,11 @@
  * - ErrJsonlMissing (resume / fallthrough)
  *   - ErrJsonlNeverWritten      (resume / AD 0.10.0 — session never wrote a transcript, so nothing can be lost)
  * - ErrSpawnNotResumable (resume / collision-recovery)
+ *   - ErrSessionInUse          (resume / another live row holds the session)
+ *   - ErrResumeFromMismatch    (resume / differing launch contexts)
+ *   - ErrConsumerSignal        (subprocess killed before a usable reply)
+ * Resume From refusals are distinguished by the structured resume_from
+ * marker, including on classes shared with ordinary resume.
  * - ErrAlreadyDecided (decide / treated-as-success)
  *   - ErrNoOpenPermissionRequest (decide / poller race)
  * - ErrRelayModeOff (spawn / abort)
@@ -216,6 +221,7 @@ export {
   ErrCwdNotFound,
   ErrCwdNotADirectory,
   ErrCallTimeout,
+  ErrConsumerSignal,
   ErrInstanceIdCollision,
   ErrSpawnNotFound,
   ErrSpawnNotInteractive,
@@ -226,6 +232,8 @@ export {
   ErrJsonlMissing,
   ErrJsonlNeverWritten,
   ErrSpawnNotResumable,
+  ErrResumeFromMismatch,
+  ErrSessionInUse,
   ErrSpawnNotPausable,
   ErrInvalidFlags,
   ErrAlreadyDecided,

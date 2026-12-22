@@ -3411,7 +3411,7 @@ describe('the liveness and reconnect adapters clear a retired key\'s entry on it
   let seeded: Buffer
   /** The store's own lines. */
   let storeLines: string[]
-  let captured: unknown[][]
+  let captured: { result: unknown; errArgs: unknown[][] }[]
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'server-retired-clear-'))
@@ -3434,8 +3434,11 @@ describe('the liveness and reconnect adapters clear a retired key\'s entry on it
     _resetFindMissingMemo()
     _resetNotConnectedEpisodes()
     setSessionNotifier(undefined)
-    rmSync(dir, { recursive: true, force: true })
-    assertNoLeak({ captured, storeLines })
+    try {
+      assertNoLeak({ captured, storeLines, file: writtenFile(store.path) })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   /** A stub whose `status` answers `answer` for C1's row (thrown when an error) and `waiting` for every other row; every send-keys succeeds. */
@@ -3455,11 +3458,11 @@ describe('the liveness and reconnect adapters clear a retired key\'s entry on it
     return log
   }
 
-  /** `fn`'s result, its `console.error` lines kept for the leak check. */
+  /** Keep both the adapter result and its console errors for the leak check. */
   async function run<T>(fn: () => Promise<T>): Promise<T> {
-    const { result, errArgs } = await capturingErrorArgs(fn)
-    captured.push(...errArgs)
-    return result
+    const call = await capturingErrorArgs(fn)
+    captured.push(call)
+    return call.result
   }
 
   const livenessRead = (key: string) => {

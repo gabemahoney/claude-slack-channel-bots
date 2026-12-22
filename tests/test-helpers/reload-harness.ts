@@ -180,6 +180,7 @@ import {
   type ReloadTick,
   type ReloadTickDriver,
 } from '../../src/reload.ts'
+import { createHandoffOutcomeSink, HANDOFF_OUTCOME_LOG_FILE_NAME } from '../../src/handoff-outcome.ts'
 import {
   createOldLifeHoldSet,
   loadRetiredKeyStore,
@@ -3521,6 +3522,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       throw new Error(`reload-harness: the run cannot load the retired-key record: ${loadedRetiredKeys.message}`)
     }
     const retiredKeys = loadedRetiredKeys.store
+    const handoffOutcomeSink = createHandoffOutcomeSink({ stateDir, log, now: connections.clock.now })
     // As main builds its one set beside the store: in
     // memory only, so each run (a server start) begins with none.
     const oldLifeHolds = createOldLifeHoldSet({ log })
@@ -3609,6 +3611,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       onQueueRetained: key => queue.retained(key),
       paths,
       retiredKeys,
+      handoffOutcomeSink,
       // As main passes it: an accessor
       // over the run's one stored-choice store, with main()'s guard for an
       // apply before the start loaded it.
@@ -4090,7 +4093,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
         toolResults,
         episodeNotices,
         killFailureEntries: composition?.killFailureEntries ?? [],
-        written: [...new Set(writes.filter((w) => w.ok).map((w) => w.path))]
+        written: [...new Set([...writes.filter(w => w.ok).map(w => w.path), join(stateDir, HANDOFF_OUTCOME_LOG_FILE_NAME)])]
           .filter((path) => existsSync(path))
           .map((path) => writtenFile(path)),
         ...(deliveryCaptured === undefined ? {} : { delivery: deliveryCaptured() }),

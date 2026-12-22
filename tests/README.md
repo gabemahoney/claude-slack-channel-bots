@@ -14,16 +14,18 @@ to run each kind safely and how the integration suite is laid out.
 
 ## Pinned AD release and uncertain-input coverage
 
-The base `cscb-ci-base:v18` pins Bun `1.4.4` and AD runtime and client `0.21.1` independently
+The base `cscb-ci-base:v19` pins Bun `1.4.4` and AD runtime and client `0.22.0-rc.3` independently
 of the retained Phase 1 floor `0.12.0` and additional Agent Delivery serving
 floor (see [the floor reference](../docs/agent-director.md#delivery-and-reconnect-compatibility)). Runtime provenance is release commit
-`d5a8038014ac47afd793526b777edb58aa050330`, verified binary/admin/installer
+`e420dd8ecb0ec605f7347c6febb22245048a4345`, verified binary/admin/installer
 hashes and the npm client's separate tarball hash/integrity. The legacy
-`0.17.0` fixture fetches and verifies its own installer. See [the base records](../docker/README.md#what-the-base-holds)
+`0.17.0` fixture fetches and verifies its own installer.
+
+See [the base records](../docker/README.md#what-the-base-holds)
 and [pinned-release failure codes/recovery](../docker/README.md#pinned-agent-director-release-check).
 Every `/ci` admission and prepare recheck FAILs lookup, pin, digest or cached
-base drift without an offline path or override; candidate uses the same v18
-base. The next coordinated base bump is v18 to v19.
+base drift without an offline path or override; candidate uses the same v19
+base. The next coordinated base bump is v19 to v20.
 
 Epic 3's logical qualification runtime/client is the frozen AD RC satisfying
 the Agent Delivery floor, through `/ci --ad-candidate-dist`, while the
@@ -744,9 +746,14 @@ tests/
                                    # covered stub uses counted pre-admission unknown; native Test 106 qualifies retained-copy/native-intake limits, with no cancel/resend
     test-72-fmk-agent-delivery.sh  # two Bots, Typed/Busy Send: fresh start, actual resume, CSCB reconnect, each named clean_restart,
                                    # clean_restart --server and server restart; own Launch delivery/Template and authoritative coverage;
-                                   # same native Conversation on resume, new MCP connection; named restart keeps peer MCP identity/count
-                                   # and rejects peer spawn/resume/pause/kill/send-keys
+                                   # ordinary resumes keep their Conversation, with a new MCP connection; named restart keeps peer MCP identity/count
+                                   # and rejects peer spawn/resume/pause/kill/send-keys; zero-AD-call ACK cuts remain
                                    # at most one refused plain collision probe is separate from the actual worker Launch; reuse flags are rejected
+                                   # test-1 prerequisite, Scheduler Lane 1, no model: stopped-Source adoption, ordinary/no-replay/own-ID controls,
+                                   # genuine live-Source refusal (ErrSessionInUse) with one ordinary fallback; independent session/worker/MCP/log/CLI evidence;
+                                   # handoff server calls, poll reads and statuses included, are recorded against the ordinary restart (match=yes|no),
+                                   # setting aside only poll ticks and retries after a shim-recorded native ErrStoreBusy; a mismatch fails nothing
+                                   # (limits: docs/testing-guide.md#busy-send-integration-and-candidate-ad); one unique AD move inside the successful resume
     test-73-fmk-busy-kill-resume.sh # AD-only covered busy kill/resume: 20 delays over 0–500 ms (legacy watch registration / matcher first poll), fixed 200 ms kill; 10 ms wake stat, 30 s of verbatim lookup evidence;
                                    # one force probe plus 20 s of lookups if non-final; fails missing delivery before force; no model/CSCB server, Leg B deferred
     test-74-fmk-agent-delivery-switch.sh # one real AD/stub-worker conversation across Busy Send -> Typed -> Busy Send;
@@ -793,6 +800,7 @@ tests/
       fmk-texts.ts                 # the one value printer of the fmk scenarios and Tests 29, 31 and 50: prints the installed package's own export (a constant, or a builder's output for
                                    # the given arguments) by entry name, so no script retypes a value src/ exports; refuses to run without the image marker
                                    # /etc/cscb-ci-image and imports the package only after that check (see The value printer)
+                                   # Test 72 adds handoffScenarioEvidence and namedHandoffCommandBoundS using installed outcome/CLI/bound exports
       ad-version-stand-in.sh       # scenarios 8 and 23's agent-director version stand-in, behind the shim: reports a chosen version (or none a client parses), can turn the
                                    # reuse flag into one the release does not define, and hands every other call to the image's release binary; refuses without
                                    # the image marker or its settings file (see Scenario helper)
@@ -866,6 +874,22 @@ estimate**, allowing two production-timed receipt/retype windows, successor
 delivery and setup/cleanup.
 
 Replace it with the scheduler run's measurement.
+
+Test 72's [handoff evidence and runtime qualification](../docs/testing-guide.md#busy-send-integration-and-candidate-ad)
+describe adoption, real refusal/fallback and no replay in the existing script.
+The [call-budget map](../docs/testing-guide.md#agent-director-call-budget-checks)
+separates CLI precheck/Source get, ordinary teardown/status wait and the one
+logical final Original get from server and harness observations; ordinary
+and own-ID requests add no final lookup. Supported ordinary runtimes execute
+the same legs without a candidate option; below-floor ordinary adoption is
+explicitly unavailable, and a below-floor candidate fails.
+
+See the existing [candidate artifact procedure](../docker/README.md#candidate-agent-director-dist)
+for paired runtime/client artifacts, immutable identities and image-only use.
+Candidate/selected evidence is SELECTIVE/non-gate, PASS-reader exit 3;
+collab1 Codex stays outside the candidate, and ordinary full-gate/native/operator
+acceptance remain separate. Extending Test 72 adds no lane, kit registration
+or duration estimate.
 
 A new scenario script needs no runner edit, but this layout names every
 `tests/integration/test-*.sh` on disk and no other script:
@@ -2125,7 +2149,7 @@ Only the CI-image marker is substituted in the isolated child; receipt audits,
 production parsers, CLI logic and stdout/stderr remain real. These host cases
 need no container, installed package, native agent or model call.
 
-Run these controls only in the marked `cscb-ci-base:v18` image or a CI test
+Run these controls only in the marked `cscb-ci-base:v19` image or a CI test
 image derived from it (see
 `docker/README.md`), which supplies Bun, Python 3, Bash and jq. Set
 `AI_CONTROLS_PACKAGE` to the absolute `package/` directory extracted from a
@@ -2142,7 +2166,7 @@ docker run --rm --network none --memory 512m --cpus 1 --pids-limit 128 \
   --mount type=bind,src="$PWD/tests",dst=/tests,readonly \
   --mount type=bind,src="$AI_CONTROLS_PACKAGE",dst=/control/package,readonly \
   --mount type=bind,src="$PWD/node_modules",dst=/control/node_modules,readonly \
-  --entrypoint /usr/local/bin/bun cscb-ci-base:v18 \
+  --entrypoint /usr/local/bin/bun cscb-ci-base:v19 \
   /tests/real-agent/ai-readback-controls.ts
 ```
 
@@ -3239,7 +3263,7 @@ root, with the existing base image available (no pull/build):
     --mount "type=bind,src=$PWD/tests/runner.sh,dst=/source/runner.sh,readonly" \
     --mount "type=bind,src=$PWD/tests/runner-keep-going-controls.py,dst=/controls.py,readonly" \
     --mount "type=bind,src=$CI_CONTROL_LOCK,dst=/run/cscb-ci-performance.lock,readonly" \
-    --entrypoint /usr/bin/python3 cscb-ci-base:v18 /controls.py
+    --entrypoint /usr/bin/python3 cscb-ci-base:v19 /controls.py
 )
 ```
 
@@ -3524,10 +3548,12 @@ continues to mean every integration script.
 ### Version-specific displayed-state coverage (b.iy3)
 
 Tests 42 and 43 depend on test-1 and use fresh fmk HOME, store and tmux socket.
-Test 42 selects the image’s current runtime (committed base 0.21.1; a candidate
+Test 42 selects the image’s current runtime (committed base 0.22.0-rc.3; a candidate
 overlay when one is given). Test 43 selects separately verified off-PATH
 0.17.0 through `SCENARIO_AD_START=0.17.0`, without downgrading the current store
-or changing the installed candidate client. Both check the default image and
+or changing the installed candidate client.
+
+Both check the default image and
 selected runtime against their version/commit/digest records. The frozen-RC run
 must prove both displayed-state paths; retain code/package identity, the candidate
 client and each selected runtime's version/commit/digest, plus each invocation's
@@ -3988,10 +4014,10 @@ fmk mode. Sourcing also:
   `install_ad_legacy_displayed`, which installs the separately verified
   legacy displayed-state fixture only into a fresh agent-director directory,
   using this scenario's isolated HOME, store and tmux socket. The default
-  `release` selects the image's recorded runtime (committed base 0.21.1;
+  `release` selects the image's recorded runtime (committed base 0.22.0-rc.3;
   candidate overlay when one is given); a shared-mode script that sets
   `SCENARIO_AD_START` fails. Current-package candidate legs use the matching candidate
-  client; package/lock pins are 0.21.1. Test 20 separately installs verified
+  client; package/lock pins are 0.22.0-rc.3. Test 20 separately installs verified
   real 0.18.8 in a fresh HOME/store for its floor refusal without changing that client;
 - writes no agent-director `config.toml`, so agent-director runs on its
   default settings. Scenarios 10, 20 (Test 23) and 24 (Test 26) are the exceptions: they
@@ -4041,8 +4067,12 @@ The agent-director shim (`fixtures/agent-director-shim.sh`):
   `stop` (reserved for `stub-claude.sh`). Every verb reaching the normal exec
   path is eligible for asynchronous exit observation, including input and
   reconnect calls; optional end records use the separate `.ends` sidecar.
+
+  A scenario that creates the opt-in `.errors` sidecar (Test 72) also gets
+  each `get`'s native AD error name there, never its description, and when
+  that answer ended.
   Every install, re-shim, swap, hide and
-  restore moves only the shim and the binary, so the log keeps every line;
+  restore moves only the shim and the binary, so the shim log keeps every line;
 - carries a marker line. `check_ad_shim` fails unless the standard path holds
   a regular, executable file (not a symlink) carrying it, with an executable
   binary beside it that is not the shim; every install, re-shim, swap and
@@ -4088,11 +4118,11 @@ Each change to the install goes through one helper:
 - `install.sh` leaves a regular binary or a versioned link at each entry, so
   every `install.sh` run is followed by `reshim_ad`, which puts the shim back
   at the standard path, and at the admin path when agent-director-admin is
-  installed, and re-checks it. `install_ad_release` does this itself; a
-  runbook step that runs its own install command calls `reshim_ad` after it.
-  A dangling admin link is checked and refused too. Test 0's
+  installed, and re-checks it, refusing a dangling admin link too.
+  `install_ad_release` does this itself; a
+  runbook step that runs its own install command calls `reshim_ad` after it. Test 0's
   `versioned_reshim` leg builds a private versioned runtime/admin fixture
-  from the image's release artifacts, so both the 0.21.1 base and candidate
+  from the image's release artifacts, so both the 0.22.0-rc.3 base and candidate
   images exercise re-shimming this layout.
 - `swap_ad_binary <release|0.10.0|<abs-path>>` replaces only the binary behind
   the shim at the standard path (the release's, 0.10.0's, or a stand-in
@@ -4664,7 +4694,7 @@ The contract for a scenario:
 These hold for every fmk script:
 
 - It runs on the image's recorded runtime/client, with committed base pins
-  0.21.1, or a candidate overlay when one is given,
+  0.22.0-rc.3, or a candidate overlay when one is given,
   unless it selects the
   0.10.0 migration fixture or the isolated 0.17.0 displayed-state fixture
   through `SCENARIO_AD_START`. It runs at
@@ -4672,7 +4702,7 @@ These hold for every fmk script:
   scenario 10, 20 (Test 23) or 24 (Test 26), which write a `[tmux]` table with
   `write_ad_settings`. Test 0, the harness's
   self-check rather than a scenario, writes one once its re-fire legs are
-  done, for its finished-row kill (see Layout). Tests 42/43 set only the
+  done, for its finished-row kill (see Layout), and Tests 42/43 set only the
   `[state]` timeouts described above through the same guarded writer.
 - It runs with both shims: `tmux-shim.sh` first on the PATH of its CSCB
   processes, in `log` mode unless the scenario sets `fail-kill` (whole, or
@@ -5002,7 +5032,7 @@ step; every other change replaces only the binary behind it:
 
 | Leg | Behind the shim, in order |
 |---|---|
-| set-up | the selected current runtime (committed base 0.21.1; a candidate overlay when one is given) |
+| set-up | the selected current runtime (committed base 0.22.0-rc.3; a candidate overlay when one is given) |
 | 8a | 0.10.0 (`swap_ad_binary 0.10.0`), then the release |
 | 8b | the release; nothing at the standard path (`hide_ad_install` moves the shim and the binary aside, and no `agent-director` is on the server's PATH); the stand-in reporting no parseable version (`restore_ad_install_with_stand_in unparseable pass`); the release |
 | 8c | 0.10.0, then the release once the server has stopped |
@@ -5172,11 +5202,13 @@ report, no daemon running, only `version` calls through the shim since the
 start (the shim log is read whole, since the refused daemon never wrote its
 PID file), no new tmux session and no new stub record line.
 
-The committed base holds the 0.21.1 runtime and separate 0.17.0 and 0.10.0
+The committed base holds the 0.22.0-rc.3 runtime and separate 0.17.0 and 0.10.0
 fixtures. Candidate qualification overlays the selected current runtime/client, while
 23a still uses the stand-in reporting `<next-patch-above-floor>-rc.1`, the form
 8d's passing wrapper reports, to test prerelease comparison. That stand-in is
-not the actual-old-runtime refusal proof. `dev` is not a CSCB constant: the script quotes it, citing
+not the actual-old-runtime refusal proof.
+
+`dev` is not a CSCB constant: the script quotes it, citing
 and HO §7 scenario 23.
 
 Matched values, each printed by `fixtures/fmk-texts.ts` from the installed
@@ -5521,8 +5553,31 @@ builder's output for the given arguments.
   and one-function tables (`ARGS_ENTRIES`, `FN_ENTRIES`) some scenarios'
   entries were built in, and a name in two tables fails every run. A
   scenario that needs another value adds a named entry there; there is never
-  a second printer. The table below lists scenarios 8, 23 and 24's entries;
-  the printer's header lists every entry.
+  a second printer. The floor/settings table below lists scenarios 8, 23 and 24's entries;
+  the [printer entry definitions](integration/fixtures/fmk-texts.ts) give each
+  entry's argument contract in its `synopsis` field.
+
+Test 72's handoff entries read private scenario observations after independent
+shell session/report-in, worker/MCP, call/trail and exit checks. Expected
+verdicts come from those observations; the production result builder checks
+the printed line afterwards. Accepted alone supplies no report-in proof.
+
+| Entry | Installed exports used |
+|---|---|
+| `handoffScenarioEvidence` | `src/handoff-outcome.ts` prefixes, `handoffAcceptedLine`, `handoffFailedLine` and `parseHandoffOutcomeLine` correlate the actual request in both logs: the one server record the parser finds for the request must carry the clean log's kind and whole payload, and a refusal must name `ErrSessionInUse` with a non-empty rendered reason; `src/cli-teardown.ts`'s `handoffResultOf` checks CLI result text. Only validated request/kind/completed/log-count facts are printed. |
+| `namedHandoffCommandBoundS` | `src/config.ts`'s `agentDirectorCallTimeoutMsOf`, `src/cli-teardown.ts` precheck/teardown/relaunch/final-get bound exports and `src/clean-restart-intent.ts`'s `NAMED_RESTART_WAIT_MS` derive the outer harness deadline; this adds no production wait. |
+| `resumeFromSupported`, `RESUME_FROM_MIN_VERSION` | Existing feature qualification uses the floor from `src/covered-delivery.ts` and `meetsAdFeatureVersion` from `src/ad-version-gate.ts`; ordinary serving floors remain separate. |
+| `AD_CALL_TRIES`, `AD_CALL_TRY_SPACING_MS` | `src/ad-call-tries.ts`'s try count and spacing bound the `ErrStoreBusy` retries Test 72's call-region check folds. |
+
+Existing namedRestart request/answer/store predicates and the immutable runtime
+record are reused. The image-marker-before-import and scratch-HOME guards
+remain.
+
+Raw AD rows, transcript references,
+provider descriptions, CLI/log captures and printer errors stay in private
+scenario scratch and are removed by cleanup. Public success/failure evidence
+uses only validated metadata, never credentials, saved environment, holder
+details or Conversation text; see [Test 72's retained evidence boundaries](../docs/testing-guide.md#busy-send-integration-and-candidate-ad).
 
 | Entry | Prints | `src/` |
 |---|---|---|

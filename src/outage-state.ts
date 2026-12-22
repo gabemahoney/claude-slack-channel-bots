@@ -297,6 +297,8 @@ function oldLifeAuthorized(key: string, call: AdCall, options?: OutageDetectionO
 export interface OutageDetectionOptions {
   /** Synchronous local launch preparation, after budget admission and outside AD outcome handling. */
   readonly onAdmitted?: () => void
+  /** A Source refusal already handled by this exact resume call has no Target recovery effects. */
+  readonly handledResumeRefusal?: (error: unknown) => boolean
   /** Explicit authorization for this removed/replaced identity, never a service bypass. */
   readonly oldLifeInstanceId?: string
   /** Independent persona delivery client; does not replace the singleton. */
@@ -886,6 +888,7 @@ export async function withOutageDetection<T>(
       throw new PersonaEligibilityChanged()
     }
     if (outageCallStopped(key, options)) throw err
+    if (options?.handledResumeRefusal?.(err)) throw err
     const { errorClass } = classifyAdError(err)
     const armsNothing = effectiveOptions?.armsNothing
     // (design A3): a call that arms nothing raises an

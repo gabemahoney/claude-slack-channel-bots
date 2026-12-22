@@ -16,7 +16,10 @@
  *                    `clean_restart <bot> [<bot>…]`: run the precheck over
  *                    the named personas, then exit only their instances,
  *                    leaving the running server to relaunch them, and report
- *                    each relaunch. With no argument it prints its usage line
+ *                    each relaunch. A single bot may take `--from-agent <agent id>`
+ *                    or `--from-agent=<agent id>` to request a handoff. Its
+ *                    own ID is an ordinary restart.
+ *                    With no argument it prints its usage line
  *                    (`CLEAN_RESTART_USAGE`) and exits 2. It does not detect
  *                    where it runs: `--server` run from a bot, or a list
  *                    naming the calling bot, takes that bot down too.
@@ -55,14 +58,17 @@
  * of that configuration (for `clean_restart <bot>…`, per named persona)
  * one `get` of its row and, for a live row, one
  * one-line `read-pane`, decided by `precheckVerdictOf` (`src/cli-teardown.ts`).
+ * A handoff keeps that get's row for its checks and session comparison.
  * A failed precheck stops neither the server nor any persona: the command
  * prints its lines, ending `<command>: nothing was stopped`, and exits 1.
  * The precheck latches nothing and writes no file. After a passed precheck
  * the server is stopped, then every persona torn down; `clean_restart --server`
  * then starts the server, or, after a failed teardown, checks that
  * agent-director answers first (below). `clean_restart <bot>…` never stops
- * the server: it tears down the named personas alone, then waits for the
- * server to relaunch them (below). `stop --stop-bots` with an unreadable
+ * the server: every selected key must be acknowledged before teardown.
+ * A handoff also needs the source ID echoed and a new request ID. This
+ * authorizes teardown. The CLI checks completion after the relaunch wait.
+ * `stop --stop-bots` with an unreadable
  * configuration has no per-persona step: it stops the server and skips the
  * teardown.
  *
@@ -115,10 +121,14 @@
  *     it reads the row (`status`) until agent-director reads its next life
  *     (for a killed bot, only after a finished or absent read, or with a new
  *     launch start), within `cleanRestartRelaunchWaitMs` of the applied
- *     `session_restart_delay` on the injected clock, and prints one line per
- *     persona, in configuration order; after a failed persona the last line
- *     follows. Its teardown never kills a bot's next life. It exits 0 when
- *     every named persona was seen live again, otherwise 1. It has no
+ *     `session_restart_delay` on the injected clock. An ordinary restart
+ *     reports each stopped persona in configuration order. An acknowledged
+ *     handoff instead gets the Original row once after the wait, then looks
+ *     for the request in clean_restart.log and, only if unmatched, .1.
+ *     It reports completion or lack of it even after a failed teardown.
+ *     The failure summary still comes last. Exit 0 requires no refusal or
+ *     failure, every bot seen live in time and any handoff completed.
+ *     Teardown never kills a bot's next life. The command has no
  *     answer check and no not-restarted alert. Before building the client
  *     it exits 1 with nothing stopped when an argument names no persona,
  *     no server is running, or `session_restart_delay` is 0.
@@ -148,12 +158,16 @@
  * SPDX-License-Identifier: MIT
  */
 
+import { homedir } from 'node:os'
 import { join, resolve } from 'path'
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, statSync, unlinkSync } from 'fs'
 import { spawn, spawnSync } from 'child_process'
 import { childEnv, scrubProcessEnv } from './child-env.ts'
 import { callWithAdTries } from './ad-call-tries.ts'
-import { dialNamedRestart, NAMED_RESTART_WAIT_MS, namedRestartAcknowledged, namedRestartNotAcknowledgedLine } from './clean-restart-intent.ts'
+import {
+  dialNamedRestart, NAMED_RESTART_WAIT_MS, namedRestartAcknowledged, namedRestartNotAcknowledgedLine, parseHandoffAnswer,
+} from './clean-restart-intent.ts'
+import { HANDOFF_OUTCOME_LOG_FILE_NAME, parseHandoffOutcomeLine, type HandoffOutcome } from './handoff-outcome.ts'
 import { isProcessRunning } from './pid.ts'
 import { ABANDON_MESSAGE_COMMAND, ABANDON_MESSAGE_USAGE, ABANDON_MESSAGE_USAGE_ENTRY, ABANDON_MESSAGE_WAIT_MS,
   dialAbandonMessage, isAbandonTimestamp, abandonMessageNoServerLine, abandonMessageNotAnsweredLine,
@@ -174,6 +188,7 @@ import {
   isSupportedPersona,
   isRefusedPersona,
   type ConfiguredPersona,
+  type Persona,
   type PersonaConfig,
 } from './config.ts'
 import { resolveCliConfigPath, resolveCliStateDir } from './state-dir-migration.ts'
@@ -181,7 +196,7 @@ import { readAppliedPersonaConfig, reloadFilePaths } from './reload.ts'
 import { appendLogLine, initLogging, type AppendLogLineResult } from './logging.ts'
 import { recordStartupError } from './startup-errors.ts'
 import { ErrSpawnNotFound } from './agent-director-errors.ts'
-import { isAdErrorInstance } from './ad-error-class.ts'
+import { AD_ERROR_CLASS_UNAVAILABLE, isAdErrorInstance } from './ad-error-class.ts'
 import { checkedKill, KILL_OUTCOME_ROW_FINISHED, KILL_OUTCOME_ROW_GONE, type PlainKillParams } from './checked-kill.ts'
 import {
   KILL_RETRY_END_STOPPED,
@@ -192,7 +207,8 @@ import {
 import { describeThrownValue } from './persona-connection-errors.ts'
 import { getClient } from './agent-director-client.ts'
 import { meetsAdFeatureVersion } from './ad-version-gate.ts'
-import { COVERED_RECONNECT_MIN_VERSION, isCoveredRow } from './covered-delivery.ts'
+import { COVERED_RECONNECT_MIN_VERSION, RESUME_FROM_MIN_VERSION, isCoveredRow } from './covered-delivery.ts'
+import { compareRowToPersona, findCollisionResumeBlocker, findResumePointBlocker } from './resume-blockers.ts'
 import type { Client, GetResult, ListRow } from 'agent-director'
 import { SERVICE_LABEL, personaInstanceId, personaKey, renderPersonaRef, resolvePersonaTarget } from './persona-identity.ts'
 import { REFUSAL_KIND_CLIENT_TOO_OLD, runStartupGate } from './agent-director-startup.ts'
@@ -200,11 +216,13 @@ import type { StartupGateDeps, StartupGateOptions, StartupGateRefusalKind } from
 import { PROBE_PANE_READ_LINES } from './pane-read.ts'
 import { parseLaunchStart } from './pending-row.ts'
 import {
+  CLEAN_RESTART_FROM_AGENT_FLAG,
   CLEAN_RESTART_NAMED_BOTS_LINE,
   CLEAN_RESTART_NOT_RESTARTED_LABEL,
   CLEAN_RESTART_SERVER_FLAG,
   CLI_COMMAND_CLEAN_RESTART,
   CLI_COMMAND_STOP_BOTS,
+  HANDOFF_NOT_SUPPORTED_LINE,
   PRECHECK_CALL_GET,
   PRECHECK_CALL_READ_PANE,
   PRECHECK_TRIES,
@@ -246,6 +264,11 @@ import {
   cleanRestartStartingAfterFailedTeardownLine,
   cleanRestartUnknownBotLine,
   exitTimeoutMsOf,
+  handoffRefusalLine,
+  handoffRequestLine,
+  handoffResultOf,
+  handoffServerRefusalLine,
+  handoffUncertainLine,
   onlyServerStoppedLine,
   pauseVerdictAfterLastTry,
   personaTeardownReportOf,
@@ -269,6 +292,7 @@ import {
   type CleanRestartFailedPersona,
   type CliTeardownCommand,
   type CliTeardownStartupErrorEntry,
+  type HandoffRefusal,
   type PauseAnswer,
   type PauseVerdict,
   type PersonaTeardownOutcome,
@@ -314,14 +338,13 @@ export const CREDENTIALS_SCRIPT_PATH = resolve(import.meta.dir, '..', 'scripts',
 export const CREDENTIALS_USAGE = 'Usage: claude-slack-channel-bots credentials <persona name or key>'
 
 /**
- * `clean_restart`'s usage line, naming both its forms: printed to stderr with
- * exit 2, before anything is loaded, built or stopped, when it is given no
- * argument, `--server` with any other argument, any other argument starting
- * with `-`, or an empty argument.
+ * Invalid forms print this line to stderr and exit 2 before even the log
+ * redirect. Only a single bot can take the handoff option.
  */
 export const CLEAN_RESTART_USAGE =
-  `Usage: claude-slack-channel-bots clean_restart ${CLEAN_RESTART_SERVER_FLAG}, or ` +
-  'claude-slack-channel-bots clean_restart <bot name or key> [<bot name or key>…]'
+  `Usage: claude-slack-channel-bots clean_restart ${CLEAN_RESTART_SERVER_FLAG}, ` +
+  'claude-slack-channel-bots clean_restart <bot name or key> [<bot name or key>…], or ' +
+  `claude-slack-channel-bots clean_restart <bot name or key> ${CLEAN_RESTART_FROM_AGENT_FLAG} <agent id>`
 
 // ---------------------------------------------------------------------------
 // The usage text
@@ -336,7 +359,7 @@ export const CLEAR_LATCH_USAGE_ENTRY =
  * The usage text, one line per entry: printed to stderr, line by line, when
  * the entry point gets no subcommand or one it does not accept, before it
  * exits 1. It lists every subcommand the entry point accepts, `stop`'s one
- * flag, `clean_restart`'s two forms and the warning that either can take the
+ * flag, `clean_restart`'s forms and the warning that a restart can take the
  * calling bot down, and nothing else (no reload gesture is advertised).
  */
 export const CLI_USAGE_LINES: readonly string[] = Object.freeze([
@@ -354,6 +377,8 @@ export const CLI_USAGE_LINES: readonly string[] = Object.freeze([
   '',
   'clean_restart flags:',
   `  ${CLEAN_RESTART_SERVER_FLAG}       Instead of naming bots: exit all managed sessions, then stop and start the server`,
+  `  ${CLEAN_RESTART_FROM_AGENT_FLAG} <agent id>  After exactly one bot name or key: request that agent's conversation on relaunch`,
+  `  ${CLEAN_RESTART_FROM_AGENT_FLAG}=<agent id>  The same, for any ID, including one equal to a clean_restart flag`,
   '',
   `Warning: clean_restart ${CLEAN_RESTART_SERVER_FLAG} run from a bot, or clean_restart naming the calling bot, takes that bot down too`,
 ])
@@ -447,6 +472,12 @@ export interface DaemonChild {
  */
 export type InitClientGateOptions = Omit<StartupGateOptions, 'callTimeoutMs'>
 
+/**
+ * Production projects the handoff fields from the same get as the precheck.
+ * Ordinary stops and their lightweight adapters need only PrecheckRow.
+ */
+export type CliGetRow = PrecheckRow & Readonly<Partial<Pick<GetResult, 'cwd' | 'labels' | 'session_id'>>>
+
 export interface CliDeps {
   /** Run a command and return its exit code (or null if spawn failed). */
   spawnSync: (cmd: string, args: string[], env: NodeJS.ProcessEnv) => { status: number | null }
@@ -462,6 +493,11 @@ export interface CliDeps {
    * `clean_restart.log`. May throw; both callers treat a failure as non-fatal.
    */
   initLogging: (path: string) => void
+  /**
+   * File-only append for the final handoff lines. Without a writer, or on
+   * a failed append, the CLI still reports to the terminal.
+   */
+  appendCleanRestartLine?: typeof appendLogLine
   /** Check whether a file path exists. */
   existsSync: (path: string) => boolean
   /** Read a file as UTF-8 text. */
@@ -470,9 +506,9 @@ export interface CliDeps {
   fileSize: (path: string) => number
   /** A file's bytes from `offset` to the end, as UTF-8 text; '' when it cannot be read. */
   readFileFrom: (path: string, offset: number) => string
-  /** Current time in milliseconds (the clock of the daemon startup wait, `stop`'s exit polls, the precheck's tries, the teardown's pause tries, poll and kill tries, `clean_restart`'s answer check and relaunch wait, and `clear-latch`'s `CLEAR_LATCH_WAIT_MS` wait for the server's answer). */
+  /** Millisecond clock for startup, exit polls, teardown, relaunch and operator request deadlines. */
   now: () => number
-  /** Resolve after `ms` milliseconds (the clock of the daemon startup wait, `stop`'s exit polls, the precheck's tries, the teardown's pause tries, poll and kill tries, `clean_restart`'s answer check and relaunch wait, and `clear-latch`'s `CLEAR_LATCH_WAIT_MS` wait for the server's answer). */
+  /** Wait on that clock, including tries for precheck, Source and final Original gets, pause, kill and answer check. */
   sleep: (ms: number) => Promise<void>
   /** Remove a file. */
   unlinkSync: (path: string) => void
@@ -539,14 +575,17 @@ export interface CliDeps {
    * client accepts passes. Absent, the whole gate runs, as for clean_restart.
    */
   initClient?: (callTimeoutMs: number, gateOptions?: InitClientGateOptions) => Promise<void>
+  /** Cached feature version only. An absent test adapter cannot admit a handoff. */
+  directorClient?: () => Pick<Client, 'binaryVersion'>
   /**
-   * The precheck's and teardown's read of a persona's row: one `get` of its
-   * instance ID (`cscb_<key>`), answering the row's state, coverage, `liveness_note` and
-   * launch start. Returns null only when the row is absent (ErrSpawnNotFound,
+   * One `get` of a persona or handoff source by instance ID. Keep cwd, labels
+   * and session_id alongside state, coverage, liveness note and launch start
+   * for the saved precheck and Source observations and the final Original
+   * get after the relaunch wait. Returns null only for an absent row (ErrSpawnNotFound,
    * by class); every other error propagates for the caller to classify.
    * Latches, records and logs nothing.
    */
-  directorGet: (instanceId: string) => Promise<PrecheckRow | null>
+  directorGet: (instanceId: string) => Promise<CliGetRow | null>
   /**
    * The precheck's one-line read of a persona's live row: one `read-pane` of its instance ID (`cscb_<key>`) asking for
    * `nLines` trailing lines, answering the pane. Every error propagates,
@@ -616,7 +655,8 @@ export interface CliDeps {
    * on `now` and `sleep`. Logs nothing.
    */
   dialClearLatch: (port: number, persona: string) => Promise<ClearLatchDialAnswer>
-  dialNamedRestart: (port: number, key: string) => Promise<ClearLatchDialAnswer>
+  /** One loopback notification per key. Only a checked handoff adds from_agent. */
+  dialNamedRestart: (port: number, key: string, fromAgent?: string) => Promise<ClearLatchDialAnswer>
   dialAbandonMessage: (port: number, persona: string, ts: string) => Promise<ClearLatchDialAnswer>
 }
 
@@ -722,7 +762,8 @@ function isClientTooOldRefusal(err: unknown): boolean {
  * the caller decides what an answer that still asks for another try means.
  * The one source of the CLI's "3 calls 2 s apart" tries: the precheck's
  * `get` and `read-pane` retry UNAVAILABLE or ErrStoreBusy; the teardown's own
- * initial get retries only ErrStoreBusy; its `pause` also retries
+ * initial get retries only ErrStoreBusy; each handoff `get` (Source and final
+ * Original) retries only UNAVAILABLE. The teardown's `pause` also retries
  * definite conditional refusals; `clean_restart`'s answer
  * check retries its `list` on any error. `waitBeforeRetry` allows an immediate
  * next call after a definite no-action refusal. Never throws unless
@@ -803,7 +844,7 @@ function isSessionLeader(): boolean {
 export interface CliHandlers {
   start: () => Promise<void>
   stop: (opts?: { stopBots?: boolean }) => Promise<void>
-  /** `clean_restart --server` or `clean_restart <bot>…`, given the arguments after the subcommand. */
+  /** Server, named bots or one named bot with `--from-agent`. */
   clean_restart: (args: readonly string[]) => Promise<void>
   /** `credentials <persona>`, given the arguments after the subcommand. */
   credentials: (args: readonly string[]) => Promise<void>
@@ -841,15 +882,35 @@ function clearLatchReportOf(outcome: ClearLatchOutcome): { readonly line: string
 /** `clean_restart`'s form: the server and every bot, or the bots its arguments name. */
 type CleanRestartForm =
   | { readonly kind: 'server' }
-  | { readonly kind: 'bots'; readonly targets: readonly string[] }
+  | { readonly kind: 'bots'; readonly targets: readonly string[]; readonly fromAgent?: string }
+
+/** `--from-agent=<agent id>`: everything after the first `=` is the ID, so any ID can be given. */
+const CLEAN_RESTART_FROM_AGENT_PREFIX = `${CLEAN_RESTART_FROM_AGENT_FLAG}=`
 
 /**
- * `clean_restart`'s form from its arguments: `--server` alone is the server
- * form; one or more arguments, none empty or starting with `-`, name bots.
- * Anything else, no argument included, is undefined: the usage error. Pure.
+ * A separate value is literal, a leading `-` included, unless it is a
+ * `clean_restart` switch: that stays a missing value, a repeated option or
+ * `--server` alongside a bot. Pure.
+ */
+function isCleanRestartSwitch(arg: string): boolean {
+  return arg === CLEAN_RESTART_SERVER_FLAG || arg === CLEAN_RESTART_FROM_AGENT_FLAG || arg.startsWith(CLEAN_RESTART_FROM_AGENT_PREFIX)
+}
+
+/**
+ * Count arguments before resolving names or dropping duplicates. A handoff
+ * takes exactly one bot followed by the option and its value, as two
+ * arguments or one `--from-agent=<agent id>`. Pure.
  */
 function cleanRestartFormOf(args: readonly string[]): CleanRestartForm | undefined {
   if (args.length === 1 && args[0] === CLEAN_RESTART_SERVER_FLAG) return { kind: 'server' }
+  const [target, option, value] = args
+  let fromAgent: string | undefined
+  if (args.length === 3 && option === CLEAN_RESTART_FROM_AGENT_FLAG && value !== undefined && !isCleanRestartSwitch(value)) fromAgent = value
+  if (args.length === 2 && option?.startsWith(CLEAN_RESTART_FROM_AGENT_PREFIX)) fromAgent = option.slice(CLEAN_RESTART_FROM_AGENT_PREFIX.length)
+  if (fromAgent !== undefined) {
+    if (!target || target.startsWith('-') || !fromAgent) return undefined
+    return { kind: 'bots', targets: [target], fromAgent }
+  }
   if (args.length === 0 || args.some((arg) => arg === '' || arg.startsWith('-'))) return undefined
   return { kind: 'bots', targets: args }
 }
@@ -880,6 +941,21 @@ interface PrecheckPersonaFailure {
   readonly persona: CliTeardownPersona
   readonly failure: PrecheckFailure
 }
+
+/** A passed precheck or handoff read preserves null for an absent instance. */
+type CliRowRead = { row: CliGetRow | null } | { failure: PrecheckFailure }
+
+/** Save both pre-POST sessions for handoffResultOf. Teardown reads never replace them. */
+interface CheckedHandoff {
+  readonly fromAgent: string
+  readonly originalSessionId: CliGetRow['session_id']
+  readonly sourceSessionId: CliGetRow['session_id']
+}
+
+/** The validated echo authorizes teardown and identifies the later log lookup for this request alone. */
+type NamedRestartApproval =
+  | { ok: false; line: string }
+  | { ok: true; handoff?: CheckedHandoff & { readonly requestId: string; readonly logPath: string } }
 
 /**
  * Build CLI handlers bound to injectable dependencies.
@@ -1311,32 +1387,41 @@ export function createCli(deps: CliDeps): CliHandlers {
   /**
    * The precheck over `personas` (steps 2 to 5), run after the
    * client's initialization and before anything is stopped. Answers the
-   * personas it could not reach, each with its failure, in configuration
-   * order; an empty answer is a pass (an empty persona set included).
+   * failures in configuration order and keeps each passed persona's original
+   * get answer by key. No failures is a pass (an empty persona set included).
    * Personas are checked in parallel. Makes only `get` and `read-pane` calls,
    * latches nothing, writes nothing and prints nothing.
    */
-  async function runPrecheck(personas: readonly CliTeardownPersona[]): Promise<PrecheckPersonaFailure[]> {
+  async function runPrecheck(personas: readonly CliTeardownPersona[]) {
     const results = await Promise.all(personas.map((persona) => precheckPersona(persona)))
-    return results.flatMap((failure, i) => (failure === null ? [] : [{ persona: personas[i], failure }]))
+    const failures: PrecheckPersonaFailure[] = []
+    const rows = new Map<string, CliGetRow | null>()
+    results.forEach((result, i) => {
+      const persona = personas[i]
+      if ('failure' in result) failures.push({ persona, failure: result.failure })
+      else rows.set(persona.key, result.row)
+    })
+    return { failures, rows }
   }
 
   /**
    * One persona's precheck: one `get` of `cscb_<key>`; for a live row, one
-   * `read-pane` of the one-line count (`PROBE_PANE_READ_LINES`). Answers its
-   * failure, or null when it passes.
+   * `read-pane` of the one-line count (`PROBE_PANE_READ_LINES`). The probe
+   * decides only whether to pass. It never replaces the get observation.
    */
-  async function precheckPersona(persona: CliTeardownPersona): Promise<PrecheckFailure | null> {
+  async function precheckPersona(persona: CliTeardownPersona): Promise<CliRowRead> {
     const id = personaInstanceId(persona.key)
+    let row: CliGetRow | null = null
     const got = await precheckTries(async (): Promise<PrecheckAnswer> => {
       try {
-        return { call: PRECHECK_CALL_GET, row: await deps.directorGet(id) }
+        row = await deps.directorGet(id)
+        return { call: PRECHECK_CALL_GET, row }
       } catch (error) {
         return { call: PRECHECK_CALL_GET, error }
       }
     })
-    if (got.kind === PRECHECK_VERDICT_SKIP) return null
-    if (got.kind !== PRECHECK_VERDICT_PASS) return { errorClass: got.errorClass, description: got.description }
+    if (got.kind === PRECHECK_VERDICT_SKIP) return { row }
+    if (got.kind !== PRECHECK_VERDICT_PASS) return { failure: got }
     const read = await precheckTries(async (): Promise<PrecheckAnswer> => {
       try {
         await deps.directorReadPane(id, PROBE_PANE_READ_LINES)
@@ -1345,8 +1430,8 @@ export function createCli(deps: CliDeps): CliHandlers {
         return { call: PRECHECK_CALL_READ_PANE, error }
       }
     })
-    if (read.kind === PRECHECK_VERDICT_SKIP || read.kind === PRECHECK_VERDICT_PASS) return null
-    return { errorClass: read.errorClass, description: read.description }
+    if (read.kind === PRECHECK_VERDICT_SKIP || read.kind === PRECHECK_VERDICT_PASS) return { row }
+    return { failure: read }
   }
 
   /**
@@ -1669,7 +1754,7 @@ export function createCli(deps: CliDeps): CliHandlers {
     }
 
     if (config !== null) {
-      const failures = await runPrecheck(config.personas)
+      const { failures } = await runPrecheck(config.personas)
       if (failures.length > 0) {
         printPrecheckFailure(CLI_COMMAND_STOP_BOTS, failures, (line) => console.error(line))
         deps.exit(1)
@@ -1760,7 +1845,7 @@ export function createCli(deps: CliDeps): CliHandlers {
   }
 
   /**
-   * `clean_restart --server` or `clean_restart <bot>…`, given the arguments
+   * `clean_restart --server`, named bots, or one bot with `--from-agent`, given the arguments
    * after the subcommand. Any other arguments (`cleanRestartFormOf`) print
    * `CLEAN_RESTART_USAGE` to stderr and exit 2, with nothing loaded, built
    * or stopped.
@@ -1780,7 +1865,8 @@ export function createCli(deps: CliDeps): CliHandlers {
    * duplicates count once); require a running server (`readServerPid`) and
    * a non-zero `session_restart_delay`, since the server's relaunch is the
    * restart; initialize the client and run the precheck over the named
-   * personas only; then `restartNamedBots`. The server is never stopped.
+   * personas only; check a distinct handoff against that same observation,
+   * then `restartNamedBots`. The server is never stopped.
    *
    * Nothing is stopped before the precheck has passed.
    */
@@ -1796,7 +1882,7 @@ export function createCli(deps: CliDeps): CliHandlers {
     // says why on the terminal instead of a bare exit 1. These lines name
     // paths, persona refs and loader/agent-director errors, never a token.
     const terminalError = console.error
-    try { deps.initLogging(join(deps.resolveStateDir(), 'clean_restart.log')) } catch { /* best-effort */ }
+    try { deps.initLogging(join(deps.resolveStateDir(), HANDOFF_OUTCOME_LOG_FILE_NAME)) } catch { /* best-effort */ }
     const fatal = (...args: unknown[]): void => {
       console.error(...args)
       if (console.error !== terminalError) terminalError(...args)
@@ -1848,14 +1934,22 @@ export function createCli(deps: CliDeps): CliHandlers {
     // Phase 3: the precheck, before anything is stopped. A
     // failed precheck stops neither the server nor any persona; its lines go
     // to the terminal and clean_restart.log only.
-    const failures = await runPrecheck(personas)
+    const { failures, rows } = await runPrecheck(personas)
     if (failures.length > 0) {
       printPrecheckFailure(CLI_COMMAND_CLEAN_RESTART, failures, (line) => fatal(line))
       deps.exit(1)
     }
 
     if (form.kind === 'bots') {
-      return restartNamedBots(personas, exit_timeout, cleanRestartRelaunchWaitMs(config!.session_restart_delay), fatal, hadRefusedTargets)
+      // A supplied own ID takes the ordinary path, even on older clients.
+      // The option's form and namedBotsOrExit guarantee one supported target.
+      const handoff = form.fromAgent !== undefined && form.fromAgent !== personaInstanceId(personas[0].key)
+        ? await checkHandoffOrExit(config!, personas[0], form.fromAgent, rows.get(personas[0].key) ?? null, fatal)
+        : undefined
+      return restartNamedBots(
+        personas, exit_timeout, cleanRestartRelaunchWaitMs(config!.session_restart_delay),
+        fatal, terminalError, hadRefusedTargets, handoff,
+      )
     }
 
     // Phase 4: Stop the server daemon
@@ -1952,20 +2046,132 @@ export function createCli(deps: CliDeps): CliHandlers {
   }
 
   /**
+   * One logical get per observation, bounded by handoffGetBoundMs. Keep
+   * the actual class. A missing row or failure refuses a Source check but
+   * only prevents completion on the final Original read.
+   */
+  async function readHandoffRow(id: string): Promise<CliRowRead> {
+    return callWithCliTries(
+      async (): Promise<CliRowRead> => {
+        try {
+          return { row: await deps.directorGet(id) }
+        } catch (error) {
+          if (isAdErrorInstance(error, ErrSpawnNotFound)) return { row: null }
+          return { failure: teardownErrorReportOf(error) }
+        }
+      },
+      (answer) => 'failure' in answer && answer.failure.errorClass === AD_ERROR_CLASS_UNAVAILABLE,
+      deps.sleep,
+    )
+  }
+
+  /**
+   * After the ordinary precheck, check the cached version, every configured
+   * identity (even a refused one), the source, then the saved original row.
+   * Only the source get calls AD. AD judges source eligibility at relaunch.
+   */
+  async function checkHandoffOrExit(
+    config: PersonaConfig,
+    persona: Persona,
+    fromAgent: string,
+    original: CliGetRow | null,
+    fatal: (line: string) => void,
+  ): Promise<CheckedHandoff> {
+    function refuse(cause: HandoffRefusal): never {
+      fatal(handoffRefusalLine(persona, cause))
+      return deps.exit(1)
+    }
+    if (!meetsAdFeatureVersion(deps.directorClient?.().binaryVersion, RESUME_FROM_MIN_VERSION)) {
+      return refuse({ kind: 'feature', minimum: RESUME_FROM_MIN_VERSION })
+    }
+    const other = config.personas.find(p => personaInstanceId(p.key) === fromAgent)
+    if (other) return refuse({ kind: 'configured-persona', persona: other })
+
+    const source = await readHandoffRow(fromAgent)
+    if ('failure' in source) return refuse({ kind: 'source-read', failure: source.failure })
+    if (!source.row) return refuse({ kind: 'source-absent' })
+    const [serviceKey, serviceValue] = SERVICE_LABEL.split('=')
+    if (source.row.labels?.[serviceKey] === serviceValue) return refuse({ kind: 'source-managed' })
+    if (!original) return refuse({ kind: 'original-absent' })
+
+    // Server-held retirement, ambiguity and fallback facts are unavailable here.
+    const comparison = compareRowToPersona(original, persona, homedir())
+    const blocker = findCollisionResumeBlocker({ comparison }) ?? findResumePointBlocker({
+      comparison, row: { session_id: original.session_id ?? '' }, resumeEnabled: config.resume_enabled !== false,
+    })
+    if (blocker) return refuse(blocker)
+    return { fromAgent, originalSessionId: original.session_id, sourceSessionId: source.row.session_id }
+  }
+
+  /** All keys must acknowledge before any stop. Keep the handoff ID and the listener's state directory for correlation. */
+  async function requestNamedRestart(
+    personas: readonly CliTeardownPersona[],
+    handoff?: CheckedHandoff,
+  ): Promise<NamedRestartApproval> {
+    const stateDir = deps.resolveStateDir()
+    const server = readServerPid(join(stateDir, 'server.pid'), deps)
+    const record = server.kind === SERVER_PID_RUNNING ? readServerPortRecord(serverPortFilePath(stateDir), server.pid, deps) : undefined
+    // No request is sent without a running server's port record, so nothing can have been saved.
+    const unacknowledged = { ok: false, line: namedRestartNotAcknowledgedLine() } as const
+    if (!record?.ok) return unacknowledged
+    const { port } = record.record
+    if (handoff) {
+      const persona = personas[0]
+      const outcome = await operatorRequest(() => {
+        console.error(handoffRequestLine(persona, handoff.fromAgent))
+        return deps.dialNamedRestart(port, persona.key, handoff.fromAgent)
+      }, NAMED_RESTART_WAIT_MS)
+      // A lost, late or failed reply may follow the server's save.
+      const answer = outcome.kind === 'answered'
+        ? parseHandoffAnswer(outcome.answer, persona.key, handoff.fromAgent)
+        : { kind: 'uncertain' } as const
+      switch (answer.kind) {
+        case 'refused': return { ok: false, line: handoffServerRefusalLine(persona, answer.reason) }
+        case 'legacy': return { ok: false, line: HANDOFF_NOT_SUPPORTED_LINE }
+        case 'uncertain': return { ok: false, line: handoffUncertainLine(persona) }
+      }
+      const logPath = join(stateDir, HANDOFF_OUTCOME_LOG_FILE_NAME)
+      return { ok: true, handoff: { ...handoff, requestId: answer.requestId, logPath } }
+    }
+    for (const persona of personas) {
+      const outcome = await operatorRequest(() => deps.dialNamedRestart(port, persona.key), NAMED_RESTART_WAIT_MS)
+      if (outcome.kind !== 'answered' || !namedRestartAcknowledged(outcome.answer, persona.key)) return unacknowledged
+    }
+    return { ok: true }
+  }
+
+  /** One lookup after the final get. A matching current line always wins, even over a different rotated kind. */
+  function readHandoffOutcome(logPath: string, requestId: string): HandoffOutcome | undefined {
+    for (const path of [logPath, `${logPath}.1`]) {
+      let text: string
+      try { text = deps.readFileSync(path) } catch { continue }
+      const records = text.split(/\r?\n/)
+      records.pop() // Empty after a final newline, otherwise an unfinished write.
+      for (const line of records) {
+        const outcome = parseHandoffOutcomeLine(line, requestId)
+        if (outcome) return outcome
+      }
+    }
+  }
+
+  /**
    * `clean_restart <bot>…` after its passed precheck: the teardown of
    * `personas` alone, with the server left running, so a bot's graceful
    * `/exit` closes its MCP session and the server relaunches it on its own
    * (its clean-exit relaunch, or its ordinary restart). No `stop` or `start`
-   * spawn, no answer check and no not-restarted alert. In this order:
+   * spawn, no answer check and no not-restarted alert. Once the running
+   * server acknowledges the request, in this order:
    *   1. tear down `personas`, a poll read live after a successful pause
    *      being the bot's next life (`teardownEach`), and report it as
    *      `--server` does (`reportTeardown`);
    *   2. wait up to `waitMs` (`cleanRestartRelaunchWaitMs`) for the relaunch
-   *      of every persona the teardown stopped (`awaitRelaunch`), then print
-   *      each one's line (`cleanRestartRelaunchLineOf`), in configuration order;
-   *   3. with a failed persona, the last line (`teardownNotStoppedLine`) and
-   *      exit 1; with a persona not seen live, exit 1; otherwise done.
-   * Every line goes through `fatal` but the progress lines, which reach only
+   *      of every persona the teardown stopped (`awaitRelaunch`).
+   *   3. print ordinary relaunch lines in configuration order or, for an
+   *      acknowledged handoff, observe the Original row then the server log
+   *      and print one result even if the wait had no stopped bot.
+   *   4. print `teardownNotStoppedLine` last on teardown failure. Exit 1
+   *      on refusal, failure, missed relaunch or incomplete handoff.
+   * Mirror reports to the terminal. Progress normally reaches only
    * `clean_restart.log`. A list naming the calling bot ends this process
    * with that bot's session; the server still relaunches it.
    */
@@ -1974,24 +2180,15 @@ export function createCli(deps: CliDeps): CliHandlers {
     exit_timeout: number,
     waitMs: number,
     fatal: (line: string) => void,
+    terminalError: (line: string) => void,
     hadRefusedTargets: boolean,
+    handoff?: CheckedHandoff,
   ): Promise<void> {
     console.error(CLEAN_RESTART_NAMED_BOTS_LINE)
-    const stateDir = deps.resolveStateDir()
-    const server = readServerPid(join(stateDir, 'server.pid'), deps)
-    const record = server.kind === SERVER_PID_RUNNING ? readServerPortRecord(serverPortFilePath(stateDir), server.pid, deps) : undefined
-    if (!record?.ok) {
-      fatal(namedRestartNotAcknowledgedLine())
+    const approval = await requestNamedRestart(personas, handoff)
+    if (!approval.ok) {
+      fatal(approval.line)
       return deps.exit(1)
-    }
-    // All selected personas must acknowledge before any row is stopped.
-    // This is one notification per key, never a new AD lookup or a retry loop.
-    for (const persona of personas) {
-      const outcome = await operatorRequest(() => deps.dialNamedRestart(record.record.port, persona.key), NAMED_RESTART_WAIT_MS)
-      if (outcome.kind !== 'answered' || !namedRestartAcknowledged(outcome.answer, persona.key)) {
-        fatal(namedRestartNotAcknowledgedLine())
-        return deps.exit(1)
-      }
     }
     const teardowns = await teardownEach(personas, exit_timeout, true)
     const outcomes = teardowns.map((teardown) => teardown.outcome)
@@ -2002,14 +2199,40 @@ export function createCli(deps: CliDeps): CliHandlers {
       return outcome.kind === TEARDOWN_OUTCOME_STOPPED ? [{ persona, outcome, launchStartBefore }] : []
     })
     const relaunched = await awaitRelaunch(stopped, waitMs)
-    stopped.forEach(({ persona, outcome }, i) => fatal(cleanRestartRelaunchLineOf(persona, outcome.reason, relaunched[i], waitMs)))
+    // The redirect can echo a failed write to stderr. Own the terminal
+    // write here and use a file-only append for the result and everything
+    // after it, since rotation can leave the redirect on the old file.
+    const finish = (line: string, kind: 'report' | 'progress' = 'report'): void => {
+      if (!approval.handoff) return kind === 'progress' ? console.error(line) : fatal(line)
+      if (console.error !== terminalError) {
+        try {
+          const result = deps.appendCleanRestartLine?.(approval.handoff.logPath, line, deps.now())
+          if (kind === 'progress' && result?.written) return
+        } catch { /* still print the line */ }
+      }
+      terminalError(line)
+    }
+    let incomplete = false
+    if (approval.handoff) {
+      const { originalSessionId, sourceSessionId, logPath, requestId } = approval.handoff
+      const persona = personas[0]
+      const final = await readHandoffRow(personaInstanceId(persona.key))
+      const outcome = readHandoffOutcome(logPath, requestId)
+      const result = handoffResultOf(persona, {
+        originalSessionId, sourceSessionId, seenLive: relaunched[0] ?? false, final, outcome,
+      })
+      finish(result.line)
+      incomplete = !result.completed
+    } else {
+      stopped.forEach(({ persona, outcome }, i) => fatal(cleanRestartRelaunchLineOf(persona, outcome.reason, relaunched[i], waitMs)))
+    }
 
     if (failed > 0) {
-      fatal(teardownNotStoppedLine(CLI_COMMAND_CLEAN_RESTART, failed))
+      finish(teardownNotStoppedLine(CLI_COMMAND_CLEAN_RESTART, failed))
       return deps.exit(1)
     }
-    if (hadRefusedTargets || relaunched.includes(false)) return deps.exit(1)
-    console.error('[slack] clean_restart: done')
+    if (hadRefusedTargets || relaunched.includes(false) || incomplete) return deps.exit(1)
+    finish('[slack] clean_restart: done', 'progress')
   }
 
   /**
@@ -2200,11 +2423,12 @@ export type DirectorClient = Pick<Client, 'binaryVersion' | 'get' | 'readPane' |
  * called on every operation, so the Client installed by `initClient` is
  * picked up and an uninstalled one throws at the call.
  *
- * Each `id` is a persona's instance ID, `cscb_<key>`.
+ * Each `id` is a persona's instance ID, `cscb_<key>`, except for a handoff's
+ * source get. Keep only the fields the CLI consumes, never saved environment.
  * `directorGet` and `directorStatus` return null for ErrSpawnNotFound alone,
  * recognised by class (`isAdErrorInstance`), and pass every other error (AD
  * unreachable, no Client installed, a call timeout, …) through, so the
- * precheck or the teardown classifies it and a failure is loud.
+ * precheck, teardown or final handoff observation classifies and reports it.
  * `directorReadPane`, `directorPause` and `directorKill` pass every error
  * through, ErrSpawnNotFound included. `directorKill` answers the kill result
  * as given, for the teardown's checked kill.
@@ -2221,7 +2445,10 @@ export function createDirectorOps(getClient: () => DirectorClient): DirectorOps 
     directorGet: async (id) => {
       try {
         const r: GetResult = await getClient().get({ instance_id: id })
-        return { state: r.state, busy_send: r.busy_send, liveness_note: r.liveness_note, launch_started_at: r.launch_started_at }
+        return {
+          state: r.state, busy_send: r.busy_send, liveness_note: r.liveness_note, launch_started_at: r.launch_started_at,
+          cwd: r.cwd, labels: r.labels, session_id: r.session_id,
+        }
       } catch (err) {
         if (isAdErrorInstance(err, ErrSpawnNotFound)) return null
         throw err
@@ -2324,6 +2551,7 @@ if (import.meta.main) {
     openLogAppend: (path) => openSync(path, 'a'),
     closeFd: (fd) => closeSync(fd),
     initLogging,
+    appendCleanRestartLine: appendLogLine,
     existsSync,
     readFileSync: (path) => readFileSync(path, 'utf-8'),
     fileSize,
@@ -2350,6 +2578,7 @@ if (import.meta.main) {
     // before the precheck and teardown, with the configuration's call timeout
     // and the caller's gate options.
     initClient: (callTimeoutMs, gateOptions) => initProductionClient(callTimeoutMs, gateOptions),
+    directorClient: getClient,
     directorGet: directorOps.directorGet,
     directorReadPane: directorOps.directorReadPane,
     directorStatus: directorOps.directorStatus,
@@ -2364,7 +2593,7 @@ if (import.meta.main) {
       recordStartupError(classLabel, message, undefined, { logDir: resolveCliStateDir(), omitStderr: true }),
     // clear-latch's one request to 127.0.0.1, with no timeout of its own.
     dialClearLatch: (port, persona) => dialClearLatch(port, persona),
-    dialNamedRestart: (port, key) => dialNamedRestart(port, key),
+    dialNamedRestart: (port, key, fromAgent) => dialNamedRestart(port, key, undefined, fromAgent),
     dialAbandonMessage: (port, persona, ts) => dialAbandonMessage(port, persona, ts),
   }
 

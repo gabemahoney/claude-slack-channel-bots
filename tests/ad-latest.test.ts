@@ -103,6 +103,29 @@ describe('AD literal pin parser', () => {
     expect(parseAdPins(f.sources)).toEqual({ ok: true, value: f.pins })
   })
 
+  test('accepts the published rc pin and still accepts plain release pins', () => {
+    const f = makeAdLatestFixture()
+    expect(f.pins.version).toBe(CI_AD_RUNTIME_VERSION)
+    expect(f.pins.version).toMatch(/-rc\.(0|[1-9]\d*)$/)
+    expect(parseAdPins(f.sources)).toEqual({ ok: true, value: f.pins })
+    const sources = {
+      dockerfile: f.sources.dockerfile.replaceAll(CI_AD_RUNTIME_VERSION, AD_FIXTURE_NEWER_VERSION),
+      packageJson: f.sources.packageJson.replaceAll(CI_AD_RUNTIME_VERSION, AD_FIXTURE_NEWER_VERSION),
+      lockfile: f.sources.lockfile.replaceAll(CI_AD_RUNTIME_VERSION, AD_FIXTURE_NEWER_VERSION),
+    }
+    expect(parseAdPins(sources)).toEqual({ ok: true, value: {
+      ...f.pins, version: AD_FIXTURE_NEWER_VERSION, clientVersion: AD_FIXTURE_NEWER_VERSION,
+    } })
+  })
+
+  test.each(['AD_VERSION', 'AD_CLIENT_VERSION'])('%s refuses malformed rc versions and other prerelease forms', field => {
+    const f = makeAdLatestFixture(), core = CI_AD_RUNTIME_VERSION.split('-')[0]!
+    for (const suffix of ['-rc.', '-rc.01', '-rc.-1', '-rc.2.extra', '-rc.2+build.1', '-beta.2']) {
+      const dockerfile = f.sources.dockerfile.replace(new RegExp(`^ARG ${field}=.*$`, 'm'), `ARG ${field}=${core}${suffix}`)
+      failure(parseAdPins({ ...f.sources, dockerfile }), 'PINS_INVALID', 'pins', field)
+    }
+  })
+
   const args = ['AD_VERSION', 'AD_COMMIT', 'AD_SHA256', 'AD_ADMIN_SHA256', 'AD_INSTALL_SH_SHA256', 'AD_CLIENT_VERSION', 'AD_CLIENT_TGZ_SHA256']
   test.each(args)('%s must occur once and have a literal default', (arg) => {
     const f = makeAdLatestFixture()
@@ -613,7 +636,7 @@ describe('pinned published AD access transitions', () => {
 })
 
 describe('b.htp bounded base-read diagnostics', () => {
-  const image = 'cscb-ci-base:v18'
+  const image = 'cscb-ci-base:v19'
   const immutable = `sha256:${'a'.repeat(64)}`
   const labels = [
     ['dockerfile-read', 'read docker/Dockerfile.test'],
@@ -898,6 +921,23 @@ describe('base record identity', () => {
   test('all eight fields match exactly', () => {
     const f = makeAdLatestFixture()
     expect(compareBaseAdRecord(f.pins, f.recordBytes)).toEqual({ ok: true, value: f.record })
+  })
+
+  test('base tarball paths accept the pinned rc grammar but retain strict shape and exact identity', () => {
+    const f = makeAdLatestFixture(), core = CI_AD_RUNTIME_VERSION.split('-')[0]!
+    expect(compareBaseAdRecord(f.pins, f.recordBytes)).toEqual({ ok: true, value: f.record })
+    for (const version of [`${core}-rc.`, `${core}-rc.01`, `${core}-rc.-1`, `${core}-rc.2.extra`, `${core}-rc.2+build.1`, `${core}-beta.2`]) {
+      failure(compareBaseAdRecord(f.pins, adJson({ ...f.record,
+        client_tarball: `/opt/agent-director/client/agent-director-${version}.tgz`,
+      })), 'BASE_RECORD_INVALID', 'base', 'client_tarball')
+    }
+    for (const client_tarball of [f.record.client_tarball.replace('/opt/', '/tmp/'), `${f.record.client_tarball}?download=1`, f.record.client_tarball.replace('.tgz', '.tar.gz')]) {
+      failure(compareBaseAdRecord(f.pins, adJson({ ...f.record, client_tarball })), 'BASE_RECORD_INVALID', 'base', 'client_tarball')
+    }
+    const other = f.record.client_tarball.replace(f.pins.clientVersion, `${f.pins.clientVersion}0`)
+    const error = failure(compareBaseAdRecord(f.pins, adJson({ ...f.record, client_tarball: other })), 'BASE_RECORD_MISMATCH', 'base', 'client_tarball')
+    expect(error.expected).toBe(f.record.client_tarball)
+    expect(error.actual).toBe(other)
   })
 
   test('allows unrelated fields, but still bounds and strictly decodes the whole record', () => {

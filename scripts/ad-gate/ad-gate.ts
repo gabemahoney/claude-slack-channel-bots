@@ -52,8 +52,14 @@
  * an `--only` or `--inject-fail` run, which is no release verdict), 64 bad
  * arguments.
  *
+ * AD versions (`--candidate-version`, `--reference-tag`, the host's
+ * `agent-director version`) take an exact X.Y.Z or a published X.Y.Z-rc.N:
+ * the one pattern `template/filter-setup.ts` defines, which is
+ * docker/ad-client-check.sh's. Shipped CSCB versions stay plain X.Y.Z.
+ *
  * The pure parts (`planShards`, `parseRunLog`, `gateVerdict`,
- * `submitCommands`, `isBurstDriverShard`) are exported for tests/ad-gate.test.ts; importing this
+ * `submitCommands`, `isBurstDriverShard`, `gateArgumentProblem`,
+ * `hostReferenceTag`) are exported for tests/ad-gate.test.ts; importing this
  * module runs nothing. No child gets an `ANTHROPIC_*` or `CI_ANTHROPIC_*`
  * variable, and no job gets a secret.
  *
@@ -87,6 +93,7 @@ import {
   type SchedulingUnit,
   type Script,
 } from '../ci-run.ts'
+import { AD_RELEASE_VERSION_PATTERN, AD_RELEASE_VERSION_SOURCE } from './template/filter-setup.ts'
 
 // --- Shared types ---
 
@@ -898,7 +905,7 @@ const NON_RELEASE_PASS_EXIT = 3
 const KIT_DIR = import.meta.dir
 const TEMPLATE_DIR = join(KIT_DIR, 'template')
 const APT_HELPER = 'docker/ubuntu-apt-install.sh'
-const TEMPLATE_FILES: readonly string[] = ['Dockerfile', 'entry.sh', 'filter-regression.ts', 'filter-setup.ts', 'perm-stub-claude.sh', 'patch-client-check.py', 'patch-gate-fixtures.py', 'cscb-tests-by9b.diff', 'cscb-tests-bqzj.diff', 'ubuntu-apt-install.sh']
+const TEMPLATE_FILES: readonly string[] = ['Dockerfile', 'entry.sh', 'filter-regression.ts', 'filter-setup.ts', 'perm-stub-claude.sh', 'patch-client-check.py', 'patch-gate-fixtures.py', 'patch-runtime-check.py', 'cscb-tests-by9b.diff', 'cscb-tests-bqzj.diff', 'ubuntu-apt-install.sh']
 function templateSource(file: string): string {
   return file === 'ubuntu-apt-install.sh' ? join(KIT_DIR, '../..', APT_HELPER) : join(TEMPLATE_DIR, file)
 }
@@ -914,8 +921,10 @@ const JOBSCHED_MAX_TIMEOUT_MINUTES = 12 * 60
 const WAIT_TIMEOUT = '20m'
 const WAIT_CALL_LIMIT_MS = 25 * 60 * 1000
 const JOB_ID_PATTERN = /^j[0-9]{14}-[0-9a-f]{6}$/
-const VERSION_PATTERN = /^[0-9]+\.[0-9]+\.[0-9]+$/
-const TAG_PATTERN = /^v[0-9]+\.[0-9]+\.[0-9]+$/
+/** A shipped CSCB release: CSCB publishes plain X.Y.Z only (prepare.sh checks the same). */
+const CSCB_VERSION_PATTERN = /^[0-9]+\.[0-9]+\.[0-9]+$/
+/** An AD release tag: v and the one AD version form (X.Y.Z or a published X.Y.Z-rc.N). */
+const AD_TAG_PATTERN = new RegExp(`^v${AD_RELEASE_VERSION_SOURCE.slice(1)}`)
 const COMMIT_PATTERN = /^[0-9a-f]{7,40}$/
 const CHANNEL_PATTERN = /^[A-Z0-9]+$/
 const MANIFEST_LINE_PREFIX = 'ad-gate: manifest: '
@@ -928,10 +937,10 @@ const USAGE = `usage: bun scripts/ad-gate/ad-gate.ts --candidate-dist DIR --cand
 
   --candidate-dist DIR       the candidate AD build: agent-director[-linux-amd64], agent-director-admin[-linux-amd64],
                              optional agent-director-<version>.tgz, install.sh and SHA256SUMS
-  --candidate-version X.Y.Z  the version the candidate binary must report
+  --candidate-version X.Y.Z  the version the candidate binary must report: X.Y.Z or a published X.Y.Z-rc.N
   --candidate-install-sh F   the candidate's install.sh (default: DIR/install.sh, else the AD checkout at --candidate-commit)
   --candidate-commit SHA     the candidate's commit (recorded; install.sh source when DIR has none)
-  --reference-tag vX.Y.Z     the reference AD release (default: the host's \`agent-director version\`)
+  --reference-tag vX.Y.Z     the reference AD release, vX.Y.Z or vX.Y.Z-rc.N (default: the host's \`agent-director version\`)
   --cscb-version X.Y.Z       a shipped CSCB release to gate; repeatable (default: npm latest)
   --channel ID               the scheduler notice channel (required)
   --shards N                 each release's candidate shards, 1 to 6 (default: 4 to 6, whichever finishes soonest
@@ -998,6 +1007,12 @@ function readOptionValues(argv: readonly string[]): { values: Map<string, string
   return { values, flags }
 }
 
+/** The first problem with the command line, or null when it parses (or asks for help); runs nothing. */
+export function gateArgumentProblem(argv: readonly string[]): string | null {
+  const parsed = parseGateArguments(argv)
+  return parsed.ok === false ? parsed.problem : null
+}
+
 /** The invocation, or the first problem with the command line. */
 function parseGateArguments(argv: readonly string[]): { ok: true; invocation: Invocation } | { ok: false; problem: string } | { ok: 'help' } {
   const read = readOptionValues(argv)
@@ -1009,10 +1024,10 @@ function parseGateArguments(argv: readonly string[]): { ok: true; invocation: In
   const absent = required.find((flag) => one(flag) === null)
   if (absent !== undefined) return { ok: false, problem: `${absent} is required` }
   const checks: readonly (readonly [boolean, string])[] = [
-    [VERSION_PATTERN.test(one('--candidate-version') ?? ''), '--candidate-version must be X.Y.Z'],
+    [AD_RELEASE_VERSION_PATTERN.test(one('--candidate-version') ?? ''), '--candidate-version must be X.Y.Z or X.Y.Z-rc.N'],
     [one('--candidate-commit') === null || COMMIT_PATTERN.test(one('--candidate-commit') ?? ''), '--candidate-commit must be a commit hash'],
-    [one('--reference-tag') === null || TAG_PATTERN.test(one('--reference-tag') ?? ''), '--reference-tag must be vX.Y.Z'],
-    [many('--cscb-version').every((version) => VERSION_PATTERN.test(version)), '--cscb-version must be X.Y.Z'],
+    [one('--reference-tag') === null || AD_TAG_PATTERN.test(one('--reference-tag') ?? ''), '--reference-tag must be vX.Y.Z or vX.Y.Z-rc.N'],
+    [many('--cscb-version').every((version) => CSCB_VERSION_PATTERN.test(version)), '--cscb-version must be X.Y.Z'],
     [CHANNEL_PATTERN.test(one('--channel') ?? ''), '--channel must be a Slack channel ID'],
     [one('--shards') === null || /^[1-6]$/.test(one('--shards') ?? ''), `--shards must be 1 to ${MAX_GATE_SHARDS}`],
   ]
@@ -2370,18 +2385,24 @@ function measuredDurations(shards: readonly CollectedShard[]): string {
 function cscbVersionsOf(options: GateOptions): string[] {
   if (options.cscbVersions.length > 0) return [...new Set(options.cscbVersions)]
   const latest = runOk(['npm', 'view', 'claude-slack-channel-bots@latest', 'version'], 'npm view claude-slack-channel-bots@latest').trim()
-  if (!VERSION_PATTERN.test(latest)) throw new GateError(`npm's latest claude-slack-channel-bots is ${JSON.stringify(latest)}`)
+  if (!CSCB_VERSION_PATTERN.test(latest)) throw new GateError(`npm's latest claude-slack-channel-bots is ${JSON.stringify(latest)}`)
   return [latest]
+}
+
+/**
+ * The reference tag the host's `agent-director version` output names: v<version>,
+ * for an exact X.Y.Z or a published X.Y.Z-rc.N; anything else is a GateError.
+ */
+export function hostReferenceTag(versionOutput: string): string {
+  const version = parseJsonObject(versionOutput, "agent-director version's output").version
+  if (typeof version !== 'string' || !AD_RELEASE_VERSION_PATTERN.test(version)) throw new GateError(`the host's agent-director reports version ${JSON.stringify(version)}`)
+  return `v${version}`
 }
 
 /** The reference tag: the one given, else the host's agent-director release; it must be tagged in the AD checkout. */
 function referenceTagOf(options: GateOptions): string {
   let tag = options.referenceTag
-  if (tag === null) {
-    const version = parseJsonObject(runOk(['agent-director', 'version'], 'agent-director version'), "agent-director version's output").version
-    if (typeof version !== 'string' || !VERSION_PATTERN.test(version)) throw new GateError(`the host's agent-director reports version ${JSON.stringify(version)}`)
-    tag = `v${version}`
-  }
+  if (tag === null) tag = hostReferenceTag(runOk(['agent-director', 'version'], 'agent-director version'))
   runOk(['git', '-C', options.adRepo, 'rev-parse', '-q', '--verify', `refs/tags/${tag}`], `the reference tag ${tag} in ${options.adRepo}`)
   return tag
 }

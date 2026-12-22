@@ -1,14 +1,18 @@
 # agent-director
 
-CSCB requires agent-director CLI 0.19.0 or later for server start and Bot Launches; its exact client pin is `agent-director@0.21.1`. This CSCB release and agent-director 0.21.1 install together: [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery). Covered busy-send instances have additional compatibility limits below. Workers require Claude Code 2.1.280 or later.
+The exact client pin is `agent-director@0.22.0-rc.3`, the published Resume From Release candidate from npm `next`. This CSCB release and agent-director 0.22.0-rc.3 install together: [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery). Resume From requires feature version `0.22.0`; its version check reads this candidate as `0.22.0`.
+
+CSCB requires agent-director CLI 0.19.0 or later for server start and Bot Launches, and workers require Claude Code 2.1.280 or later. Covered busy-send instances have additional compatibility limits below.
 
 CSCB runs every bot through [agent-director](https://github.com/gabemahoney/agent-director), installed system-wide. This page covers checking that install, the `install-cscb` skill that walks you through a failed check, and the agent-director settings CSCB reads.
 
 ## Delivery and reconnect compatibility
 
-CSCB chooses delivery per persona from agent-director's `get` result. Instances with `busy_send` absent or `not_covered` support delivery and automatic reconnect with the pinned client. The bundled `agent-director@0.21.1` client also supports covered delivery when agent-director reports `busy_send: covered` and the persona is connected and ready for delivery. A successful install check does not establish covered-delivery support.
+CSCB chooses delivery per persona from agent-director's `get` result. Instances with `busy_send` absent or `not_covered` support delivery and automatic reconnect with the pinned client.
 
-With a matching busy-send client and agent-director 0.19.0 or later (release candidates included), covered reconnect conditionally pauses the waiting persona, then resumes with explicit Agent Delivery in the same Conversation, replacing its worker once. Startup recovery, restored service after an Agent Delivery refusal and missing delivery route recovery use this path, including with `session_restart_delay: 0`.
+The pinned client also supports covered delivery when agent-director reports `busy_send: covered` and the persona is connected and ready for delivery. A successful install check does not establish covered-delivery support.
+
+With a matching busy-send client and agent-director 0.19.0 or later (release candidates included), ordinary covered reconnect conditionally pauses the waiting persona, then resumes with explicit Agent Delivery in the same Conversation, replacing its worker once. Startup recovery, restored service after an Agent Delivery refusal and missing delivery route recovery use this path, including with `session_restart_delay: 0`.
 
 See [Troubleshooting](troubleshooting.md#troubleshooting) for recovery symptoms and [the debug skill](../skills/debug-slack-channel-bots/SKILL.md#a-personas-instance-runs-but-isnt-connected) for refusal notices, disabled reconnects and their remedies. The debug skill also explains [startup outcomes](../skills/debug-slack-channel-bots/SKILL.md#symptom-reading-the-start-summary) and [covered delivery holds](../skills/debug-slack-channel-bots/SKILL.md#covered-delivery-is-held-or-unconfirmed).
 
@@ -16,15 +20,27 @@ Once a release with the new queue record kinds (`submitted` and `submission-bloc
 
 A refused Bot keeps its identity and durable state and receives no persona-specific service reads. See [the start summary](../skills/debug-slack-channel-bots/SKILL.md#symptom-reading-the-start-summary) and [Agent Delivery refusal](../skills/debug-slack-channel-bots/SKILL.md#persona-agent-refused); separately authorized teardown and old-life cleanup remain distinct.
 
+### Handoff Restart
+
+For a [named restart](cli.md#restarting-named-bots) with a different agent ID, CSCB uses `resume_from` to resume that agent’s current Conversation on the persona’s own row. That agent must be a Claude Code agent outside CSCB in the same store, with the persona row’s working directory and account folder, and a current session whose transcript exists and isn’t empty. Handoff Restart requires agent-director **0.22.0 or later**, including `0.22.0-rc.N`, and passing the ordinary install and server checks alone doesn’t establish support.
+
+Typed and Busy Send personas are eligible alike, with or without `claude_config_dir`. Without one, the account folder is the default folder under the home agent-director recorded for the row’s launch, or under the relaunching home when it recorded none. agent-director refuses for the account folder when both folders are known and differ, and when it can’t establish one because a row’s saved `CLAUDE_CONFIG_DIR` is unusable or, for a row with no `CLAUDE_CONFIG_DIR` (a persona with no `claude_config_dir`), its saved environment sets `HOME`.
+
+If agent-director marks a refusal with `resume_from`, CSCB can try the persona’s own session once. This includes a live holder, a mismatched agent or folder, and a missing or empty transcript for the requested Conversation. See [server handoff outcomes](../skills/debug-slack-channel-bots/SKILL.md#server-handoff-outcomes) before requesting another handoff.
+
 ### Resume of a session another row records
 
-| Version combination | Result |
+| Version combination | Ordinary resume |
 |---|---|
 | This CSCB + AD executing the session guard | Dedicated refusal and eligible retry after the holder condition clears. |
 | This CSCB + AD without the guard | Existing behavior; that AD still permits the duplicate-session resume. |
 | Older CSCB + AD with the guard | AD refuses; CSCB remains non-destructive, but covered reconnect can reach its uncertain-outcome deadline and report `automatic reconnect disabled`. Clearing the holder later does not restart that exhausted recovery. |
 
-The guard belongs to the AD runtime executing resume, including a retained delegate; this refusal handling needs no further client-pin or AD-floor change. See [the debug skill](../skills/debug-slack-channel-bots/SKILL.md#resume-refused-because-another-row-records-the-session) for logs and recovery.
+The agent-director runtime executing resume enforces the guard, including when another version delegates to it. Ordinary refusal handling needs no change to the client pin or version floors. See [session holder recovery](../skills/debug-slack-channel-bots/SKILL.md#resume-refused-because-another-row-records-the-session).
+
+Same-agent reuse starts a fresh Conversation. A new Conversation with no messages yet can show `transcript_status: rotated` because agent-director keeps earlier sessions in `prior_sessions`. Neither ordinary resume nor Handoff Restart uses an archived session as a fallback.
+
+CSCB checks a missing persona transcript before starting fresh. A missing source transcript alone cannot trigger that step. See [lost conversation history](../skills/debug-slack-channel-bots/SKILL.md#symptom-bots-come-back-with-no-memory-of-the-prior-conversation-after-a-reboot) and [tmux session conflicts](../skills/debug-slack-channel-bots/SKILL.md#a-persona-posts-a-held-tmux-session-conflict-notice) for recovery.
 
 ---
 
@@ -48,16 +64,13 @@ The script checks the system-installed binary against the installed client's own
 
 The check is diagnostic: it never prompts, installs or fetches the skill. It does not check [CSCB's Bun minimum](../README.md#prerequisites); neither does postinstall. A pass with a note permits installation beside that binary, but the server refuses it at start and stops if a runtime re-check finds it. See [Startup errors](troubleshooting.md#startup-errors); the floor refusals are not install-check failure labels.
 
+---
+
 ## Installing the install-cscb skill
 
-If `bun run install-check` passes with a note, or it or the startup gate
-reports one of the `ad-system-install-*` failure classes, you can install the `install-cscb`
-Claude skill for an interactive walkthrough. The skill drives the same
-shared check module and walks through each failure class. Missing/too-old
-installs ultimately reach [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery),
-while each of the eight `ErrSystemInstallUnreachable.reason` values has its
-own read-only diagnosis. A missing binary in a bot launcher's HOME/PATH does
-not prove a fresh host; the existing store and workers must be located first.
+If `bun run install-check` passes with a note, or it or the startup gate reports one of the `ad-system-install-*` failure classes, you can install the `install-cscb` Claude skill for an interactive walkthrough. The skill drives the same shared check module and walks through each failure class.
+
+Missing/too-old installs ultimately reach [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery), while each of the eight `ErrSystemInstallUnreachable.reason` values has its own read-only diagnosis. A missing binary in a bot launcher's HOME/PATH does not prove a fresh host; the existing store and workers must be located first.
 
 The skill is not auto-installed by `bun install`; fetch it from CSCB's GitHub repo:
 
@@ -82,7 +95,7 @@ The skill is not auto-installed by `bun install`; fetch it from CSCB's GitHub re
    /install-cscb
    ```
 
-The skill names the current joint installation, [downgrade procedure](migration.md#downgrading-to-an-earlier-release) and bundled `agent-director@0.21.1` client. It repeats `bun run install-check` and relays its notes exactly; it installs or upgrades nothing.
+The skill names the current joint installation, [downgrade procedure](migration.md#downgrading-to-an-earlier-release) and bundled `agent-director@0.22.0-rc.3` client. It repeats `bun run install-check` and relays its notes exactly; it installs or upgrades nothing. Read the [Handoff Binding precautions](migration.md#rolling-back-with-a-handoff-binding) before downgrading.
 
 The Phase 1 and Agent Delivery notes retain the distinct meanings above, and neither admits server start. Unknown note text stays visible for diagnosis.
 
@@ -185,9 +198,3 @@ Either way the server still starts, and no value changes. The check runs only at
 To fix it, raise `agent_director_call_timeout_ms` in `config.json` above the need and confirm the change (see [Reload](reload.md#reload)). `stop --stop-bots` and `clean_restart` use the new value at once; the server uses it from its next start.
 
 For the second line, give `[pause] timeout_seconds` a positive whole number, or remove it for the 30 s default; the next start checks the setting against the need that gives.
-
-
-AD 0.12 keeps archived sessions in `prior_sessions` across same-agent reuse. A fresh spawn uses a new current session; archived sessions are available for inspection and are never resumed as a fallback. A launch with no recorded tmux server or pane can leave an abandoned session: AD reports it unavailable until the starting-session bound, then refuses it as an own-id conflict. CSCB latches that conflict for human review and retries only through the existing own-id recheck policy.
-
-
-An unmessaged conversation created by same-agent reuse can report `transcript_status: rotated`: its current transcript has not been written, but earlier sessions remain inspectable. A resume with missing current-session paths then returns `ErrJsonlMissing`. `ErrJsonlNeverWritten` requires both an empty current recorded path and empty visible prior history. CSCB still diagnoses missing transcripts before reusing the row, reports uncertainty when evidence is insufficient, and never resumes an archived session as a fallback.
