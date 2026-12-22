@@ -14,7 +14,26 @@ const driverSource = readFileSync(join(import.meta.dir, 'fixtures/busy-kill-resu
 const declaration = (source: string, name: string) => source.match(new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`, 'm'))![0]
 const helper = (name: string) => declaration(scenario, name)
 const guards = 'require_ci_image() { :; }; require_scenario_home() { :; }; fail() { echo "FAIL: $*" >&2; exit 1; }'
-function shell(body: string, files: Record<string, string> = {}) {
+// b.o41 artifacts/shell-cases-history.txt: short cases peaked at 580.4 ms
+// under host fork/exec load; 4 s leaves 1 s of Bun's default for assertions/cleanup.
+const SHORT_SHELL_CHILD_LIMIT_MS = 4_000
+// PN retains about 577 protective parser forks: at the guide's 30 ms/fork,
+// about 17.3 s. b.o41 artifacts/shell-cases-history.txt: max 1,229.6 ms.
+const PN_SHELL_CHILD_LIMIT_MS = 20_000
+// Forty real jq fork/execs remain. b.o41 artifacts/shell-cases-history.txt:
+// busy p99 855.4 ms, killed at 5,282.8 ms under host load (a lower bound).
+const BUSY_SHELL_CHILD_LIMIT_MS = 15_000
+// Leave room after spawnSync kills/reaps the child for output, assertions and
+// scratch cleanup. The failing scheduler run returned the killed child promptly.
+const SHELL_CASE_MARGIN_MS = 3_000
+// b.o41 artifacts/shell-cases-history.txt and the host fork cost above size
+// the child bound; this backstop leaves SHELL_CASE_MARGIN_MS after it returns.
+const PN_SHELL_CASE_TIMEOUT_MS = PN_SHELL_CHILD_LIMIT_MS + SHELL_CASE_MARGIN_MS
+// b.o41 artifacts/shell-cases-history.txt: the host fork/exec stall exceeded
+// 5 s on forty jq launches; leave the named margin outside the child allowance.
+const BUSY_SHELL_CASE_TIMEOUT_MS = BUSY_SHELL_CHILD_LIMIT_MS + SHELL_CASE_MARGIN_MS
+
+function shell(body: string, files: Record<string, string> = {}, childLimitMs = SHORT_SHELL_CHILD_LIMIT_MS) {
   const root = mkdtempSync(join(process.env.HOME!, 'harness-observations-'))
   try {
     for (const [name, value] of Object.entries(files)) {
@@ -24,7 +43,7 @@ function shell(body: string, files: Record<string, string> = {}) {
     }
     const result = spawnSync('bash', ['-c', `set -euo pipefail\n${guards}\n${body}`], {
       env: hostSafeChildEnv(root, { tools: ['bash', 'jq', 'date', 'cat', 'cp', 'wc', 'tr', 'awk'] }),
-      encoding: 'utf8', timeout: 5000,
+      encoding: 'utf8', timeout: childLimitMs,
     })
     expect(result.error).toBeUndefined()
     expect(result.signal).toBeNull()
@@ -49,10 +68,10 @@ calls="$(ad_mark_caller '{"instance_id":"row","prior_state":"waiting","source":"
 `, { shim: Array.from({ length: 575 }, (_, i) => `call\t1797352850.000000\t${1000 + i}\t42\tparent\tget --instance-id other`).concat([
     `call\t1797352852.283666\t110144\t${parent}\tparent\tlist --label service=cscb`,
     'call\t1797352855.632516\t110145\t42\tparent\tget --instance-id other',
-  ]).join('\n') + '\n' })
+  ]).join('\n') + '\n' }, PN_SHELL_CHILD_LIMIT_MS)
   expect(result.status).toBe(parent === 42 ? 0 : 1)
   if (parent === 99) expect(result.stderr).toContain('unsafe or missing PN caller')
-})
+}, PN_SHELL_CASE_TIMEOUT_MS)
 
 test('dynamic Test 0 capture retains exactly one call for busy, then one for not-found', () => {
   const source = readFileSync(join(import.meta.dir, 'test-0-fmk-harness-self-check.sh'), 'utf8')
@@ -60,18 +79,22 @@ test('dynamic Test 0 capture retains exactly one call for busy, then one for not
   // /proc/native parent assertions are covered by the image-only self-check.
   const consumer = declaration(source, 'leg_harness_call_log').split('    HARNESS_CALL_LINE=')[0] + '}\n'
   const result = shell(`
-SCENARIO_ROOT="$HOME"; SCENARIO_AD_ROOT="$HOME/fake"; _SCENARIO_AD_COUNT=0
-sleep() { :; }; call_count() { if [[ -f "$HOME/count" ]]; then cat "$HOME/count"; else echo 0; fi; }
+SCENARIO_ROOT="$HOME"; _SCENARIO_AD_COUNT=0
+${fakeAd.replace('FAILURES', '1').replace('ERROR_REPLY', '{"err_name":"ErrStoreBusy"}')
+    .replace('echo \'{"instance_id":"own","process_liveness":"alive"}\'', 'echo \'{"err_name":"ErrSpawnNotFound"}\' >&2; return 1')}
+sleep() { :; }
+call_count() { local count=0; [[ ! -f "$HOME/count" ]] || read -r count < "$HOME/count"; printf '%s\\n' "$count"; }
 ${helper('ad_capture')}
 ${consumer}
 leg_harness_call_log
-[[ "$(cat "$HOME/count")" == 1 ]] || fail 'first capture retried'
+read -r count < "$HOME/count"
+[[ "$count" == 1 ]] || fail 'first capture retried'
 leg_harness_call_log
-[[ "$(cat "$HOME/count")" == 2 ]] || fail 'second capture retried'
+read -r count < "$HOME/count"
+[[ "$count" == 2 ]] || fail 'second capture retried'
 jq -e '.err_name=="ErrStoreBusy"' "$HOME/ad.1.err" >/dev/null
 jq -e '.err_name=="ErrSpawnNotFound"' "$HOME/ad.2.err" >/dev/null
-`, { 'fake/bin/agent-director': fakeAd.replace('FAILURES', '1').replace('ERROR_REPLY', '{"err_name":"ErrStoreBusy"}')
-    .replace('echo \'{"instance_id":"own","process_liveness":"alive"}\'', 'echo \'{"err_name":"ErrSpawnNotFound"}\' >&2; exit 1') })
+`)
   expect(result.status).toBe(0)
 })
 
@@ -166,11 +189,15 @@ test.each([1, 30_000])('until consumer enforces its own deadline after a %i ms r
   else await expectRejectionToThrow(f.context.until('deadline', callback), 'deadline')
 })
 
-const fakeAd = `#!/bin/bash
-n=0; [[ ! -f "$HOME/count" ]] || read -r n < "$HOME/count"
+// Match ad_capture's literal path invocation without starting an inert executable.
+// Each call still writes its count and actual redirected stdout/stderr captures.
+const fakeAd = `SCENARIO_AD_ROOT=/inert-ad
+function /inert-ad/bin/agent-director {
+local n=0; [[ ! -f "$HOME/count" ]] || read -r n < "$HOME/count"
 n=$((n+1)); echo "$n" > "$HOME/count"
-if (( n <= FAILURES )); then echo 'ERROR_REPLY' >&2; exit 1; fi
+if (( n <= FAILURES )); then echo 'ERROR_REPLY' >&2; return 1; fi
 echo '{"instance_id":"own","process_liveness":"alive"}'
+}
 `
 test.each([
   ['get', 'ErrStoreBusy', 2, 3, 0], ['list', 'ErrStoreBusy', 2, 3, 0], ['status', 'ErrStoreBusy', 2, 3, 0],
@@ -178,18 +205,20 @@ test.each([
   ['resume', 'ErrStoreBusy', 2, 1, 1], ['send-keys', 'ErrStoreBusy', 2, 1, 1],
 ] as const)('captured harness %s retries only %s (%i failures)', (verb, error, failures, calls, rc) => {
   const result = shell(`
-SCENARIO_ROOT="$HOME"; SCENARIO_AD_ROOT="$HOME/fake"; _SCENARIO_AD_COUNT=0
+SCENARIO_ROOT="$HOME"; _SCENARIO_AD_COUNT=0
+${fakeAd.replace('FAILURES', String(failures)).replace('ERROR_REPLY', JSON.stringify({ err_name: error }))}
 sleep() { :; }
 ${helper('ad_capture')}
 ${helper('ad_capture_retry')}
 ad_capture_retry ${verb} --instance-id own
-echo "rc=$AD_RC count=$(cat "$HOME/count")"
-`, { 'fake/bin/agent-director': fakeAd.replace('FAILURES', String(failures)).replace('ERROR_REPLY', JSON.stringify({ err_name: error })) })
+read -r count < "$HOME/count"
+echo "rc=$AD_RC count=$count"
+`)
   expect(result.status).toBe(0)
   expect(result.stdout).toContain(`rc=${rc} count=${calls}`)
 })
 
-test.each(['recovers', 'busy', 'dead', 'foreign'])('covered row liveness: %s', mode => {
+function checkCoveredRowLiveness(mode: 'recovers' | 'busy' | 'dead' | 'foreign', childLimitMs = SHORT_SHELL_CHILD_LIMIT_MS) {
   const result = shell(`
 _scenario_tmux_check() { :; }; _scenario_check_instance_id() { :; }
 n=0; sleeps=0
@@ -214,14 +243,22 @@ ad_store_id() { echo store; }
 ${helper('covered_lifecycle_row_snapshot')}
 covered_lifecycle_row_snapshot own "$HOME/snapshot" || fail "snapshot: \${COVERED_LIFECYCLE_FAILURE:-unavailable}; calls=$n sleeps=$sleeps"
 echo "calls=$n sleeps=$sleeps"
-`)
+`, {}, childLimitMs)
   expect(result.status).toBe(mode === 'recovers' ? 0 : 1)
   if (mode === 'recovers') expect(result.stdout).toContain('calls=2 sleeps=1')
   else {
     expect(result.stderr).toContain(mode === 'busy' ? 'alive required (attempt 40/40)' : mode === 'dead' ? 'dead' : 'identity')
     expect(result.stderr).toContain(mode === 'busy' ? 'calls=40 sleeps=39' : mode === 'dead' ? 'calls=1 sleeps=0' : 'calls=2 sleeps=1')
   }
+}
+
+test.each(['recovers', 'dead', 'foreign'] as const)('covered row liveness: %s', mode => {
+  checkCoveredRowLiveness(mode)
 })
+
+test('covered row liveness: busy', () => {
+  checkCoveredRowLiveness('busy', BUSY_SHELL_CHILD_LIMIT_MS)
+}, BUSY_SHELL_CASE_TIMEOUT_MS)
 
 test.each([
   ['get', 'ErrStoreBusy', 2, 3], ['list', 'ErrStoreBusy', 2, 3], ['status', 'ErrStoreBusy', 2, 3],
