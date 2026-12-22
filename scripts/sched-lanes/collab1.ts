@@ -10,7 +10,7 @@ import { BASE_SCRIPTS, baseDockerfile, checkBaseInputs, command, copyCheckedFile
   requireInputFiles, requireOwnedDirectory, requireSeparateInputs, stageCodexInstaller, stageUbuntuAptHelper, treeDigest } from './context.ts'
 import { saveJson } from './scheduler.ts'
 import { CODEX_HOST, CODEX_MODEL, CODEX_CI_ARGS, CODEX_GATE_SCRIPTS } from './settings.ts'
-import { assertExportableEvidence, checkedManifest, readManifest, requireRefreshableCodex, type CollabManifest } from './collab1-remote.ts'
+import { assertExportableEvidence, checkedManifest, collabFailureReason, readManifest, requireRefreshableCodex, type CollabManifest } from './collab1-remote.ts'
 import { COLLAB_FIRST_DELIVERY_REFUSAL, COLLAB_RECOVERY_REFUSALS, fullCommit, planningRefusalReason, type Modules, type Plan } from './plan.ts'
 
 export { CODEX_CI_ARGS } from './settings.ts'
@@ -316,7 +316,9 @@ export async function readCollabEvidence(output: string, plan: Plan, modules: Mo
     if (m.version !== 1 || m.commit !== (proof?.collab1Commit ?? plan.commit) || m.hostname !== CODEX_HOST || m.model !== CODEX_MODEL) throw new Error('collab1 identity/model differs')
     const from = Date.parse(m.startedAt), until = Date.parse(m.endedAt)
     if (!Number.isFinite(from) || !Number.isFinite(until) || until < from) throw new Error('collab1 times invalid')
-    if (m.outcome !== 'PASS' || m.laneExit !== 0 || m.reportExit !== 3 || m.heavyExit !== 0) evidence.problems.push('collab1 runner/report failed or not run')
+    if (m.outcome !== 'PASS' || m.laneExit !== 0 || m.reportExit !== 3 || m.heavyExit !== 0) {
+      evidence.problems.push(collabFailureReason(m.heavySite, 'merge'))
+    }
     if (!m.exportHash) throw new Error('collab1 evidence missing or changed')
     if (copiedEvidenceDigest(files, m) !== m.exportHash) throw new Error('collab1 evidence missing or changed')
     const diagnostics: typeof import('../../tests/real-agent/ai-failure-diagnostics.ts') = await import(pathToFileURL(join(tree, 'tests/real-agent/ai-failure-diagnostics.ts')).href)

@@ -1612,6 +1612,80 @@ streams before acknowledging the trial. An unsafe prepublication scan
 withholds the Codex logs. Loss of the pinned log or incomplete closing
 checks can discard the matrix output even after files were written.
 
+##### Matrix failure diagnostics
+
+On failure, the standalone CLI prints
+`FAIL: real-agent-matrix: site=<site> withhold=<withhold>` on stderr,
+outside the output directory. It creates no diagnostic artifact there.
+
+When Codex login reports a failure site, the line appends ` login=<site>`;
+otherwise that suffix is absent. The optional `login` is the first reported
+label from the 14-entry `CODEX_LOGIN_FAILURE_SITES` list in
+[`ci-live/lib/codex-auth.ts`](../ci-live/lib/codex-auth.ts).
+It is tracked independently of the matrix site and withholding path,
+so cleanup can supply it without replacing an earlier matrix failure.
+
+The site is the first failing operation observed by the coordinator;
+later cleanup failures do not replace it. It identifies neither the root
+cause nor whether evidence is safe to retain or transfer.
+
+Before publication, labels and their rendered forms are checked against
+retained masks and known values. An unsafe optional `login` is omitted;
+if the required record cannot be certified safe, the callback is suppressed.
+The final CLI diagnostic line then becomes `FAIL: real-agent-matrix` without
+fields; existing preflight refusal and verdict lines remain.
+
+A retained mask containing a boundary separator (braces, brackets, double
+quote, comma, colon, space, newline, equals sign, parentheses, slash or
+semicolon), after percent decoding and whitespace folding, suppresses the
+record and omits `heavySite`. A match against `heavySite`, an unsafe null
+fallback or a detector error also omits the key; other required-word
+collisions use `heavySite: null` when safe.
+
+The closed site vocabulary, in declaration order, is:
+
+| Site | Operation |
+|---|---|
+| `options` | Selection, required settings, model syntax and CLI options |
+| `output-claim` | Validate and exclusively create output; pin the directory and log |
+| `stage` | Create, populate or remove staging |
+| `stage-changed` | Check staging identity |
+| `lease-acquire` | Admit login, acquire the lock and require a lease |
+| `inputs` | Separate inputs, validate child arguments/environment and report the model |
+| `runtime-latest` | Fetch and read the latest runtime |
+| `plan` | Inventory, selection and plan writing |
+| `survivors` | Initial login-container check |
+| `base-build` | Check the base and build it if needed |
+| `pack` | Pack the package, compute and report its digest |
+| `build` | Build the heavy image |
+| `image-proof` | Verify immutable image ID, native install and UID |
+| `claude-job` | Set up, dispatch and stream a Claude job |
+| `container-create` | Create the Codex container and check its ID |
+| `container-start` | Attach, start, inspect and establish the bridge |
+| `trials` | Handle trial consumers, frames, approvals, collection and bridge close |
+| `final-reading` | Check the stopped container, exit, OOM and caps |
+| `container-cleanup` | Remove Claude, UID-probe or Codex containers; check Codex survivors |
+| `lease-postcheck` | Check login before creation and after removal |
+| `job-results` | Validate and write completed job evidence |
+| `image-cleanup` | Remove the heavy image |
+| `lease-retire` | Retire containers and check survivors during lease close |
+| `lease-close` | Close the lease, including host verification and release |
+| `lease-scan` | Run the lease's protected closing scan |
+| `final-scan` | Check prepublication masks/output or scan without a lease |
+| `log-ownership` | Refuse lost or uncertain output/log identity |
+| `interrupted` | Observe SIGINT or SIGTERM |
+| `report` | Write final totals/verdict or plan marker, close the log or write the Claude debug-copy fallback notice |
+
+The first withholding path is tracked independently, in this closed vocabulary's
+declaration order:
+
+| Withhold | Meaning |
+|---|---|
+| `discard-after-lease-close` | Lease close failed without a completed scan; discard requires the original output identity. |
+| `final-scan-match` | A protected scan was non-clean, including an incomplete scan. Individual files or the batch may be withheld; this proves neither a particular secret match nor an empty directory. |
+| `log-ownership` | Output/log identity was lost or uncertain; ownership refusals and discard guards still apply. |
+| `none` | No withholding branch was observed; this grants no transfer authority. |
+
 **Heavy plans and completed jobs.** Keep the direct matrix runner's
 [timestamped default](../tests/README.md#heavy-inventory-and-invocation)
 or name a new `--output` directory outside the checkout, `/test-results`
@@ -4511,6 +4585,12 @@ After collection, `collab1-part.ts` can report
 `runner or setup failed (see collab1 manifest)` even when the manifest
 says PASS. Check the merge report (`report.md`) for the specific refusal.
 
+When the checked manifest carries a matrix failure record, the
+`SCHED-LANES-COLLAB1 FAIL` line appends `heavySite=<site> withhold=<withhold>`.
+If `heavySite.login` is present, it also appends ` login=<site>`.
+Merge includes that same detail in its failure reason, final stdout and
+`report.md`.
+
 The operator entry selects `--shards 2 test-41-fmk-real-codex.sh test-78-fmk-real-codex-bot.sh` in the archived `ci-run.ts`. Its canonical script list is test-1/test-41/test-78, with test-1 first in each dedicated shard, for four physical script executions.
 
 Require `SELECTIVE (test-1 test-41 test-78): PASS`, reader exit 3 and the [Test 78 first-delivery proof](#test-78-first-delivery-proof). This selective result contributes to the combined gate and cannot establish a full-suite PASS on its own.
@@ -5235,6 +5315,29 @@ retained file and log; no burst receives credentials.
 runner/report exits and evidence hash. Qualification requires the exact two-gate
 invocation above, canonical test-1/test-41/test-78 passing rows and two distinct,
 normally ended dedicated shards, with test-1 first in each.
+
+Its optional `heavySite` holds a safe heavy matrix failure record or `null`,
+for example `{"site":"container-create","withhold":"discard-after-lease-close"}`.
+The record requires `site` and `withhold` and permits only one extra field,
+the optional `login`.
+
+All three use the [closed vocabularies](#matrix-failure-diagnostics);
+malformed or unknown values fail closed. Omit `login` when no login failure
+site was reported; a present `null` or `"none"` is invalid.
+Duplicate decoded keys, including escaped spellings, are refused in the
+manifest and nested `heavySite` before projection or validation.
+
+The record is allowed only with outcome FAIL, `laneExit: 0`,
+`reportExit: 3`, `heavyExit: 1` or `null` (a rejected matrix call), and
+`exportHash: null`. Readers accept an omitted field from an earlier manifest
+or `null`; neither supplies a failure site. The record is status only and
+cannot authorize evidence transfer or establish PASS.
+
+The sender rechecks the record against all retained mask generations before
+writing the manifest. The [publication checks](#matrix-failure-diagnostics)
+can omit `login`, use a safe null fallback or omit `heavySite` entirely.
+With null or an absent key, collab1 FAIL and merge reasons carry no
+diagnostic suffix; suppression cannot establish PASS.
 
 Requested/effective/admitted/started shard counts must all be two, with no faults,
 skipped checks, integrity failures or cleanup failures. The retained verdict and

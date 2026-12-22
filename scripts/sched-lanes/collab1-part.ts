@@ -5,7 +5,7 @@ import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { archiveCommit, preparationEnv, readCheckedFile, treeDigest } from './context.ts'
-import { requireRefreshableCodex } from './collab1-remote.ts'
+import { collabFailureReason, requireRefreshableCodex } from './collab1-remote.ts'
 import { COLLAB_RECOVERY_REFUSALS, commitModules, fullCommit, makePlan, planningRefusalReason } from './plan.ts'
 import { collabKitInputs, collectCollab, readCollabEvidence, remoteDirectory, startCollab, type Transfer } from './collab1.ts'
 import { saveJson } from './scheduler.ts'
@@ -60,7 +60,8 @@ export async function runCollabPart(argv: string[], transfer: Transfer = operato
     const tree = join(output, 'collab1-upload/tree'), modules = await commitModules(tree)
     const plan = makePlan(tree, modules, { commit, parts: ['codex'], latest: '0.0.0', model: '', aiModel: '', baseUrl: '' })
     const checked = await readCollabEvidence(output, plan, modules, tree)
-    outcome = manifest.outcome === 'PASS' && checked.problems.length === 0 ? 'PASS' : 'FAIL'; reason = outcome === 'PASS' ? 'Codex evidence validated' : 'runner or setup failed (see collab1 manifest)'
+    outcome = manifest.outcome === 'PASS' && checked.problems.length === 0 ? 'PASS' : 'FAIL'
+    reason = outcome === 'PASS' ? 'Codex evidence validated' : collabFailureReason(manifest.heavySite, 'operator')
     record.phase = 'collected'; saveJson(path, record)
   } catch (error) {
     reason = planningRefusalReason(error) ?? 'collab1 preparation or transfer failed'

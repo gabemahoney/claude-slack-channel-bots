@@ -129,7 +129,8 @@ export function mergeVerdict(output: string, plan: Plan, evidence: Evidence[], m
   } else {
     try {
       requireCollabCodex(modules)
-      if (collab.manifest?.outcome !== 'PASS' || !collab.native || !modules.ci.isCodexImageProof(collab.native.lane) ||
+      if (collab.manifest?.outcome !== 'PASS' || collab.manifest.heavySite != null ||
+          !collab.native || !modules.ci.isCodexImageProof(collab.native.lane) ||
           !modules.ci.isCodexImageProof(collab.native.heavy)) throw new Error('Missing native evidence')
       modules.matrix.assertCodexJobComplete(plan.jobs.find(j => j.codex)!.codex!, collab.results, plan.codexModel, collab.native.heavy.imageId)
     } catch {

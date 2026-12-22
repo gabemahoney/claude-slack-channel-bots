@@ -15,8 +15,9 @@ import {
   MATRIX_VERSIONS, SCHEDULER_JOB_CONTRACT, assertJobComplete, discoverGateScripts,
   matrixDockerArgs, matrixOptions, matrixPlan, selectedClaudePlan, safeModel, parseResultLine, runMatrix,
   createCodexTrialApproval, stageMatrixInputs, CODEX_AI_CRITERIA, localCodexExtension, assertCodexJobComplete, codexMatrixDockerArgs,
-  type MatrixJob, type MatrixResult,
+  type MatrixJob, type MatrixResult, type MatrixLoginIO,
 } from '../scripts/real-agent-matrix.ts'
+import { MATRIX_FAILURE_SITES, MATRIX_WITHHOLD_PATHS, type MatrixFailure } from '../scripts/sched-lanes/collab1-remote.ts'
 import { CODEX_RELEASE, CPUS_PER_SHARD, SHARD_MEMORY_CAP_BYTES, SHARD_PIDS_LIMIT } from '../scripts/ci-run.ts'
 import * as ciRunner from '../scripts/ci-run.ts'
 import { assertNoLeak, fakeToken, formEncodedJsonToken, writtenFile } from './test-helpers/credentials.ts'
@@ -27,6 +28,7 @@ import { CODEX_VERSION, CODEX_LOGIN_TARGET, CODEX_EXTRA_MEMORY_BYTES, codexLogin
 import { createFakeClock } from './test-helpers/fake-clock.ts'
 import { LIVE_CLAUDE_CODE_VERSION, MIN_CLAUDE_CODE_VERSION } from './test-helpers/agent-director-versions.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
+import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
 import { decodeCodexHostConfigKeys } from '../src/codex-config-keys.ts'
 import { AI_FAILURE_PREFIX } from './real-agent/ai-failure-diagnostics.ts'
 import * as diagnostics from './real-agent/ai-failure-diagnostics.ts'
@@ -671,11 +673,13 @@ describe('heavy execution with fake children', () => {
   let codex: ReturnType<typeof makeFakeCodexHome>
   let oldEnv: Record<string, string | undefined>
   let restore: (() => void)[]
+  let failures: MatrixFailure[]
   const containerId = 'b'.repeat(64)
   let name: string, attachment: ReturnType<typeof response>, handoffs: number, acks: string[]
   let emitTrial: (driver: ReturnType<typeof fakeLoginDriver>) => void
   interface HeldTrial {
-    result(): void
+    result(bytes?: Buffer): void
+    eof(): void
     stderr(bytes?: Buffer): void
     reads: { stdout: number; stderr: number }
   }
@@ -731,7 +735,8 @@ describe('heavy execution with fake children', () => {
       }
       const fence = Buffer.from(attachment.stderr ?? `cscb-trial-end ${script}:${trial}\n`)
       if (index === 0 && holdFirstTrial) {
-        holdFirstTrial({ reads, result: () => out.enqueue(Buffer.from(frames[index]!)), stderr: (bytes = fence) => err.enqueue(bytes) })
+        holdFirstTrial({ reads, result: (bytes = Buffer.from(frames[index]!)) => out.enqueue(bytes),
+          stderr: (bytes = fence) => err.enqueue(bytes), eof: () => end(0) })
         return
       }
       if (index % 2) err.enqueue(fence)
@@ -776,7 +781,7 @@ describe('heavy execution with fake children', () => {
     delete process.env.CI_ANTHROPIC_AI_MODEL
     response = () => ({})
     latestResponse = async () => new Response('2.1.999\n')
-    restore = []
+    restore = []; failures = []
     driver = undefined; inspectionFault = undefined; refresh = undefined; handoffs = 0; acks = []; retained.clear()
     holdFirstTrial = undefined
     activations.length = 0
@@ -860,7 +865,7 @@ describe('heavy execution with fake children', () => {
     for (const fn of [...restore].reverse()) fn()
     for (const n of envNames) { if (oldEnv[n] === undefined) delete process.env[n]; else process.env[n] = oldEnv[n] }
     try {
-      assertNoLeak({ stdout, stderr })
+      assertNoLeak({ stdout, stderr, failures })
       expect(loginInChildEnv).toBe(false)
       assertNoLeak(calls)
       if (existsSync(output)) assertNoLeak(readdirSync(output).map(n => writtenFile(join(output, n))))
@@ -881,7 +886,7 @@ describe('heavy execution with fake children', () => {
     expect(probeFlock(join(codex.home, 'codex-login.lock'))).toBe('held')
   }
 
-  const run = (planOnly = false, codexOnly = false, keepGoing = false, writeLine?: (line: string) => void) => runMatrix({ repo, output, planOnly, codexOnly, keepGoing }, {
+  const run = (planOnly = false, codexOnly = false, keepGoing = false, writeLine?: (line: string) => void, io: MatrixLoginIO = {}) => runMatrix({ repo, output, planOnly, codexOnly, keepGoing }, {
     writeLine,
     retainSecrets(values) { for (const value of values) retained.add(value) },
     async serve(control) {
@@ -889,9 +894,283 @@ describe('heavy execution with fake children', () => {
       emitTrial(driver)
       return { async close() { if (existsSync(driver!.auth)) control.fail() } }
     },
+    ...io,
+    onFailure(failure) { failures.push(failure); return io.onFailure?.(failure) },
   })
   const jobsRun = () => calls.filter(c => c.argv[1] === 'run' && !c.argv.includes('codex-probe') && !c.argv.includes('/opt/cscb-ci/real-agent-codex-job.sh'))
   const codexRuns = () => calls.filter(c => c.argv.includes('/opt/cscb-ci/real-agent-codex-job.sh'))
+
+  // Independent pin: a newly declared site needs an execution fixture here.
+  const failureSites = [
+    'options', 'output-claim', 'stage', 'stage-changed', 'lease-acquire', 'inputs',
+    'runtime-latest', 'plan', 'survivors', 'base-build', 'pack', 'build', 'image-proof',
+    'claude-job', 'container-create', 'container-start', 'trials', 'final-reading',
+    'container-cleanup', 'lease-postcheck', 'job-results', 'image-cleanup',
+    'lease-retire', 'lease-close', 'lease-scan', 'final-scan', 'log-ownership', 'interrupted', 'report',
+  ] as const
+  test('failure vocabulary is closed and every site has an execution case', () => {
+    expect(MATRIX_FAILURE_SITES).toEqual(failureSites)
+    expect(MATRIX_WITHHOLD_PATHS).toEqual(['discard-after-lease-close', 'final-scan-match', 'log-ownership', 'none'])
+  })
+
+  function installFailureSite(site: typeof failureSites[number], io: MatrixLoginIO, signalHandlers: ReturnType<typeof process.listeners>) {
+    const state = { fired: false, lists: 0, savedStage: undefined as string | undefined }
+    const privateFault = new Error(`private failure ${root}/${codex.tokens.access}`)
+    const reportFault = new Error('synthetic report failure')
+    const fault = site === 'report' ? reportFault : privateFault
+    if (site === 'options') process.env.CI_ANTHROPIC_MODEL = 'invalid model'
+    if (site === 'output-claim') mkdirSync(output)
+    if (site === 'lease-acquire') chmodSync(codex.auth, 0o644)
+    if (site === 'inputs') process.env.CI_ANTHROPIC_API_KEY = codex.tokens.access
+    if (site === 'runtime-latest') latestResponse = async () => { state.fired = true; throw fault }
+    if (site === 'plan') rmSync(join(repo, 'tests/real-agent', codexNames()[0]!))
+    if (site === 'container-start') inspectionFault = row => { state.fired = true; row.HostConfig.Memory++ }
+    if (site === 'final-reading') inspectionFault = row => { if (driver) { state.fired = true; row.State.OOMKilled = true } }
+    if (site === 'trials') io.serve = async control => {
+      driver = fakeLoginDriver(control, codex.auth, root)
+      emitTrial(driver)
+      return { async close() { state.fired = true; throw fault } }
+    }
+    if (site === 'report') io.writeLine = line => { if (line.startsWith('tokens:')) { state.fired = true; throw fault } }
+    function listFault(argv: string[]) {
+      if (argv.join(' ') === codexLoginContainerListArgs().join(' ')) {
+        state.lists++
+        if (site === 'survivors' && state.lists === 1 || site === 'lease-retire' && state.lists === 3) { state.fired = true; return { code: 1 } }
+        if (site === 'lease-close' && state.lists === 3) { state.fired = true; writeFileSync(codex.auth, '{}') }
+        if ((site === 'lease-scan' && state.lists === 3) || (site === 'final-scan' && state.lists === 2)) {
+          state.fired = true
+          writeFileSync(join(output, 'run.log'), codex.tokens.refresh)
+        }
+        if (site === 'log-ownership' && state.lists === 2) {
+          state.fired = true
+          renameSync(join(output, 'run.log'), join(root, 'original-log'))
+          writeFileSync(join(output, 'run.log'), 'replacement')
+        }
+      }
+      return undefined
+    }
+    function packFault(argv: string[]) {
+      if (argv[0] === 'bun') {
+        if (site === 'pack') { state.fired = true; return { code: 1 } }
+        if (site === 'stage') { state.fired = true; rmSync(join(repo, 'docker/real-agent-job.sh')) }
+        if (site === 'stage-changed') {
+          state.fired = true; state.savedStage = stage + '.original'
+          renameSync(stage!, state.savedStage!); mkdirSync(stage!)
+        }
+        if (site === 'interrupted') { state.fired = true; interruptMatrix(signalHandlers) }
+      }
+      return undefined
+    }
+    function commandFault(argv: string[]) {
+      if (site === 'base-build' && (argv[2] === 'inspect' || argv[0] === 'bash')) { state.fired = true; return { code: 1 } }
+      if (site === 'build' && argv[1] === 'build') { state.fired = true; return { code: 1 } }
+      if (site === 'image-proof' && argv.includes('codex-probe')) { state.fired = true; return { code: 1 } }
+      if (site === 'claude-job' && argv[1] === 'run' && !argv.includes('codex-probe')) { state.fired = true; throw fault }
+      if (site === 'container-create' && argv[1] === 'create') { state.fired = true; throw fault }
+      if (site === 'lease-postcheck' && argv[1] === 'rm' && argv.at(-1)?.endsWith('-uid')) {
+        state.fired = true; writeFileSync(codex.auth, '{}')
+      }
+      if (site === 'container-cleanup' && argv[1] === 'rm') { state.fired = true; return { code: 1 } }
+      if (site === 'job-results' && argv[1] === 'create') { state.fired = true; return { code: 1 } }
+      if (site === 'image-cleanup' && argv[1] === 'image' && argv[2] === 'rm') { state.fired = true; return { code: 1 } }
+      return undefined
+    }
+    response = argv => listFault(argv) ?? packFault(argv) ?? commandFault(argv) ?? {}
+    return { state, reportFault, cleanup() {
+      if (state.savedStage) {
+        rmSync(state.savedStage, { recursive: true, force: true })
+        rmSync(stage!, { recursive: true, force: true })
+      }
+    } }
+  }
+
+  test.each([...failureSites])('reports failure site %s once after cleanup, without runtime details', async site => {
+    const io: MatrixLoginIO = {}
+    let unrelatedSignals = 0
+    const unrelated = () => { unrelatedSignals++ }
+    if (site === 'interrupted') {
+      process.on('SIGTERM', unrelated)
+      restore.push(() => process.off('SIGTERM', unrelated))
+    }
+    const fixture = installFailureSite(site, io, process.listeners('SIGTERM'))
+    let stageGoneAtReport: boolean | undefined, filesAtReport: string[] | undefined
+    const full = ['options', 'inputs', 'runtime-latest', 'claude-job'].includes(site)
+    io.onFailure = () => {
+      stageGoneAtReport = stage ? !existsSync(stage) : undefined
+      filesAtReport = existsSync(output) ? readdirSync(output) : undefined
+    }
+    try {
+      const promise = run(false, !full, false, undefined, io)
+      if (['options', 'output-claim', 'stage-changed', 'report'].includes(site)) {
+        const error = await expectRejection(promise)
+        assertNoLeak(error)
+        if (site === 'report') expect(error).toBe(fixture.reportFault)
+      } else expect(await promise).toBe(false)
+      expect(failures).toHaveLength(1)
+      expect(failures[0]!.site).toBe(site)
+      if (stage && site !== 'stage-changed') expect(stageGoneAtReport).toBe(true)
+      const login = site === 'lease-acquire' ? 'mode'
+        : site === 'lease-postcheck' || site === 'lease-close' ? 'json-or-grant' : undefined
+      expect(Object.keys(failures[0]!).sort()).toEqual(login ? ['login', 'site', 'withhold'] : ['site', 'withhold'])
+      expect(failures[0]!.login).toBe(login)
+      expect(MATRIX_WITHHOLD_PATHS).toContain(failures[0]!.withhold)
+      expect(JSON.stringify(failures)).not.toContain(root)
+      if (['lease-close', 'lease-retire', 'container-create'].includes(site)) expect(failures[0]!.withhold).toBe('discard-after-lease-close')
+      if (site === 'lease-scan' || site === 'final-scan') expect(failures[0]!.withhold).toBe('final-scan-match')
+      if (site === 'log-ownership') expect(failures[0]!.withhold).toBe('log-ownership')
+      if (['lease-close', 'lease-retire', 'lease-scan', 'final-scan', 'log-ownership', 'container-create'].includes(site)) {
+        expect(filesAtReport).toEqual([])
+        expectWithheld()
+      }
+      if (site === 'lease-acquire') expect(calls).toEqual([])
+      expect(unrelatedSignals).toBe(0)
+      if (!['options', 'output-claim', 'lease-acquire', 'inputs', 'plan'].includes(site)) expect(fixture.state.fired).toBe(true)
+    } finally { fixture.cleanup() }
+  })
+
+  test.each(['throw', 'reject'] as const)('first failure survives cleanup and a sink that will %s', async sink => {
+    response = argv => argv[1] === 'build' || argv[1] === 'image' && argv[2] === 'rm' ? { code: 1 } : {}
+    expect(await run(false, true, false, undefined, { onFailure() {
+      if (sink === 'throw') throw new Error('sink failure')
+      return Promise.reject(new Error('sink failure'))
+    } })).toBe(false)
+    expect(failures).toEqual([{ site: 'build', withhold: 'none' }])
+  })
+
+  test('a login failure in close keeps the independent earlier matrix step', async () => {
+    let lists = 0
+    response = argv => {
+      if (argv[1] === 'build') return { code: 1 }
+      if (argv.join(' ') === codexLoginContainerListArgs().join(' ') && ++lists === 2) {
+        // The build has already failed; close now checks this host grant.
+        writeFileSync(codex.auth, '{}')
+      }
+      return {}
+    }
+    expect(await run(false, true)).toBe(false)
+    expect(lists).toBe(2)
+    expect(failures).toEqual([{ site: 'build', withhold: 'discard-after-lease-close', login: 'json-or-grant' }])
+    expectWithheld()
+  })
+
+  test.each([
+    ['output-claim', false], ['output-claim withhold=none', false], ['"site":"output-claim"', false],
+    [',"heavySite":{"site":"output-claim"', false], ['"exportHash":null,"heavySite":', false],
+    ['login=json-or-grant; collab1 part missing or invalid', false], ['heavySite', false], ['site', false],
+    ['%2C%22heavySite%22', false], ['boundaryControlNeverPresent7', true],
+  ] as const)('prior-generation mask %j protects claim boundaries (keep=%s)', async (collision, keep) => {
+    mkdirSync(output)
+    const error = await expectRejection(run(true, true, false, undefined, { priorSecrets: new Set([collision]) }))
+    assertNoLeak(error)
+    expect(failures).toEqual(keep ? [{ site: 'output-claim', withhold: 'none' }] : [])
+    expect(readdirSync(output)).toEqual([])
+    expect(calls).toEqual([])
+  })
+
+  test.each(['json-or-grant', 'login=json-or-grant', 'lease-acquire withhold=none'])('rejected account ID collision %j cannot enter failure diagnostics', async collision => {
+    writeFileSync(codex.auth, JSON.stringify({ tokens: { account_id: collision } }))
+    expect(await run(false, true)).toBe(false)
+    expect(retained.has(collision)).toBe(true)
+    expect(failures).toEqual(collision === 'json-or-grant' ? [{ site: 'lease-acquire', withhold: 'none' }] : [])
+    expect(JSON.stringify(failures)).not.toContain(collision)
+    expect(calls).toEqual([])
+  })
+
+  test.each(['output-claim', 'output-claim withhold=none'])('CLI required-field collision %j uses the field-free fallback', collision => {
+    mkdirSync(output)
+    const child = runInFakeHome({ scriptPath: join(import.meta.dir, '../scripts/real-agent-matrix.ts'),
+      args: ['--codex-only', '--plan', '--output', output], home: root,
+      cwd: join(import.meta.dir, '..'), tools: ['bun'], timeoutMs: 3000, env: { CI_OPENAI_API_KEY: collision } })
+    expect(child.observedHomedir).toBe(root)
+    assertNoLeak(child)
+    expect(child.status).toBe(1)
+    expect(child.stderr.trim().split('\n').at(-1)).toBe('FAIL: real-agent-matrix')
+    expect(child.stderr).not.toContain(collision)
+    expect(readdirSync(output)).toEqual([])
+  })
+
+  test.each(['json-or-grant', 'lease-acquire withhold=none'])('CLI omits rejected-grant diagnostic collision %j', collision => {
+    writeFileSync(codex.auth, JSON.stringify({ tokens: { account_id: collision } }))
+    const child = runInFakeHome({ scriptPath: join(import.meta.dir, '../scripts/real-agent-matrix.ts'),
+      args: ['--codex-only', '--output', output], home: root,
+      cwd: join(import.meta.dir, '..'), tools: ['bun'], timeoutMs: 3000, env: { CODEX_HOME: codex.home } })
+    expect(child.observedHomedir).toBe(root)
+    assertNoLeak(child)
+    expect(child.status).toBe(1)
+    expect(child.stderr.trim()).toBe(collision === 'json-or-grant'
+      ? 'FAIL: real-agent-matrix: site=lease-acquire withhold=none' : 'FAIL: real-agent-matrix')
+    expect(child.stderr).not.toContain(collision)
+  })
+
+  test.each((['bad frame', 'EOF'] as const).flatMap(damage => [false, true].map(connected => [damage, connected] as const)))(
+    '%s is a trials failure whether connect has finished (%s)', async (damage, connected) => {
+      let pipes: HeldTrial | undefined, releaseConnect!: () => void
+      const connect = new Promise<void>(resolve => { releaseConnect = resolve })
+      holdFirstTrial = held => { pipes = held }
+      const pending = run(false, true, false, undefined, { async serve(control) {
+        driver = fakeLoginDriver(control, codex.auth, root)
+        emitTrial(driver)
+        await connect
+        return { async close() {} }
+      } })
+      try {
+        for (let i = 0; i < 100 && !pipes; i++) await clock.flush()
+        expect(pipes).toBeDefined()
+        if (connected) { releaseConnect(); for (let i = 0; i < 5; i++) await clock.flush() }
+        if (damage === 'EOF') pipes!.eof()
+        else pipes!.stderr(Buffer.from('not-a-trial-frame\n'))
+        for (let i = 0; i < 100 && !kills.includes('SIGKILL'); i++) await clock.flush()
+        expect(kills).toContain('SIGKILL')
+      } finally { releaseConnect(); await pending }
+      expect(await pending).toBe(false)
+      expect(failures).toHaveLength(1)
+      expect(failures[0]!.site).toBe('trials')
+      expect(acks).toEqual([])
+      expectWithheld()
+    })
+
+  test('a failed Claude debug copy and throwing fallback writer report before successful removal', async () => {
+    response = argv => argv[1] === 'cp' ? { code: 1 } : {}
+    let refusedReports = 0
+    expect(await run(false, false, false, line => {
+      if (line === 'recorded: evidence incomplete (Claude debug)') {
+        refusedReports++
+        throw new Error('synthetic fallback report failure')
+      }
+    })).toBe(false)
+    expect(refusedReports).toBe(2)
+    expect(failures).toEqual([{ site: 'report', withhold: 'none' }])
+    expect(calls.filter(call => call.argv[1] === 'rm')).toHaveLength(1)
+    expect(calls.some(call => call.argv[1] === 'image' && call.argv[2] === 'rm')).toBe(true)
+    expect(jobsRun()).toHaveLength(1)
+  })
+
+  test.each([true, false])('passing matrix (planOnly=%s) never calls the failure sink', async planOnly => {
+    expect(await run(planOnly, true)).toBe(true)
+    expect(failures).toEqual([])
+  })
+
+  test.each(['options', 'output-claim', 'login', 'pass'] as const)('standalone matrix CLI reports %s outside its output directory', kind => {
+    if (kind === 'output-claim') mkdirSync(output)
+    const child = runInFakeHome({
+      scriptPath: join(import.meta.dir, '../scripts/real-agent-matrix.ts'),
+      args: ['--codex-only', ...(kind === 'login' ? [] : ['--plan']), '--output', output, ...(kind === 'options' ? ['--invalid-option'] : [])],
+      home: root, cwd: join(import.meta.dir, '..'), tools: ['bun'], timeoutMs: 3000,
+    })
+    expect(child.observedHomedir).toBe(root)
+    assertNoLeak(child)
+    expect(child.status).toBe(kind === 'pass' ? 0 : 1)
+    const lines = child.stderr.split('\n').filter(line => line.startsWith('FAIL: real-agent-matrix: site='))
+    expect(lines).toEqual(kind === 'pass' ? [] : [kind === 'login'
+      ? 'FAIL: real-agent-matrix: site=lease-acquire withhold=none login=config'
+      : `FAIL: real-agent-matrix: site=${kind} withhold=none`])
+    if (kind === 'pass') expect(child.payloadStdout).toMatch(/REAL-AGENT-CODEX-PLAN /)
+    else if (kind === 'login') {
+      expect(readFileSync(join(output, 'run.log'), 'utf8')).not.toContain(' login=')
+      expect(readdirSync(output)).toEqual(['run.log'])
+    }
+    else expect(existsSync(join(output, 'run.log'))).toBe(false)
+  })
 
   test.each(['equal', 'ancestor', 'descendant', 'linked', 'link-parent', 'traversal', 'existing'] as const)(
     'refuses %s matrix output before login admission, preserving seeded data', async kind => {

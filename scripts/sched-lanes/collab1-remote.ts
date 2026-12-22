@@ -2,10 +2,11 @@
 import { existsSync, mkdirSync, openSync, closeSync, writeFileSync, renameSync, lstatSync } from 'node:fs'
 import { hostname } from 'node:os'
 import { join, resolve } from 'node:path'
+import { unescape as decodePercent } from 'node:querystring'
 import { pathToFileURL } from 'node:url'
 import { evidenceFlagged } from './collab1-scan.ts'
 import { checkCodexInstaller, copyCheckedTree, LOGIN_ENTRIES, readCheckedFile, requireOwnedDirectory, requireSeparateInputs, treeDigest } from './context.ts'
-import { readCodexConfig as readBoundedText } from '../../ci-live/lib/codex-auth.ts'
+import { CODEX_LOGIN_FAILURE_SITES, parseCredentialObject, readCodexConfig as readBoundedText } from '../../ci-live/lib/codex-auth.ts'
 import { readStrictNames } from '../codex-login.ts'
 import { commitModules, requireCollabCodex, type Modules } from './plan.ts'
 import { CODEX_HOST, CODEX_MODEL, CODEX_CI_ARGS } from './settings.ts'
@@ -69,9 +70,87 @@ export function assertExportableEvidence(dir: string, values: ReadonlySet<string
     else if (values.size && detected(readCheckedFile(path).toString('utf8'), values)) throw new Error(LOGIN_REFUSAL)
   }
 }
+// The archived matrix and standalone collection kit each use their own copy
+// of these labels. Check them again when crossing that boundary.
+export const MATRIX_FAILURE_SITES = Object.freeze([
+  'options', 'output-claim', 'stage', 'stage-changed', 'lease-acquire', 'inputs',
+  'runtime-latest', 'plan', 'survivors', 'base-build', 'pack', 'build', 'image-proof',
+  'claude-job', 'container-create', 'container-start', 'trials', 'final-reading',
+  'container-cleanup', 'lease-postcheck', 'job-results', 'image-cleanup',
+  'lease-retire', 'lease-close', 'lease-scan', 'final-scan', 'log-ownership',
+  'interrupted', 'report',
+] as const)
+export const MATRIX_WITHHOLD_PATHS = Object.freeze([
+  'discard-after-lease-close', 'final-scan-match', 'log-ownership', 'none',
+] as const)
+export interface MatrixFailure {
+  site: typeof MATRIX_FAILURE_SITES[number]
+  withhold: typeof MATRIX_WITHHOLD_PATHS[number]
+  login?: typeof CODEX_LOGIN_FAILURE_SITES[number]
+}
+
+function failureFields({ site, withhold, login }: MatrixFailure): string {
+  return `${site} withhold=${withhold}` + (login ? ` login=${login}` : '')
+}
+
+export function matrixFailureLine(failure: MatrixFailure | null): string {
+  return failure ? `FAIL: real-agent-matrix: site=${failureFields(failure)}` : 'FAIL: real-agent-matrix'
+}
+
+export function collabFailureReason(failure: MatrixFailure | null | undefined, destination: 'operator' | 'merge'): string {
+  const reason = destination === 'operator' ? 'runner or setup failed (see collab1 manifest)' : 'collab1 runner/report failed or not run'
+  return reason + (failure ? ` heavySite=${failureFields(failure)}` : '')
+}
+
+// Compact/pretty JSON, CLI and collab1 lines, joined reasons and report.md
+// use these separators in or beside the diagnostic. A mask without one can
+// only match inside a single word, even after the host reorders fields.
+const DIAGNOSTIC_BOUNDARY = /[{}[\]",: \n=();/]/
+
+export function safeMatrixFailure(failure: MatrixFailure | null | undefined, masks: Iterable<string>, commit?: string): MatrixFailure | null | undefined {
+  try {
+    const known = new Set(masks)
+    for (const mask of known) {
+      // The known-value detector also decodes percent escapes and folds whitespace.
+      if (DIAGNOSTIC_BOUNDARY.test(decodePercent(mask).replace(/\s+/g, ' '))) return undefined
+    }
+    const unsafe = (word: string) => detected(word, known)
+    // Even the null fallback would publish the key when the callback stayed silent.
+    if (unsafe('heavySite')) return undefined
+    if (failure) {
+      const { site, withhold, login } = failure
+      const candidate = login && !unsafe('login') && !unsafe(login) ? failure : { site, withhold }
+      const words = [matrixFailureLine(candidate), 'SCHED-LANES-COLLAB1 FAIL', commit ?? '',
+        collabFailureReason(candidate, 'operator'), collabFailureReason(candidate, 'merge')]
+        .flatMap(fragment => fragment.match(/[A-Za-z0-9_-]+/g) ?? [])
+      if (![...new Set(words)].some(unsafe)) return candidate
+    }
+    return unsafe('null') ? undefined : null
+  } catch { return undefined } // A detector failure withholds the diagnostic only.
+}
+
+/** Copy only recognized literals, even from an archived runner. */
+function checkedHeavySite(value: unknown): MatrixFailure {
+  if (!value || typeof value !== 'object' || Array.isArray(value) ||
+      !Object.hasOwn(value, 'site') || !Object.hasOwn(value, 'withhold')) {
+    throw new Error('collab1 manifest missing or malformed')
+  }
+  const hasLogin = Object.hasOwn(value, 'login')
+  const { site, withhold } = value as MatrixFailure
+  if (Reflect.ownKeys(value).length !== (hasLogin ? 3 : 2) ||
+      !MATRIX_FAILURE_SITES.includes(site) || !MATRIX_WITHHOLD_PATHS.includes(withhold)) {
+    throw new Error('collab1 manifest missing or malformed')
+  }
+  if (!hasLogin) return { site, withhold }
+  const { login } = value as MatrixFailure
+  if (login === undefined || !CODEX_LOGIN_FAILURE_SITES.includes(login)) throw new Error('collab1 manifest missing or malformed')
+  return { site, withhold, login }
+}
+
 export interface CollabManifest {
   version: 1; commit: string; hostname: string; model: string; startedAt: string; endedAt: string
   laneExit: number | null; reportExit: number | null; heavyExit: number | null
+  heavySite?: MatrixFailure | null
   outcome: 'PASS' | 'FAIL'; reason: string; exportHash: string | null
 }
 const MANIFEST_LIMIT = 64 * 1024
@@ -80,7 +159,9 @@ const MANIFEST_LIMIT = 64 * 1024
 export function checkedManifest(text: string): CollabManifest {
   if (Buffer.byteLength(text) > MANIFEST_LIMIT) throw new Error('collab1 manifest missing or malformed')
   let m: CollabManifest
-  try { m = JSON.parse(text) } catch { throw new Error('collab1 manifest missing or malformed') }
+  // Reject repeated decoded keys before an earlier failure can be overwritten.
+  try { m = parseCredentialObject(Buffer.from(text)) as unknown as CollabManifest }
+  catch { throw new Error('collab1 manifest missing or malformed') }
   if (!m || m.version !== 1 || m.hostname !== CODEX_HOST || m.model !== CODEX_MODEL ||
       typeof m.commit !== 'string' || !/^[a-f0-9]{40}$/.test(m.commit) ||
       ![m.startedAt, m.endedAt].every(t => typeof t === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/.test(t) && Number.isFinite(Date.parse(t))) ||
@@ -88,6 +169,11 @@ export function checkedManifest(text: string): CollabManifest {
       ![m.laneExit, m.reportExit, m.heavyExit].every(n => n === null || Number.isSafeInteger(n)) ||
       (m.outcome !== 'PASS' && m.outcome !== 'FAIL')) throw new Error('collab1 manifest identity differs')
   const { version, hostname, commit, model, startedAt, endedAt, laneExit, reportExit, heavyExit, outcome, exportHash } = m
+  const heavySite = m.heavySite == null ? m.heavySite : checkedHeavySite(m.heavySite)
+  // A rejected matrix promise leaves heavyExit null. A skipped matrix has
+  // no site, and no site can accompany a passing job or certified export.
+  if (heavySite && (outcome !== 'FAIL' || laneExit !== 0 || reportExit !== 3 ||
+      (heavyExit !== 1 && heavyExit !== null) || exportHash !== null)) throw new Error('collab1 manifest identity differs')
   // Earlier failed manifests could carry a digest without a certified close.
   const passed = outcome === 'PASS'
   if (passed || exportHash !== null) {
@@ -99,7 +185,8 @@ export function checkedManifest(text: string): CollabManifest {
   }
   const reason = passed ? 'all Codex runners passed' : exportHash !== null ? LANE_TEST_FAILURE
     : remoteFailureReason(new Error(typeof m.reason === 'string' ? m.reason : ''))
-  return { version, hostname, commit, model, startedAt, endedAt, laneExit, reportExit, heavyExit, outcome, reason, exportHash }
+  return { version, hostname, commit, model, startedAt, endedAt, laneExit, reportExit, heavyExit, outcome, reason, exportHash,
+    ...(heavySite === undefined ? {} : { heavySite }) }
 }
 export function readManifest(root: string): CollabManifest {
   requireOwnedDirectory(root)
@@ -125,8 +212,9 @@ export function exportManifest(remote: string): CollabManifest {
 
 export async function remoteMain(root: string, commit: string, model: string): Promise<void> {
   const startedAt = new Date().toISOString(), tree = join(root, 'tree'), evidence = join(root, 'evidence')
-  const manifest = { version: 1, commit, hostname: hostname(), model, startedAt, endedAt: '', laneExit: null as number | null,
-    reportExit: null as number | null, heavyExit: null as number | null, outcome: 'FAIL', reason: 'remote setup failed', exportHash: null as string | null }
+  const secrets = new Set<string>()
+  const manifest: CollabManifest = { version: 1, commit, hostname: hostname(), model, startedAt, endedAt: '', laneExit: null,
+    reportExit: null, heavyExit: null, heavySite: null, outcome: 'FAIL', reason: 'remote setup failed', exportHash: null }
   // No re-execution, even after a lost SSH response.
   closeSync(openSync(join(root, 'started'), 'wx', 0o600))
   const env = remoteChildEnvironment(process.env, join(root, 'tmp'))
@@ -174,7 +262,6 @@ export async function remoteMain(root: string, commit: string, model: string): P
     // the export scan, with no extra login acquisition, read or transport.
     const runId = process.argv[6]!
     if (!ci.isRunId(runId) || !ci.isRunnerCommandLine(process.argv, runId)) throw new Error('remote identity/model refused')
-    const secrets = new Set<string>()
     const retain = (values: readonly string[]) => {
       for (const value of values) {
         secrets.add(value)
@@ -218,10 +305,16 @@ export async function remoteMain(root: string, commit: string, model: string): P
     if (!testFailed) {
       checkModel()
       const heavy = join(root, 'tmp/heavy')
-      const passed = await matrix.runMatrix({ repo: tree, output: heavy, planOnly: false, codexOnly: true },
-        { env, priorSecrets: secrets, retainSecrets: retain, writeLine() { /* run.log holds the same safe lines */ } })
+      let reported = false
+      const passed = await matrix.runMatrix({ repo: tree, output: heavy, planOnly: false, codexOnly: true }, {
+        env, priorSecrets: secrets, retainSecrets: retain, writeLine() { /* run.log holds the same safe lines */ },
+        onFailure(failure) {
+          reported = true
+          manifest.heavySite ??= checkedHeavySite(failure)
+        },
+      })
       manifest.heavyExit = passed ? 0 : 1
-      if (!passed) throw new Error(LOGIN_REFUSAL)
+      if (!passed || reported) throw new Error(LOGIN_REFUSAL)
       scan(heavy)
       scan(logs)
       copyCheckedTree(heavy, join(evidence, 'heavy'))
@@ -236,6 +329,7 @@ export async function remoteMain(root: string, commit: string, model: string): P
     manifest.reason = manifest.laneExit === null ? remoteFailureReason(error) : LOGIN_REFUSAL
   } finally {
     manifest.endedAt = new Date().toISOString()
+    manifest.heavySite = safeMatrixFailure(manifest.heavySite, secrets, commit)
     writeFileSync(join(root, 'manifest.json.tmp'), JSON.stringify(manifest) + '\n', { mode: 0o600, flag: 'wx' })
     renameSync(join(root, 'manifest.json.tmp'), join(root, 'manifest.json'))
   }

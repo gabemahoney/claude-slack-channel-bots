@@ -2504,6 +2504,25 @@ The runner creates the directory at 0700, checks identity before cleanup
 and uses exclusive no-follow files. Lost log identity or incomplete
 certification withholds the batch even if the log name returns.
 
+CLI failures emit the [matrix failure diagnostics](../docker/README.md#matrix-failure-diagnostics)
+on stderr even when output is withheld. `MatrixLoginIO.onFailure` receives
+the same `{site, withhold, login?}` record at most once after cleanup, before `runMatrix`
+returns false or propagates a rejection; success emits no callback.
+A throwing or rejecting callback preserves the original outcome.
+
+The optional `login` is the first reported Codex login failure site, omitted
+when absent; the CLI appends ` login=<site>` only when present.
+The first matrix failure, withholding path and login failure are independent,
+fixed labels; they certify neither a root cause nor safe evidence.
+
+The [publication checks](../docker/README.md#matrix-failure-diagnostics)
+can omit an unsafe login label or suppress the callback entirely when the
+required record is unsafe. Suppression leaves the plain CLI failure line
+as the final diagnostic, preserving existing preflight messages.
+Collab1 uses `heavySite: null` only when that fallback is safe; boundary
+separator collisions, an unsafe key/null fallback or detector errors omit
+the key entirely.
+
 Missing reports use `reported:false` and nullable token/duplicate fields in
 `real-agent-result:`. Totals retain observed usage even on failure.
 
@@ -2699,6 +2718,12 @@ empty `jobs` and null `model`, `aiModel` and `scheduler`.
 `--plan` gives `REAL-AGENT-CODEX-PLAN <run-id>` without reading login or
 config contents or starting jobs. Full runs use `REAL-AGENT-VERDICT` or
 `REAL-AGENT-PLAN`, and neither plan establishes acceptance.
+
+For collab1, the checked manifest's optional `heavySite` carries the failure
+record, including optional `heavySite.login`, outside the heavy output.
+Its [manifest and FAIL output rules](../docker/README.md#resume-and-combined-verdict)
+also apply when the output directory is empty; the labels grant no transfer
+authority and do not replace the required native evidence.
 
 | Codex heavy script | Required completed native evidence in each trial |
 |---|---|

@@ -13,10 +13,12 @@ import { codexTrialFrames, MATRIX_BUFFER_BYTES } from './codex-trial-frame.ts'
 import { verifyCodexAuth } from './codex-auth-evidence.ts'
 import { copyCheckedFile, readCheckedFile, requireInputFiles, stageAuthProof, stageCodexLoginHelpers, stageTestTree, strictNames } from './sched-lanes/context.ts'
 import { CODEX_AUTH_PROOF, CODEX_LOGIN_HELPERS } from './sched-lanes/collab-proof.ts'
+import { matrixFailureLine, safeMatrixFailure, type MatrixFailure } from './sched-lanes/collab1-remote.ts'
 import { checkBuildInputs, CODEX_TMPFS, CONTAINER_ID_PATTERN, verifiedCodexStorage, trackCodexConsumers } from './ci-run.ts'
 import { CODEX_LOGIN_RECOVERY, codexLoginPids, serveCodexLogin, type LoginBridge, acquireCodexLogin, realCodexLoginDeps, assertCodexMounts, assertNoCodexLoginContainers, codexLoginContainerListArgs, isCodexScript, CODEX_LOGIN_CONTAINER_LABEL, CODEX_LOGIN_TARGET, CODEX_EXTRA_MEMORY_BYTES, CODEX_VERSION, CODEX_HOST_CONFIG_KEYS_ENV, type CodexLoginLease } from './codex-login.ts'
 import { openLockFile, secretScan, withholdBatch, CODEX_RELEASE, IMAGE_ID_PATTERN, codexProbeArgs, parseCodexProbe, isCodexImageProof, type CodexImageProof } from './ci-run.ts'
 import { isDockerInspectCommand, safeDockerInspect } from './safe-docker-inspect.ts'
+import { CODEX_LOGIN_FAILURE_SITES } from '../ci-live/lib/codex-auth.ts'
 import { codexCredentialName, containsCredential } from '../ci-live/lib/credential-text.ts'
 import { AI_FAILURE_PREFIX, retainFailureLine } from '../tests/real-agent/ai-failure-diagnostics.ts'
 import { debugEvidenceIncomplete } from '../tests/real-agent/real-debug-log.ts'
@@ -252,9 +254,39 @@ function ownsDirectory(path: string) {
   }
 }
 
+/** Latch before cleanup can replace the error. A later refusal to retain
+ * evidence explains where the output went without changing the first site. */
+class MatrixFailures {
+  step: MatrixFailure['site'] = 'options'
+  private first?: MatrixFailure['site']
+  private withhold: MatrixFailure['withhold'] = 'none'
+  private login?: MatrixFailure['login']
+
+  recordLogin = (site: typeof CODEX_LOGIN_FAILURE_SITES[number]) => {
+    if (CODEX_LOGIN_FAILURE_SITES.includes(site)) this.login ??= site
+  }
+
+  record(site = this.step, withhold: MatrixFailure['withhold'] = 'none'): false {
+    this.first ??= site
+    if (this.withhold === 'none') this.withhold = withhold
+    return false
+  }
+
+  report(io: MatrixLoginIO, masks: readonly string[]) {
+    try {
+      const candidate: MatrixFailure = { site: this.first ?? this.step, withhold: this.withhold }
+      if (this.login !== undefined) candidate.login = this.login
+      const failure = safeMatrixFailure(candidate, masks)
+      if (!failure) return
+      const result = io.onFailure?.(failure)
+      void Promise.resolve(result).catch(() => {})
+    } catch { /* A diagnostic sink must not change a refusal or its exit. */ }
+  }
+}
+
 /** Discard is safe only inside a fresh run directory. Never adopt an existing
  * directory, even if it has no run.log, or a replacement at the same path. */
-function claimMatrixOutput(options: MatrixOptions, env: NodeJS.ProcessEnv) {
+function claimMatrixOutput(options: MatrixOptions, env: NodeJS.ProcessEnv, failure: MatrixFailures) {
   const output = outputDirectory(options.output, options.repo)
   checkMatrixInputs(options.repo, options.output, env)
   mkdirSync(dirname(output), { recursive: true, mode: 0o700 })
@@ -273,16 +305,20 @@ function claimMatrixOutput(options: MatrixOptions, env: NodeJS.ProcessEnv) {
           file.dev === entry.dev && file.ino === entry.ino && ownsOutput()) return true
     } catch { /* Withhold the log on any replacement or uncertainty. */ }
     failed = true
-    return false
+    return failure.record('log-ownership', 'log-ownership')
   }
   function discard() {
     if (ownsOutput()) withholdBatch(output)
     failed = true
   }
-  function scan(masks: readonly string[]) {
+  function scan(masks: readonly string[], site: 'lease-scan' | 'final-scan' = 'final-scan') {
     // Never reopen an unverified log for diagnostics or adopt a replacement.
-    if (!ownsOutput()) return false
+    failure.step = site
+    if (!ownsOutput()) return failure.record('log-ownership', 'log-ownership')
     const clean = secretScan(output, masks, null, null, true).length === 0
+    // The protected scan itself can remove run.log or withhold the batch.
+    // Record that before the consequent ownership check.
+    if (!clean) failure.record(site, 'final-scan-match')
     if (!ownsLog()) { discard(); return false }
     return clean
   }
@@ -341,6 +377,8 @@ export interface MatrixLoginIO {
   /** For the local, same-process collab1 evidence scan only. */
   retainSecrets?(values: readonly string[]): void
   priorSecrets?: ReadonlySet<string>
+  /** At most once after cleanup on false or rejection, if the labels are safe. */
+  onFailure?(failure: MatrixFailure): void
   writeLine?(line: string): void
   env?: NodeJS.ProcessEnv
 }
@@ -455,8 +493,44 @@ function checkedMatrixEnv(env: NodeJS.ProcessEnv, codexValues: ReadonlySet<strin
   return env
 }
 
-export async function runMatrix(options: MatrixOptions, io: MatrixLoginIO = {}): Promise<boolean> {
+// Compute the usual masks before even CLI option parsing or an output claim
+// can fail. Login retention updates the same arrays through lease close.
+function matrixProtection(io: MatrixLoginIO) {
   const env = io.env ?? process.env
+  const secrets = [...scannedSecretValues(env, { shardVariables: { CI_ANTHROPIC_API_KEY: env.CI_ANTHROPIC_API_KEY } })]
+  // A value already masked as the Claude key can also be a Codex grant.
+  const codexValues = new Set(io.priorSecrets)
+  for (const name of Object.keys(env)) {
+    if (!codexCredentialName(name)) continue
+    const value = env[name]
+    if (value) codexValues.add(value)
+  }
+  for (const value of codexValues) {
+    if (value.trim()) codexValues.add(value.trim())
+  }
+  secrets.push(...codexValues)
+  const masks = [...secrets, ...secrets.map(secret => JSON.stringify(secret).slice(1, -1))]
+  return { env, secrets, codexValues, masks }
+}
+
+export function runMatrix(options: MatrixOptions, io: MatrixLoginIO = {}): Promise<boolean> {
+  return runWithDiagnostics(() => options, io)
+}
+
+async function runWithDiagnostics(options: () => MatrixOptions, io: MatrixLoginIO): Promise<boolean> {
+  const failure = new MatrixFailures()
+  const protection = matrixProtection(io)
+  let passed = false
+  try {
+    passed = await executeMatrix(options(), io, failure, protection)
+    return passed
+  } finally {
+    if (!passed) failure.report(io, protection.masks)
+  }
+}
+
+async function executeMatrix(options: MatrixOptions, io: MatrixLoginIO, failure: MatrixFailures,
+  { env, secrets, codexValues, masks }: ReturnType<typeof matrixProtection>): Promise<boolean> {
   // focused acceptance uses the same local Codex lifecycle.
   // Its distinct verdict must never certify the unexecuted Claude matrix.
   const codexOnly = options.codexOnly === true
@@ -471,25 +545,13 @@ export async function runMatrix(options: MatrixOptions, io: MatrixLoginIO = {}):
   // This is explicit routing, never a refusal-triggered or hidden fallback.
   const explicitAiModel = codexOnly ? undefined : env.CI_ANTHROPIC_AI_MODEL
   const aiModel = explicitAiModel ?? model
-  const secrets = [...scannedSecretValues(env, { shardVariables: { CI_ANTHROPIC_API_KEY: env.CI_ANTHROPIC_API_KEY } })]
-  // A value already masked as the Claude key can also be a Codex grant.
-  const codexValues = new Set(io.priorSecrets)
-  for (const name of Object.keys(env)) {
-    if (!codexCredentialName(name)) continue
-    const value = env[name]
-    if (value) codexValues.add(value)
-  }
-  for (const value of codexValues) {
-    if (value.trim()) codexValues.add(value.trim())
-  }
-  secrets.push(...codexValues)
   if (!codexOnly && !options.planOnly && (!key || !model || (!key.startsWith('sk-ant-') && !env.CI_ANTHROPIC_BASE_URL))) throw new Error('CI_ANTHROPIC_API_KEY, CI_ANTHROPIC_MODEL and gateway base URL are required')
   // Syntax errors precede filesystem effects. Credential conflicts need the
   // admitted values and therefore run inside the lease cleanup below.
   if ((model && !safeModel(model)) || (explicitAiModel !== undefined && !safeModel(explicitAiModel))) throw new Error('Invalid matrix model identifier')
-  const { output, scan, discard, logFd, ownsLog } = claimMatrixOutput(options, env)
+  failure.step = 'output-claim'
+  const { output, scan, discard, logFd, ownsLog } = claimMatrixOutput(options, env, failure)
   // JSON-escaped copies are masked too, before any child line reaches a sink.
-  const masks = [...secrets, ...secrets.map(secret => JSON.stringify(secret).slice(1, -1))]
   const redact = (value: string) => maskScannedValues(value, masks)
   let evidenceContext: Record<string, unknown> = {}
   const say = (line: string) => {
@@ -503,10 +565,13 @@ export async function runMatrix(options: MatrixOptions, io: MatrixLoginIO = {}):
     if (ownsLog()) writeFileSync(logFd, safe + '\n')
   }
   const runId = `real-${Date.now()}-${process.pid}`
+  failure.step = 'stage'
   const stage = mkdtempSync(join(tmpdir(), 'cscb-real-context-'))
   const ownsStage = ownsDirectory(stage)
   function checkStage() {
+    failure.step = 'stage-changed'
     if (!ownsStage()) throw new Error('Matrix staging directory changed')
+    failure.step = 'inputs'
     checkMatrixInputs(options.repo, stage, env)
   }
   let codexLogin: CodexLoginLease | null = null, codexRetired = true, codexContainer: string | null = null
@@ -542,8 +607,16 @@ export async function runMatrix(options: MatrixOptions, io: MatrixLoginIO = {}):
   }
   const run = async (argv: string[], timeoutMs: number, collect = false, cleanup = false, privateOutput = false, trials?: TrialControl): Promise<{ code: number; text: string }> => {
     if (stopped && !cleanup) throw new Error('Matrix interrupted')
-    if (!checkShardRunList(argv, secrets).ok) throw new Error('Matrix child argument list contains a secret')
-    const launchEnv = checkedMatrixEnv(environmentFor(argv), codexValues, secrets)
+    let launchEnv: NodeJS.ProcessEnv
+    try {
+      if (!checkShardRunList(argv, secrets).ok) throw new Error('Matrix child argument list contains a secret')
+      launchEnv = checkedMatrixEnv(environmentFor(argv), codexValues, secrets)
+    } catch (error) {
+      // Cleanup callers decide which errors are fatal. In particular, a
+      // failed Claude debug copy cannot become the cause of a later refusal.
+      if (!cleanup) failure.record('inputs')
+      throw error
+    }
     // Inspection must never enter the line-streaming path, including stderr.
     if (isDockerInspectCommand(argv)) {
       const result = await safeDockerInspect(argv, { cwd: options.repo, env: launchEnv, timeoutMs, signal: aborted.signal })
@@ -570,17 +643,22 @@ export async function runMatrix(options: MatrixOptions, io: MatrixLoginIO = {}):
       if (bufferedBytes > MATRIX_BUFFER_BYTES) throw new Error('Matrix output exceeded private buffer limit')
     }
     const readers: ReadableStreamDefaultReader<Uint8Array>[] = []
+    function refuseFrame(): never {
+      // Both pipes can deliver a bad frame before the bridge connects.
+      failure.record('trials')
+      throw new Error(CODEX_LOGIN_RECOVERY)
+    }
     const consume = async (stream: ReadableStream<Uint8Array>, stdout = false) => {
       const reader = stream.getReader(), decoder = new TextDecoder(); let pending = ''
       readers.push(reader)
       try {
         while (consuming) {
           const { done, value } = await reader.read()
-          if (done && trials && !trials.frames.complete()) throw new Error(CODEX_LOGIN_RECOVERY)
+          if (done && trials && !trials.frames.complete()) refuseFrame()
           if (done || !consuming) break
           if (trials) {
             const read = trials.frames.push(stdout ? 'stdout' : 'stderr', value)
-            if (!read.ok) throw new Error(CODEX_LOGIN_RECOVERY)
+            if (!read.ok) refuseFrame()
             if (read.frame) {
               await connected
               if (!consuming || forced || stopped || !child.stdin || typeof child.stdin === 'number') throw new Error(CODEX_LOGIN_RECOVERY)
@@ -611,10 +689,12 @@ export async function runMatrix(options: MatrixOptions, io: MatrixLoginIO = {}):
     }
     let drainTimer: ReturnType<typeof setTimeout> | undefined
     const connected = trials?.connect()
+    void connected?.catch(() => failure.record('container-start'))
     const streams = Promise.all([consume(child.stdout, true), consume(child.stderr), connected])
     // A stream failure must kill the producer immediately, even when its
     // process has not exited and its wall-time limit is hours away.
     const streamFailure = streams.then(() => new Promise<never>(() => {}), error => {
+      if (trials) failure.record()
       consuming = false
       killGroup(child, 'SIGKILL')
       for (const reader of readers) void reader.cancel().catch(() => {})
@@ -635,6 +715,7 @@ export async function runMatrix(options: MatrixOptions, io: MatrixLoginIO = {}):
       if (trials && (forced || !drained || !trials.frames.complete())) throw new Error(CODEX_LOGIN_RECOVERY)
       return { code: forced ? (stopped ? 143 : 124) : code, text: output }
     } catch (error) {
+      if (trials) failure.record()
       killGroup(child, 'SIGKILL')
       throw error
     } finally {
@@ -646,14 +727,16 @@ export async function runMatrix(options: MatrixOptions, io: MatrixLoginIO = {}):
       if (terminateActive === stop) terminateActive = previousStop
     }
   }
-  const interrupt = () => { stopped = true; aborted.abort(); terminateActive?.() }
+  const interrupt = () => { failure.record('interrupted'); stopped = true; aborted.abort(); terminateActive?.() }
   process.on('SIGINT', interrupt); process.on('SIGTERM', interrupt)
   let passed = false, planned = false, jobFailed = false
   const totals = { input: 0, output: 0, cache_read: 0, cache_creation: 0, duplicates: 0 }
   try {
     if (!options.planOnly) checkStage()
     if (!options.planOnly && !claudeOnly) {
+      failure.step = 'lease-acquire'
       codexLogin = await acquireCodexLogin({ env, uid: process.getuid!(), cancelled: () => stopped,
+        onFailure: failure.recordLogin,
         retainSecrets(values) {
           for (const value of new Set(values.flatMap(secret => [secret, secret.trim()]).filter(Boolean))) {
             codexValues.add(value)
@@ -668,15 +751,18 @@ export async function runMatrix(options: MatrixOptions, io: MatrixLoginIO = {}):
       }) })
     }
     // Refuse before recording the plan or entering a keep-going job loop.
+    failure.step = 'inputs'
     if (!codexOnly) checkedMatrixEnv(claudeInputs, codexValues, secrets)
     if (codexLogin) say(`recorded: codex-model ${codexLogin.model}`)
     let latest: string | null = null
     if (!codexOnly && !claudeOnly) {
+      failure.step = 'runtime-latest'
       const latestResponse = await fetch('https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/latest', { signal: AbortSignal.any([aborted.signal, AbortSignal.timeout(30_000)]) })
       if (!latestResponse.ok) throw new Error('Could not resolve native runtime-latest')
       latest = (await latestResponse.text()).trim()
     }
     if (stopped) throw new Error('Matrix interrupted')
+    failure.step = 'plan'
     const gates = codexOnly ? [] : discoverGateScripts(strictNames(join(options.repo, 'tests/integration')))
     const heavyDir = join(options.repo, 'tests/real-agent')
     const heavyNames = existsSync(heavyDir) ? strictNames(heavyDir) : []
@@ -687,30 +773,39 @@ export async function runMatrix(options: MatrixOptions, io: MatrixLoginIO = {}):
     writePrivate(join(output, 'plan.json'), JSON.stringify({ runId, selection, totalInvocations, keepGoing: options.keepGoing === true, model: codexOnly ? null : model, aiModel: codexOnly ? null : aiModel, codexModel: codexLogin?.model ?? null, jobs, localAgents, scheduler: codexOnly ? null : SCHEDULER_JOB_CONTRACT }, null, 2) + '\n', secrets)
     if (options.planOnly) { planned = true; return true }
     if (!claudeOnly) {
+      failure.step = 'survivors'
       const survivors = await run(codexLoginContainerListArgs(), 30_000, true, false, true)
       assertNoCodexLoginContainers(survivors.code, survivors.text)
     }
+    failure.step = 'base-build'
     if ((await run(['docker', 'image', 'inspect', 'cscb-ci-base:v21', '--format', '{{.Id}}'], 30_000)).code !== 0) {
       if ((await run(['bash', 'scripts/ci-base-build.sh'], 30 * 60_000)).code !== 0) throw new Error('Heavy base build failed')
     }
     checkStage()
+    failure.step = 'pack'
     if ((await run(['bun', 'pm', 'pack', '--ignore-scripts', '--filename', join(stage, 'package.tgz'), '--quiet'], 120_000)).code !== 0) throw new Error('Packing production failed')
     checkStage()
+    failure.step = 'pack'
     const packageSha256 = createHash('sha256').update(readCheckedFile(join(stage, 'package.tgz'))).digest('hex')
     say(`recorded: packed production sha256=${packageSha256}`)
+    failure.step = 'stage-changed'
     if (!ownsStage()) throw new Error('Matrix staging directory changed')
+    failure.step = 'stage'
     stageMatrixInputs(options.repo, stage, env)
     const image = `cscb-real-agent:${runId}`
     const imageFile = join(output, 'codex-image.id')
     checkStage()
     try {
+      failure.step = 'build'
       if ((await run(['docker', 'build', '-f', join(stage, 'docker/Dockerfile.real-agent'), '-t', image,
         ...(claudeOnly ? [] : ['--iidfile', imageFile]), stage], 15 * 60_000)).code !== 0) throw new Error('Heavy image build failed')
       // Pin the build output before either leg can run. A later tag change
       // cannot select a different image for the probe or the login mount.
+      failure.step = 'image-proof'
       const imageId = claudeOnly ? '' : readCheckedFile(imageFile).toString().trim()
       if (!claudeOnly && !IMAGE_ID_PATTERN.test(imageId)) throw new Error('Heavy image ID missing or invalid')
       for (let index = 0; index < jobs.length; index++) {
+        failure.step = 'claude-job'
         if (stopped) throw new Error('Matrix interrupted')
         const job = jobs[index]!, name = `${runId}-${index + 1}`
         evidenceContext = { job: index + 1, version: job.version, runtimeLatest: job.runtimeLatest }
@@ -720,6 +815,7 @@ export async function runMatrix(options: MatrixOptions, io: MatrixLoginIO = {}):
         try {
           const answer = await run(['docker', ...matrixDockerArgs(name, image, job, options.keepGoing)], MATRIX_TIMEOUT_MS, true)
           jobExit = answer.code
+          failure.step = 'job-results'
           for (const line of answer.text.split('\n')) {
             const result = parseResultLine(line, secrets)
             if (!result) continue
@@ -733,6 +829,7 @@ export async function runMatrix(options: MatrixOptions, io: MatrixLoginIO = {}):
           assertJobComplete(job, results, model, aiModel)
           writePrivate(join(output, `job-${index + 1}.json`), JSON.stringify({ selection, version: job.version, runtimeLatest: job.runtimeLatest, packageSha256, results }, null, 2) + '\n', secrets)
         } catch (error) {
+          failure.record()
           if (!options.keepGoing || stopped) throw error
           jobFailed = true
           // Diagnosis continues once per invocation; failures are never retried
@@ -751,15 +848,19 @@ export async function runMatrix(options: MatrixOptions, io: MatrixLoginIO = {}):
             const evidence = await run(['docker', 'cp', `${name}:/tmp/cscb-real-evidence/.`, destination], 30_000, false, true)
             if (evidence.code !== 0 || debugEvidenceIncomplete(destination)) say('recorded: evidence incomplete (Claude debug)')
           } catch {
-            say('recorded: evidence incomplete (Claude debug)')
+            try { say('recorded: evidence incomplete (Claude debug)') }
+            catch (error) { failure.record('report'); throw error }
           } finally {
+            failure.step = 'container-cleanup'
             const cleanup = await run(['docker', 'rm', '-f', name], 30_000, false, true)
             if (cleanup.code !== 0) throw new Error('Matrix container cleanup failed')
           }
         }
       }
       if (claudeOnly) { passed = !jobFailed && scan(masks); return passed }
+      failure.step = 'lease-acquire'
       if (!codexLogin) throw new Error('Local Codex login was not admitted')
+      failure.step = 'image-proof'
       const name = `${runId}-codex`, extension = localAgents[0]!
       const probeArgs = codexProbeArgs(options.repo, imageId, matrixBuildEnv(env))
       const uidProbe = `${name}-uid`
@@ -769,9 +870,14 @@ export async function runMatrix(options: MatrixOptions, io: MatrixLoginIO = {}):
         codexNative = parseCodexProbe(imageId, process.getuid!(), uid.code, uid.text)
         evidenceContext = { job: 'codex', version: codexNative.install.version }
         say(`recorded: codex-image ${JSON.stringify(codexNative)}`)
+      } catch (error) {
+        failure.record()
+        throw error
       } finally {
+        failure.step = 'container-cleanup'
         if ((await run(['docker', 'rm', '-f', uidProbe], 30_000, false, true)).code !== 0) throw new Error('Codex UID probe cleanup failed')
       }
+      failure.step = 'trials'
       const login = codexLogin
       const first = extension.invocations[0]!
       const consumers = trackCodexConsumers(login, first.script, first.trial)
@@ -804,40 +910,54 @@ export async function runMatrix(options: MatrixOptions, io: MatrixLoginIO = {}):
               return codexLoginPids(top.text)
             },
             cancelled: () => stopped, now: Date.now, sleep: ms => Bun.sleep(ms),
+            onAbort: () => failure.record(),
           })
+          failure.step = 'trials'
         },
         approve: approval.approve,
       }
       try {
+        failure.step = 'lease-postcheck'
         login.postcheck()
         codexRetired = false
+        failure.step = 'container-create'
         const created = await run(['docker', ...codexMatrixDockerArgs(name, imageId, extension, login.source)], 30_000, true, false, true)
         if (created.code !== 0 || !CONTAINER_ID_PATTERN.test(created.text.trim())) throw new Error()
         codexContainer = created.text.trim()
         try {
+          failure.step = 'container-start'
           answer = await run(['docker', 'start', '--attach', '--interactive', codexContainer], MATRIX_TIMEOUT_MS, true, false, true, trials)
+        } catch (error) {
+          failure.record()
+          throw error
         } finally {
           // On an interrupted attachment, collect while the private file is
           // still pinned. An unsealed bridge fails and cannot bless a retry.
+          failure.step = 'trials'
           try { login.collect() } finally { await bridge?.close() }
         }
         if (!bridge || !approval.complete()) throw new Error()
+        failure.step = 'final-reading'
         const row = await inspect()
         const final = { imageId: row.Image, running: row.State.Running, oomKilled: row.State.OOMKilled,
           exitCode: row.State.ExitCode, memoryCapBytes: row.HostConfig.Memory, codexTmpfs: CODEX_TMPFS }
         if (final.running !== false || final.oomKilled !== false || final.exitCode !== answer.code) throw new Error()
+        failure.step = 'container-cleanup'
         if ((await run(['docker', 'rm', '-f', codexContainer], 30_000, false, true, true)).code !== 0) throw new Error()
         const survivors = await run(codexLoginContainerListArgs(), 30_000, true, true, true)
         assertNoCodexLoginContainers(survivors.code, survivors.text)
         codexRetired = true
+        failure.step = 'lease-postcheck'
         login.postcheck()
         // Rescan against every earlier generation before even
         // the failure-evidence projector sees a single line.
+        failure.step = 'final-scan'
         if (masks.some(value => answer.text.includes(value)) || !scan(masks)) throw new Error()
+        failure.step = 'job-results'
         writePrivate(join(output, 'codex-docker.log'), answer.text, secrets)
         writePrivate(join(output, 'codex-final.json'), JSON.stringify(final) + '\n', secrets)
         say('recorded: codex-final-reading complete')
-      } catch { return login.fail() }
+      } catch { failure.record(); return login.fail() }
       for (const line of answer.text.split('\n')) if (line) say(line)
       const results = answer.text.split('\n').map(line => parseResultLine(line, secrets)).filter((result): result is MatrixResult => result !== null)
       for (const result of results) {
@@ -849,41 +969,57 @@ export async function runMatrix(options: MatrixOptions, io: MatrixLoginIO = {}):
       assertCodexJobLog(answer.text, codexNative)
       writePrivate(join(output, 'job-codex.json'), JSON.stringify({ selection, version: codexNative.install.version, codexNative, codexModel: codexLogin.model, packageSha256, results }, null, 2) + '\n', secrets)
       passed = !jobFailed
+    } catch (error) {
+      failure.record()
+      throw error
     } finally {
+      failure.step = 'image-cleanup'
       if ((await run(['docker', 'image', 'rm', image], 30_000, false, true, !!codexLogin)).code !== 0) throw new Error('Matrix image cleanup failed')
     }
-  } catch (error) { passed = false; say(`FAIL: real-agent-matrix: ${error instanceof Error ? error.message : 'unknown failure'}`) }
+  } catch (error) {
+    failure.record()
+    passed = false
+    say(`FAIL: real-agent-matrix: ${error instanceof Error ? error.message : 'unknown failure'}`)
+  }
   finally {
     if (codexLogin) {
       let scanned = false
       try {
+        failure.step = 'lease-close'
         await codexLogin.close({
           async retire() {
+            failure.step = 'lease-retire'
             // A failed first retirement remains fatal even if containment
             // succeeds on retry. Do not remove another owner's name.
             if (!codexRetired && codexContainer) await run(['docker', 'rm', '-f', codexContainer], 30_000, false, true, true)
             const survivors = await run(codexLoginContainerListArgs(), 30_000, true, true, true)
             assertNoCodexLoginContainers(survivors.code, survivors.text)
+            if (codexRetired) failure.step = 'lease-close'
             return codexRetired
           },
           async scan() {
-            const clean = scan(masks)
+            const clean = scan(masks, 'lease-scan')
             scanned = true
+            failure.step = 'lease-close'
             return clean
           },
         })
       } catch {
+        failure.record(failure.step, scanned ? 'none' : 'discard-after-lease-close')
         passed = false
         if (!scanned) discard()
         say('FAIL: ' + CODEX_LOGIN_RECOVERY)
       }
     } else if (!planned && !passed) scan(masks)
     process.off('SIGINT', interrupt); process.off('SIGTERM', interrupt)
+    failure.step = 'stage-changed'
     if (!ownsStage()) {
       closeSync(logFd)
       throw new Error('Matrix staging directory changed')
     }
+    failure.step = 'stage'
     rmSync(stage, { recursive: true, force: true })
+    failure.step = 'report'
     if (!ownsLog()) passed = false
     if (planned) say(`${recordPrefix}-PLAN ${runId}`)
     else {
@@ -896,6 +1032,13 @@ export async function runMatrix(options: MatrixOptions, io: MatrixLoginIO = {}):
 }
 if (import.meta.main) {
   if (process.argv.length === 3 && process.argv[2] === '--help') { console.log(MATRIX_USAGE); process.exit(0) }
-  try { const options = matrixOptions(process.argv.slice(2)); const passed = await runMatrix(options); process.exit(passed ? 0 : 1) }
-  catch { console.error('FAIL: real-agent-matrix: preflight refused; check options, credentials, model and output directory'); console.error(`${process.argv.includes('--codex-only') ? 'REAL-AGENT-CODEX' : 'REAL-AGENT'}-VERDICT FAIL preflight`); process.exit(1) }
+  let failure: MatrixFailure | null = null
+  try {
+    if (await runWithDiagnostics(() => matrixOptions(process.argv.slice(2)), { onFailure(value) { failure = value } })) process.exit(0)
+  } catch {
+    console.error('FAIL: real-agent-matrix: preflight refused; check options, credentials, model and output directory')
+    console.error(`${process.argv.includes('--codex-only') ? 'REAL-AGENT-CODEX' : 'REAL-AGENT'}-VERDICT FAIL preflight`)
+  }
+  console.error(matrixFailureLine(failure))
+  process.exit(1)
 }

@@ -9,6 +9,7 @@ import * as ci from '../scripts/ci-run.ts'
 import { RUNNER_DIED_TEXT } from '../scripts/ci-verdict.ts'
 import * as matrix from '../scripts/real-agent-matrix.ts'
 import * as codex from '../scripts/codex-login.ts'
+import { CODEX_LOGIN_FAILURE_SITES } from '../ci-live/lib/codex-auth.ts'
 import * as planApi from '../scripts/sched-lanes/plan.ts'
 import { assertCoverage, commitModules, fullCommit, jobTimeout, makePlan, selectedParts, type Plan } from '../scripts/sched-lanes/plan.ts'
 import { snapshotCandidate, stageTestTree, stageAuthProof, stageCodexLoginHelpers, checkCodexInstaller, archiveCommit, prepareContexts, verifyContexts, treeDigest, baseDockerfile, imageDockerfile, pidBoundEntrypoint, preparationEnv } from '../scripts/sched-lanes/context.ts'
@@ -18,7 +19,7 @@ import { mergeVerdict, laneProblems, type Evidence } from '../scripts/sched-lane
 import { burstIntegrityProblems } from '../scripts/sched-lanes/integrity.ts'
 import { type CollabEvidence, type CollabManifest, CODEX_CI_ARGS, collectCollab, readCollabEvidence, proveCollabCommit, remoteDirectory, scanCopiedFiles, sshArgs, stageCollabKit, startCollab } from '../scripts/sched-lanes/collab1.ts'
 import { COLLAB_PROOF_PATHS } from '../scripts/sched-lanes/collab-proof.ts'
-import { assertExportableEvidence, buildBase, remoteFailureReason, requireKeylessEnvironment, remoteChildEnvironment, verifyModel } from '../scripts/sched-lanes/collab1-remote.ts'
+import { assertExportableEvidence, buildBase, checkedManifest, readManifest, collabFailureReason, safeMatrixFailure, MATRIX_FAILURE_SITES, MATRIX_WITHHOLD_PATHS, remoteFailureReason, requireKeylessEnvironment, remoteChildEnvironment, verifyModel } from '../scripts/sched-lanes/collab1-remote.ts'
 import { runCollabPart } from '../scripts/sched-lanes/collab1-part.ts'
 import { makeFakeCodexHome, fakeAuthLines, fakeCodexGrant, makeResults, makeStatus, writeStatus } from './test-helpers/ci-run.ts'
 import { withLoginReadSpies } from './test-helpers/login-read-spies.ts'
@@ -26,13 +27,34 @@ import { botStarts, firstRunLine } from './integration/fixtures/codex-bot-record
 import { adJson, makeAdLatestFixture, AD_FIXTURE_OTHER_VERSION } from './test-helpers/ad-latest.ts'
 import { AI_FAILURE_PREFIX, scrubDiagnosticText } from './real-agent/ai-failure-diagnostics.ts'
 import { BOT, BURST_HOSTS, BURST_HOST_MUTEX, BURST_ISOLATION, BURST_PARALLEL_LIMIT, CODEX_HOST, CODEX_MODEL, PARTS, type BurstIsolation } from '../scripts/sched-lanes/settings.ts'
-import { assertNoLeak, fakeToken, formEncodedJsonToken, writtenFile } from './test-helpers/credentials.ts'
+import { assertNoLeak, BOT_TOKEN_PREFIX, fakeToken, formEncodedJsonToken, writtenFile } from './test-helpers/credentials.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
 import { makeFifo, mkfifoAvailable } from './test-helpers/fifo.ts'
 import { COVERED_AD_RC_VERSION, COVERED_AD_VERSION, MIN_CLAUDE_CODE_VERSION, LIVE_CLAUDE_CODE_VERSION } from './test-helpers/agent-director-versions.ts'
 
 const repo = resolve(import.meta.dir, '..'), modules = { ci, matrix, codex }, sha = 'a'.repeat(40)
+const expectedLoginSites = [
+  'separation', 'config', 'lock', 'initial-read', 'host-identity-or-bytes',
+  'link-count', 'mode', 'stamp', 'json-or-grant', 'history', 'mount',
+  'write-back', 'scratch-home', 'container-verification',
+] as const
+const duplicateKeys = ['heavySite', 'outcome', 'site', 'withhold', 'login'] as const
+const duplicateCases = duplicateKeys.flatMap(key => [false, true].map(escaped => [`${key}-${escaped ? 'escaped' : 'plain'}`, key, escaped] as const))
+function duplicatedManifest(base: CollabManifest, name: string): string {
+  const [, key, escaped] = duplicateCases.find(([label]) => label === name)!
+  const spelling = escaped ? `\\u${key.charCodeAt(0).toString(16).padStart(4, '0')}${key.slice(1)}` : key
+  if (key === 'heavySite' || key === 'outcome') {
+    const pass = { ...base, outcome: 'PASS', laneExit: 0, reportExit: 3, heavyExit: 0,
+      exportHash: base.exportHash ?? 'a'.repeat(64), heavySite: null }
+    const first = key === 'heavySite' ? '{"site":"build","withhold":"none"}' : '"FAIL"'
+    return `{"${spelling}":${first},${JSON.stringify(pass).slice(1)}`
+  }
+  const fields = { site: 'container-create', withhold: 'discard-after-lease-close', login: 'config' }
+  const nested = `{"${spelling}":${JSON.stringify(fakeToken(BOT_TOKEN_PREFIX, 'shadowed'))},${JSON.stringify(fields).slice(1)}`
+  return JSON.stringify({ ...base, outcome: 'FAIL', laneExit: 0, reportExit: 3, heavyExit: 1,
+    exportHash: null, heavySite: null }).replace('"heavySite":null', `"heavySite":${nested}`)
+}
 const CODEX_INSTALLER = 'docker/install-real-codex.sh'
 const CODEX_JOB = 'docker/real-agent-codex-job.sh'
 const APT_HELPER = 'docker/ubuntu-apt-install.sh'
@@ -2046,8 +2068,21 @@ describe('clean commit and collab1 operator boundary', () => {
     if (kind === 'certified lane exit 1') expected.laneExit = 1
     if (kind === 'certified report exit 3') expected.reportExit = 3
     if (kind === 'certified heavy exit 0') expected.heavyExit = 0
-    const raw = JSON.stringify({ ...expected, reason: certified && kind !== 'certified stale reason' ? failedGate.reason : secret,
-      extra: secret, commit: kind === 'wrong commit' ? 'b'.repeat(40) : sha })
+    if (kind.endsWith('heavy site') && kind !== 'null heavy site') {
+      Object.assign(expected, { laneExit: 0, reportExit: 3, heavyExit: 1, exportHash: null,
+        outcome: 'FAIL', reason: 'collab1 setup, runner or evidence failed; inspect locally',
+        heavySite: { site: 'container-create', withhold: 'discard-after-lease-close' } })
+    }
+    if (kind.includes('login heavy site')) expected.heavySite = { ...expected.heavySite!, login: 'config' }
+    if (kind === 'null heavy site') Object.assign(expected, failedManifest(), {
+      reason: 'collab1 setup, runner or evidence failed; inspect locally', heavySite: null })
+    const badSite = kind === 'malformed heavy site' ? { ...expected.heavySite, error: secret }
+      : kind === 'unknown heavy site' ? { site: secret, withhold: 'none' }
+      : kind === 'malformed login heavy site' ? { ...expected.heavySite, login: null }
+      : kind === 'unknown login heavy site' ? { ...expected.heavySite, login: secret } : undefined
+    let raw = JSON.stringify({ ...expected, reason: certified && kind !== 'certified stale reason' ? failedGate.reason : secret,
+      ...(badSite ? { heavySite: badSite } : {}), extra: secret, commit: kind === 'wrong commit' ? 'b'.repeat(40) : sha })
+    if (kind.startsWith('duplicate ')) raw = duplicatedManifest(expected, kind.slice('duplicate '.length))
     const bytes = Buffer.from(kind === 'oversized' ? raw.padEnd(65537) : raw)
     if (kind === 'invalid encoding') bytes[bytes.indexOf(secret)] = 0xff
     if (kind === 'manifest FIFO') makeFifo(path)
@@ -2079,7 +2114,7 @@ describe('clean commit and collab1 operator boundary', () => {
     }
     const calls: string[][] = []
     const transfer = kind === 'PASS' || kind === 'stale verifier' || kind === 'planted startup' || kind === 'certified FAIL'
-    const valid = transfer || kind === 'FAIL'
+    const valid = transfer || kind === 'FAIL' || kind === 'heavy site' || kind === 'null heavy site' || kind === 'login heavy site'
     const collectOnce = () => collectCollab({ async call(argv) {
       calls.push(argv)
       if (argv[0] === 'scp') {
@@ -2128,6 +2163,9 @@ describe('clean commit and collab1 operator boundary', () => {
     'stale verifier', 'planted startup', 'invalid with planted startup',
     'certified FAIL', 'certified stale digest', 'certified stale reason', 'certified symlink', 'certified hard link',
     'certified contaminated resume', 'certified lane exit 1', 'certified report exit 3', 'certified heavy exit 0',
+    'heavy site', 'null heavy site', 'malformed heavy site', 'unknown heavy site',
+    'login heavy site', 'malformed login heavy site', 'unknown login heavy site',
+    ...duplicateCases.map(([name]) => 'duplicate ' + name),
   ])('collab1 sender checks the manifest and export before transfer: %s', checkSender, 2 * COLLAB_WAIT_CHILD_TIMEOUT_MS + 5000)
   test.skipIf(!mkfifoAvailable())('collab1 sender refuses manifest FIFO (requires mkfifo)',
     () => checkSender('manifest FIFO'), COLLAB_WAIT_CASE_TIMEOUT_MS)
@@ -6385,6 +6423,176 @@ test('driver concludes only terminal submissions; interrupted runs remain resuma
   }
 }, SLOW_DRIVER_CASE_TIMEOUT_MS)
 
+describe('collab1 heavy failure diagnostics', () => {
+  const pair = { site: 'container-create', withhold: 'discard-after-lease-close' } as const
+  function failedHeavy(): CollabManifest {
+    return { ...goodCollab.manifest!, outcome: 'FAIL', heavyExit: 1, exportHash: null,
+      reason: 'untrusted remote error', heavySite: pair }
+  }
+
+  test.each([...MATRIX_FAILURE_SITES])('accepts only the fixed failure pair for site %s', site => {
+    const manifest = checkedManifest(JSON.stringify({ ...failedHeavy(), heavySite: { site, withhold: 'none' } }))
+    expect(manifest.heavySite).toEqual({ site, withhold: 'none' })
+    assertNoLeak(manifest)
+  })
+  test.each([...MATRIX_WITHHOLD_PATHS])('accepts fixed withhold path %s on returned and rejected heavy runs', withhold => {
+    for (const heavyExit of [1, null]) expect(checkedManifest(JSON.stringify({ ...failedHeavy(), heavyExit,
+      heavySite: { site: pair.site, withhold } })).heavySite).toEqual({ site: pair.site, withhold })
+  })
+
+  test('login vocabulary matches the independent fourteen-label pin', () => {
+    expect(CODEX_LOGIN_FAILURE_SITES).toEqual(expectedLoginSites)
+  })
+
+  test.each(['{', '}', '[', ']', '"', ',', ':', ' ', '\n', '=', '(', ')', '/', ';'])(
+    'a mask with only separator %j suppresses the diagnostic', separator => {
+      const failure = { site: 'container-create', withhold: 'discard-after-lease-close', login: 'json-or-grant' } as const
+      const result = safeMatrixFailure(failure, ['json-or-grant' + separator])
+      expect(result).toBeUndefined()
+      assertNoLeak(result)
+    })
+
+  test.each([...expectedLoginSites])('preserves login=%s through manifest, collection and failed merge', async login => {
+    const heavySite = { ...pair, login }
+    for (const heavyExit of [1, null]) expect(checkedManifest(JSON.stringify({ ...failedHeavy(), heavySite, heavyExit })).heavySite).toEqual(heavySite)
+    const output = scratch(), p = plan(), calls: string[][] = []
+    const manifest = await collectCollab({ async call(argv) {
+      calls.push(argv); return { code: 0, text: JSON.stringify({ ...failedHeavy(), heavySite }) }
+    } }, remoteDirectory(sha, '1234567890abcdef'), output)
+    expect(manifest.heavySite).toEqual(heavySite)
+    expect(calls.map(argv => argv[0])).toEqual(['ssh'])
+    expect(readdirSync(join(output, 'collab1'))).toEqual(['manifest.json'])
+    const collab = await readCollabEvidence(output, p, modules, repo)
+    const problem = `collab1 runner/report failed or not run heavySite=${pair.site} withhold=${pair.withhold} login=${login}`
+    expect(collab.manifest!.heavySite).toEqual(heavySite)
+    expect(collab.problems).toContain(problem)
+    const verdict = mergeVerdict(output, p, evidence(p, output), modules, collab, identity(p))
+    expect(verdict.outcome).toBe('FAIL')
+    expect(verdict.parts.codex).toBe('FAIL')
+    expect(verdict.reasons).toContain(problem)
+    assertNoLeak({ manifest, collab, verdict, copied: writtenFile(join(output, 'collab1')) })
+  })
+
+  test.each(['legacy', 'null'] as const)('preserves %s manifests on PASS and FAIL', kind => {
+    for (const input of [goodCollab.manifest!, failedHeavy()]) {
+      const m = { ...input }
+      if (kind === 'legacy') delete m.heavySite
+      else m.heavySite = null
+      const projected = checkedManifest(JSON.stringify(m))
+      expect(projected.heavySite).toBe(kind === 'legacy' ? undefined : null)
+      expect(Object.hasOwn(projected, 'heavySite')).toBe(kind !== 'legacy')
+    }
+  })
+
+  const malformedPairs = [
+    ['unknown site', { ...pair, site: 'unrecognized' }],
+    ['unknown withhold', { ...pair, withhold: 'unrecognized' }],
+    ['missing site', { withhold: 'none' }], ['missing withhold', { site: 'build' }],
+    ['extra error', { ...pair, error: fakeToken(BOT_TOKEN_PREFIX, 'heavy-error') }],
+    ['extra path', { ...pair, path: '/private/runner/output' }],
+    ['site is an error', { ...pair, site: fakeToken(BOT_TOKEN_PREFIX, 'site') }],
+    ['withhold is a value', { ...pair, withhold: fakeToken('', 'withhold') }],
+    ['string', 'build'], ['array', [pair]], ['boolean', false], ['number', 0],
+    ['nested site', { ...pair, site: { message: 'build' } }],
+    ['unknown login', { ...pair, login: 'unrecognized' }],
+    ['none login', { ...pair, login: 'none' }],
+    ['null login', { ...pair, login: null }],
+    ['number login', { ...pair, login: 1 }],
+    ['array login', { ...pair, login: ['config'] }],
+    ['login is a value', { ...pair, login: fakeToken(BOT_TOKEN_PREFIX, 'login') }],
+    ['login is a path', { ...pair, login: '/private/login/config.toml' }],
+    ['extra login detail', { ...pair, login: 'config', error: fakeToken(BOT_TOKEN_PREFIX, 'login-detail') }],
+  ] as const
+  async function expectRawManifestRefusal(raw: string) {
+    expect(() => checkedManifest(raw)).toThrow('collab1 manifest missing or malformed')
+    const output = scratch(), calls: string[][] = []
+    const error = await expectRejection(collectCollab({ async call(argv) {
+      calls.push(argv); return { code: 0, text: raw }
+    } }, remoteDirectory(sha, '1234567890abcdef'), output))
+    assertNoLeak(error)
+    expect(calls.map(argv => argv[0])).toEqual(['ssh'])
+    expect(existsSync(join(output, 'collab1/manifest.json'))).toBe(false)
+    mkdirSync(join(output, 'collab1'), { recursive: true })
+    writeFileSync(join(output, 'collab1/manifest.json'), raw)
+    const collab = await readCollabEvidence(output, plan(), modules, repo)
+    assertNoLeak(collab)
+    expect(collab.manifest).toBeUndefined()
+    expect(collab.results).toEqual([])
+    expect(collab.problems).toEqual(['collab1 part missing or invalid: collab1 manifest missing or malformed'])
+    const p = plan(), verdict = mergeVerdict(output, p, evidence(p, output), modules, collab, identity(p))
+    expect(verdict.parts.codex).toBe('FAIL')
+    assertNoLeak(verdict)
+  }
+
+  test.each(duplicateCases)('rejects raw duplicate %s before collection or merge can trust its last value', async (name) => {
+    const raw = duplicatedManifest(failedHeavy(), name)
+    // Keep this control here: a last-value-only parser would otherwise accept it.
+    expect(() => checkedManifest(JSON.stringify(JSON.parse(raw)))).not.toThrow()
+    await expectRawManifestRefusal(raw)
+  })
+  test.each(malformedPairs)('refuses %s at parsing, collection and local merge without exposing it', async (_label, heavySite) => {
+    await expectRawManifestRefusal(JSON.stringify({ ...failedHeavy(), heavySite }))
+  })
+
+  test.each([
+    ['success', { outcome: 'PASS', heavyExit: 0, exportHash: 'a'.repeat(64) }],
+    ['skipped lane', { laneExit: null }], ['failed lane', { laneExit: 1 }],
+    ['uncertified lane', { reportExit: 1 }], ['successful heavy', { heavyExit: 0 }],
+    ['other heavy exit', { heavyExit: 2 }], ['certified export', { exportHash: 'a'.repeat(64) }],
+  ])('refuses a failure pair with %s', (_label, fields) => {
+    for (const heavySite of [pair, { ...pair, login: 'config' }]) {
+      expect(() => checkedManifest(JSON.stringify({ ...failedHeavy(), ...fields, heavySite }))).toThrow('collab1 manifest identity differs')
+    }
+  })
+
+  test.each([pair, { ...pair, login: 'config' as const }])('in-memory PASS with failure %j cannot bypass the manifest parser', heavySite => {
+    const output = scratch(), p = plan(), rows = evidence(p, output)
+    expect(mergeVerdict(output, p, rows, modules, goodCollab, identity(p)).outcome).toBe('PASS')
+    const collab = { ...goodCollab, manifest: { ...goodCollab.manifest!, heavySite } }
+    const verdict = mergeVerdict(output, p, rows, modules, collab, identity(p))
+    expect(verdict.parts.codex).toBe('FAIL')
+    expect(verdict.reasons).toContain('collab1 native Codex evidence missing or inconsistent')
+  })
+
+  test.each([pair, { ...pair, login: 'config' as const }])('collector retains safe labels without evidence; merge and operator FAIL outputs name them (%j)', async heavySite => {
+    const output = scratch(), p = plan(), calls: string[][] = []
+    const secret = fakeToken(BOT_TOKEN_PREFIX, 'remote-message')
+    const raw = JSON.stringify({ ...failedHeavy(), heavySite, reason: secret, extra: secret })
+    const m = await collectCollab({ async call(argv) { calls.push(argv); return { code: 0, text: raw } } },
+      remoteDirectory(sha, '1234567890abcdef'), output)
+    expect(m.heavySite).toEqual(heavySite)
+    expect(calls.map(argv => argv[0])).toEqual(['ssh'])
+    expect(readdirSync(join(output, 'collab1'))).toEqual(['manifest.json'])
+    expect(readManifest(join(output, 'collab1'))).toEqual(m)
+    assertNoLeak({ m, copied: writtenFile(join(output, 'collab1')) })
+    const collab = await readCollabEvidence(output, p, modules, repo)
+    const detail = `heavySite=${pair.site} withhold=${pair.withhold}` + ('login' in heavySite ? ` login=${heavySite.login}` : '')
+    expect(collab.problems).toContain('collab1 runner/report failed or not run ' + detail)
+    const rows = evidence(p, output), verdict = mergeVerdict(output, p, rows, modules, collab, identity(p))
+    expect(verdict.outcome).toBe('FAIL')
+    const stdout = await checkedWriteVerdict(output, repo, p, verdict, rows, identity(p).packageSha256, collab)
+    expect(stdout).toContain(detail)
+    expect(readFileSync(join(output, 'report.md'), 'utf8')).toContain(detail)
+
+    const operatorOutput = scratch(), tree = join(operatorOutput, 'collab1-upload/tree')
+    cpSync(collabSource.repo, tree, { recursive: true })
+    saveJson(join(operatorOutput, 'collab1-state.json'), { commit: collabSource.commit,
+      remote: remoteDirectory(collabSource.commit, '1234567890abcdef'), phase: 'started', treeHash: treeDigest(tree) })
+    const operator = await capturedDriver(operatorOutput, () => runCollabPart([collabSource.commit, '--output', operatorOutput, '--resume'], {
+      async call(argv) { calls.push(argv); return { code: 0, text: JSON.stringify({ ...m, commit: collabSource.commit }) } },
+    }, collabSource.repo))
+    expect(operator.code).toBe(1)
+    expect(operator.stdout).toContain('SCHED-LANES-COLLAB1 FAIL ')
+    expect(operator.stdout).toContain(detail)
+    if (!('login' in heavySite)) {
+      expect(stdout).not.toContain(' login=')
+      expect(operator.stdout).not.toContain(' login=')
+    }
+    expect(calls.map(argv => argv[0])).toEqual(['ssh', 'ssh'])
+    assertNoLeak({ operator, copied: writtenFile(join(operatorOutput, 'collab1')) })
+  })
+})
+
 describe('keyless collab1 and explicit proof merge', () => {
   test('remote child allowlist omits all GH_TOKEN prefixes without changing admission or its input', () => {
     const env = { HOME: '/fixture/home', PATH: '/fixture/bin', TMPDIR: '/fixture/old-tmp',
@@ -6412,6 +6620,65 @@ describe('keyless collab1 and explicit proof merge', () => {
     'token filename': [foreign, 'ordinary'],
     'encoded token': ['log', foreign.replace('sk-', '%73%6b%2d')],
   }
+  const remoteFailureMasks: Record<string, {
+    value: string; late?: boolean; login?: boolean; silent?: boolean; site?: 'output-claim'
+    expected: 'null' | 'omit' | 'required' | 'record'
+  }> = {
+    'matrix-mask-prior': { value: 'container-create', expected: 'null' },
+    'matrix-mask-late': { value: 'container-create', late: true, expected: 'null' },
+    'matrix-mask-fields': { value: 'container-create withhold=discard-after-lease-close', expected: 'omit' },
+    'matrix-mask-json': { value: JSON.stringify({ heavySite: { site: 'container-create', withhold: 'discard-after-lease-close' } }), expected: 'omit' },
+    'matrix-mask-pretty': { value: JSON.stringify({ heavySite: { site: 'container-create', withhold: 'discard-after-lease-close' } }, null, 2), expected: 'omit' },
+    'matrix-mask-operator': { value: `SCHED-LANES-COLLAB1 FAIL ${sha} runner or setup failed (see collab1 manifest) heavySite=container-create withhold=discard-after-lease-close`, expected: 'omit' },
+    'matrix-mask-login': { value: 'json-or-grant', login: true, expected: 'required' },
+    'matrix-mask-login-field': { value: 'login=json-or-grant', login: true, expected: 'omit' },
+    'matrix-mask-comma': { value: ',"heavySite":{"site":"output-claim"', site: 'output-claim', expected: 'omit' },
+    'matrix-mask-neighbour': { value: '"exportHash":null,"heavySite":{', expected: 'omit' },
+    'matrix-mask-joined': { value: 'login=json-or-grant; collab1 part missing or invalid', login: true, expected: 'omit' },
+    'matrix-mask-semicolon': { value: 'json-or-grant;', login: true, expected: 'omit' },
+    'matrix-mask-key': { value: 'heavySite', expected: 'omit' },
+    'matrix-mask-silent-key': { value: 'heavySite', silent: true, expected: 'omit' },
+    'matrix-mask-required-key': { value: 'site', expected: 'null' },
+    'matrix-mask-encoded-comma': { value: '%2C%22heavySite%22', expected: 'omit' },
+    'matrix-mask-clear': { value: 'boundaryControlNeverPresent7', login: true, expected: 'record' },
+  }
+
+  async function expectProjectedBoundary(raw: string, mask: string, expected: CollabManifest['heavySite']) {
+    const senderHome = scratch(), remote = remoteDirectory(sha, '1234567890abcdef')
+    mkdirSync(join(senderHome, remote), { recursive: true, mode: 0o700 })
+    writeFileSync(join(senderHome, remote, 'manifest.json'), raw, { mode: 0o600 })
+    const output = scratch(), calls: string[][] = []
+    let wire = ''
+    const collected = await collectCollab({ async call(argv) {
+      calls.push(argv)
+      const sender = runInFakeHome({ modulePath: join(repo, 'scripts/sched-lanes/collab1-remote.ts'),
+        call: 'process.stdout.write(JSON.stringify(mod.exportManifest(input.remote)))', input: { remote },
+        home: senderHome, cwd: senderHome, tools: [], timeoutMs: 3000 })
+      expect(sender.observedHomedir).toBe(senderHome)
+      assertNoLeak(sender)
+      expect(sender.status).toBe(0)
+      wire = sender.payloadStdout
+      return { code: sender.status!, text: wire }
+    } }, remote, output)
+    expect(calls.map(argv => argv[0])).toEqual(['ssh'])
+    expect(collected.heavySite).toEqual(expected)
+    expect(Object.hasOwn(collected, 'heavySite')).toBe(expected !== undefined)
+    const saved = readFileSync(join(output, 'collab1/manifest.json'), 'utf8')
+    const p = plan(), collab = await readCollabEvidence(output, p, modules, repo)
+    const verdict = mergeVerdict(output, p, evidence(p, output), modules, collab, identity(p))
+    expect(verdict.outcome).toBe('FAIL')
+    const joined = verdict.reasons.join('; ')
+    for (const text of [raw, wire, saved, joined, collabFailureReason(collected.heavySite, 'operator')]) {
+      expect(text).not.toContain(mask)
+    }
+    if (expected?.login) {
+      expect(wire).toContain(',"heavySite":{')
+      expect(saved).toContain('"heavySite": {')
+      expect(joined).toContain('login=json-or-grant; collab1 part missing or invalid')
+    }
+    assertNoLeak({ collected, saved, wire, collab, verdict, output: writtenFile(output), calls })
+  }
+
   test.each([
     ...['PASS', 'FAIL'].flatMap(outcome => Object.keys(senderSamples).map(kind => [outcome + ' ' + kind, CODEX_HOST, false] as const)),
     ['obsolete host', 'gmahoney-collab1', false],
@@ -6436,6 +6703,14 @@ describe('keyless collab1 and explicit proof merge', () => {
     ['heavy-rotated', CODEX_HOST, false],
     ['heavy-current', CODEX_HOST, false],
     ['heavy-path', CODEX_HOST, false],
+    ['matrix-false', CODEX_HOST, false],
+    ['matrix-throws', CODEX_HOST, false],
+    ['matrix-legacy', CODEX_HOST, false],
+    ['matrix-malformed', CODEX_HOST, false],
+    ['matrix-contradiction', CODEX_HOST, false],
+    ['matrix-login', CODEX_HOST, false],
+    ['matrix-bad-login', CODEX_HOST, false],
+    ...Object.keys(remoteFailureMasks).map(scenario => [scenario, CODEX_HOST, false] as const),
     ['existing command log', CODEX_HOST, false],
     ['existing manifest temp', CODEX_HOST, false],
     ['config-symlink', CODEX_HOST, false],
@@ -6603,6 +6878,27 @@ describe('keyless collab1 and explicit proof merge', () => {
         if (${!!sample}) renameSync(join(lane, '../probe'), join(options.output, 'snapshot'))
         const leak = { 'heavy-original': previous[0], 'heavy-rotated': rotated[1], 'heavy-current': current()[2] }[scenario]
         writeFileSync(join(options.output, scenario === 'heavy-path' ? current()[0] : 'run.log'), leak ?? 'safe')
+        const collision = ${JSON.stringify(remoteFailureMasks[scenario] ?? null)}
+        if (collision) {
+          if (!collision.late) {
+            io.retainSecrets([collision.value])
+            if (!io.priorSecrets.has(collision.value)) throw new Error('prior generation was not retained')
+          }
+          if (!collision.silent) io.onFailure({ site: collision.site ?? 'container-create', withhold: 'discard-after-lease-close',
+            ...(collision.login ? { login: 'json-or-grant' } : {}) })
+          if (collision.late) io.retainSecrets([collision.value])
+          return false
+        }
+        if (scenario.startsWith('matrix-')) {
+          if (scenario !== 'matrix-legacy') io.onFailure({ site: 'container-create', withhold: 'discard-after-lease-close',
+            ...(scenario === 'matrix-malformed' ? { error: current()[0] }
+              : scenario === 'matrix-login' ? { login: 'config' }
+              : scenario === 'matrix-bad-login' ? { login: current()[0] } : {}) })
+          if (scenario === 'matrix-false') io.onFailure({ site: 'lease-close', withhold: 'none' })
+          if (scenario === 'matrix-login') io.onFailure({ site: 'lease-close', withhold: 'none', login: 'mode' })
+          if (scenario === 'matrix-throws') throw new Error(current()[0])
+          return scenario === 'matrix-contradiction'
+        }
         return true
       }
     `)
@@ -6764,6 +7060,26 @@ describe('keyless collab1 and explicit proof merge', () => {
         assertNoLeak(writtenFile(scanLog + '.saved'))
         expect(readFileSync(scanLog + '.saved', 'utf8')).toBe('first\n')
       }
+    } else if (remoteFailureMasks[scenario]) {
+      const row = remoteFailureMasks[scenario]!
+      const expected: CollabManifest['heavySite'] = row.expected === 'omit' ? undefined : row.expected === 'null' ? null
+        : { site: row.site ?? 'container-create', withhold: 'discard-after-lease-close',
+          ...(row.expected === 'record' && row.login ? { login: 'json-or-grant' } : {}) }
+      expect(manifest).toMatchObject({ outcome: 'FAIL', laneExit: 0, reportExit: 3, heavyExit: 1, exportHash: null })
+      expect(manifest.heavySite).toEqual(expected)
+      expect(Object.hasOwn(manifest, 'heavySite')).toBe(row.expected !== 'omit')
+      expect(existsSync(join(root, 'evidence/heavy'))).toBe(false)
+      await expectProjectedBoundary(readFileSync(manifestFile, 'utf8'), row.value, expected)
+    } else if (scenario.startsWith('matrix-')) {
+      const absent = scenario === 'matrix-legacy' || scenario === 'matrix-malformed' || scenario === 'matrix-bad-login'
+      expect(manifest).toMatchObject({ outcome: 'FAIL', laneExit: 0, reportExit: 3, exportHash: null,
+        heavyExit: scenario === 'matrix-throws' || scenario === 'matrix-malformed' || scenario === 'matrix-bad-login' ? null : scenario === 'matrix-contradiction' ? 0 : 1,
+        heavySite: absent ? null : { site: 'container-create', withhold: 'discard-after-lease-close',
+          ...(scenario === 'matrix-login' ? { login: 'config' } : {}) } })
+      expect(manifest.reason).toBe(loginWithheld)
+      expect(existsSync(join(root, 'evidence/heavy'))).toBe(false)
+      if (scenario === 'matrix-contradiction') expect(() => checkedManifest(JSON.stringify(manifest))).toThrow('collab1 manifest identity differs')
+      else expect(checkedManifest(JSON.stringify(manifest)).heavySite).toEqual(manifest.heavySite)
     } else if (scenario.startsWith('heavy-') || scenario === 'lane-original') {
       expect(manifest.exportHash).toBeNull()
       expect(manifest.reason).toContain('evidence withheld')
@@ -6774,6 +7090,7 @@ describe('keyless collab1 and explicit proof merge', () => {
     } else if (!admitted) {
       expect(calls.map(call => [call.tool, call.args[0]])).toEqual(scenario === 'stale runner' ? [['bun', 'install']] : [])
     } else {
+      expect(manifest.heavySite).toBeNull()
       expect(calls.map(call => [call.tool, call.args[0]])).toEqual([
         ['bun', 'install'], ['docker', 'build'], ['bun', 'scripts/ci-verdict.ts'],
       ])
