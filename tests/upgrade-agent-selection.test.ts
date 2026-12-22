@@ -319,11 +319,6 @@ async function recoveryFixture() {
   return { h, input }
 }
 
-async function settledWhen(predicate: () => boolean) {
-  for (let i = 0; i < 1_000 && !predicate(); i++) await new Promise<void>(resolve => setImmediate(resolve))
-  expect(predicate()).toBe(true)
-}
-
 function retainedLife(h: ReloadHarness, run: ReloadRun) {
   return { row: h.rowOf('bravo'), authority: run.controller.sharedChannels()!.snapshot().personas.bravo }
 }
@@ -377,7 +372,7 @@ test.each(['lookup', 'queued-write'] as const)('confirmed re-refusal during reco
     let working = await confirmAgent(h, run, input, 'bravo')
     if (boundary === 'lookup') {
       await run.clock.flush()
-      await settledWhen(() => run.stub('bravo').calls.conversationsInfo.length === 1)
+      await run.delivery!.untilClockOnly(() => run.stub('bravo').calls.conversationsInfo.length === 1, 30_000)
     }
     else { await reached.promise; await run.clock.flush() }
     expect(run.stub('bravo').calls.usersInfo).toHaveLength(2)
@@ -392,7 +387,8 @@ test.each(['lookup', 'queued-write'] as const)('confirmed re-refusal during reco
     else expect(readQueue(h.stateDir, 'bravo').filter(r => r.kind === 'fixed')).toEqual([])
     lookup.settle({ kind: 'ok', result: { channel: { id: 'CRECOVER2', name: 'retained-channel' } } })
     writing.release()
-    await settledWhen(() => !run.delivery!.owns('bravo', 1) && !run.delivery!.owns('bravo', 2))
+    // Drain released journal I/O without manually ticking delivery engines.
+    await run.delivery!.untilClockOnly(() => !run.delivery!.owns('bravo', 1) && !run.delivery!.owns('bravo', 2), 30_000)
     await run.clock.advance(RETYPE_BACKOFF_MS.at(-1)! * 2)
     await peerProgress(run)
     expect(readFileSync(queuePath(h.stateDir, 'bravo'))).toEqual(journal)
@@ -425,7 +421,7 @@ test('confirmed restoration retries a first-read failure before replay, then del
   expect(reads).toBe(0)
   run.registerSession('alpha')
   await confirmAgent(h, run, input, 'bravo')
-  await settledWhen(() => reads > 0)
+  await run.delivery!.untilClockOnly(() => reads > 0, 30_000)
   expect(run.queue.items('bravo')).toEqual([])
   expect(run.delivery!.owns('bravo', 1)).toBe(false)
   expect(readFileSync(path)).toEqual(original)
