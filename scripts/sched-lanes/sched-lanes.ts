@@ -15,7 +15,7 @@ import { AI_SELECTION_REFUSALS, commitModules, fullCommit, inventoryCounts, make
 import { assertTimingSubmission, evidenceStatus, EXCLUSIVE_LIST_UNAVAILABLE, hasUnfinishedJobs, newState, recordedIsolation, runJobs, saveJson, saveText, SchedulerListError, submitArgs, unpinnedBursts, type RunState, type Scheduler, type Status } from './scheduler.ts'
 import { containsCredential, evidenceReader } from '../../ci-live/lib/credential-text.ts'
 import { retainFailureLine } from '../../tests/real-agent/ai-failure-diagnostics.ts'
-import { BURST_ISOLATION, JOBSCHED, type BurstIsolation } from './settings.ts'
+import { BURST_ISOLATION, CLAUDE_SECRET, JOBSCHED, type BurstIsolation } from './settings.ts'
 import { mergeVerdict, type CandidateIdentity, type Evidence, type Verdict } from './verdict.ts'
 
 const USAGE = 'bun scripts/sched-lanes/sched-lanes.ts COMMIT --output DIR [--parts bursts,heavy,codex] [--scripts N,...] [--claude-versions V1,V2 (--heavy-scripts FILE,... [--ai-criteria N,...] | --ai-criteria N,...)] [--ad-candidate-dist ABSOLUTE_DIR] [--dry-run] [--resume]\nbun scripts/sched-lanes/sched-lanes.ts merge DIR [--collab1-dir ABSOLUTE_DIR] [--collab1-commit FULL_SHA (proof only)]'
@@ -168,6 +168,73 @@ export function hasRedaction(path: string): boolean {
   } finally { closeSync(fd) }
 }
 const RESULT_FILES = [['run_log', 'run.log'], ['build_log', 'build.log'], ['result', 'result.json']] as const
+const resultStrings = (value: unknown): value is string[] => Array.isArray(value) && value.every(entry => typeof entry === 'string')
+function resultRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+class ResultMetadataError extends Error {
+  constructor(reason: 'Invalid scheduler result metadata' | 'Unexpected scheduler secret declarations') { super(reason) }
+}
+function resultPropertyCount(value: unknown): number {
+  if (typeof value !== 'object' || value === null) return 0
+  return Object.entries(value).reduce((count, [, entry]) => count + resultPropertyCount(entry), Array.isArray(value) ? 0 : Object.keys(value).length)
+}
+interface InspectedResult {
+  redacted: boolean
+  value: { oom_killed: boolean; oom_notes: string[]; run_log?: { truncated: boolean } } | null
+}
+/** Only the validated top-level declaration array is metadata. Scan the
+ * original spelling of every other byte, so escaped or shadowed fields
+ * cannot disappear through JSON.parse/stringify before inspection. */
+function inspectResult(path: string, state: RunState, key: string, id: string): InspectedResult {
+  const bytes = readCheckedFile(path)
+  let text: string
+  try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes) }
+  catch { throw new ResultMetadataError('Invalid scheduler result metadata') }
+  let value: unknown
+  try { value = JSON.parse(text) }
+  catch {
+    // Preserve checked logs on disk for a later malformed-result refusal,
+    // while never returning that partial evidence as a usable run log.
+    return { redacted: hasRedaction(path), value: null }
+  }
+  // Validate only identity, the declaration and fields used by the retained
+  // projection. Unrelated scheduler metadata can evolve; its original text
+  // still has to pass the same scanner as every other non-declaration byte.
+  if (!resultRecord(value) || typeof value.oom_killed !== 'boolean' || !resultStrings(value.oom_notes)
+    || ('secret_names' in value && !resultStrings(value.secret_names))
+    || ('run_log' in value && (!resultRecord(value.run_log) || typeof value.run_log.truncated !== 'boolean'))
+    || ('job_id' in value && value.job_id !== id)) throw new ResultMetadataError('Invalid scheduler result metadata')
+  const job = selectedJobs(state.plan).find(job => job.key === key)
+  if (!job || (job.part === 'heavy' && state.claudeSecret !== CLAUDE_SECRET)) throw new ResultMetadataError('Invalid scheduler result metadata')
+  const expected = job.part === 'heavy' ? [CLAUDE_SECRET.split(':')[1]!] : []
+  const names = value.secret_names ?? []
+  if (!Array.isArray(names) || names.length !== expected.length || names.some((name, index) => name !== expected[index])) {
+    throw new ResultMetadataError('Unexpected scheduler secret declarations')
+  }
+  let depth = 0, fields = 0, lastString = '', declaration = false, start = -1, end = -1
+  // JSON.parse has already checked syntax. Whole string tokens keep escaped
+  // quotes and punctuation in values out of structural/key counting.
+  for (const match of text.matchAll(/"(?:\\[\s\S]|[^"\\])*"|[{}[\]:,]/g)) {
+    const token = match[0]
+    if (token.startsWith('"')) lastString = JSON.parse(token)
+    else if (token === ':') { fields++; declaration = depth === 1 && lastString === 'secret_names' }
+    else if (token === '{' || token === '[') {
+      if (declaration && token === '[') start = match.index
+      declaration = false
+      depth++
+    } else if (token === '}' || token === ']') {
+      depth--
+      if (depth === 1 && start >= 0 && end < 0) end = match.index + token.length
+    }
+  }
+  // A duplicate key would hide its earlier value in the parsed object.
+  if (fields !== resultPropertyCount(value)) throw new ResultMetadataError('Invalid scheduler result metadata')
+  if (start >= 0) text = text.slice(0, start) + '[]' + text.slice(end)
+  const inspect = evidenceReader()
+  for (let offset = 0; offset < text.length; offset += 64 * 1024) inspect(text.slice(offset, offset + 64 * 1024))
+  return { redacted: inspect(''), value: value as unknown as InspectedResult['value'] }
+}
 interface ResultPaths {
   results_dir?: unknown; paths?: Record<string, unknown>; present?: Record<string, unknown>; out_dir?: unknown
 }
@@ -225,7 +292,13 @@ export async function collect(output: string, state: RunState, scheduler: Schedu
       if (doc.id !== record.id || status.id !== record.id) throw new Error('Result identity differs')
       const { files, entries } = resultSources(home, record.id, doc, item, output)
       if (entries) item.redacted = checkEvidenceTree(entries)
-      for (const { path } of files) item.redacted = hasRedaction(path) || item.redacted
+      let inspected: InspectedResult | undefined
+      for (const { field, path } of files) {
+        if (field === 'result') {
+          inspected = inspectResult(path, state, key, record.id)
+          item.redacted = inspected.redacted || item.redacted
+        } else item.redacted = hasRedaction(path) || item.redacted
+      }
       item.status = evidenceStatus(output, state, key, status)
       const dest = join(output, 'jobs', key)
       requireOwnedDirectory(output)
@@ -237,7 +310,8 @@ export async function collect(output: string, state: RunState, scheduler: Schedu
         // Refresh a previous collection without following its destination.
         const retained = join(dest, name), pending = retained + '.tmp'
         if (field === 'result') {
-          const r = JSON.parse(readCheckedFile(path).toString())
+          const r = inspected?.value
+          if (!r) throw new ResultMetadataError('Invalid scheduler result metadata')
           item.oomKilled = typeof r.oom_killed === 'boolean' ? r.oom_killed : null
           item.oomNotes = r.oom_notes?.length ? ['OOM'] : []
           const truncated = !!r.run_log?.truncated
@@ -258,7 +332,11 @@ export async function collect(output: string, state: RunState, scheduler: Schedu
       else item.collectionProblems.push('Missing /out evidence')
       const stats = doc.artifacts
       if (!stats || stats.truncated || stats.incomplete_reason || stats.skipped_unsafe_count > 0) item.collectionProblems.push('Incomplete /out collection')
-    } catch { item.runLog = null; item.collectionProblems.push('Evidence collection failed') }
+    } catch (error) {
+      item.runLog = null
+      item.collectionProblems.push(error instanceof ResultMetadataError ? error.message
+        : error instanceof Error && error.message === 'Unsafe scheduler evidence' ? 'Unsafe scheduler evidence' : 'Evidence collection failed')
+    }
   }
   return evidence
 }

@@ -2904,14 +2904,16 @@ describe('retained evidence adapters', () => {
     expect(calls).toEqual([])
     expect(readdirSync(real)).toEqual(['jobs.json'])
   })
-  function collectionFixture() {
-    const root = scratch(), home = scratch(), p = plan(), s = state(p), all = evidence(p, root), first = all[0]!
+  function collectionFixture(part: 'bursts' | 'heavy' = 'bursts') {
+    const root = scratch(), home = scratch(), p = plan(), s = state(p), all = evidence(p, root)
+    const first = all.find(row => p.jobs.find(job => job.key === row.key)?.part === part)!
     const record = { phase: 'submitted' as const, id: first.id, host: BURST_HOSTS[0] }
     s.jobs = { [first.key]: record }
     const source = join(home, '.job-scheduler/jobs', first.id), dest = join(root, 'jobs', first.key)
     const out = join(source, 'out')
     mkdirSync(source, { recursive: true })
-    renameSync(join(dest, 'out'), out)
+    if (part === 'bursts') renameSync(join(dest, 'out'), out)
+    else mkdirSync(out)
     const paths = { run_log: join(source, 'run.log'), build_log: join(source, 'build.log'), result: join(source, 'result.json'),
       container_inspect: join(source, 'raw-inspect') }
     writeFileSync(paths.run_log, first.runLog!)
@@ -2929,10 +2931,10 @@ describe('retained evidence adapters', () => {
         calls.push(args)
         return { code: 0, text: JSON.stringify(doc) }
       })
-      const verdict = mergeVerdict(root, p, [...rows, ...all.slice(1)], modules, goodCollab, identity(p))
+      const verdict = mergeVerdict(root, p, [...rows, ...all.filter(row => row !== first)], modules, goodCollab, identity(p))
       // A deliberately contaminated prior entry is input. Check it separately
       // for replacement and scan every other retained name and file.
-      const retained = planted === undefined ? writtenFile(dest) : readdirSync(dest, { recursive: true, encoding: 'utf8' })
+      const retained = !existsSync(dest) ? [] : planted === undefined ? writtenFile(dest) : readdirSync(dest, { recursive: true, encoding: 'utf8' })
         .map(name => join(dest, name)).filter(path => path !== planted)
         .map(path => ({ path, file: lstatSync(path).isDirectory() ? undefined : writtenFile(path) }))
       assertNoLeak({ rows, verdict, calls, retained })
@@ -2941,6 +2943,146 @@ describe('retained evidence adapters', () => {
     }
     return { root, p, s, record, source, out, dest, first, status, doc, recollect }
   }
+
+  // Scheduler result.json field layout, with entirely synthetic values.
+  function heavyResult(status: Status) {
+    return {
+      schema_version: 1, job_id: status.id, name: status.name, status: status.state,
+      exit_code: 0, build_exit_code: 0, build_attempts: 1, reason: null,
+      oom_killed: false, timed_out: false, cancelled: false, oom_notes: [],
+      submitted_at: '2026-01-01T00:00:00Z', dispatched_at: '2026-01-01T00:00:01Z',
+      build_started_at: '2026-01-01T00:00:02Z', build_ended_at: '2026-01-01T00:00:03Z',
+      run_started_at: '2026-01-01T00:00:04Z', run_ended_at: '2026-01-01T00:00:05Z', ended_at: '2026-01-01T00:00:06Z',
+      queued_s: 1, build_s: 1, run_s: 1, total_s: 6,
+      memory: status.memory, cpus: status.cpus, timeout_s: 10800, disk: 20 * 1024 ** 3,
+      network: status.network, pids_limit: 256, build_memory: status.memory, build_cpus: status.cpus,
+      build_timeout_s: 600, peak_memory: 1024, peak_memory_source: 'cgroup', peak_disk: 1024,
+      image_ref: 'fixture:heavy', image_id: 'sha256:' + '1'.repeat(64),
+      container_name: 'fixture-heavy', container_id: '2'.repeat(64), remote_host: BURST_HOSTS[0], instance: 'fixture',
+      build_log: { total_bytes: 14, kept_bytes: 14, truncated: false },
+      run_log: { total_bytes: 20, kept_bytes: 20, truncated: false },
+      artifacts: { kept_bytes: 0, kept_files: 0, truncated: false, first_not_kept: null, skipped_unsafe: [],
+        source_bytes: 0, max_bytes: 1024 ** 3, max_files: 10000, skipped_unsafe_count: 0, incomplete_reason: null },
+      context_sha256: '3'.repeat(64), secret_names: ['ANTHROPIC_API_KEY'],
+      env_names: ['CI_ANTHROPIC_MODEL'], command: ['claude', 'fixture-version', '0'], supervisor_outcome: null,
+    }
+  }
+
+  test.each(['plain', 'escaped'] as const)('collection accepts exact heavy scheduler secret declarations without retaining metadata: %s', async spelling => {
+    const { status, doc, dest, first, recollect } = collectionFixture('heavy')
+    const text = JSON.stringify(heavyResult(status), null, 2)
+    writeFileSync(doc.paths.result, spelling === 'escaped' ? text.replace('ANTHROPIC_API_KEY', 'ANTHROPIC_\\u0041PI_KEY') : text)
+    const { row, verdict } = await recollect()
+    expect(row.collectionProblems).toEqual([])
+    expect(row.runLog).toBe(first.runLog)
+    expect(verdict.outcome).toBe('PASS')
+    expect(JSON.parse(readFileSync(join(dest, 'result.json'), 'utf8'))).toEqual({
+      oom_killed: false, oom_notes: [], run_log: { truncated: false },
+    })
+  })
+
+  test.each(['added metadata', 'added nested metadata', 'omitted metadata', 'minimal metadata', 'full bursts',
+    'failed', 'timeout', 'OOM'])('collection accepts scheduler metadata evolution and terminal evidence: %s', async kind => {
+    const { status, doc, dest, first, recollect } = collectionFixture(kind === 'full bursts' ? 'bursts' : 'heavy')
+    let result: Record<string, unknown> = heavyResult(status)
+    const terminalFailure = ['failed', 'timeout', 'OOM'].includes(kind)
+    switch (kind) {
+      case 'added metadata':
+        result.diagnostic = { phase: 'finished', detail: ['ordinary text', null, 7, true] }
+        break
+      case 'added nested metadata':
+        Object.assign(result.run_log!, { diagnostic: { note: 'ordinary text with "quoted": [] {} punctuation' } })
+        Object.assign(result.artifacts!, { source: { layout: 'next' } })
+        break
+      case 'omitted metadata':
+        for (const key of ['schema_version', 'supervisor_outcome', 'build_log', 'artifacts', 'env_names', 'command']) delete result[key]
+        break
+      case 'minimal metadata':
+        result = { job_id: status.id, oom_killed: false, oom_notes: [], secret_names: ['ANTHROPIC_API_KEY'] }
+        break
+      case 'full bursts': result.secret_names = []; break
+      default:
+        status.state = kind === 'OOM' ? 'out-of-memory' : kind === 'timeout' ? 'timed-out' : 'failed'
+        status.exit_code = kind === 'OOM' ? 137 : kind === 'timeout' ? 124 : 1
+        Object.assign(result, { status: status.state, exit_code: status.exit_code,
+          timed_out: kind === 'timeout', oom_killed: kind === 'OOM', oom_notes: kind === 'OOM' ? ['Memory limit reached'] : [],
+          supervisor_outcome: { phase: 'run', diagnostics: ['terminated'] }, reason: 'Synthetic terminal failure' })
+        for (const key of ['image_id', 'container_id', 'run_started_at', 'run_ended_at', 'run_s', 'run_log']) delete result[key]
+        break
+    }
+    writeFileSync(doc.paths.result, JSON.stringify(result))
+    const { row, verdict } = await recollect()
+    expect(row.collectionProblems).toEqual([])
+    expect(row.runLog).toBe(first.runLog)
+    expect(row.status?.state).toBe(status.state)
+    expect(verdict.outcome).toBe(terminalFailure ? 'FAIL' : 'PASS')
+    expect(JSON.parse(readFileSync(join(dest, 'result.json'), 'utf8'))).toEqual({
+      oom_killed: kind === 'OOM', oom_notes: kind === 'OOM' ? ['OOM'] : [], run_log: { truncated: false },
+    })
+  })
+
+  test.each(['unexpected name', 'extra name', 'missing name', 'missing declaration', 'duplicate name', 'wrong type',
+    'unsafe unknown key', 'unsafe unknown value', 'unsafe nested key', 'unsafe nested value', 'nested declaration',
+    'unknown duplicate', 'wrong nested type', 'wrong identity', 'duplicate field',
+    'escaped duplicate', 'nested duplicate', 'shadowed credential', 'metadata value', 'other field', 'command value',
+    'environment value', 'note value', 'run log', 'build log', 'artifact', 'declaration in log'])(
+    'collection refuses unsafe scheduler secret metadata or evidence: %s', async kind => {
+      const { status, doc, out, dest, recollect } = collectionFixture('heavy')
+      const result = heavyResult(status)
+      const token = fakeToken('sk-', 'scheduler-result')
+      let raw: string | undefined
+      switch (kind) {
+        case 'unexpected name': result.secret_names = ['OPENAI_API_KEY']; break
+        case 'extra name': result.secret_names.push('OPENAI_API_KEY'); break
+        case 'missing name': result.secret_names = []; break
+        case 'missing declaration': Reflect.deleteProperty(result, 'secret_names'); break
+        case 'duplicate name': result.secret_names.push(...result.secret_names); break
+        case 'wrong type': Object.assign(result, { secret_names: 'ANTHROPIC_API_KEY' }); break
+        case 'unsafe unknown key': Object.assign(result, { OPENAI_API_KEY: 'opaque' }); break
+        case 'unsafe unknown value': Object.assign(result, { extra: token }); break
+        case 'unsafe nested key': Object.assign(result.run_log, { extra: { refresh_token: 'opaque' } }); break
+        case 'unsafe nested value': Object.assign(result, { extra: { details: [{ value: token }] } }); break
+        case 'nested declaration': Object.assign(result, { extra: { secret_names: result.secret_names } }); break
+        case 'unknown duplicate': raw = JSON.stringify(result).replace(/}$/, ',"extra":' + JSON.stringify(token) + ',"extra":"ordinary"}'); break
+        case 'wrong nested type': Object.assign(result.run_log, { truncated: 'false' }); break
+        case 'wrong identity': result.job_id = 'other'; break
+        case 'duplicate field': raw = JSON.stringify(result).replace('"secret_names":', '"secret_names":[],"secret_names":'); break
+        case 'escaped duplicate': raw = JSON.stringify(result).replace('"secret_names":', '"\\u0073ecret_names":[],"secret_names":'); break
+        case 'nested duplicate': raw = JSON.stringify(result).replace('"total_bytes":20', '"total_bytes":19,"total_bytes":20'); break
+        case 'shadowed credential': raw = JSON.stringify(result).replace('"reason":null', '"reason":' + JSON.stringify(token) + ',"reason":null'); break
+        case 'metadata value': result.secret_names = [token]; break
+        case 'other field': Object.assign(result, { reason: token }); break
+        case 'command value': result.command.push(token); break
+        case 'environment value': result.env_names.push(token); break
+        case 'note value': Object.assign(result, { oom_notes: [token] }); break
+        case 'run log': writeFileSync(doc.paths.run_log, token); break
+        case 'build log': writeFileSync(doc.paths.build_log, token); break
+        case 'artifact': writeFileSync(join(out, 'notes'), token); break
+        case 'declaration in log': writeFileSync(doc.paths.run_log, JSON.stringify({ secret_names: result.secret_names })); break
+      }
+      writeFileSync(doc.paths.result, raw ?? JSON.stringify(result))
+      const { row, verdict } = await recollect()
+      const reason = ['unexpected name', 'extra name', 'missing name', 'missing declaration', 'duplicate name', 'metadata value'].includes(kind)
+        ? 'Unexpected scheduler secret declarations'
+        : ['run log', 'build log', 'artifact', 'other field', 'command value', 'environment value', 'note value', 'declaration in log',
+          'unsafe unknown key', 'unsafe unknown value', 'unsafe nested key', 'unsafe nested value', 'nested declaration'].includes(kind)
+          ? 'Unsafe scheduler evidence' : 'Invalid scheduler result metadata'
+      expect(row.collectionProblems).toEqual([reason])
+      expect(row.runLog).toBeNull()
+      expect(row.status).toBeNull()
+      expect(verdict.outcome).toBe('FAIL')
+      expect(verdict.reasons).toContain(row.key + ': ' + reason)
+      expect(existsSync(dest)).toBe(false)
+    })
+
+  test('collection does not exempt heavy declarations on a job with no planned secrets', async () => {
+    const { status, doc, recollect } = collectionFixture()
+    writeFileSync(doc.paths.result, JSON.stringify(heavyResult(status)))
+    const { row, verdict } = await recollect()
+    expect(row.collectionProblems).toEqual(['Unexpected scheduler secret declarations'])
+    expect(row.runLog).toBeNull()
+    expect(verdict.outcome).toBe('FAIL')
+  })
   test('partial recollection cannot borrow a missing record from an earlier complete copy', async () => {
     const { out, dest, recollect } = collectionFixture()
     expect((await recollect()).verdict.outcome).toBe('PASS')
@@ -2967,7 +3109,7 @@ describe('retained evidence adapters', () => {
     Object.assign(status, { extra: privateText, reason: privateText, remote_host: BURST_HOSTS[0] + '.' + privateText,
       oom_notes: [privateText], build_exit_code: 10 })
     writeFileSync(doc.paths.result, JSON.stringify({ oom_killed: true, oom_notes: [privateText],
-      run_log: { truncated: true, extra: privateText }, extra: privateText }))
+      run_log: { truncated: true } }))
     const { row, verdict } = await recollect()
     const projected = { ...first.status!, oom_notes: ['OOM'] }
     expect(row.status).toEqual(projected)
@@ -2990,19 +3132,19 @@ describe('retained evidence adapters', () => {
     const { row, verdict } = await recollect()
     expect(first.runLog!.length).toBeGreaterThan(0)
     expect(readFileSync(join(dest, 'run.log'), 'utf8')).toBe(first.runLog!)
-    expect(row.collectionProblems).toEqual(['Evidence collection failed'])
+    expect(row.collectionProblems).toEqual(['Invalid scheduler result metadata'])
     expect(row.runLog).toBeNull()
     expect(verdict.outcome).toBe('FAIL')
-    expect(verdict.reasons).toContain(row.key + ': Evidence collection failed')
+    expect(verdict.reasons).toContain(row.key + ': Invalid scheduler result metadata')
   })
 
-  async function expectPreservedCollection({ dest, recollect }: ReturnType<typeof collectionFixture>, planted?: string, unsafeFile?: string) {
+  async function expectPreservedCollection({ dest, recollect }: ReturnType<typeof collectionFixture>, planted?: string, unsafeFile?: string, reason = 'Unsafe scheduler evidence') {
     const before = attemptSnapshot(dest, true)
     const { row, verdict } = await recollect(planted)
-    expect(row.collectionProblems).toEqual(['Evidence collection failed'])
+    expect(row.collectionProblems).toEqual([reason])
     expect(row.runLog).toBeNull()
     expect(verdict.outcome).toBe('FAIL')
-    expect(verdict.reasons).toContain(row.key + ': Evidence collection failed')
+    expect(verdict.reasons).toContain(row.key + ': ' + reason)
     expect(verdict.reasons).toContain('burst integrity: evidence unavailable')
     // Avoid printing the credential-bearing name on a mismatch.
     expect(isDeepStrictEqual(attemptSnapshot(dest, true), before)).toBe(true)
@@ -3050,7 +3192,7 @@ describe('retained evidence adapters', () => {
       if (!unsafeFile) return expectPreservedCollection(fixture, planted)
       const original = existsSync(unsafeFile) ? readFileSync(unsafeFile) : undefined
       writeFileSync(unsafeFile, route === 'result' ? JSON.stringify({ detail: payload }) : payload)
-      await expectPreservedCollection(fixture, planted, unsafeFile)
+      await expectPreservedCollection(fixture, planted, unsafeFile, route === 'result' ? 'Invalid scheduler result metadata' : 'Unsafe scheduler evidence')
 
       if (original) writeFileSync(unsafeFile, original)
       else rmSync(unsafeFile)
@@ -3146,7 +3288,8 @@ describe('retained evidence adapters', () => {
         writeFileSync(planted, 'ordinary bytes')
         break
     }
-    await expectPreservedCollection(fixture, planted, unsafeFile)
+    await expectPreservedCollection(fixture, planted, unsafeFile, kind === 'hard link' ? 'Evidence collection failed'
+      : kind === 'double Unicode result' ? 'Invalid scheduler result metadata' : 'Unsafe scheduler evidence')
   })
 
   test.each(['run_log', 'build_log', 'result', 'nested', 'name'] as const)(
@@ -3163,7 +3306,7 @@ describe('retained evidence adapters', () => {
         expectGateRefusal(() => hasRedaction(file), 'Unsafe scheduler evidence')
       }
       const { row, verdict } = await recollect()
-      expect(row.collectionProblems).toEqual(['Evidence collection failed'])
+      expect(row.collectionProblems).toEqual([kind === 'result' ? 'Invalid scheduler result metadata' : 'Unsafe scheduler evidence'])
       expect(row.runLog).toBeNull()
       expect(row.status).toBeNull()
       expect(verdict.outcome).toBe('FAIL')
@@ -3239,11 +3382,13 @@ describe('retained evidence adapters', () => {
         expect(existsSync(twin)).toBe(true)
         expect(readFileSync(twin, 'utf8')).toBe('harmless')
       } else {
-        expect(row.collectionProblems).toEqual(['Evidence collection failed'])
+        const reason = ['.codex', 'auth.json', '.cscb-login', 'codex-login.lock', '.cscb-consumer'].includes(kind)
+          ? 'Unsafe scheduler evidence' : 'Evidence collection failed'
+        expect(row.collectionProblems).toEqual([reason])
         expect(row.runLog).toBeNull()
         expect(verdict.outcome).toBe('FAIL')
         expect(row.status).toBeNull()
-        expect(verdict.reasons).toContain(row.key + ': Evidence collection failed')
+        expect(verdict.reasons).toContain(row.key + ': ' + reason)
         expect(existsSync(join(root, 'jobs/alternate'))).toBe(false)
         expect(readdirSync(dest)).toEqual([])
       }

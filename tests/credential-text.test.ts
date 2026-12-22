@@ -16,6 +16,12 @@ test('ambient credential names can have a suffix or put the provider last', () =
   for (const name of ['CODEX_HOME', 'OPENAI_MODEL', 'TOKEN_COUNT']) expect(codexCredentialName(name)).toBe(false)
 })
 
+test('scheduler secret declaration names remain unsafe to the generic credential scanner', async () => {
+  const text = JSON.stringify({ secret_names: ['ANTHROPIC_API_KEY'] })
+  expectShape(text)
+  await expectUnsafeRead(text)
+})
+
 async function expectUnsafeRead(...chunks: string[]) {
   const read = evidenceReader()
   for (const chunk of chunks.slice(0, -1)) expect(read(chunk)).toBe(false)
