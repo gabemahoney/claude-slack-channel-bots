@@ -253,6 +253,8 @@ function createScenario(spec: GuidedSpec, login: Login, checkOpen: () => void) {
     writeFileSync(join(config, 'config.toml'), selector.config, { mode: 0o600, flag: 'wx' })
     if (s.agent === 'claude') {
       mkdirSync(join(s.home, '.claude'), { recursive: true, mode: 0o700 })
+      writeFileSync(join(s.home, '.claude', 'settings.json'), JSON.stringify({ skipDangerousModePermissionPrompt: true }),
+        { mode: 0o600, flag: 'wx' })
       const key = process.env.ANTHROPIC_API_KEY
       writeFileSync(join(s.home, '.claude.json'), JSON.stringify({ hasCompletedOnboarding: true, numStartups: 100,
         projects: { [s.home]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true } },

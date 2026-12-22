@@ -1868,6 +1868,14 @@ describe('contained Guided Setup policy through injected AD', () => {
     expect(h.calls.filter(c => c[0] === 'send-keys')).toEqual([['send-keys', '--instance-id', 'wizard', '--text', 'nonsecret answer']])
     assertNoLeak({ result, calls: h.calls })
   })
+  test('pending wizard rows reach the deadline without sending any input', async () => {
+    const h = agent([{ state: 'pending' }])
+    expect(await expectRejection(h.io.submit('wizard', 'nonsecret answer', h.deadline))).toBeInstanceOf(GuidedWaitingDeadline)
+    expect(h.calls.length).toBeGreaterThan(0)
+    expect(h.calls.every(c => c[0] === 'get')).toBe(true)
+    expect(h.calls.filter(c => c[0] === 'send-keys')).toEqual([])
+    assertNoLeak(h.calls)
+  })
   test.each(['deadline', 'permission', 'foreign'] as const)('last diagnostic AD observation survives %s refusal', async fault => {
     const observed: any[] = []
     const last = fault === 'deadline' ? { state: 'working' } : fault === 'permission' ? { state: 'check_permission' } : { instance_id: 'foreign', state: 'working' }
@@ -1907,7 +1915,13 @@ describe('contained Guided Setup policy through injected AD', () => {
 describe('native structured evidence and scratch files', () => {
   const roots: string[] = []
   afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
-  function scratch() { const root = mkdtempSync(join(tmpdir(), 'guided-policy-')); roots.push(root); return root }
+  function scratch() {
+    const root = mkdtempSync(join(tmpdir(), 'guided-policy-'))
+    roots.push(root)
+    // /tmp may carry setgid; private homes below this root must be exactly 0700.
+    chmodSync(root, 0o700)
+    return root
+  }
 
   // Run the generated gate in a private directory. Only the paths are remapped.
   // The verifier stand-in compares inert files. Installer tests own the real package digest.
@@ -2308,6 +2322,13 @@ describe('native structured evidence and scratch files', () => {
     const s: typeof input = JSON.parse(JSON.stringify(input).replaceAll(GUIDED_NATIVE_ROOT, f.root))
     const root = dirname(s.home), wizard = join(root, 'wizard-home'), bot = 'cscb_' + s.name
     expect(under(f.root, root)).toBe(true)
+    const settingsAtSpawn: unknown[] = []
+    const expectedSettings = s.agent === 'claude'
+      ? { text: '{"skipDangerousModePermissionPrompt":true}', mode: 0o600 } : undefined
+    function wizardSettings() {
+      const path = join(s.home, '.claude', 'settings.json')
+      return existsSync(path) ? { text: readFileSync(path, 'utf8'), mode: statSync(path).mode & 0o777 } : undefined
+    }
     const grants = { original: f.original, wizard: fakeToken('', 'access-wizardz'), bot: fakeToken('', 'access-botz') }
     const botGrant = privateGrant(grants.bot), short = fault === 'short bearer'
     const bearer = short ? fakeToken('', 'B~').slice(-3) : fault === 'clean bearer' ? fakeToken('', 'bearer-botz').slice(-16) : ''
@@ -2400,6 +2421,7 @@ describe('native structured evidence and scratch files', () => {
         const role = id === s.name ? 'wizard' : id === bot ? 'bot' : 'foreign'
         calls.push(verb === 'sweep' ? verb : verb + ' ' + role)
         if (verb === 'spawn') {
+          settingsAtSpawn.push(wizardSettings())
           if (s.agent === 'codex') replaceLogin(join(wizard, 'auth.json'), grants.wizard)
           if (conflict || fault === 'rejected spawn') return [1, {}]
           if (fault === 'mismatched spawn ID') return [0, { instance_id: id + '_other' }]
@@ -2459,7 +2481,9 @@ describe('native structured evidence and scratch files', () => {
       return response.status
     }
     expect(await phase('prepare')).toBe(200)
+    expect(wizardSettings()).toEqual(expectedSettings)
     const results = [await phase('wizard')]
+    expect(settingsAtSpawn).toEqual(expected.some(call => call === 'spawn wizard') ? [expectedSettings] : [])
     if (results[0] === 200) results.push(await phase('finish'))
     for (const name of ['cleanup', 'diagnostics', 'seal']) results.push(await phase(name))
     expect(results).toEqual([...statuses])
