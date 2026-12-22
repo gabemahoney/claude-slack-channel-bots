@@ -317,10 +317,12 @@ start_slack_stub() {
     local dir="$1" step="slack stub" api_url
     shift
     mkdir "${dir}" || fail "${step}: could not create ${dir}"
-    python3 - "$@" << 'EOF' | write_file "${dir}/control.json"
+    python3 - "${PERSONA_TOKEN[${NL_KEY}]}" "${PERSONA_CHANNEL[${NL_KEY}]}" "$@" << 'EOF' | write_file "${dir}/control.json"
 import json, sys
+peer_label, peer_channel, *labels = sys.argv[1:]
 print(json.dumps({
-    "tokens": [{"suffix": s, "label": s, "auth": "ok", "connections": "ok"} for s in sys.argv[1:]],
+    "tokens": [{"suffix": s, "label": s, "auth": "ok", "connections": "ok",
+                **({"memberships": [peer_channel]} if s == peer_label else {})} for s in labels],
     "default": {"auth": "invalid_auth", "connections": "invalid_auth"},
 }))
 EOF
