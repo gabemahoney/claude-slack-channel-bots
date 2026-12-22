@@ -6,6 +6,8 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ## Unreleased
 
+- Durable acceptances arriving across event-loop turns while an earlier commit is in flight now share subsequent group commits, preserving queue order and durability (b.1uo).
+
 - With [Handoff Restart](docs/cli.md#handoff-restart), a persona can continue another agent's Conversation while keeping its own Slack and agent-director identities. Use `clean_restart <bot> --from-agent <agent id>`. The `--from-agent` option is for Claude Code Personas, the only Personas this release supports.
 
   An agent ID may start with `-`. Write an ID that is `--server` or `--from-agent`, or starts with `--from-agent=`, as `--from-agent=<agent id>`.

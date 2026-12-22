@@ -2721,6 +2721,207 @@ describe('acceptances queued together share one durable append per batch', () =>
   const slackAt = (i: number) => { const ts = `1700000001.${String(i).padStart(6, '0')}`; return slackInput({ text: `m${i}`, ts, key: { chat_id: 'C0TEST001', ts } }) }
   const seqs = (results: ReadonlyArray<{ status: string; seq?: number }>) => results.map(r => r.status === 'accepted' ? r.seq : r.status)
 
+  /** Hold selected physical appends, recording actual journal writes and syncs, including rollback. */
+  function arrivalCommits(...held: number[]) {
+    const gates = new Map(held.map(n => [n, { ...heldStep(), reached: Promise.withResolvers<void>() }]))
+    const writes: number[] = [], lines: number[] = []
+    let failSync = 0
+    const io = durableIo({ beforeWrite(write) {
+      if (write.path === queuePath(dir)) writes.push(Buffer.from(write.bytes.subarray(write.offset, write.offset + write.length)).toString().split('\n').filter(Boolean).length)
+    }, before(step) {
+      if (step.op !== 'fsync' || step.path !== queuePath(dir)) return
+      lines.push(readQueue(dir).length)
+      if (lines.length === failSync) throw new Error('EIO accumulated group')
+      const gate = gates.get(lines.length)
+      if (gate) { gate.reached.resolve(); return gate.promise }
+    } })
+    return { fs: io.fs, writes, lines,
+      reached: (n: number) => gates.get(n)!.reached.promise,
+      release: (n: number) => gates.get(n)!.release(),
+      releaseAll: () => { for (const gate of gates.values()) gate.release() },
+      fail: (n: number) => { failSync = n },
+    }
+  }
+
+  test.each(['plain', 'decided'] as const)('cross-turn A: %s arrivals during fsync share the next bounded commits', async path => {
+    const h = arrivalCommits(1), q = await open({ fs: h.fs })
+    const answered: number[] = [], effects: number[] = [], decided: number[] = []
+    const submit = (i: number) => {
+      const input = slackAt(i)
+      return (path === 'plain' ? q.accept('alpha', input) : acceptThreadDecision(q, input, () => {
+        decided.push(i)
+        expect(q.items('alpha')).toEqual([])
+        return { store: input, afterStore: () => { effects.push(i) } }
+      })).then(result => { answered.push(i); return result })
+    }
+    const calls = [submit(0)], n = 1 + 2 * QUEUE_GROUP_COMMIT_MAX + 3
+    try {
+      await h.reached(1)
+      for (let i = 1; i < n; i++) { calls.push(submit(i)); await yieldToEventLoop() }
+      expect(answered).toEqual([]); expect(effects).toEqual([])
+      if (path === 'decided') expect(decided).toEqual(Array.from({ length: n }, (_, i) => i))
+      expect((await q.accept('beta', injectedInput())).status).toBe('accepted')
+      h.release(1)
+      expect(seqs(await Promise.all(calls))).toEqual(Array.from({ length: n }, (_, i) => i + 1))
+      expect(h.writes).toEqual([1, QUEUE_GROUP_COMMIT_MAX, QUEUE_GROUP_COMMIT_MAX, 3])
+      expect(h.lines).toEqual([1, 1 + QUEUE_GROUP_COMMIT_MAX, 1 + 2 * QUEUE_GROUP_COMMIT_MAX, n])
+      expect(answered).toEqual(Array.from({ length: n }, (_, i) => i))
+      expect(effects).toEqual(path === 'plain' ? [] : answered)
+      expect(readQueue(dir).map(r => [r.seq, (r as AcceptedRecord).text])).toEqual(answered.map(i => [i + 1, `m${i}`]))
+    } finally { h.releaseAll(); await Promise.all(calls) }
+  })
+
+  test('cross-turn A rolling: later held commits coalesce arrivals and drain skips/errors after a full prefix', async () => {
+    const h = arrivalCommits(1, 2, 3), settledFailures: string[] = [], failuresAtClear: string[][] = []
+    const q = await open({ fs: h.fs, onEvent: event => {
+      if (event.type === 'store-failed' && event.error instanceof Error) settledFailures.push(event.error.message)
+    } })
+    const decisions: string[] = [], answers: string[] = [], cleared: boolean[] = []
+    const calls: Array<Promise<unknown>> = []
+    const stored = (i: number) => {
+      const input = slackAt(i), label = `store:${i}`
+      calls.push(acceptThreadDecision(q, input, () => { decisions.push(label); return { store: input } }).then(result => {
+        answers.push(label); return result
+      }))
+    }
+    const nonstore = (label: string, throws = false) => {
+      calls.push(q.acceptDecided('alpha', undefined, () => {
+        decisions.push(label)
+        if (throws) throw new Error(label)
+        return { skip: label }
+      }, { channel: 'C0TEST001', root: THREAD_ROOTS.third }).then(result => {
+        answers.push(label)
+        expect(result).toMatchObject(throws ? { status: 'failed', error: new Error(label) } : { status: 'skipped', outcome: label })
+        return result
+      }))
+    }
+    stored(0)
+    q.onAcceptanceBacklogCleared!('alpha', () => {
+      cleared.push(q.hasAcceptanceBacklog!('alpha'))
+      failuresAtClear.push([...settledFailures])
+    })
+    try {
+      await h.reached(1)
+      for (let i = 1; i <= QUEUE_GROUP_COMMIT_MAX; i++) {
+        stored(i); await yieldToEventLoop()
+        if (i === 2) { nonstore('interleaved skip'); nonstore('interleaved error', true); await yieldToEventLoop() }
+      }
+      expect(q.hasAcceptanceBacklog!('alpha')).toBe(true); expect(cleared).toEqual([])
+      h.release(1); await h.reached(2)
+      for (let i = 1; i <= QUEUE_GROUP_COMMIT_MAX; i++) { stored(QUEUE_GROUP_COMMIT_MAX + i); await yieldToEventLoop() }
+      nonstore('tail skip'); nonstore('tail error', true); await yieldToEventLoop()
+      expect(q.hasAcceptanceBacklog!('alpha')).toBe(true); expect(cleared).toEqual([])
+      h.release(2); await h.reached(3)
+      expect(q.hasAcceptanceBacklog!('alpha')).toBe(true); expect(cleared).toEqual([])
+      h.release(3); await Promise.all(calls)
+      expect(h.writes).toEqual([1, QUEUE_GROUP_COMMIT_MAX, QUEUE_GROUP_COMMIT_MAX])
+      expect(h.lines).toEqual([1, 1 + QUEUE_GROUP_COMMIT_MAX, 1 + 2 * QUEUE_GROUP_COMMIT_MAX])
+      expect(answers).toEqual(decisions)
+      expect(q.hasAcceptanceBacklog!('alpha')).toBe(false)
+      expect(cleared).toEqual([false])
+      expect(failuresAtClear).toEqual([['interleaved error', 'tail error']])
+      expect(readQueue(dir).map(r => r.seq)).toEqual(Array.from({ length: 1 + 2 * QUEUE_GROUP_COMMIT_MAX }, (_, i) => i + 1))
+    } finally { h.releaseAll(); await Promise.all(calls) }
+  })
+
+  test('cross-turn B: a dependency beyond the next batch keeps the decision head waiting for its own effect', async () => {
+    const h = arrivalCommits(1, 2, 3), q = await open({ fs: h.fs })
+    let joined = false
+    const seen: boolean[] = [], order: string[] = []
+    const calls: Array<ReturnType<typeof q.acceptDecided>> = [q.accept('alpha', slackAt(0))]
+    try {
+      await h.reached(1)
+      for (let i = 1; i <= QUEUE_GROUP_COMMIT_MAX; i++) { calls.push(q.accept('alpha', slackAt(i))); await yieldToEventLoop() }
+      const target = slackAt(QUEUE_GROUP_COMMIT_MAX + 1)
+      calls.push(acceptThreadDecision(q, target, () => ({ store: target, afterStore: () => { joined = true; order.push('effect') } })))
+      await yieldToEventLoop()
+      calls.push(q.accept('alpha', slackAt(QUEUE_GROUP_COMMIT_MAX + 2))); await yieldToEventLoop()
+      const dependent = { ...slackAt(QUEUE_GROUP_COMMIT_MAX + 3), thread_ts: target.ts }
+      calls.push(acceptThreadDecision(q, dependent, () => { seen.push(joined); order.push('dependent'); return { store: dependent } }))
+      const last = slackAt(QUEUE_GROUP_COMMIT_MAX + 4)
+      calls.push(acceptThreadDecision(q, last, () => { order.push('later'); return { store: last } }))
+      h.release(1); await h.reached(2)
+      const duringSecond = [...order]
+      h.release(2); await h.reached(3)
+      const duringThird = [...order]
+      h.release(3); await Promise.all(calls)
+      expect(duringSecond).toEqual([]); expect(duringThird).toEqual([])
+      expect(seen).toEqual([true]); expect(order).toEqual(['effect', 'dependent', 'later'])
+      expect(h.writes).toEqual([1, QUEUE_GROUP_COMMIT_MAX, 2, 2])
+      expect(h.lines).toEqual([1, 1 + QUEUE_GROUP_COMMIT_MAX, 3 + QUEUE_GROUP_COMMIT_MAX, 5 + QUEUE_GROUP_COMMIT_MAX])
+    } finally { h.releaseAll(); await Promise.all(calls) }
+  })
+
+  test.each(['slack', 'reaction'] as const)('cross-turn B key: a plain %s duplicate beyond the next batch waits without an effect', async kind => {
+    const h = arrivalCommits(1, 2, 3), q = await open({ fs: h.fs })
+    const calls: Array<ReturnType<typeof q.acceptDecided>> = [q.accept('alpha', slackAt(0))]
+    let duplicateAnswered = false, laterDecided = false
+    try {
+      await h.reached(1)
+      for (let i = 1; i <= QUEUE_GROUP_COMMIT_MAX; i++) { calls.push(q.accept('alpha', slackAt(i))); await yieldToEventLoop() }
+      const target = kind === 'slack' ? slackAt(QUEUE_GROUP_COMMIT_MAX + 1) : reactionInput()
+      calls.push(q.accept('alpha', target)); await yieldToEventLoop()
+      calls.push(q.accept('alpha', slackAt(QUEUE_GROUP_COMMIT_MAX + 2))); await yieldToEventLoop()
+      const duplicate = q.accept('alpha', target).then(result => { duplicateAnswered = true; return result })
+      calls.push(duplicate)
+      const later = slackAt(QUEUE_GROUP_COMMIT_MAX + 3)
+      calls.push(acceptThreadDecision(q, later, () => { laterDecided = true; return { store: later } }))
+      h.release(1); await h.reached(2)
+      const second = { duplicateAnswered, laterDecided }
+      h.release(2); await h.reached(3)
+      const third = { duplicateAnswered, laterDecided }
+      h.release(3); await Promise.all(calls)
+      expect(second).toEqual({ duplicateAnswered: false, laterDecided: false })
+      expect(third).toEqual(second)
+      expect(await duplicate).toMatchObject({ status: 'duplicate', seq: QUEUE_GROUP_COMMIT_MAX + 2 })
+      expect(h.writes).toEqual([1, QUEUE_GROUP_COMMIT_MAX, 2, 1])
+      expect(h.lines).toEqual([1, 1 + QUEUE_GROUP_COMMIT_MAX, 3 + QUEUE_GROUP_COMMIT_MAX, 4 + QUEUE_GROUP_COMMIT_MAX])
+      expect(readQueue(dir)).toHaveLength(QUEUE_GROUP_COMMIT_MAX + 4)
+    } finally { h.releaseAll(); await Promise.all(calls) }
+  })
+
+  test('cross-turn C: a write queued mid-backlog still splits the accumulated commits', async () => {
+    const h = arrivalCommits(1), q = await open({ fs: h.fs })
+    const calls: Array<Promise<unknown>> = [q.accept('alpha', slackAt(0))], side = QUEUE_GROUP_COMMIT_MAX - 3
+    try {
+      await h.reached(1)
+      for (let i = 1; i <= side; i++) { calls.push(q.accept('alpha', slackAt(i))); await yieldToEventLoop() }
+      calls.push(q.append('alpha', fixedRecord(1)))
+      for (let i = side + 1; i <= 2 * side; i++) { calls.push(q.accept('alpha', slackAt(i))); await yieldToEventLoop() }
+      h.release(1); await Promise.all(calls)
+      expect(h.lines).toEqual([1, 1 + side, 2 + side, 2 + 2 * side])
+      expect(h.writes).toEqual([1, side, 1, side])
+      expect(readQueue(dir).map(r => [r.kind, r.seq])).toEqual([
+        ...Array.from({ length: side + 1 }, (_, i) => ['accepted' as const, i + 1]), ['fixed', 1],
+        ...Array.from({ length: side }, (_, i) => ['accepted' as const, side + 2 + i]),
+      ])
+    } finally { h.releaseAll(); await Promise.all(calls) }
+  })
+
+  test('cross-turn D: a failed accumulated group fails every member without effects, retry or sequence gaps', async () => {
+    const h = arrivalCommits(1), events: QueueEvent[] = [], q = await open({ fs: h.fs, onEvent: e => events.push(e) })
+    const effects: number[] = [], cleared: boolean[] = []
+    const calls: Array<ReturnType<typeof q.acceptDecided>> = [q.accept('alpha', slackAt(0))]
+    try {
+      await h.reached(1)
+      for (let i = 1; i <= QUEUE_GROUP_COMMIT_MAX; i++) {
+        const input = slackAt(i)
+        calls.push(acceptThreadDecision(q, input, () => ({ store: input, afterStore: () => { effects.push(i) } })))
+        await yieldToEventLoop()
+      }
+      q.onAcceptanceBacklogCleared!('alpha', () => { cleared.push(q.hasAcceptanceBacklog!('alpha')) })
+      h.fail(2); h.release(1)
+      const results = await Promise.all(calls)
+      expect(results.map(r => r.status)).toEqual(['accepted', ...Array<'failed'>(QUEUE_GROUP_COMMIT_MAX).fill('failed')])
+      expect(effects).toEqual([]); expect(readQueue(dir).map(r => r.seq)).toEqual([1])
+      for (let i = 1; i <= QUEUE_GROUP_COMMIT_MAX; i++) expect(q.lookupSlackKey('alpha', slackAt(i).key!)).toBeUndefined()
+      expect(events.filter(e => e.type === 'store-failed')).toHaveLength(QUEUE_GROUP_COMMIT_MAX)
+      expect(h.writes).toEqual([1, QUEUE_GROUP_COMMIT_MAX]); expect(h.lines).toEqual([1, 1 + QUEUE_GROUP_COMMIT_MAX, 1])
+      expect(cleared).toEqual([false]); expect(q.hasAcceptanceBacklog!('alpha')).toBe(false)
+      expect(await q.accept('alpha', slackAt(QUEUE_GROUP_COMMIT_MAX + 1))).toMatchObject({ status: 'accepted', seq: 2 })
+    } finally { h.releaseAll(); await Promise.all(calls) }
+  })
+
   test('per-persona order holds across batches of at most QUEUE_GROUP_COMMIT_MAX, one append each, while another persona interleaves', async () => {
     const syncs = journalSyncs(), q = await open({ fs: syncs.fs, now: () => THREAD_TIME })
     const n = 2 * QUEUE_GROUP_COMMIT_MAX + 3
