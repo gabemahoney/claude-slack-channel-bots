@@ -207,18 +207,20 @@ collect_phase() {
 # A killed orphan can remain as a zombie until init reaps it. Check only this
 # PID namespace's live members, never /proc/*/environ or a recycled PID alone.
 group_running() {
-    local entry stat fields key value
+    local entry stat fields key value pgid
     for entry in /proc/[0-9]*; do
         [[ $entry/ns/pid -ef /proc/self/ns/pid ]] || continue
         IFS= read -r stat < "$entry/stat" 2>/dev/null || continue
         fields=${stat##*) }
         [[ ${fields%% *} != Z && ${fields%% *} != X ]] || continue
+        # Read to EOF, then decide. Bash rewinds a file over the bytes a read
+        # left unused; if this process was reaped meanwhile, that rewind fails
+        # and those bytes reach the next read of any file, such as the clock's.
+        pgid=
         while read -r key value; do
-            if [[ $key == NSpgid: ]]; then
-                [[ ${value##*[[:space:]]} != "$phase_pid" ]] || return 0
-                break
-            fi
+            [[ $key != NSpgid: ]] || pgid=${value##*[[:space:]]}
         done < "$entry/status" 2>/dev/null
+        [[ -z $pgid || $pgid != "$phase_pid" ]] || return 0
     done
     return 1
 }
