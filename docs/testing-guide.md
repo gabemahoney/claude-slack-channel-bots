@@ -901,7 +901,8 @@ every Slack API record's explicit `args_token_like=false` before releasing
 deferred diagnostics; intentional credential/package inputs are excluded.
 
 The committed runtime/client pins are the published 0.22.0-rc.3 on
-`cscb-ci-base:v19`, pinned by Idea `b.nnp`.
+`cscb-ci-base:v19`, pinned by Idea `b.nnp`, and the branch Compiles against
+its committed lockfile.
 The Published-client gate introduced the 0.19.1 pins on v12; v13 added bounded
 apt fail-over without changing them. Before that gate,
 Epic 3 kept the pins at 0.18.8 on `cscb-ci-base:v11` and qualified on the

@@ -4072,7 +4072,7 @@ The agent-director shim (`fixtures/agent-director-shim.sh`):
   each `get`'s native AD error name there, never its description, and when
   that answer ended.
   Every install, re-shim, swap, hide and
-  restore moves only the shim and the binary, so the log keeps every line;
+  restore moves only the shim and the binary, so the shim log keeps every line;
 - carries a marker line. `check_ad_shim` fails unless the standard path holds
   a regular, executable file (not a symlink) carrying it, with an executable
   binary beside it that is not the shim; every install, re-shim, swap and
