@@ -6,6 +6,10 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ## Unreleased
 
+---
+
+## 0.20.0-rc.3 (2026-12-22)
+
 - With [Handoff Restart](docs/cli.md#handoff-restart), a persona can continue another agent's Conversation while keeping its own Slack and agent-director identities. Use `clean_restart <bot> --from-agent <agent id>`. The `--from-agent` option is for Claude Code Personas, the only Personas this release supports.
 
   An agent ID may start with `-`. Write an ID that is `--server` or `--from-agent`, or starts with `--from-agent=`, as `--from-agent=<agent id>`.
@@ -37,34 +41,12 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
   This needs AD executing the session guard: older AD retains the duplicate-session defect; older CSCB paired with guarded AD remains non-destructive but covered reconnect can reach its deadline and report `automatic reconnect disabled`. This refusal handling needs no further client-pin or AD-floor change. See [compatibility](docs/agent-director.md#resume-of-a-session-another-row-records) and [recovery](skills/debug-slack-channel-bots/SKILL.md#resume-refused-because-another-row-records-the-session).
 
 - **Breaking:** CSCB requires Bun >=1.4.1. Server start refuses an older runtime with `cscb-bun-version-too-old`; upgrade Bun in the server launcher environment before starting. On Bun 1.3.x, a Slack post can be resent and malformed Codex config TOML is accepted. See [Prerequisites](README.md#prerequisites) (b.gkj).
+
 - Development: the host-safety preload refuses `bun test` on Bun below 1.4.1 with exit 78, after its HOME check. Unit tests support jq 1.6 or 1.7.x and Bash 5.1 or 5.2; native-jq expectations follow the verified host version and name the prerequisite for missing or unsupported jq.
 
   The CI base and the AD-gate template pin Bun 1.4.4. See [Running the unit suite](tests/README.md#running-the-unit-suite) (b.gkj).
 
-- Each persona now has its own generated prompt file at launch. It can override `append_system_prompt_file` and `system_prompt_mode` independently. Confirmed own and inherited changes keep the instance and apply at its next launch, subject to [resume timing](docs/reload.md#when-next-launch-and-server-wide-changes-take-effect).\
-  With `fresh_system_prompt` set to `true`, a conversation started by an earlier release still reads the Shared Prompt File on resume. The Shared Prompt File contains the tag description plus the readable server-wide file when the applied top-level mode is `append`. The persona’s own settings take effect at its next fresh conversation.\
-  With `fresh_system_prompt` set to `false`, a resumed conversation keeps its prompt until the next fresh conversation.\
-  To switch every persona now, set `resume_enabled` to `false`, preview and confirm the change, then verify the value in `config.json.last-applied`. From a terminal, run `claude-slack-channel-bots clean_restart --server` to start fresh conversations for all personas. Then restore `resume_enabled` to `true` and confirm the change for the next server start (see [server restart](docs/cli.md#clean_restart---server)).
-
-- Added *Handover held*: one alert after a covered `handover_in_progress` wait with pending Turn Start lasts more than about 15 minutes, and a clear line afterward. Notices name the persona, hold duration, held count and human restart remedy. Optional server-wide `box_admin_channel` adds a second destination; unset keeps only the persona destination. See [Handover held](docs/troubleshooting.md#handover-held) (b.j75).
-
 - Release operators: the collab1 operator now records `unlaunched` until launch is attempted and gives fixed recovery reasons for failed uploads, orphan `collab1-upload/` directories and missing `collab1-state.json`. Preserve those attempts and use a new empty sibling output directory, then `merge --collab1-dir`, following the [scheduler lanes procedure](docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run). An uncertain `starting` attempt remains collection-only with `--resume`; a never-started refusal advises checking remote `launch.log` only if present before using the same sibling-directory recipe (b.qms).
-
-- Personas can set `queued_ack_reaction` and `ack_reaction` independently to a nonempty emoji name or JSON `false` (Off); omission inherits the matching top-level default. Confirmed own or inherited changes apply at the persona's next Launch or the next server start, whichever comes first, keeping the bot running and connected with its conversation at confirmation. Before downgrading to a loader without these persona keys, follow the [downgrade precaution](docs/migration.md#downgrading-to-an-earlier-release).
-
-- After a downgrade to 0.19.5, the immediately preceding release, every message this release accepted stays deliverable and replays there, including messages accepted while their persona's queued reaction was Off; 0.19.5 may add its own queued reaction to those. After upgrading again, a queued reaction 0.19.5 recorded on a message counts as that message's own, so the usual cleanup removes it. This holds for 0.19.5 only and lifts none of the queue restrictions in the [downgrade precaution](docs/migration.md#downgrading-to-an-earlier-release).
-
-- Release operators: the scheduler lanes' Codex part now runs on `gmahoney-test2` with that host's own login; `/ci` memory preflight falls back to the process's own cgroup when the namespace root has no `memory.max`; image builds also accept containerd manifest targets. Burst isolation now defaults to `exclusive-per-host`, pinning each exclusive batch to `gmahoney-test` or `gmahoney-test3`; unpinned modes remain explicit options. Use the operator entry and pinned SSH configuration described in [scheduler lanes](docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run) (b.r8k).
-
-- Release operators: scheduler bursts now run only through the exclusive batch kits. `sched-lanes` runs `test-1`, all 17 bursts and `test-31` last in one 5-CPU job; selected timing work uses `sel-bursts`. Finish old seventeen-burst-job run directories with their original kit.
-
-  The AD gate uses one exclusive 5-CPU timing batch per release/role through one invocation-wide slot, checks actual exclusivity and retains up to 1 GiB of output. Timing qualification requires a complete runner SHA-256 in `REVIEWED_TIMING_RUNNER_SHA256`; supporting another runner requires full review and a hash update. Its approximate shard-choice estimate now includes serialized timing work.
-
-  The ACK limit remains 3,000 ms. See [scheduler lanes](docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run) and [the AD release gate](docker/README.md#the-ad-release-gate) (b.4uo).
-
-- Fixed Busy Send holding a previous Typed send indefinitely because unrelated older transcripts had been removed or could no longer contain its receipt. Current and recorded-send transcripts remain required; a decided receipt records delivery or permits one covered resend. The `covered-legacy-held` log now distinguishes `receipt-incomplete` from `receipt-unavailable` and identifies incomplete candidates and reasons. See [Held legacy input](docs/troubleshooting.md#held-legacy-input) (b.ehq).
-
-- Release operators: `/publish prepare` now runs `SR-2.8` before Phase 1 preflight and requires an unsandboxed shell with Docker daemon access. Prepare requires the pinned base to exist; `/ci` may still build an absent base. `BASE_RECORD_READ_FAILED` now names the image, operation and cause, with distinct Docker-unreachable and "base image absent; build it" recovery; see [the pinned-release check](docker/README.md#pinned-agent-director-release-check) (b.htp).
 
 - The bundled agent-director client moves from 0.19.1 to the published `agent-director@0.22.0-rc.3` (GitHub release `v0.22.0-rc.3`), for Resume From Release, and this CSCB release now installs together with agent-director 0.22.0-rc.3: [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery) stages and runs the `v0.22.0-rc.3` installer. The 0.12.0 Phase 1 and 0.19.0 Agent Delivery serving floors are unchanged, so 0.19.0 stays the minimum for server start and Bot Launches. The new client keeps its 0.12.0 install-check minimum, as [switch-over step 7](docs/migration.md#step-7-install-the-new-cscb-without-starting-it) says.
 
@@ -92,11 +74,8 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 - Reconnect now retries after the per-persona agent-director call budget clears, including Typed input, covered resume and a fresh replacement launch. A locally blocked call produces no false refusal or unconfirmed-recovery notice, and an accepted covered pause is kept for the resume retry (b.tz7).
 
-- Typed delivery now reports `relay-fallen-back` or `relay-held` when agent-director refuses input behind a permission request, with a delivery-specific log instead of a misleading reconnect diagnostic. Messages stay queued with the existing retry backoff. Fallen-back permission notices direct a human to inspect and answer or record the answer through agent-director; answering outside agent-director alone can leave delivery held.
-
-  See [Delivery stuck](docs/troubleshooting.md#delivery-stuck) and [permission recovery](skills/debug-slack-channel-bots/SKILL.md#agent-director-permission-recovery) (b.x8y).
-
 - Startup refusals, runtime stops and install-check host notes now name agent-director 0.22.0-rc.3 as this CSCB release's install pair, independently of the unchanged 0.19.0 Agent Delivery floor. The client's install-check minimum stays 0.12.0 (see [switch-over step 7](docs/migration.md#step-7-install-the-new-cscb-without-starting-it)). Follow [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery) (b.41e).
+
 - Release operators: `/publish promote` now creates a GitHub release after pushing the tag, using the prepared commit's version section in `CHANGELOG.md` and an install-pair line from its pinned agent-director client. Final versions use `--latest`; prereleases use `--prerelease`; existing releases are skipped.
 
   Before any push or publish, promote requires `gh` on PATH, valid version/notes/pin metadata in the prepared commit and one supported github.com push destination for origin; release lookup/create explicitly target that repository. GitHub release failure exits 53 and preserves the manifest for an operator retry; tag-push recovery also reruns promote. See the [release process](CONTRIBUTING.md#what-happens-during-a-release) (b.41e).
@@ -104,6 +83,51 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 - Busy Send now warns when a missing or unreadable current or recorded-send transcript, or invalid JSONL within the send window, blocks a previous Typed send. Without a valid read or a full receipt, the hold will not clear on its own. Check the bot terminal, resolve any draft and, if the same head is still stuck, follow [Held legacy input](docs/troubleshooting.md#held-legacy-input) to run `abandon-message` (b.ebb).
 
 - Fixed Busy Send retaining a previous Typed send because of completed transcript damage entirely before its send window. Damage inside or straddling the window still holds the send; a full receipt still records delivery (b.8ss).
+
+---
+
+## 0.20.0-rc.2 (2026-12-17)
+
+- Each persona now has its own generated prompt file at launch. It can override `append_system_prompt_file` and `system_prompt_mode` independently. Confirmed own and inherited changes keep the instance and apply at its next launch, subject to [resume timing](docs/reload.md#when-next-launch-and-server-wide-changes-take-effect).\
+  With `fresh_system_prompt` set to `true`, a conversation started by an earlier release still reads the Shared Prompt File on resume. The Shared Prompt File contains the tag description plus the readable server-wide file when the applied top-level mode is `append`. The persona’s own settings take effect at its next fresh conversation.\
+  With `fresh_system_prompt` set to `false`, a resumed conversation keeps its prompt until the next fresh conversation.\
+  To switch every persona now, set `resume_enabled` to `false`, preview and confirm the change, then verify the value in `config.json.last-applied`. From a terminal, run `claude-slack-channel-bots clean_restart --server` to start fresh conversations for all personas. Then restore `resume_enabled` to `true` and confirm the change for the next server start (see [server restart](docs/cli.md#clean_restart---server)).
+
+- Added *Handover held*: one alert after a covered `handover_in_progress` wait with pending Turn Start lasts more than about 15 minutes, and a clear line afterward. Notices name the persona, hold duration, held count and human restart remedy. Optional server-wide `box_admin_channel` adds a second destination; unset keeps only the persona destination. See [Handover held](docs/troubleshooting.md#handover-held) (b.j75).
+
+### Fixed
+
+- Typed delivery now reports `relay-fallen-back` or `relay-held` when agent-director refuses input behind a permission request, with a delivery-specific log instead of a misleading reconnect diagnostic. Messages stay queued with the existing retry backoff. Fallen-back permission notices direct a human to inspect and answer or record the answer through agent-director; answering outside agent-director alone can leave delivery held.
+
+  See [Delivery stuck](docs/troubleshooting.md#delivery-stuck) and [permission recovery](skills/debug-slack-channel-bots/SKILL.md#agent-director-permission-recovery) (b.x8y).
+
+- Busy Send now warns when a missing, unreadable or malformed current or recorded-send transcript blocks a previous Typed send. Without a valid read or a full receipt, the hold will not clear on its own. Check the bot terminal, resolve any draft and, if the same head is still stuck, follow [Held legacy input](docs/troubleshooting.md#held-legacy-input) to run `abandon-message` (b.ebb).
+
+- Fixed a server freeze. When a covered reconnect reused a finished agent-director session while another launch for the same persona settled first, CSCB kept treating the persona as having a launch in flight forever: later launches made no agent-director call and a live-row launch could freeze the whole server. Each launch now releases only its own in-flight registration (b.ysn).
+
+---
+
+## 0.20.0-rc.1 (2026-12-17)
+
+- Personas can set `queued_ack_reaction` and `ack_reaction` independently to a nonempty emoji name or JSON `false` (Off); omission inherits the matching top-level default. Confirmed own or inherited changes apply at the persona's next Launch or the next server start, whichever comes first, keeping the bot running and connected with its conversation at confirmation. Before downgrading to a loader without these persona keys, follow the [downgrade precaution](docs/migration.md#downgrading-to-an-earlier-release).
+
+- After a downgrade to 0.19.5, the immediately preceding release, every message this release accepted stays deliverable and replays there, including messages accepted while their persona's queued reaction was Off; 0.19.5 may add its own queued reaction to those. After upgrading again, a queued reaction 0.19.5 recorded on a message counts as that message's own, so the usual cleanup removes it. This holds for 0.19.5 only and lifts none of the queue restrictions in the [downgrade precaution](docs/migration.md#downgrading-to-an-earlier-release).
+
+- Release operators: the scheduler lanes' Codex part now runs on `gmahoney-test2` with that host's own login; `/ci` memory preflight falls back to the process's own cgroup when the namespace root has no `memory.max`; image builds also accept containerd manifest targets. Burst isolation now defaults to `exclusive-per-host`, pinning each exclusive batch to `gmahoney-test` or `gmahoney-test3`; unpinned modes remain explicit options. Use the operator entry and pinned SSH configuration described in [scheduler lanes](docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run) (b.r8k).
+
+- Release operators: scheduler bursts now run only through the exclusive batch kits. `sched-lanes` runs `test-1`, all 17 bursts and `test-31` last in one 5-CPU job; selected timing work uses `sel-bursts`. Finish old seventeen-burst-job run directories with their original kit.
+
+  The AD gate uses one exclusive 5-CPU timing batch per release/role through one invocation-wide slot, checks actual exclusivity and retains up to 1 GiB of output. Timing qualification requires a complete runner SHA-256 in `REVIEWED_TIMING_RUNNER_SHA256`; supporting another runner requires full review and a hash update. Its approximate shard-choice estimate now includes serialized timing work.
+
+  The ACK limit remains 3,000 ms. See [scheduler lanes](docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run) and [the AD release gate](docker/README.md#the-ad-release-gate) (b.4uo).
+
+- Fixed Busy Send holding a previous Typed send indefinitely because unrelated older transcripts had been removed or could no longer contain its receipt. Current and recorded-send transcripts remain required; a decided receipt records delivery or permits one covered resend. The `covered-legacy-held` log now distinguishes `receipt-incomplete` from `receipt-unavailable` and identifies incomplete candidates and reasons. See [Held legacy input](docs/troubleshooting.md#held-legacy-input) (b.ehq).
+
+- Release operators: `/publish prepare` now runs `SR-2.8` before Phase 1 preflight and requires an unsandboxed shell with Docker daemon access. Prepare requires the pinned base to exist; `/ci` may still build an absent base. `BASE_RECORD_READ_FAILED` now names the image, operation and cause, with distinct Docker-unreachable and "base image absent; build it" recovery; see [the pinned-release check](docker/README.md#pinned-agent-director-release-check) (b.htp).
+
+- The bundled agent-director client moves from 0.19.1 to the published `agent-director@0.21.1` (npm `latest`, GitHub release `v0.21.1`), and this CSCB release now installs together with agent-director 0.21.1: [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery) stages and runs the `v0.21.1` installer. The 0.12.0 Phase 1 and 0.19.0 Agent Delivery serving floors are unchanged, so 0.19.0 stays the minimum for server start and Bot Launches. Development only: the `/ci` base is now `cscb-ci-base:v16` with agent-director runtime 0.21.1 (commit `d5a80380`), so each host rebuilds the base on its next `/ci`; see [the pinned-release check](docker/README.md#pinned-agent-director-release-check).
+
+### Fixed
 
 - Resumed conversations survive named restarts even when the connection-triggered agent-director read stays pending, is refused or arrives late. Named `clean_restart` now requires a PID-matching `server.port` and one server acknowledgement per selected bot before any stop. An acknowledgement during an outstanding resume reply applies only to that same resume on success; invalidation never exempts a later unrelated resume. Missing/refused/invalid acknowledgements or a 30-second timeout per bot stop nothing.
 - Connected resumes that end without an observed live agent-director answer count as neither success nor failure and never authorize a fresh conversation. Two ambiguous ends, or two silent ends with unresolved ambiguity, hold automatic recovery with `resume-outcome-unobserved`, keeping the conversation. The hold has no automatic re-check; after review an operator uses `clear-latch` to reset both streaks and failures before retrying. Silent-only resumes keep the two-end fresh fallback and the five-failure restart cap is unchanged. See [resumed-launch recovery](skills/debug-slack-channel-bots/SKILL.md#a-personas-resumed-launch-ends-before-it-reports-in) (b.tht).
