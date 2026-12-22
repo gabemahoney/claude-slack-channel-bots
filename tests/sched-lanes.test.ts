@@ -1173,6 +1173,11 @@ describe('fail-closed merge', () => {
   })
 })
 
+const DEBUG_LINE_PAIRS = [
+  '[debug] Disabled: API-key auth precedence active',
+  '[debug] Skipped: no usable OAuth, WIF, or API key',
+].map(line => `${line}\n2026-12-22T17:00:00.000Z [debug] continuing\n`)
+
 describe('contained entries and clean image recipe', () => {
   test('scheduler base, lane and heavy recipes preserve the tested Bun install and version assertion', () => {
     const read = (file: string) => readFileSync(join(repo, file), 'utf8')
@@ -1313,6 +1318,45 @@ describe('contained entries and clean image recipe', () => {
     writeFileSync(file, 'x'.repeat(65532) + '[REDACTED:TEST]')
     expect(hasRedaction(file)).toBe(true)
     writeFileSync(file, 'normal output'); expect(hasRedaction(file)).toBe(false)
+  })
+  test.each([
+    ['mid-read', 128], ['last byte of a read', 64 * 1024 - 1], ['first byte of the next read', 64 * 1024],
+  ] as const)('redaction scan keeps debug timestamps separate with the newline %s', (_, newline) => {
+    const file = join(scratch(), 'evidence')
+    for (const pair of DEBUG_LINE_PAIRS) {
+      writeFileSync(file, ' '.repeat(newline - pair.indexOf('\n')) + pair)
+      expect(hasRedaction(file)).toBe(false)
+    }
+  })
+  test.each([
+    ['accepts 64 views', 7, 7, false],
+    ['refuses 65 views', 4, 12, true],
+    ['refuses 17 decoding steps', 1, 16, true],
+  ] as const)('redaction scan %s across lines in one read', (_, percentLayers, unicodeLayers, refuse) => {
+    const file = join(scratch(), 'evidence')
+    // Independent chains take p + u steps and yield (p + 1) × (u + 1) views.
+    const percent = '%' + '25'.repeat(percentLayers - 1) + '61'
+    const unicode = '\\' + 'u005c'.repeat(unicodeLayers - 1) + 'u0062'
+    writeFileSync(file, percent + '\n' + unicode)
+    if (refuse) expectGateRefusal(() => hasRedaction(file), 'Unsafe scheduler evidence')
+    else expect(hasRedaction(file)).toBe(false)
+  })
+  test.each<[string, () => string]>([
+    ['a same-line field', () => 'API key: x\n'],
+    ['a field split across reads', () => 'API '.padStart(64 * 1024) + 'key: x'],
+    ['an encoded newline in a field', () => 'API%0Akey: x'],
+    ['a bearer scheme followed by a newline', () => 'Bearer\nordinary'],
+    ['a token after a marked line', () => '[REDACTED:TEST]\n' + fakeToken(BOT_TOKEN_PREFIX, 'later')],
+    ['an unfinished escape at EOF', () => 'ordinary\n%2'],
+  ])('redaction scan refuses %s', (_, input) => {
+    const file = join(scratch(), 'evidence')
+    writeFileSync(file, input())
+    expectGateRefusal(() => hasRedaction(file), 'Unsafe scheduler evidence')
+  })
+  test('redaction scan remembers a split marker after moving on to the next line', () => {
+    const file = join(scratch(), 'evidence')
+    writeFileSync(file, '[RED'.padStart(64 * 1024) + 'ACTED:TEST]\nordinary\n')
+    expect(hasRedaction(file)).toBe(true)
   })
 })
 
@@ -3242,6 +3286,25 @@ describe('retained evidence adapters', () => {
       expect(verdict.outcome).toBe('PASS')
       expect(readFileSync(join(dest, 'build.log'), 'utf8')).toBe('clean retry')
     })
+
+  test('collection retains heavy debug logs with timestamps after API key mentions', async () => {
+    const { status, doc, out, dest, first, recollect } = collectionFixture('heavy')
+    writeFileSync(doc.paths.result, JSON.stringify(heavyResult(status)))
+    const trial = 'cscb-real-evidence/example-trial-1', log = join(trial, 'claude-debug-123.log')
+    mkdirSync(join(out, trial), { recursive: true })
+    const text = DEBUG_LINE_PAIRS.join('')
+    writeFileSync(join(out, log), text)
+
+    const { row, verdict } = await recollect()
+    expect(row.collectionProblems).toEqual([])
+    expect(row.status?.state).toBe('succeeded')
+    expect(row.status?.exit_code).toBe(0)
+    expect(row.oomKilled).toBe(false)
+    expect(row.runLog).toBe(first.runLog)
+    expect(readFileSync(join(dest, 'out', log), 'utf8')).toBe(text)
+    expect(verdict.reasons).toEqual([])
+    expect(verdict.outcome).toBe('PASS')
+  })
 
   test('collection accepts ordinary usage through 16 encoding layers and refuses unresolved input', async () => {
     const fixture = collectionFixture()

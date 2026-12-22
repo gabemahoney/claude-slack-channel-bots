@@ -1494,6 +1494,9 @@ the host recovery instruction below.
 
 The [shared detector](../ci-live/lib/credential-text.ts) checks literal and
 normalized text for credential fields, known values and token shapes.
+When scanning logs and artifacts, the scheduler collector joins parts of a
+credential field name only within one line.
+
 Even an empty assignment such as `api_key=` can trigger refusal.
 An unknown opaque value with no credential vocabulary or token shape escapes detection.
 

@@ -153,8 +153,8 @@ function modelInputs(modules: Modules, parts: Plan['parts']): Pick<Plan, 'model'
   return { model: parts.includes('heavy') ? model : '', aiModel: parts.includes('heavy') ? aiModel : '', baseUrl: parts.includes('heavy') ? baseUrl : '' }
 }
 
-/** Stream the whole source before retention. A redaction marker early in
- * the file does not certify the remaining bytes. */
+/** Stream the whole source even after a marker. Keep the decoding limits
+ * per read while joining credential field names only within one line. */
 export function hasRedaction(path: string): boolean {
   if (!lstatSync(path).isFile()) throw new Error('Retrieved evidence is not a regular file')
   const fd = openCheckedFile(path)
@@ -162,9 +162,14 @@ export function hasRedaction(path: string): boolean {
     const block = Buffer.alloc(64 * 1024), decoder = new TextDecoder(), inspect = evidenceReader()
     let n: number
     while ((n = readSync(fd, block, 0, block.length, null)) > 0) {
-      inspect(decoder.decode(block.subarray(0, n), { stream: true }))
+      const text = decoder.decode(block.subarray(0, n), { stream: true })
+      // Keep LF for whitespace checks. The pipe survives every decoder and
+      // stops both field compaction and prefix carry without acting as a delimiter.
+      inspect(text.replaceAll('\n', '\n|'))
     }
-    return inspect(decoder.decode())
+    const tail = decoder.decode()
+    if (tail) inspect(tail)
+    return inspect('')
   } finally { closeSync(fd) }
 }
 const RESULT_FILES = [['run_log', 'run.log'], ['build_log', 'build.log'], ['result', 'result.json']] as const
