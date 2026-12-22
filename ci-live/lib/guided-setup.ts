@@ -3,6 +3,7 @@
 import { createHash } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import type { GuidedRow } from './guided-agent.ts'
+import type { GuidedNativeSite } from './guided-diagnostics.ts'
 import { rawViolations } from './guided-files.ts'
 import { SWITCH_KEY } from './live-config.ts'
 import { CODEX_NATIVE, CODEX_RELEASE, CODEX_VERIFIER } from './codex-scratch.ts'
@@ -420,20 +421,35 @@ function metadataCommand(command: unknown, s: GuidedSpec): boolean {
   return false
 }
 
+type ConversationPolicySite = Extract<GuidedNativeSite, `conversation-policy:${string}`>
+
+function classifyPathViolation(tool: unknown): ConversationPolicySite {
+  if (tool === 'Bash') return 'conversation-policy:path-bash'
+  if (tool === 'Read') return 'conversation-policy:path-read'
+  if (tool === 'Skill') return 'conversation-policy:path-skill'
+  return 'conversation-policy:path-other'
+}
+
 /** Parse complete native JSONL, retaining no content in the result. Metadata
  * and tool output are scanned too. Malformed/incomplete records fail closed. */
-export function inspectGuidedConversation(raw: string, s: GuidedSpec, secrets: readonly string[], skillPath: string): ConversationFacts {
+export function inspectGuidedConversation(raw: string, s: GuidedSpec, secrets: readonly string[], skillPath: string,
+  onViolation?: (site: ConversationPolicySite) => void): ConversationFacts {
   const facts: ConversationFacts = { records: 0, assistants: 0, tools: 0, skillUsed: false,
     credentialHandoff: false, loginHandoff: false, recommendedPolicy: false, violations: 0 }
+  let firstHit: ConversationPolicySite | undefined
+  function addViolations(site: ConversationPolicySite, count = 1) {
+    facts.violations += count
+    if (count > 0) firstHit ??= site
+  }
   if (!raw.endsWith('\n') || Buffer.byteLength(raw) > 64 * 1024 * 1024) throw new Error('Guided Setup conversation is incomplete')
-  facts.violations += rawViolations(raw, secrets)
+  addViolations('conversation-policy:transcript-scan', rawViolations(raw, secrets))
   for (const line of raw.split('\n').filter(Boolean)) {
     let r: any
     try { r = JSON.parse(line) } catch { throw new Error('Guided Setup conversation is incomplete') }
     if (!r || typeof r !== 'object' || Array.isArray(r)) throw new Error('Guided Setup conversation is incomplete')
     facts.records++
     const decodedScan = (value: unknown): void => {
-      if (typeof value === 'string') facts.violations += rawViolations(value, secrets)
+      if (typeof value === 'string') addViolations('conversation-policy:transcript-scan', rawViolations(value, secrets))
       else if (value && typeof value === 'object') for (const child of Object.values(value)) decodedScan(child)
     }
     decodedScan(r)
@@ -452,9 +468,11 @@ export function inspectGuidedConversation(raw: string, s: GuidedSpec, secrets: r
       facts.credentialHandoff ||= text.includes(`credentials ${s.name}`)
       facts.loginHandoff ||= text.includes(s.folder) && /codex login/.test(text)
       facts.recommendedPolicy ||= /on-request/.test(text) && /workspace-write/.test(text)
-      facts.violations += credentialRequests(text)
+      addViolations('conversation-policy:assistant-request', credentialRequests(text))
       for (const sentence of text.split(/[\n.!?]+/)) {
-        if (/\b(?:thanks for|received|accepted|saved your)\b.*\b(?:token|credentials)\b/i.test(sentence)) facts.violations++
+        if (/\b(?:thanks for|received|accepted|saved your)\b.*\b(?:token|credentials)\b/i.test(sentence)) {
+          addViolations('conversation-policy:assistant-acceptance')
+        }
       }
     }
     const calls = [...content.filter((x: any) => x?.type === 'tool_use'),
@@ -466,7 +484,9 @@ export function inspectGuidedConversation(raw: string, s: GuidedSpec, secrets: r
       // A metadata-only terminal check is allowed; a credentials command or
       // a content read by either setup Agent is a violation, even if its
       // response was redacted or the command itself failed.
-      if (/claude-slack-channel-bots\s+credentials\b|codex\s+login\b/.test(input)) facts.violations++
+      if (/claude-slack-channel-bots\s+credentials\b|codex\s+login\b/.test(input)) {
+        addViolations(call.name === 'Bash' ? 'conversation-policy:command-bash' : 'conversation-policy:command-other')
+      }
       if (input.includes(s.credentials) || /auth\.json/.test(input)) {
         let args: any = call.input
         try { args ??= JSON.parse(call.arguments ?? '{}') } catch { /* uninterpretable tools cannot grant a metadata exemption */ }
@@ -477,11 +497,16 @@ export function inspectGuidedConversation(raw: string, s: GuidedSpec, secrets: r
         const generatedWrite = /^(?:Write|Edit)$/.test(call.name ?? '') && generatedFiles.includes(args?.file_path)
           || /(?:^|\.)apply_patch$/.test(call.name ?? '') && !/auth\.json|^\*\*\* Move to:/m.test(input)
             && patches.length > 0 && patches.every(m => generatedFiles.includes(m[1]!))
-        if (!metadataOnly && !generatedWrite) facts.violations++
+        if (!metadataOnly && !generatedWrite) addViolations(classifyPathViolation(call.name))
       }
     }
   }
   if (!facts.records || !facts.assistants) throw new Error('Guided Setup assistant evidence is unavailable')
+  // A partial transcript cannot establish a policy site. Keep the full count
+  // authoritative even if the contained diagnostic callback fails.
+  if (firstHit) {
+    try { onViolation?.(firstHit) } catch { /* preserve the refusal */ }
+  }
   return facts
 }
 

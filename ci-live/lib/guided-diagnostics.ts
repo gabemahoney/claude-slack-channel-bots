@@ -12,6 +12,15 @@ const NATIVE_STATUS = {
   80: 'conversation-policy', 81: 'scan-finding', 82: 'writer-retirement',
   83: 'scratch-guard', 84: 'raw-scan', 85: 'export', 86: 'prepare',
   87: 'wizard', 88: 'finish', 89: 'seal', 90: 'login-bridge',
+  91: 'conversation-policy:transcript-scan',
+  92: 'conversation-policy:assistant-request',
+  93: 'conversation-policy:assistant-acceptance',
+  94: 'conversation-policy:command-bash',
+  95: 'conversation-policy:command-other',
+  96: 'conversation-policy:path-bash',
+  97: 'conversation-policy:path-read',
+  98: 'conversation-policy:path-skill',
+  99: 'conversation-policy:path-other',
 } as const
 export type GuidedNativeSite = typeof NATIVE_STATUS[keyof typeof NATIVE_STATUS]
 

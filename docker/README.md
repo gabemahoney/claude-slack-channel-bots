@@ -4050,6 +4050,28 @@ It records the first safe site for each affected layer: `login`, `bridge`,
 `native` and `phase`, for example
 `first-failure: native=conversation-policy, phase=wizard`.
 
+Conversation-policy sites use `native=conversation-policy:<suffix>`:
+
+| Suffix | Rule |
+| --- | --- |
+| `transcript-scan` | Secret or token-pattern match in the raw transcript or decoded strings |
+| `assistant-request` | Assistant credential request outside the permitted terminal handoff |
+| `assistant-acceptance` | Assistant text matched the credential-acceptance pattern, even in a denial such as “I never received a token” |
+| `command-bash` | Credentials or login command text in serialized `Bash` input |
+| `command-other` | Credentials or login command text in another tool's serialized input |
+| `path-bash` | Protected credential/auth path in serialized `Bash` input |
+| `path-read` | Protected credential/auth path in serialized `Read` input |
+| `path-skill` | Protected credential/auth path in serialized `Skill` input |
+| `path-other` | Protected credential/auth path in another tool's serialized input |
+
+Tool-input matches can occur anywhere in the serialized input, including
+descriptions and proposed file contents. Permitted metadata checks and
+generated-file writes exempt only path matches; command matches have no
+exemption.
+
+Plain `conversation-policy` remains the fallback. A label names the rule,
+never the matched content.
+
 Admission may report on the `container` row or only in the log before rows
 exist. Sites include `native=scratch-guard` for a scratch refusal and
 `login=container-verification` for post-admission container verification;

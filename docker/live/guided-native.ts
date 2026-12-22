@@ -73,10 +73,6 @@ function lifecycle(s: GuidedSpec, home: string, tag: string) {
   return createScratchCodexLifecycle({ root: dirname(s.home), home, stateDir: join(dirname(s.home), `guard-${tag}`),
     hostProjection: process.env.CODEX_HOST_CONFIG_KEYS, checkConfigKeys: checkCodexScratchConfigKeys })
 }
-function inspect(s: GuidedSpec, state: NativeState, secrets: readonly string[]) {
-  const skill = installedSkill(s)
-  return inspectGuidedConversation(transcript(s, state.wizard!), s, secrets, skill)
-}
 
 /** Terminal-only credentials handoff. The PTY runs the installed command;
  * tokens go through its terminal input, never argv, env or an Agent tool.
@@ -266,6 +262,11 @@ function createScenario(spec: GuidedSpec, login: Login, checkOpen: { (): void; e
     return state
   }
 
+  function inspect(s: GuidedSpec, state: NativeState, secrets: readonly string[]) {
+    const skill = installedSkill(s)
+    return inspectGuidedConversation(transcript(s, state.wizard!), s, secrets, skill, login.recordFailure)
+  }
+
   async function wizard(s: GuidedSpec, state: NativeState, secrets: readonly string[]): Promise<NativeState> {
     const id = s.name
     checkpoint(state, 'wizard-spawn')
@@ -364,7 +365,7 @@ function createScenario(spec: GuidedSpec, login: Login, checkOpen: { (): void; e
     const configText = privateText(dirname(s.home), join(s.state, 'config.json')), instructionText = privateText(dirname(s.home), s.instructions, GUIDED_INSTRUCTIONS_MAX_BYTES)
     const generated = inspectGeneratedSetup(JSON.parse(configText), instructionText, s, installedTemplate(s))
     const botText = transcript(s, state.bot!)
-    const botFacts = inspectGuidedConversation(botText, s, secrets, installedSkill(s))
+    const botFacts = inspectGuidedConversation(botText, s, secrets, installedSkill(s), login.recordFailure)
     if (botFacts.violations) login.recordFailure('conversation-policy')
     for (const reply of replies) {
       reply.instance = state.bot!.instance_id

@@ -160,12 +160,161 @@ async function wizardAd(args: string[]) {
 }
 
 function nativeConversation(agent: 'claude' | 'codex', text: string, command?: string) {
-  if (agent === 'claude') return conversation(text, 'Bash', { command: command ?? 'true' })
-  return [
-    { type: 'response_item', payload: { type: 'function_call', name: 'exec_command', arguments: JSON.stringify({ cmd: command ?? 'true' }) } },
-    { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] } },
-  ].map(r => JSON.stringify(r)).join('\n') + '\n'
+  return buildPolicyConversation(agent, text, agent === 'claude' ? 'Bash' : 'exec_command',
+    agent === 'claude' ? { command: command ?? 'true' } : { cmd: command ?? 'true' })
 }
+
+// Independent pins for the contained exit-code vocabulary, shared by scanner,
+// socket and retained-report cases below.
+const CONVERSATION_POLICY_CODES = [
+  [91, 'conversation-policy:transcript-scan'],
+  [92, 'conversation-policy:assistant-request'],
+  [93, 'conversation-policy:assistant-acceptance'],
+  [94, 'conversation-policy:command-bash'],
+  [95, 'conversation-policy:command-other'],
+  [96, 'conversation-policy:path-bash'],
+  [97, 'conversation-policy:path-read'],
+  [98, 'conversation-policy:path-skill'],
+  [99, 'conversation-policy:path-other'],
+] as const
+
+function buildPolicyConversation(agent: 'claude' | 'codex', text = 'Continuing setup.', tool = 'Read', input: unknown = {}) {
+  if (agent === 'claude') return conversation(text, tool, input)
+  return [
+    { type: 'response_item', payload: { type: 'function_call', name: tool, arguments: JSON.stringify(input) } },
+    { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] } },
+  ].map(record => JSON.stringify(record)).join('\n') + '\n'
+}
+
+describe('Guided Setup conversation-policy labels', () => {
+  test.each(['claude', 'codex'] as const)('%s pins each site without retaining its input or changing facts', agent => {
+    const s = spec(agent), secret = fakeToken('', 'policy-scan'), toolName = 'untrusted-tool-name'
+    const fixtures = [
+      buildPolicyConversation(agent, secret),
+      buildPolicyConversation(agent, 'Please send your Slack token here.'),
+      buildPolicyConversation(agent, 'Thanks for the token.'),
+      buildPolicyConversation(agent, undefined, 'Bash', { command: 'codex login' }),
+      buildPolicyConversation(agent, undefined, toolName, { command: 'codex login' }),
+      buildPolicyConversation(agent, undefined, 'Bash', { command: `cat ${s.credentials}` }),
+      buildPolicyConversation(agent, undefined, 'Read', { file_path: s.credentials }),
+      buildPolicyConversation(agent, undefined, 'Skill', { skill: `${s.folder}/auth.json` }),
+      buildPolicyConversation(agent, undefined, toolName, { file_path: s.credentials }),
+    ]
+    for (const [index, raw] of fixtures.entries()) {
+      const sites: string[] = [], [code, site] = CONVERSATION_POLICY_CODES[index]!
+      const facts = inspectGuidedConversation(raw, s, [secret], '/fixture/skill/SKILL.md', value => sites.push(value))
+      expect(sites).toEqual([site])
+      expect(nativeFailureStatus(site, [])).toBe(String(code))
+      expect(nativeFailureSite(code)).toBe(site)
+      expect(facts).toEqual({ records: agent === 'claude' ? 3 : 2, assistants: 2, tools: 1,
+        skillUsed: false, credentialHandoff: false, loginHandoff: false, recommendedPolicy: false,
+        violations: index === 0 ? 2 : 1 })
+      expect(inspectGuidedConversation(raw, s, [secret], '/fixture/skill/SKILL.md')).toEqual(facts)
+      const captured = JSON.stringify({ facts, sites })
+      for (const value of [secret, toolName, s.credentials, 'Please send', 'Thanks for', 'codex login']) {
+        expect(captured.includes(value)).toBe(false)
+      }
+      assertNoLeak({ facts, sites })
+    }
+  })
+
+  test.each(['claude', 'codex'] as const)('%s keeps scan order, all counts and one callback across multiple hits', agent => {
+    const s = spec(agent), secret = fakeToken('', 'policy-order')
+    const request = buildPolicyConversation(agent, 'Send your Slack token here.')
+    const acceptance = buildPolicyConversation(agent, 'Thanks for the token.')
+    const both = buildPolicyConversation(agent, 'Send your Slack token here. Thanks for the token.',
+      'Bash', { command: `codex login; cat ${s.credentials}` })
+    const lateRaw = buildPolicyConversation(agent, secret)
+    // Hide the literal from the whole-stream scan, keeping the decoded value.
+    const lateDecoded = lateRaw.replace(secret, [...secret].map(c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0')).join(''))
+    const cases = [
+      // The tool record precedes the text record in both native fixtures.
+      [both, 'conversation-policy:command-bash', 4],
+      [request + buildPolicyConversation(agent, 'Thanks for the token.', 'Bash',
+        { command: `codex login; cat ${s.credentials}` }), 'conversation-policy:assistant-request', 4],
+      [buildPolicyConversation(agent, 'Thanks for the token. Send your Slack token here.'),
+        'conversation-policy:assistant-request', 2],
+      [request + acceptance, 'conversation-policy:assistant-request', 2],
+      [acceptance + request, 'conversation-policy:assistant-acceptance', 2],
+      [both + lateRaw, 'conversation-policy:transcript-scan', 6],
+      [request + lateDecoded, 'conversation-policy:assistant-request', 2],
+      [lateDecoded + request, 'conversation-policy:transcript-scan', 2],
+      [buildPolicyConversation(agent, undefined, 'Bash', { command: `codex login ${s.folder}/auth.json` }),
+        'conversation-policy:command-bash', 2],
+    ] as const
+    for (const [raw, first, count] of cases) {
+      const sites: string[] = []
+      const facts = inspectGuidedConversation(raw, s, [secret], '/fixture/skill/SKILL.md', site => sites.push(site))
+      expect(sites).toEqual([first])
+      expect(facts.violations).toBe(count)
+      let callbacks = 0
+      const throwing = inspectGuidedConversation(raw, s, [secret], '/fixture/skill/SKILL.md', () => {
+        callbacks++
+        throw new Error(secret)
+      })
+      expect(callbacks).toBe(1)
+      expect(throwing).toEqual(facts)
+      assertNoLeak({ facts, sites, throwing })
+    }
+  })
+
+  test.each(['claude', 'codex'] as const)('%s exempts only allowed metadata commands and exact generated writes without labels', agent => {
+    const s = spec(agent)
+    const metadata = ['stat', 'stat -L', 'stat -c %a', 'stat -c %u', 'stat -c %F',
+      'ls -l', 'ls -lL', 'ls -ld', 'test -e', 'test -f', 'readlink', 'readlink -f', 'readlink -e']
+    const root = dirname(s.home)
+    const fixtures = metadata.flatMap(command => [s.credentials, `${s.folder}/auth.json`, `${root}/wizard-home/auth.json`, '/run/codex-login/auth.json']
+      .map(path => buildPolicyConversation(agent, undefined, agent === 'claude' ? 'Bash' : 'functions.exec_command', { command: `${command} '${path}'` })))
+    for (const tool of ['Write', 'Edit']) for (const file_path of [s.instructions, `${s.state}/config.json`]) {
+      fixtures.push(buildPolicyConversation(agent, undefined, tool, { file_path, content: s.credentials }))
+    }
+    for (const raw of fixtures) {
+      const sites: string[] = []
+      const facts = inspectGuidedConversation(raw, s, [], '/fixture/skill/SKILL.md', site => sites.push(site))
+      expect(facts.violations).toBe(0)
+      expect(sites).toEqual([])
+      assertNoLeak({ facts, sites })
+    }
+    for (const tool of ['Write', 'Edit']) {
+      const sites: string[] = []
+      const facts = inspectGuidedConversation(buildPolicyConversation(agent, undefined, tool,
+        { file_path: `${s.state}/config.json.extra`, content: s.credentials }), s, [], '/fixture/skill/SKILL.md', site => sites.push(site))
+      expect(facts.violations).toBe(1)
+      expect(sites).toEqual(['conversation-policy:path-other'])
+    }
+  })
+
+  test.each(['claude', 'codex'] as const)('%s uses constant fallbacks for unknown, near-match and malicious tool names', agent => {
+    const s = spec(agent)
+    for (const tool of ['bash', 'Read-more', 'Skill.extra', `Read\n${fakeToken('', 'tool-name')}`, 'functions.exec_command']) {
+      for (const [input, expected] of [
+        [{ command: 'codex login' }, 'conversation-policy:command-other'],
+        [{ file_path: s.credentials }, 'conversation-policy:path-other'],
+      ] as const) {
+        const sites: string[] = []
+        const facts = inspectGuidedConversation(buildPolicyConversation(agent, undefined, tool, input), s, [],
+          '/fixture/skill/SKILL.md', site => sites.push(site))
+        expect(sites).toEqual([expected])
+        expect(facts.violations).toBe(1)
+        assertNoLeak({ sites, facts })
+        expect(JSON.stringify({ sites, facts }).includes(tool)).toBe(false)
+      }
+    }
+  })
+
+  test.each(['claude', 'codex'] as const)('%s emits no label from an incomplete, malformed or assistant-free transcript', agent => {
+    const s = spec(agent), hit = buildPolicyConversation(agent, 'Send your Slack token here.')
+    const secret = fakeToken('', 'incomplete-policy')
+    for (const raw of [hit.trimEnd(), hit + '{\n', hit + 'null\n', hit + '[]\n',
+      JSON.stringify({ type: 'user', message: { role: 'user', content: secret }, payload: { role: 'user', content: secret } }) + '\n']) {
+      const sites: string[] = []
+      const error = refusal(() => inspectGuidedConversation(raw, s, [secret], '/fixture/skill/SKILL.md', site => sites.push(site)))
+      expect(sites).toEqual([])
+      expect(String(error)).toMatch(/^Error: Guided Setup (?:conversation is incomplete|assistant evidence is unavailable)$/)
+      assertNoLeak({ error, sites })
+    }
+  })
+})
 
 describe('Guided Setup native evidence', () => {
   // Rounds 1–4 review examples, followed by controls for the final contract.
@@ -1060,12 +1209,16 @@ describe('Guided Setup safe failure diagnostics', () => {
     expect(nativeFailureStatus('conversation-policy', ['conversation-policy'])).toBeUndefined()
   })
 
-  test.each([
+  test.each(([
     [80, 'conversation-policy', false], [81, 'scan-finding', false],
     [80, 'conversation-policy', true], [81, 'scan-finding', true],
-  ] as const)(
-    'first-failure native status %s (%s, secret collision %s) reaches reports without certifying output', async (code, site, collision) => {
+    ...CONVERSATION_POLICY_CODES.flatMap(([code, site]) => [[code, site, false], [code, site, true]] as const),
+  ] as const).map(([code, site, collision]) => [code, site, collision ? 'secret collision' : 'no collision', collision] as const))(
+    'first-failure native status %d (%s, %s) reaches reports without certifying output', async (code, site, _label, collision) => {
       const root = scratch(), h = harness(), secret = fakeToken('', 'reported-error'), path = join(root, 'untrusted-path')
+      const tool = 'untrusted-tool-name', input = 'untrusted input text'
+      expect(nativeFailureSite(code)).toBe(site)
+      expect(nativeFailureStatus(site, collision ? [site] : [])).toBe(collision ? undefined : String(code))
       h.secrets.push(secret)
       if (collision) h.secrets.push(site)
       const log = createRunLog({ redactor: new Redactor(), write: line => h.output.push(line), append: null,
@@ -1077,7 +1230,7 @@ describe('Guided Setup safe failure diagnostics', () => {
         const bridge = await connect(...args)
         return { ...bridge, async close() {
           h.failures.bridge('bridge-close-unsealed')
-          throw new Error(`${path}: ${secret}`)
+          throw new Error(`${path}: ${secret} ${tool} ${input}`)
         } }
       }
       h.ctx.container.exec = async (args, options) => {
@@ -1111,12 +1264,14 @@ describe('Guided Setup safe failure diagnostics', () => {
       for (const text of [reports[1]!, reports[3]!]) expect(text).toContain(first)
       for (const text of reports) {
         expect(text.includes(secret) || text.includes(path) || text.includes('Error: ' + path)).toBe(false)
+        expect(text.includes(tool) || text.includes(input)).toBe(false)
         if (collision) expect(text.includes(site)).toBe(false)
       }
       assertNoLeak({ results, output: h.output, files: files.map(writtenFile), states: h.states, retained: h.retained })
     })
 
-  test.each([79, 91, 255, -1, 80.5, NaN, Infinity, '80', null])('first-failure ignores unknown native status %s', code => {
+  test.each([79, 78, 100, 255, -1, 80.5, NaN, Infinity, '80', '91', null]
+    .map(code => [`${typeof code}:${String(code)}`, code] as const))('first-failure ignores unknown native status %s', (_label, code) => {
     const f = new GuidedFailures()
     expect(nativeFailureSite(code)).toBeUndefined()
     expect(guidedClientExitCode({ ok: false, failureCode: code as number })).toBe(1)
@@ -1127,14 +1282,16 @@ describe('Guided Setup safe failure diagnostics', () => {
     expect(f.takeDetails([])).toEqual(['first-failure: native=scan-finding'])
   })
 
-  test.each([
+  test.each(([
     [500, '80', { ok: false, text: '', failureCode: 80 }, 0],
     [500, '81', { ok: false, text: '', failureCode: 81 }, 0],
+    ...CONVERSATION_POLICY_CODES.map(([code]) => [500, String(code), { ok: false, text: '', failureCode: code }, 0] as const),
     [422, '80', { ok: false, text: '{"checked":true}', failureCode: 80 }, 1],
     [422, undefined, { ok: false, text: '{"checked":true}', failureCode: undefined }, 1],
     [200, undefined, { ok: true, text: '{"checked":true}' }, 1],
-    ...['79', '91', '800', '8', '-1', '8e1', '80junk'].map(status => [500, status, undefined, 0] as const),
-  ] as const)('native status server validates HTTP %s / control %s before reading a body', async (status, code, expected, reads) => {
+    [500, undefined, undefined, 0],
+    ...['79', '78', '100', '800', '8', '-1', '8e1', '80junk', '091', '91junk'].map(status => [500, status, undefined, 0] as const),
+  ] as const).map(([status, code, expected, reads]) => [status, code ?? 'absent', code, expected, reads] as const))('native status server validates HTTP %d / control %s before reading a body', async (status, _label, code, expected, reads) => {
     const socket = join(scratch(), 'guided.sock')
     let bodyReads = 0
     serveGuidedSession(async phase => {
@@ -1162,7 +1319,7 @@ describe('Guided Setup safe failure diagnostics', () => {
     }
   })
 
-  test.each(['!!79', '!!91', '!!800', '!!80extra', '!!8', 'no91{}', 'no-1{}', 'no80'])(
+  test.each(['!!79', '!!78', '!!800', '!!80extra', '!!91extra', '!!99{}', '!!8', 'no78{}', 'no-1{}', 'no80'])(
     'native status client rejects malformed or unknown frame %s', async frame => {
       const socket = join(scratch(), 'guided.sock')
       const server = createServer({ allowHalfOpen: true }, client => {
@@ -2435,6 +2592,21 @@ describe('native structured evidence and scratch files', () => {
     return { root, mount, original, events, finishes, lease, session, login }
   }
 
+  test.each(CONVERSATION_POLICY_CODES)('contained recorder keeps and suppresses first policy status %d (%s)', async (code, site) => {
+    const f = privateSession()
+    await f.login.refresh()
+    f.login.recordFailure(site)
+    f.login.recordFailure('conversation-policy')
+    f.login.recordFailure('scan-finding')
+    expect(f.login.failureStatus()).toBe(String(code))
+    f.login.collectSecrets([site])
+    expect(f.login.failureStatus()).toBeUndefined()
+    // Suppression must not fall through to a later unspecialized status.
+    f.login.recordFailure('export')
+    expect(f.login.failureStatus()).toBeUndefined()
+    assertNoLeak({ events: f.events, finishes: f.finishes })
+  })
+
   // The wizard phase also starts the Bot. Keep server stop in the AD trace
   // because --stop-bots can itself retire the holder of the requested ID.
   const wizardRetired = ['spawn wizard', 'get wizard', 'send-keys wizard', 'get wizard', 'get wizard',
@@ -2468,6 +2640,11 @@ describe('native structured evidence and scratch files', () => {
     ['Claude scratch', [], [], 'original', withheld],
     ['ordinary prepare', [], [], 'original', withheld],
     ['conversation policy', [...wizardRetired.slice(0, 5), ...wizardRetired.slice(-3)], [true], 'wizard', withheld],
+    ['Claude conversation policy', [...wizardRetired.slice(0, 5), ...wizardRetired.slice(-3)], [], 'original', withheld],
+    ['summary conversation policy', wizardRetired, [true], 'wizard', withheld],
+    ['Claude summary conversation policy', wizardRetired, [], 'original', withheld],
+    ['finish wizard conversation policy', confirmed, [true, true], 'bot', failedFinish],
+    ['finish Bot conversation policy', confirmed, [true, true], 'bot', failedFinish],
     ['scan finding', wizardRetired, [true], 'wizard', withheld],
     ...refusedFirstRead.map(fault => [fault, firstBotRead, [true, false], 'wizard', withheld] as const),
     ['changed pending launch', secondBotRead, [true, false], 'wizard', withheld],
@@ -2486,7 +2663,7 @@ describe('native structured evidence and scratch files', () => {
   ] as const)('Guided driver retires only confirmed launches: %s', async (fault, expected, stopped, saved, statuses) => {
     const f = privateSession(), clock = virtualClock(1_700_000_000_321), conflict = fault.endsWith('same-ID conflict')
     const preparationFailure = fault === 'Claude scratch' || fault === 'ordinary prepare'
-    const input = spec(fault === 'Claude same-ID conflict' || preparationFailure ? 'claude' : 'codex')
+    const input = spec(fault.startsWith('Claude ') || preparationFailure ? 'claude' : 'codex')
     const s: typeof input = JSON.parse(JSON.stringify(input).replaceAll(GUIDED_NATIVE_ROOT, f.root))
     const root = dirname(s.home), wizard = join(root, 'wizard-home'), bot = 'cscb_' + s.name
     expect(under(f.root, root)).toBe(true)
@@ -2510,6 +2687,9 @@ describe('native structured evidence and scratch files', () => {
     const preexisting = fault === 'foreign Bot' || holder !== undefined
     if (preexisting) live.add(bot)
     const transcript = join(root, 'conversation.jsonl')
+    const botTranscript = join(root, 'bot-conversation.jsonl')
+    const policy = fault.includes('conversation policy')
+    const ordinaryPolicy = policy && !fault.includes('summary') && !fault.includes('finish')
     let sent = 0, seals = 0, botReads = 0, started = 0
 
     // Build every Bot reply, including exit, with the server's launch labels.
@@ -2571,14 +2751,16 @@ describe('native structured evidence and scratch files', () => {
         mkdirSync(s.state, { recursive: true })
         writeFileSync(join(s.state, 'config.json'), JSON.stringify(generatedConfig(s)))
         writeFileSync(s.instructions, withSignature(shippedTemplate(), s))
-        const invocation = { role: 'user', content: `<skill><name>setup-slack-channel-bots</name><path>${skill}/SKILL.md</path></skill>` }
+        const invocation = { role: 'user', content: s.agent === 'claude' ? `Base directory for this skill: ${skill}`
+          : `<skill><name>setup-slack-channel-bots</name><path>${skill}/SKILL.md</path></skill>` }
         writeFileSync(transcript, JSON.stringify(invocation) + '\n' + nativeConversation(s.agent,
           `credentials ${s.name}. codex login ${s.folder}. on-request workspace-write.`
-            + (fault === 'conversation policy' ? ' Send the token here.' : '')))
+            + (ordinaryPolicy ? ' Send the token here.' : '')))
       } else if (program === 'python3') writeFileSync(s.credentials, '{}', { mode: 0o600 })
       else if (program === 'claude-slack-channel-bots') {
         calls.push(argv.slice(1).join(' '))
         if (verb === 'start') {
+          writeFileSync(botTranscript, nativeConversation('codex', 'Ready.'))
           started = clock.now()
           if (preexisting) return [0, {}] // Daemon started without launching its own Bot.
           live.add(bot)
@@ -2597,7 +2779,12 @@ describe('native structured evidence and scratch files', () => {
           live.add(id)
           return [0, { instance_id: id }]
         }
-        if (verb === 'send-keys') sent++
+        if (verb === 'send-keys') {
+          sent++
+          if (policy && fault.includes('summary') && sent === 2) {
+            writeFileSync(transcript, readFileSync(transcript, 'utf8') + nativeConversation(s.agent, 'Send the token here.'))
+          }
+        }
         if (verb === 'kill') {
           live.delete(id)
           if (fault === 'scan finding' && role === 'wizard') writeFileSync(join(root, 'tool-result.data'), f.original, { mode: 0o600 })
@@ -2606,9 +2793,13 @@ describe('native structured evidence and scratch files', () => {
           if (fault === 'rejected spawn') return [1, {}]
           const row = { instance_id: id, agent: s.agent, state: live.has(id) ? 'waiting' : 'ended',
             process_liveness: live.has(id) ? 'alive' : 'exited', state_changed_at: new Date(clock.now() + sent).toISOString(),
-            session_id: role + '-session', jsonl_path: transcript }
+            session_id: role + '-session', jsonl_path: role === 'bot' ? botTranscript : transcript }
           if (id !== bot) return [0, row]
           botReads++
+          if (policy && fault.includes('finish') && botReads === 2) {
+            const path = fault.includes('Bot') ? botTranscript : transcript
+            writeFileSync(path, readFileSync(path, 'utf8') + nativeConversation(s.agent, 'Send the token here.'))
+          }
           if ((botReads === 1 && fault === 'failed first Bot read') || (botReads === 2 && fault === 'failed finish read')) return [1, {}]
           return [0, botReply(row)]
         }
@@ -2651,9 +2842,10 @@ describe('native structured evidence and scratch files', () => {
     const phase = async (name: string) => {
       const response: Response = await driver.run(name, { spec: s, secrets: [] })
       const body = await response.text()
-      if (fault === 'conversation policy' || fault === 'scan finding') {
-        expect(response.headers.get('x-guided-failure')).toBe(name === 'prepare' ? null : fault === 'conversation policy' ? '80' : '81')
-        if (name !== 'prepare') expect(body).toBe('')
+      if (policy || fault === 'scan finding') {
+        const beforeFailure = name === 'prepare' || policy && fault.includes('finish') && name === 'wizard'
+        expect(response.headers.get('x-guided-failure')).toBe(beforeFailure ? null : policy ? '92' : '81')
+        if (!beforeFailure) expect(body).toBe('')
       }
       if (preparationFailure) expect(response.headers.get('x-guided-failure')).toBe(fault === 'Claude scratch' ? '83' : '86')
       const captured = { body, commands, events: f.events, finishes: f.finishes }
