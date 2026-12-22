@@ -127,7 +127,7 @@ test('SR8 failure retention uses only bounded queue slots after both token gates
  */
 
 import * as agentDirectorClient from 'agent-director'
-import { afterAll, afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
@@ -5926,7 +5926,7 @@ ${command}`], {
 
   // test-67 Phase 19's reply: two parts that exceed the default reply chunk
   // limit together, too long for one request line.
-  const longReply = { chat_id: 'C0CHUNK0001', text: `${'abcdefgh'.repeat(375)}\n${'ijklmnop'.repeat(375)}` }
+  const longReply = { chat_id: 'C0CHUNK0001', reply_in: 'channel', text: `${'abcdefgh'.repeat(375)}\n${'ijklmnop'.repeat(375)}` }
   test('an oversized inline tool request is still refused before anything is written, and the refusal never quotes its arguments', async () => {
     const args = { ...longReply, text: `${longReply.text} ${fakeToken(BOT_TOKEN_PREFIX, 'inline-refusal')}` }
     const result = await exchange('stub_session_call "$ALPHA_DIR" reply "$CALL_ARGS"', dispatcher({}), { CALL_ARGS: JSON.stringify(args) })
@@ -7567,11 +7567,14 @@ describe('stub covered FileChanged transport', () => {
     if (wake?.delay !== undefined) writeFileSync(join(root, 'stub-claude-watch-delay-ms'), `${wake.delay}\n`)
     const fake = join(root, 'hook.sh')
     writeFileSync(fake, `#!/bin/bash
+publish_pid() {
+  printf '%s\\n' "$2" > "$1.tmp" && mv "$1.tmp" "$1"
+}
 payload=$(cat)
 printf '%s\\n' "$payload" >> "$2/$1.jsonl"
 case "$1" in
 SessionStart)
-  ${signalControl === 'hook' ? 'printf \'%s\\n\' "$$" > "$2/sleeping-hook"; exec /bin/sleep 20' : ''}
+  ${signalControl === 'hook' ? 'publish_pid "$2/sleeping-hook" "$$"; exec /bin/sleep 20' : ''}
   ${wake?.startupTouch ? 'printf \'[agent-director: message 1 of 1]\\nstartup wake\' > "$2/body"; printf touched > "$2/wake"' : ''}
   ${wake?.route === 'matcher' ? ':' : 'printf \'{"hookSpecificOutput":{"watchPaths":["%s/wake"]}}\\n\' "$2"'} ;;
 UserPromptSubmit) cat "$2"/stub-claude-hooks.*.jsonl > "$2/at-ups" 2>/dev/null || : ;;
@@ -7584,13 +7587,13 @@ FileChanged)
   printf '%s\\n' "$PPID" > "$2/wake-parent"
   printf 'ignored stdout'
   if [[ -f "$2/stderr-descendant.sh" && ! -f "$2/wake-descendant" ]]; then
-    printf '%s\\n' "$$" > "$2/wake-blocked"
+    publish_pid "$2/wake-blocked" "$$"
     /bin/bash "$2/stderr-descendant.sh" "$2" &
-    printf '%s\\n' "$!" > "$2/wake-descendant"
+    publish_pid "$2/wake-descendant" "$!"
     exit 2
   fi
   if [[ -f "$2/block-wake" ]]; then
-    printf '%s\\n' "$$" > "$2/wake-blocked"
+    publish_pid "$2/wake-blocked" "$$"
     while [[ ! -f "$2/release-wake" ]]; do /bin/sleep 0.01; done
   fi
   if [[ -f "$2/wake-zero" ]]; then
@@ -7664,7 +7667,7 @@ esac
         expect(existsSync(debug)).toBe(false)
         f.child.stdin.write('\r')
       }
-      await f.wait(() => existsSync(debug))
+      await f.wait(() => existsSync(debug) && readFileSync(debug, 'utf8').endsWith('\n'))
       expect(readFileSync(debug, 'utf8')).toBe('Terminal capabilities: stub composer ready\n')
       const start = f.rows('SessionStart')
       expect(start).toHaveLength(1); expect(start[0].session_id).toBe(sid)
@@ -7682,13 +7685,44 @@ esac
   }), COVERED_STUB_TEST_TIMEOUT_MS)
   const exitRows = (root: string) => existsSync(join(root, 'stub-claude-exits.jsonl'))
     ? readFileSync(join(root, 'stub-claude-exits.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line)) : []
+  function readHookPid(path: string): number | undefined {
+    if (!existsSync(path)) return undefined
+    const content = readFileSync(path, 'utf8')
+    // A numeric prefix without the writer's final newline is not published.
+    if (!/^[1-9]\d*\n$/.test(content)) return undefined
+    const pid = Number(content)
+    return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined
+  }
   function cleanupBlockedWake(root: string) {
     for (const marker of ['wake-blocked', 'wake-descendant', 'sleeping-hook']) {
-      if (!existsSync(join(root, marker))) continue
-      const pid = Number(readFileSync(join(root, marker), 'utf8').trim())
+      const pid = readHookPid(join(root, marker))
+      if (pid === undefined) continue
       try { process.kill(pid, 'SIGKILL') } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error }
     }
   }
+  test('hook PID cleanup rejects unpublished or invalid files and signals a valid PID', isolated((root) => {
+    const kill = spyOn(process, 'kill').mockReturnValue(true)
+    const markers = ['wake-blocked', 'wake-descendant', 'sleeping-hook']
+    try {
+      cleanupBlockedWake(root) // Missing files are harmless too.
+      for (const content of ['', ' \t\n', '0\n', '-1\n', '1.5\n', '123', '9007199254740992\n', 'not-a-pid\n']) {
+        for (const marker of markers) writeFileSync(join(root, marker), content)
+        cleanupBlockedWake(root)
+        expect(kill).not.toHaveBeenCalled()
+      }
+      for (const marker of markers) {
+        writeFileSync(join(root, marker), '12345\n')
+        cleanupBlockedWake(root)
+        expect(kill).toHaveBeenCalledTimes(1)
+        expect(kill).toHaveBeenCalledWith(12345, 'SIGKILL')
+        kill.mockClear()
+        rmSync(join(root, marker))
+      }
+    } finally {
+      for (const marker of markers) rmSync(join(root, marker), { force: true })
+      kill.mockRestore()
+    }
+  }))
   async function waitForMainLoopRead(f: Awaited<ReturnType<typeof fixture>>) {
     // SessionStart is recorded by a foreground hook. Bash may ignore a
     // single-PID SIGINT while waiting for that hook to finish normally.
@@ -7735,18 +7769,20 @@ esac
       f.child.kill('SIGKILL'); await f.ended
       // SIGTERM targets only the stub; its deliberately long hook can outlive
       // it. Reap that known fixture child even when the regression is red.
-      if (existsSync(join(root, 'sleeping-hook'))) {
-        const pid = Number(readFileSync(join(root, 'sleeping-hook'), 'utf8').trim())
+      const pid = readHookPid(join(root, 'sleeping-hook'))
+      if (pid !== undefined) {
         try { process.kill(pid, 'SIGKILL') } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error }
       }
     }
   }), COVERED_STUB_TEST_TIMEOUT_MS)
   test.each([
-    ['covered', 'SIGTERM', 15], ['legacy', 'SIGTERM', 15],
-    ['covered', 'SIGHUP', 1], ['legacy', 'SIGHUP', 1],
-  ] as const)('R15 single-PID %s %s exits after the read alarm expires in EXIT', isolated((root, route, signal, number) => {
+    ['covered', 'SIGTERM', 0, 15], ['legacy', 'SIGTERM', 0, 15],
+    ['covered', 'SIGHUP', 0, 1], ['legacy', 'SIGHUP', 0, 1],
+    ['covered', 'SIGTERM', 0.25, 15],
+    ['covered-no-request', 'SIGTERM', 0, 15],
+  ] as const)('R15 single-PID %s %s exits after the read alarm expires in EXIT (extra hold=%d s)', isolated((root, route, signal, extraHold, number) => {
     const result = spawnSync('/usr/bin/python3', [join(import.meta.dir, 'fixtures/stub-signal-exit.py'), root,
-      join(import.meta.dir, 'integration/fixtures/stub-claude.sh'), route, signal], {
+      join(import.meta.dir, 'integration/fixtures/stub-claude.sh'), route, signal, ...(extraHold ? [String(extraHold)] : [])], {
       encoding: 'utf8', // The driver owns observation and SIGKILL cleanup; no spawn timeout.
       env: hostSafeChildEnv(root, { tools: ['bash', 'jq', 'cat', 'rm', 'mkdir', 'sed', 'sha256sum', 'date', 'stat', 'mv', 'stty'] }),
     })
@@ -8096,15 +8132,17 @@ printf 'tail\\n\\n' >&2
 `)
       writeFileSync(join(root, 'wake'), 'descendant wake')
       await f.wait(() => existsSync(join(root, 'descendant-ready')) && existsSync(join(root, 'wake-finished')))
-      const hookPid = Number(readFileSync(join(root, 'wake-blocked'), 'utf8').trim())
+      const hookPid = readHookPid(join(root, 'wake-blocked'))
+      expect(hookPid).toBeDefined()
       // The direct hook must really be gone, not merely about to exit. Its
       // descendant still owns the stderr pipe and withholds the final bytes.
       await f.wait(() => {
-        try { process.kill(hookPid, 0); return false }
+        try { process.kill(hookPid!, 0); return false }
         catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; return true }
       })
-      const descendantPid = Number(readFileSync(join(root, 'wake-descendant'), 'utf8').trim())
-      process.kill(descendantPid, 0)
+      const descendantPid = readHookPid(join(root, 'wake-descendant'))
+      expect(descendantPid).toBeDefined()
+      process.kill(descendantPid!, 0)
       appendFileSync(control, 'main-agent\n')
       await f.wait(() => consumed(1, 'main-agent'))
       // display_controls snapshots its input on entry, so this separately

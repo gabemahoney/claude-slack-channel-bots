@@ -6385,7 +6385,8 @@ describe('"conflicting labels" on a pending row: a read-pane answering GONE (or 
   ] as const)('the read-pane answering %s', async (_label, answer) => {
     const { h, p, record } = latchForRecheck(pendingLabelsRow(), { state: AGENT_DIRECTOR_PENDING_STATE, readPane: [answer.answer()] }, { sessionRestartDelay: 0, healthCheckInterval: 0 })
     const round = await recheckRound(h, p)
-    expect(round.verbs).toEqual(['get', 'readPane', 'status', 'get'])
+    // The restart checks tag provenance before its pending-step read, as main does.
+    expect(round.verbs).toEqual(['get', 'readPane', 'status', 'get', 'get'])
     expect(h.episodeNotices.slice(1)).toEqual([recoveryPost(p, record, LATCH_RECOVERY_REASON_RETRY_NOT_REFUSED)])
     expectClearedState(h, p)
     expectPendingOnlyWatch(h, p)

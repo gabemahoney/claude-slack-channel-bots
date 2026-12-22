@@ -86,6 +86,9 @@ export const ALLOWED_SYSTEM_PROMPT_MODES = ['append', 'none']
 /** Default agent-director poll interval, milliseconds. */
 export const DEFAULT_AGENT_DIRECTOR_POLL_INTERVAL_MS = 1000
 
+/** Seconds before a down persona's initial Messages waiting notice. */
+export const DEFAULT_MESSAGES_WAITING_GRACE_PERIOD = 120
+
 /** Inclusive lower bound on agent_director_poll_interval_ms. */
 export const MIN_AGENT_DIRECTOR_POLL_INTERVAL_MS = 200
 
@@ -166,6 +169,7 @@ const SHARED_TOP_LEVEL_KEYS = [
   'port',
   'session_restart_delay',
   'health_check_interval',
+  'messages_waiting_grace_period',
   'box_admin_channel',
   'exit_timeout',
   'stop_timeout',
@@ -380,7 +384,8 @@ export interface ServerSettingsInput {
   port?: number
   session_restart_delay?: number
   health_check_interval?: number
-  /** Optional Slack channel for long handover hold alerts, in addition to the persona destination. */
+  messages_waiting_grace_period?: number
+  /** Optional Slack channel for additional Handover alerts and exclusive unclean-stop Thread Memory notices. */
   box_admin_channel?: string
   exit_timeout?: number
   stop_timeout?: number
@@ -468,6 +473,7 @@ export interface ServerSettings {
   port: number
   session_restart_delay: number
   health_check_interval: number
+  messages_waiting_grace_period: number
   box_admin_channel?: string
   exit_timeout: number
   stop_timeout: number
@@ -756,6 +762,7 @@ function applyServerDefaults(input: ServerSettingsInput, configDir: string, cron
     port: input.port ?? 3100,
     session_restart_delay: input.session_restart_delay ?? 60,
     health_check_interval: input.health_check_interval ?? 120,
+    messages_waiting_grace_period: input.messages_waiting_grace_period === undefined ? DEFAULT_MESSAGES_WAITING_GRACE_PERIOD : input.messages_waiting_grace_period,
     box_admin_channel: input.box_admin_channel,
     exit_timeout: input.exit_timeout ?? 120,
     stop_timeout: input.stop_timeout ?? 30,
@@ -1109,6 +1116,9 @@ function validateServerTimingsAndModes(config: ServerSettings, style: RuleStyle)
   }
   checkNonNegative(config.session_restart_delay, 'session_restart_delay', style)
   checkNonNegative(config.health_check_interval, 'health_check_interval', style)
+  if (typeof config.messages_waiting_grace_period !== 'number' || !Number.isFinite(config.messages_waiting_grace_period) || config.messages_waiting_grace_period < 0) {
+    throw ruleError(style, 'messages_waiting_grace_period must be a finite non-negative number.')
+  }
   checkNonNegative(config.exit_timeout, 'exit_timeout', style)
   checkNonNegative(config.stop_timeout, 'stop_timeout', style)
   checkAllowedValue(config.cozempic_prescription, 'cozempic_prescription', ALLOWED_PRESCRIPTIONS, style)

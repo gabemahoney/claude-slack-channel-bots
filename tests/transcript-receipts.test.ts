@@ -3688,7 +3688,7 @@ const sites = {
     pending: ['fault:0', 'ready:0', 'receipts:75', 'progress:0'], done: ['receipts:0', 'fault:0'] },
   // The first DM and its duplicate copy precede the slice.
   ai106: { count: 2, plans: ['plain', 'plain'], audit: 'readback', dms: [['alpha', expect.stringContaining('How many DMs')]],
-    pending: ['ready:0', 'readback:0', 'ready:1', 'progress:0'], done: ['at-least-one-duplicate:0'] },
+    pending: ['ready:0', 'readback:0', 'posts:0', 'ready:1', 'progress:0'], done: ['at-least-one-duplicate:0'] },
 } as const satisfies Record<Site, { count: number; plans: readonly Plan[]; audit: string; dms: readonly unknown[]
   pending: readonly string[]; done: readonly string[] }>
 const readyPasses = (calls: readonly string[]) => calls.filter(call => call === 'ready:0').length
@@ -3714,6 +3714,10 @@ async function siteEvidence(site: Site, { duplicate = true } = {}) {
   if (site === 'ai106') {
     const first = await e.deliver()
     if (duplicate) h.duplicate(first)
+    // The receipt race runs the real posts gate with matching synthetic API
+    // evidence; absent/wrong posts are covered by real-ai-reply-posts.test.ts.
+    writeFileSync(join(h.options.stateDir, 'ai-posts.jsonl'), JSON.stringify({ event: 'api', method: 'chat.postMessage',
+      channel: 'D0ALPHA', text: JSON.stringify({ case: 'AC106', messages: 1 }) }) + '\n')
   }
   h.options.expectedCount = sites[site].count
   return e
@@ -3722,7 +3726,9 @@ type SiteEvidence = Awaited<ReturnType<typeof siteEvidence>>
 
 /** `inject` runs once, at the site's first passing `audit` after every input
  * was delivered, or with `later` at the next passing call after it other than
- * `progress` (a gate the tail itself adds); `settle` at the slice's next poll,
+ * `progress` (a gate the tail itself adds). With `later`, use the next ready
+ * audit so an intervening non-receipt posts gate cannot move the race.
+ * `settle` at the slice's next poll,
  * else after it. */
 async function raceSite(site: Site, e: SiteEvidence, race: { inject?(): Promise<void>; settle?(): Promise<void> } = {}, later = false) {
   let injected = 0, settled = false, reached = false
@@ -3739,7 +3745,7 @@ async function raceSite(site: Site, e: SiteEvidence, race: { inject?(): Promise<
       if (!reached) {
         reached = command === sites[site].audit
         if (!reached || later) return
-      } else if (command === 'progress') return
+      } else if (command === 'progress' || (later && command !== 'ready')) return
       injected++
       await race.inject?.()
     },
@@ -3789,7 +3795,7 @@ test('ai106 tail also awaits a reply reminder accepted after its own passing del
   const { result, injected, final } = await raceSite('ai106', e, siteReminder(e), true)
   expect(injected).toBe(1)
   // The duplicate case's receipt audit is pending, so the wait re-polls once.
-  const calls = ['ready:0', 'readback:0', 'ready:0', 'at-least-one-duplicate:75', 'progress:0', 'ready:0', 'at-least-one-duplicate:0']
+  const calls = ['ready:0', 'readback:0', 'posts:0', 'ready:0', 'at-least-one-duplicate:75', 'progress:0', 'ready:0', 'at-least-one-duplicate:0']
   expect(result).toMatchObject({ code: 0, signal: null, stderr: '', polls: 1, ready: readyPasses(calls), calls, errors: casePending(e).err })
   expect(final).toMatchObject({ ok: true, audit: { items: 2, reminders: 1, duplicates: 1 } })
 })

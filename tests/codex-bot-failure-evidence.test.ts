@@ -1930,7 +1930,7 @@ describe('Test 78 standard failure event before a failed login handoff', () => {
     const facts: any = { row: null, rollout: null }, raw = { state: 'working', instance_id: 'own', agent: 'codex', cwd: '/private/work',
       labels: { tag_prompt: '1' }, relay_mode: 'on', session_id: 'own-session', jsonl_path: LEAK_SENTINEL, notes: LEAK_SENTINEL }
     const known = (patch: object) => Object.assign(facts, patch)
-    const readRow = evaluate(`${variable('row')}; return row`, { ad: async () => raw, instance: 'own', work: '/private/work',
+    const readRow = evaluate(`${variable('row')}; return row`, { observeAd: async () => raw, instance: 'own', work: '/private/work',
       rememberFacts: known, snapshot: failureSnapshot, proof })
     await readRow()
     const bytes = Buffer.from(jsonLines([sessionHeader, response({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: LEAK_SENTINEL }] })]))

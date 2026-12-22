@@ -9,7 +9,8 @@ import { QUEUE_COMPACT_INTERVAL_MS, isDeliveryStallItem } from '../src/delivery-
 import { DELIVERY_STUCK_AFTER_MS } from '../src/delivery-constants.ts'
 import { personaInstanceId, renderPersonaRef } from '../src/persona-identity.ts'
 import { formatPersonaNotice } from '../src/persona-notifier.ts'
-import { buildThreadMemoryChangedWhileStoppedNotice, buildThreadMemoryNotSavedNotice, buildThreadMemoryRecoveredNotice } from '../src/thread-memory-reports.ts'
+import { buildThreadMemoryChangedWhileStoppedLine, buildThreadMemoryNotSavedNotice, buildThreadMemoryRecoveredNotice } from '../src/thread-memory-reports.ts'
+import { THREAD_MEMORY_CHANGED_WHILE_STOPPED } from '../src/persona-diagnostics.ts'
 import { buildOperatorAssignment } from '../src/reload-request.ts'
 import { assertNoLeak, writtenFile } from './test-helpers/credentials.ts'
 import { makeEngineHarness, type EngineHarness } from './test-helpers/delivery-engine.ts'
@@ -60,17 +61,25 @@ afterEach(async () => {
 
 function expectReports(run: ReloadRun, expected: Record<string, ExpectedReport[]>) {
   expectedReports.set(run, expected)
-  let total = 0
+  let total = 0, uncleanTotal = 0
+  const uncleanPrefix = `[slack] ${THREAD_MEMORY_CHANGED_WHILE_STOPPED}:`
+  const uncleanLines = run.logs.filter(line => line.startsWith(uncleanPrefix))
   for (const persona of run.serverConfig()!.personas) {
     const ref = renderPersonaRef(persona.name, persona.key)
-    const texts = (expected[persona.key] ?? []).map(report => {
+    const expectedUncleanLines: string[] = []
+    const texts = (expected[persona.key] ?? []).flatMap(report => {
       if (typeof report !== 'string' && report.kind === 'message-not-saved') return buildMessageNotSavedNotice(ref, report.sender)
       if (typeof report !== 'string' && report.kind === 'stuck') return buildDeliveryStuckNotice(
         ref, persona.key, report.count, report.ageMs, 'stalled', 1, false, undefined,
         { ts: report.ts, stallMs: report.stallMs, reason: { kind: 'wait', engine: 'state' } })
       const kind = typeof report === 'string' ? report : report.kind
       const channels = typeof report === 'string' ? [channel, neighbor] : report.channels
-      if (kind === 'unclean') return buildThreadMemoryChangedWhileStoppedNotice(ref, channels, 'unclean')
+      if (kind === 'unclean') {
+        // These join-recovery fixtures leave box_admin_channel unset, so
+        // restart reports are log-only; other notices retain their DM/order.
+        expectedUncleanLines.push(buildThreadMemoryChangedWhileStoppedLine(persona.key, channels, 'unclean-stop', 'unclean'))
+        return []
+      }
       if (kind === 'recovered') return buildThreadMemoryRecoveredNotice(ref, channels)
       const failure = run.threadMemoryEvents.find(e => e.type === 'append-failed' && e.key === persona.key)
       if (failure?.type !== 'append-failed') throw new Error('expected injected join append failure')
@@ -79,9 +88,12 @@ function expectReports(run: ReloadRun, expected: Record<string, ExpectedReport[]
     })
     const posts = texts.map(text => ({ channel: stubOpenedDmId('U0OPERATOR'), text: formatPersonaNotice(persona, text), metadata: SERVER_POST_METADATA }))
     expect(run.stub(persona.name).calls.postMessage).toEqual(posts)
+    expect(uncleanLines.filter(line => line.startsWith(`${uncleanPrefix} persona=${persona.key} `))).toEqual(expectedUncleanLines)
     total += posts.length
+    uncleanTotal += expectedUncleanLines.length
   }
   expect(run.slackPosts()).toHaveLength(total)
+  expect(uncleanLines).toHaveLength(uncleanTotal)
 }
 
 function options(extra: ReloadRunOptions = {}): ReloadRunOptions {

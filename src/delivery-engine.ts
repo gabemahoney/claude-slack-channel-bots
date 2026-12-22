@@ -129,6 +129,8 @@ export interface DeliveryEngines {
   running(key: string): boolean
   snapshot(key: string): DeliveryPolicyKnowledge | undefined
   status(key: string): DeliveryStatus | undefined
+  /** Read-only facts with the same item identity as waiting/poll events. */
+  reportingStatus(key: string): DeliveryStatus | undefined
 }
 // A key's fresh reads are spent only when the budget also covers the key:
 // a read whose key is then refused fills the window that the key waits on.
@@ -1513,6 +1515,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
         textFor: pair => parts[pair[0]] === undefined ? pair : items.get(pair[0])?.fixed?.parts[pair[1] - 1] ?? pair }
     },
     status: key => { const s = states.get(key); return s ? status(key, s) : undefined },
+    reportingStatus: key => { const s = states.get(key); return s ? stallStatus(key, s) : undefined },
   }
   // Quiescence suppresses new recovery/reporting, never authoritative launch
   // revocation. The durable sent history stays open for restart recovery.

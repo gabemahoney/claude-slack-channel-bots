@@ -142,7 +142,7 @@ import {
   type AdVerb,
 } from './ad-error-class.ts'
 import { PHASE1_RUNBOOK_DOC, PHASE1_RUNBOOK_SECTION_TITLE } from './ad-version-gate.ts'
-import { ErrSystemInstallDisappeared } from './agent-director-errors.ts'
+import { ErrStoreBusy, ErrSystemInstallDisappeared } from './agent-director-errors.ts'
 import { describeThrownValue, renderLogMessageText } from './persona-connection-errors.ts'
 import { escapeSlackControlCharacters } from './slack-text-escape.ts'
 import {
@@ -343,6 +343,8 @@ export interface OutageDetectionOptions {
    * outcome is never tried again and stands at once.
    */
   readonly deferUnavailableReport?: boolean
+  /** The opted-in logical get reports only its final native busy rejection. */
+  readonly deferStoreBusyReport?: boolean
 }
 
 /** A stopped caller must neither raise nor clear outages, nor report its error. */
@@ -368,6 +370,9 @@ function armsNothingPersonaConfigured(armsNothing: NonNullable<OutageDetectionOp
 // ---------------------------------------------------------------------------
 
 let deps: OutageStateDeps | undefined
+
+/** Delivery keeps its own read budget even when it calls a recovery helper. */
+export function isDeliveryAdRead(key: string): boolean { return deps?.deliveryScope?.current(key) !== undefined }
 const entries = new Map<string, PersonaEntry>()
 
 // ---------------------------------------------------------------------------
@@ -933,7 +938,8 @@ export async function withOutageDetection<T>(
     }
     // a deferred try's UNAVAILABLE is reported once, by its
     // caller, only when it is the outcome that stands.
-    const deferred = options?.deferUnavailableReport === true && errorClass === AD_ERROR_CLASS_UNAVAILABLE
+    const deferred = (options?.deferUnavailableReport === true && errorClass === AD_ERROR_CLASS_UNAVAILABLE) ||
+      (options?.deferStoreBusyReport === true && isAdErrorInstance(err, ErrStoreBusy))
     if (armsNothing === undefined && !deferred) reportAgentDirectorError(key, err, call)
     if (isTmuxTouchingCall(call) && errorClass === AD_ERROR_CLASS_GONE) {
       // GONE from a tmux-touching call is tmux answering. Its

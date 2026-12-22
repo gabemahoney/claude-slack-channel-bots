@@ -485,7 +485,7 @@ pending_post() {
     slack_stub_history_fault "${LABEL[p]}" history hang "channel=${OP_CHANNEL}" times=100000
     OP_MARK="$(slack_post_mark)"
     OP_TEXT="$(scenario_text "post-${case_name}")"
-    OP_CALL="$(stub_session_submit "${WORK[p]}" reply "$(jq -cn --arg c "${OP_CHANNEL}" --arg t "${OP_TEXT}" '{chat_id:$c,text:$t}')")"
+    OP_CALL="$(stub_session_submit "${WORK[p]}" reply "$(jq -cn --arg c "${OP_CHANNEL}" --arg t "${OP_TEXT}" '{chat_id:$c,reply_in:"channel",text:$t}')")"
     wait_until 30 'lost post fault not reached' has_record_after "${OP_MARK}" fault "label=${LABEL[p]}" method=chat.postMessage outcome=lost
     rows="$(record_after "${OP_MARK}" fault "label=${LABEL[p]}" method=chat.postMessage outcome=lost)"
     jq -e --argjson performed "${performed}" 'length==1 and .[0].performed==$performed' <<< "${rows}" > /dev/null || fail 'ambiguous lost post evidence'

@@ -22,10 +22,10 @@
  * (step 2), whatever its `liveness_note` (a note alone fails
  * nothing): pass, and the `read-pane` follows;
  *   - a `read-pane` answering a pane, GONE or `ErrSpawnNotFound`: pass;
- *   - UNAVAILABLE (timeouts included), from either call: retry;
+ *   - UNAVAILABLE (timeouts included) or ErrStoreBusy, from either call: retry;
  *   - CONFIG (`ErrConfigMalformed`), from either call: fail at once, naming
  *     the config file;
- *   - CONFLICT, UNUSABLE NAME, ENVIRONMENT or UNCLASSIFIED, from either call:
+ *   - CONFLICT, UNUSABLE NAME, ENVIRONMENT or other UNCLASSIFIED, from either call:
  *     fail, with no retry.
  *
  * At a `get` every other class (GONE, a STATE name other than
@@ -40,7 +40,7 @@
  * Recognition is by class through `src/ad-error-class.ts` (`classifyAdError`,
  * `isAdErrorInstance`), never by an error's name or a message text.
  *
- * A call that answers UNAVAILABLE is made at most {@link PRECHECK_TRIES}
+ * A call that answers UNAVAILABLE or ErrStoreBusy is made at most {@link PRECHECK_TRIES}
  * times, {@link PRECHECK_TRY_SPACING_MS} apart, on the CLI's injected clock
  * (`CliDeps.sleep`), then counts as a failure; only that call is repeated.
  *
@@ -64,8 +64,10 @@
  * {@link stateReadVerdictOf} decides the teardown's own `get` before the
  * pause and each `status` in the poll: a finished
  * row (`ended`, `missing`) or no row (`ErrSpawnNotFound`, by class) ends the
- * persona's teardown as stopped; any other state is live and goes on; any
- * other error fails the persona at once with its class, with no retry.
+ * persona's teardown as stopped; any other state is live and goes on.
+ * ErrStoreBusy retries the initial get within PRECHECK_TRIES calls; in the
+ * poll it supplies no answer and the existing schedule/window continues.
+ * Every other error fails at once with its class, with no retry.
  *
  * {@link pauseVerdictOf} decides each `pause` answer on a live row by class
  * (every answer through `classifyAdError`):
@@ -185,7 +187,8 @@ import {
   type AdErrorClass,
 } from './ad-error-class.ts'
 import { AD_CONFIG_FILE_DISPLAY_NAME } from './ad-config-file.ts'
-import { ERR_INTERNAL_NAME, ErrSpawnNotFound } from './agent-director-errors.ts'
+import { AD_CALL_TRIES, AD_CALL_TRY_SPACING_MS } from './ad-call-tries.ts'
+import { ERR_INTERNAL_NAME, ErrSpawnNotFound, ErrStoreBusy } from './agent-director-errors.ts'
 import {
   KILL_OUTCOME_KILLED,
   KILL_OUTCOME_NOT_KILLED,
@@ -256,17 +259,17 @@ export { AD_CONFIG_FILE_DISPLAY_NAME }
 
 /**
  * Most calls the precheck makes of one `get` or `read-pane` that answers
- * UNAVAILABLE (step 3); also the most `pause` calls of one
- * persona's teardown and the most `list` calls of `clean_restart`'s
+ * UNAVAILABLE or ErrStoreBusy (step 3); also the most initial teardown `get`
+ * calls on ErrStoreBusy, `pause` calls and `list` calls of `clean_restart`'s
  * answer check.
  */
-export const PRECHECK_TRIES = 3
+export const PRECHECK_TRIES = AD_CALL_TRIES
 
 /**
- * The wait between two tries of one precheck call, of one teardown's `pause`
+ * The wait between two tries of one precheck call, of one teardown's initial `get` or `pause`
  * and of `clean_restart`'s answer check, on the CLI's injected clock.
  */
-export const PRECHECK_TRY_SPACING_MS = 2_000
+export const PRECHECK_TRY_SPACING_MS = AD_CALL_TRY_SPACING_MS
 
 // ---------------------------------------------------------------------------
 // Answers
@@ -320,7 +323,7 @@ export type PrecheckAnswer = PrecheckGetAnswer | PrecheckPaneAnswer | PrecheckEr
 export const PRECHECK_VERDICT_SKIP = 'skip'
 /** A `get` of a live row (the `read-pane` follows), or a `read-pane` that passes the persona. */
 export const PRECHECK_VERDICT_PASS = 'pass'
-/** UNAVAILABLE: the same call is made again, up to {@link PRECHECK_TRIES} calls in all. */
+/** UNAVAILABLE or ErrStoreBusy: the same call is made again, up to {@link PRECHECK_TRIES} calls in all. */
 export const PRECHECK_VERDICT_RETRY = 'retry'
 /** The persona fails, with no retry. */
 export const PRECHECK_VERDICT_FAIL = 'fail'
@@ -382,7 +385,7 @@ function getErrorVerdict(error: unknown): PrecheckVerdict {
   if (isAdErrorInstance(error, ErrSpawnNotFound)) return VERDICT_SKIP
   const { errorClass } = classifyAdError(error)
   const description = describeReportedAdFailure(error)
-  if (errorClass === AD_ERROR_CLASS_UNAVAILABLE) return { kind: PRECHECK_VERDICT_RETRY, errorClass, description }
+  if (errorClass === AD_ERROR_CLASS_UNAVAILABLE || isAdErrorInstance(error, ErrStoreBusy)) return { kind: PRECHECK_VERDICT_RETRY, errorClass, description }
   if (errorClass === AD_ERROR_CLASS_CONFIG) return configVerdict(description)
   return { kind: PRECHECK_VERDICT_FAIL, errorClass: reportedClassOf(errorClass), description }
 }
@@ -394,6 +397,9 @@ function getErrorVerdict(error: unknown): PrecheckVerdict {
 function readPaneErrorVerdict(error: unknown): PrecheckVerdict {
   const failure = paneReadFailureOf(error)
   const description = describeReportedAdFailure(error)
+  if (isAdErrorInstance(error, ErrStoreBusy)) {
+    return { kind: PRECHECK_VERDICT_RETRY, errorClass: AD_ERROR_CLASS_UNCLASSIFIED, description }
+  }
   switch (failure.kind) {
     case PANE_READ_GONE:
     case PANE_READ_ABSENT:
@@ -596,17 +602,17 @@ export interface TeardownStateRow {
   readonly launch_started_at?: string | null
 }
 
-/** A `status` read that answered: the row, or null for no row (`ErrSpawnNotFound`). */
+/** A teardown `get` or `status` read that answered: the row, or null for no row (`ErrSpawnNotFound`). */
 export interface StateReadRowAnswer {
   readonly row: TeardownStateRow | null
 }
 
-/** A `status` read that threw or rejected: the value as thrown. */
+/** A teardown `get` or `status` read that threw or rejected: the value as thrown. */
 export interface StateReadErrorAnswer {
   readonly error: unknown
 }
 
-/** One answer to one of the teardown's `status` reads. */
+/** One answer to a teardown `get` or `status` read. */
 export type StateReadAnswer = StateReadRowAnswer | StateReadErrorAnswer
 
 /** No row (`ErrSpawnNotFound`): the persona is stopped. */
@@ -615,7 +621,9 @@ export const STATE_READ_VERDICT_ABSENT = 'absent'
 export const STATE_READ_VERDICT_FINISHED = 'finished'
 /** A row in any other state, one CSCB does not know included: the teardown goes on. */
 export const STATE_READ_VERDICT_LIVE = 'live'
-/** Any other error: the persona's teardown fails at once, with no retry. */
+/** ErrStoreBusy: retry the initial get, or continue the poll within its existing window. */
+export const STATE_READ_VERDICT_BUSY = 'busy'
+/** Every other error: the persona's teardown fails at once, with no retry. */
 export const STATE_READ_VERDICT_FAIL = 'fail'
 
 /** The verdict over a read that found no row. */
@@ -634,21 +642,27 @@ export interface StateReadFailVerdict extends TeardownErrorReport {
   readonly kind: typeof STATE_READ_VERDICT_FAIL
 }
 
+/** A transient store read failure, retaining its report if the initial-get tries run out. */
+export interface StateReadBusyVerdict extends TeardownErrorReport {
+  readonly kind: typeof STATE_READ_VERDICT_BUSY
+}
+
 /** The verdict over one of the teardown's `status` reads. */
-export type StateReadVerdict = StateReadAbsentVerdict | StateReadRowVerdict | StateReadFailVerdict
+export type StateReadVerdict = StateReadAbsentVerdict | StateReadRowVerdict | StateReadFailVerdict | StateReadBusyVerdict
 
 const STATE_READ_ABSENT: StateReadAbsentVerdict = Object.freeze({ kind: STATE_READ_VERDICT_ABSENT })
 
 /**
- * The verdict over one of the teardown's own `status` reads, the read before
+ * The verdict over one of the teardown's own row reads, the get before
  * the pause and each read of the poll: no row
  * (`ErrSpawnNotFound`, by class) is absent; a finished row is finished; any
- * other state is live; any other error fails at once with its class, a
+ * other state is live; ErrStoreBusy is busy; every other error fails with its class, a
  * CONFIG answer naming the config file. Pure; never throws.
  */
 export function stateReadVerdictOf(answer: StateReadAnswer): StateReadVerdict {
   if ('error' in answer) {
     if (isAdErrorInstance(answer.error, ErrSpawnNotFound)) return STATE_READ_ABSENT
+    if (isAdErrorInstance(answer.error, ErrStoreBusy)) return { kind: STATE_READ_VERDICT_BUSY, ...teardownErrorReportOf(answer.error) }
     return { kind: STATE_READ_VERDICT_FAIL, ...teardownErrorReportOf(answer.error) }
   }
   if (answer.row === null) return STATE_READ_ABSENT
@@ -912,7 +926,7 @@ export function precheckBoundMs(callTimeoutMs: number): number {
  * call taking `callTimeoutMs`. Personas are torn down in parallel, so this
  * also bounds the teardown of a persona set. Pure; never throws.
  *
- *   the state read                     1 call
+ *   the state read                     PRECHECK_TRIES calls, PRECHECK_TRY_SPACING_MS apart
  *   the pause                          PRECHECK_TRIES calls, PRECHECK_TRY_SPACING_MS apart
  *   the poll                           exit_timeout, then its last `status` call
  *   the kill                           KILL_RETRY_TRIES calls, KILL_RETRY_SPACING_MS apart,
@@ -924,7 +938,7 @@ export function precheckBoundMs(callTimeoutMs: number): number {
  */
 export function teardownBoundMs(exitTimeoutSeconds: number, callTimeoutMs: number): number {
   const call = callBoundMs(callTimeoutMs)
-  const stateRead = call
+  const stateRead = triesBoundMs(PRECHECK_TRIES, PRECHECK_TRY_SPACING_MS, call, 0)
   const pause = triesBoundMs(PRECHECK_TRIES, PRECHECK_TRY_SPACING_MS, call, 0)
   const poll = exitTimeoutMsOf(exitTimeoutSeconds) + call
   const kill = triesBoundMs(KILL_RETRY_TRIES, KILL_RETRY_SPACING_MS, call, 1)

@@ -1928,7 +1928,7 @@ Pass: both prompts were pending at once, each at its own persona's destination u
 ## Part 8: Retained message
 
 This check verifies replacement for a message to a
-down persona stays durably queued. One fixed *Messages waiting* notice
+down persona stays durably queued. After the default 2-minute grace, one fixed *Messages waiting* notice
 goes to the persona's permission-prompt destination under its identity,
 without the message body. No receipt reaction or delivery is reported before
 transcript confirmation. Recovery must deliver the original retained item.
@@ -1980,7 +1980,7 @@ Steps:
 
 4. Record where the log ends again: `MARK2=$(mark)`.
 5. As the operator, in coordination, post "@CSCB Test A waiting-message check waiting-marker-7Q3Z, reply with the word back." Record the original message's `<TS>` immediately and keep `MARK2` for recovery. Send no replacement message.
-6. Wait two minutes, watching A-home and coordination. Then read the correlated metadata and the queue:
+6. Confirm that `messages_waiting_grace_period` is absent or `120` in the applied configuration. Watch A-home and coordination: no *Messages waiting* notice may appear during the first 30 seconds. After two minutes, poll A-home for up to 30 more seconds for the one notice; its grace begins when the server observes the waiting work, not at the Slack post timestamp. Then read the correlated metadata and the queue:
 
    ```sh
    since "$MARK2" | grep -E 'message-(received|delivered): persona="persona_a" ' | grep -F 'source=slack chat_id="<COORDINATION_CHANNEL_ID>" ts="<TS>" sender_id="<OPERATOR_USER_ID>"'
@@ -2009,9 +2009,19 @@ Expected:
 - The notice contains neither `waiting-marker-7Q3Z` nor any message-body words, and does not @-mention the sender.
 - Coordination gets no post from A, B, C or the server, including threaded posts. The original message has no `eyes` reaction from A before recovery.
 
-A second waiting notice, a notice in coordination, message text in the
+A second waiting notice, an early notice, a notice in coordination, message text in the
 notice, or a premature receipt reaction fails this check. Keep the original
 queue item and its identity for teardown even if an assertion fails.
+
+For the additional grace acceptance legs, repeat this retained-item procedure
+with a new original message each time. First recover A within the default
+2-minute grace and verify that the original is delivered with no waiting
+notice, including after the former deadline. Then confirm
+`messages_waiting_grace_period: 0` and restart the server: the downed A must
+post its one notice on the first delivery observation. Recover that original
+too. Save the original grace value or absence and restore it by confirmed
+change and server restart, along with the restart delay in teardown. Keep the
+same destination, identity, queue and receipt checks for each leg.
 
 Teardown for this check (operator step on the test host), run whatever the result:
 

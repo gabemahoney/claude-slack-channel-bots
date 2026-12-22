@@ -38,7 +38,7 @@ exception is `hgx`, which takes a value only as an argument (see
   `docker/Dockerfile.test.base`, `v0.21.2`).
 
   Check the base with
-  `bun scripts/safe-docker-inspect.ts docker image inspect cscb-ci-base:v20`.
+  `bun scripts/safe-docker-inspect.ts docker image inspect cscb-ci-base:v21`.
   If confirmed missing, run `/ci` once with `CSCB_AD_SRC_DIR` set (see
   [the base build procedure](../docker/README.md#how-the-base-gets-the-release)).
   Stop on an inspection error without falling back to raw inspection.
@@ -59,7 +59,7 @@ exception is `hgx`, which takes a value only as an argument (see
   sign-in in your terminal before running. Never transfer a login from
   another host.
 
-  The runner rebuilds `cscb-ci-live:v2` from `cscb-ci-base:v20`. As `testuser`,
+  The runner rebuilds `cscb-ci-live:v2` from `cscb-ci-base:v21`. As `testuser`,
   the build requires the launch PATH to select `/usr/local/bin/codex` and
   [verifies the native 0.179.0 package](../docker/README.md#what-the-base-holds),
   including the resolved `/opt/codex/0.179.0/bin/codex` and its companions.

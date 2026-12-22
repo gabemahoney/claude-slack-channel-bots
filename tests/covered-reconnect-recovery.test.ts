@@ -3070,8 +3070,8 @@ describe('covered reconnect resume preparation', () => {
       expect(h.stub.calls.pauseCalls).toEqual([{ instance_id: original.instance_id, only_if_waiting: true }])
       expect(fixture.row).toEqual({ ...original, state: 'ended' })
       const before = callCounts(h)
-      // Restart liveness, adapter upgrade/status checks, then the covered path.
-      expect(before).toEqual({ statusCalls: 2, getCalls: 4, pauseCalls: 1, resumeCalls: 1 })
+      // The recovery upgrade read precedes the adapter's own upgrade/status checks and the covered path.
+      expect(before).toEqual({ statusCalls: 2, getCalls: 5, pauseCalls: 1, resumeCalls: 1 })
       h.latchSet.setLaunchStartNotRecorded(key, latchRowStateRead('pending'))
       expect(h.stops).toEqual([{ key, reason: UNAVAILABLE_RETRY_STOP_LATCHED }])
       expect(h.latchRecheck.isArmed(key)).toBe(true)

@@ -190,7 +190,7 @@ test('file host authorizes the fixed HTTPS path without retaining a bearer or fi
 function uploadFixture() {
   const channel = 'C0CODEX78', thread = '1.000001', filePath = '/private/fixture.txt'
   return { sha256: digest(FILE_BYTES), bytes: Buffer.byteLength(FILE_BYTES), label: 'codex78', channel, thread, filePath, since: 1000, until: 2000,
-    reply: { name: 'reply', arguments: JSON.stringify({ chat_id: channel, thread_ts: thread, files: [filePath], text: 'UPLOAD78-DONE' }),
+    reply: { name: 'reply', arguments: JSON.stringify({ chat_id: channel, reply_in: 'thread', thread_ts: thread, files: [filePath], text: 'UPLOAD78-DONE' }),
       at: 1100, resultAt: 1800, output: { content: [] } },
     uploads: [{ event: 'upload', file_id: 'F78UPLOAD', byte_count: Buffer.byteLength(FILE_BYTES), sha256: digest(FILE_BYTES), ts: new Date(1200).toISOString() }],
     completions: [{ event: 'api', method: 'files.completeUploadExternal', answer: 'ok', file_ids: ['F78UPLOAD'], label: 'codex78', channel, thread_ts: thread, ts: new Date(1400).toISOString() }] }
@@ -207,9 +207,12 @@ test('file share requires exact persona, destination, file and own native turn',
     refused(() => verifyUpload(bad)); refused(() => verifyOutputPopulation(bad.completions, expected))
   }
   refused(() => verifyUpload({ ...f, completions: [...f.completions, { ...f.completions[0], channel: 'C0PEER78' }] }))
+  const args = JSON.parse(f.reply.arguments)
   for (const change of [{ at: 900 }, { resultAt: 1300 }, { output: { content: [], isError: true } },
-    { arguments: JSON.stringify({ chat_id: 'C0PEER78', thread_ts: f.thread, files: [f.filePath], text: 'UPLOAD78-DONE' }) },
-    { arguments: JSON.stringify({ chat_id: f.channel, thread_ts: f.thread, files: ['/other/fixture.txt'], text: 'UPLOAD78-DONE' }) }]) {
+    { arguments: JSON.stringify({ ...args, reply_in: undefined }) },
+    { arguments: JSON.stringify({ ...args, reply_in: 'channel' }) },
+    { arguments: JSON.stringify({ ...args, chat_id: 'C0PEER78' }) },
+    { arguments: JSON.stringify({ ...args, files: ['/other/fixture.txt'] }) }]) {
     refused(() => verifyUpload({ ...f, reply: { ...f.reply, ...change } }))
   }
   assertNoLeak({ f, expected })

@@ -2936,7 +2936,7 @@ describe('routing, posting scope and destinations follow the new values from the
       { chat_id: EXTRA_CHANNEL, via: 'receive_all' },
     ])
     expect(await deliverTo(run, 'bravo', makeChannelMessage({ channel: OTHER_CHANNEL }))).toEqual([])
-    const allowedBefore = await run.callTool('bravo', 'reply', { chat_id: EXTRA_CHANNEL, text: 'to the old channel' })
+    const allowedBefore = await run.callTool('bravo', 'reply', { reply_in: 'channel', chat_id: EXTRA_CHANNEL, text: 'to the old channel' })
     expect(allowedBefore.isError).toBe(false)
 
     await applyConfig(run, [alpha!, h.persona('bravo', { channels: [{ id: own, delivery: 'all' }, { id: EXTRA_CHANNEL, delivery: 'off' }, { id: OTHER_CHANNEL, delivery: 'all' }] })])
@@ -2955,9 +2955,9 @@ describe('routing, posting scope and destinations follow the new values from the
     // The explicitly off choice is retained, so it is a known channel that delivers nothing.
     expect(run.controller.applied()!.config.personas.find(p => p.key === h.key('bravo'))!.channels).toContainEqual({ id: EXTRA_CHANNEL, delivery: 'off' })
 
-    const refused = await run.callTool('bravo', 'reply', { chat_id: EXTRA_CHANNEL, text: 'to the removed channel' })
+    const refused = await run.callTool('bravo', 'reply', { reply_in: 'channel', chat_id: EXTRA_CHANNEL, text: 'to the removed channel' })
     expectRefused(refused, 'bravo', EXTRA_CHANNEL)
-    const posted = await run.callTool('bravo', 'reply', { chat_id: OTHER_CHANNEL, text: 'to the added channel' })
+    const posted = await run.callTool('bravo', 'reply', { reply_in: 'channel', chat_id: OTHER_CHANNEL, text: 'to the added channel' })
     expect(posted.isError).toBe(false)
     // The only posts since the apply: the one reply, in the added channel, on bravo's client.
     expect(callsSince(run, 'bravo', bravoCalls).filter((c) => c.startsWith('chat.postMessage'))).toEqual([
@@ -3091,7 +3091,7 @@ describe('routing, posting scope and destinations follow the new values from the
     const dm = makeDm().channel as string
     expect(await deliverTo(run, 'bravo', makeDm())).toEqual([{ chat_id: dm, via: 'dm' }])
     // Before: the tools (the MCP server built now) may reply in the DM.
-    const allowedBefore = await run.callTool('bravo', 'reply', { chat_id: dm, text: 'in the DM, DMs on' })
+    const allowedBefore = await run.callTool('bravo', 'reply', { reply_in: 'channel', chat_id: dm, text: 'in the DM, DMs on' })
     expect(allowedBefore.isError).toBe(false)
 
     await applyConfig(run, [personas[0]!, h.persona('bravo', { dm: { enabled: false, contact: CONTACT } })])
@@ -3102,8 +3102,8 @@ describe('routing, posting scope and destinations follow the new values from the
     const dropped = run.since(cp).logs.filter((l) => l.startsWith(`[slack] ${PERSONA_DM_DROPPED}: `))
     expect(dropped).toHaveLength(1)
     expect(dropped[0]).toContain(renderPersonaRef('bravo', h.key('bravo')))
-    const toDm = await run.callTool('bravo', 'reply', { chat_id: dm, text: 'in the DM' })
-    const toUser = await run.callTool('bravo', 'reply', { chat_id: CONTACT, text: 'to the contact' })
+    const toDm = await run.callTool('bravo', 'reply', { reply_in: 'channel', chat_id: dm, text: 'in the DM' })
+    const toUser = await run.callTool('bravo', 'reply', { reply_in: 'channel', chat_id: CONTACT, text: 'to the contact' })
     expectRefused(toDm, 'bravo', dm)
     expectRefused(toUser, 'bravo', CONTACT)
     // No Slack call on bravo's client since the apply: no open, no post.
@@ -6426,7 +6426,7 @@ describe('a confirmed reaction change keeps every instance, and the new reaction
     expect(run.stub('alpha').calls.reactionsAdd.map((c) => c.name)).not.toContain(DEFAULT_ACK_REACTION)
 
     // Alpha's first reply removes what is showing: the Delivered Reaction, or with Off the Queued Reaction.
-    const reply = await run.callTool('alpha', 'reply', { chat_id: ownChannel('alpha'), message_id: ts, text: 'answer' })
+    const reply = await run.callTool('alpha', 'reply', { reply_in: 'channel', chat_id: ownChannel('alpha'), message_id: ts, text: 'answer' })
     expect(reply.isError).toBe(false)
     await until(() => stubReactionsOn(run, 'alpha', ts).length > atDelivery.length)
     await run.acksSettled()
@@ -6736,7 +6736,8 @@ describe('a confirmed prompt change reaches the next Launch through the launch p
 })
 
 describe('a changed server-wide setting is recorded and takes effect at the next server start (the server-wide row)', () => {
-  test.each<{ setting: 'port' | 'reply_chunk_limit'; before: number; after: number }>([
+  test.each<{ setting: 'port' | 'reply_chunk_limit' | 'messages_waiting_grace_period'; before: number; after: number }>([
+    { setting: 'messages_waiting_grace_period', before: 120, after: 0 },
     { setting: 'port', before: 3101, after: 3102 },
     { setting: 'reply_chunk_limit', before: 3000, after: 1200 },
   ])('$setting changed is listed in the preview; confirmed, it makes no lifecycle call, is recorded, counts as an effective change, and the running server keeps its start-time value until a fresh start over the same directories runs the new one', async ({ setting, before, after }) => {
@@ -7512,6 +7513,10 @@ describe('at apply: no credential value in any log line, error, notice, tool res
 })
 
 describe('delivery and Joined Threads survive destination changes', () => {
+  // Measured scheduler median: 234–271 ms. A host stall reached 4.9 s in job
+  // j20261220003107-ba6696. This is a host-stall backstop, not the case's cost:
+  // 20 s leaves over 3× margin above that stall plus the case's work.
+  const DESTINATION_CHANGE_CASE_TIMEOUT_MS = 20_000
   test.each((['strict', 'open'] as const).flatMap(mode =>
     (['off', 'mentions', 'all', 'thread_hybrid'] as const).map(delivery => ({ mode, delivery }))))(
     '$mode / $delivery keeps choices, stamps and joins through confirmed destinations and mode switches', async ({ mode, delivery }) => {
@@ -7629,7 +7634,7 @@ describe('delivery and Joined Threads survive destination changes', () => {
     ])
     await assertUnchanged()
     expectNoPostNoLeak(run)
-  })
+  }, DESTINATION_CHANGE_CASE_TIMEOUT_MS)
 })
 
 describe('durable queues across confirmed persona changes', () => {
@@ -7711,7 +7716,7 @@ describe('durable queues across confirmed persona changes', () => {
     await confirmTransition([])
     expect(authority.choice('alpha', shared)).toBe('off')
     const tools = [
-      ['reply', (channel: string) => ({ chat_id: channel, text: 'ordinary' })],
+      ['reply', (channel: string) => ({ reply_in: 'channel', chat_id: channel, text: 'ordinary' })],
       ['react', (channel: string) => ({ chat_id: channel, message_id: mention.ts, emoji: 'eyes' })],
       ['edit_message', (channel: string) => ({ chat_id: channel, message_id: mention.ts, text: 'ordinary' })],
       ['fetch_messages', (channel: string) => ({ channel })],

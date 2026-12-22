@@ -406,7 +406,7 @@ received() {
 reply() {
     local step="$1" dir="$2" label="$3" channel="$4" ts="$5" text args line
     text="${TEST_NAME} reply to ${ts}"
-    args="$(jq -c -n --arg c "${channel}" --arg t "${text}" --arg m "${ts}" '{chat_id: $c, text: $t, message_id: $m}')"
+    args="$(jq -c -n --arg c "${channel}" --arg t "${text}" --arg m "${ts}" '{chat_id: $c, reply_in: "channel", text: $t, message_id: $m}')"
     line="$(stub_session_call "${dir}" "${REPLY_TOOL}" "${args}")"
     if jq -e 'has("error")' <<< "${line}" > /dev/null; then
         fail "${step}: ${label}'s reply ended without a tool result: $(jq -r '.error' <<< "${line}")"

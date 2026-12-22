@@ -1,4 +1,6 @@
 import { expect, test } from 'bun:test'
+import * as readRetry from './integration/fixtures/ad-read-retry.ts'
+import { AgentDirectorError } from '../src/agent-director-errors.ts'
 import { readFileSync } from 'node:fs'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
@@ -31,7 +33,7 @@ async function reconnectFiles(shape: 'interleaved-connect' | 'no-connect' | 'lat
   const clock = createFakeClock({ start: 4000 })
   let connected = shape === 'later-connect', sleeps = 0
   const context = {
-    ...lifecycle, join, constants: { O_WRONLY: 0, O_CREAT: 0, O_TRUNC: 0, O_NONBLOCK: 0, O_NOFOLLOW: 0 },
+    ...readRetry, AgentDirectorError, ...lifecycle, join, constants: { O_WRONLY: 0, O_CREAT: 0, O_TRUNC: 0, O_NONBLOCK: 0, O_NOFOLLOW: 0 },
     scratchPath: (_root: string, name: string) => name, textHash: () => 'hash', appendControl() {},
     realpathSync: (name: string) => name, captureLiveLife: () => ({ pid: connected ? 20 : 10, tmux_session_id: 'launch' }),
     pidAlive: () => true, readFileSync: () => '123 (inert) S 20',
@@ -96,7 +98,9 @@ function fixture(options: { errors?: unknown[]; reread?: Record<string, unknown>
   let row: any = { instance_id: 'cscb_p', session_id: 'same-session', state: 'waiting',
     permission_requests: [], unproven_requests: [] }
   let captures = 0
+  const clock = createFakeClock()
   const context = {
+    ...readRetry, Date: { now: clock.now }, Bun: { sleep: (ms: number) => clock.advance(ms) },
     logs, sends, journal, reads, exitCode: 0,
     AgentDirectorError: options.constructorMissing ? undefined : errGeneric('get', 'ErrStoreBusy').constructor,
     submissionUnconfirmedFactsOf,
@@ -126,7 +130,7 @@ function fixture(options: { errors?: unknown[]; reread?: Record<string, unknown>
   const declarations = ast.statements.filter((n): n is ts.FunctionDeclaration => ts.isFunctionDeclaration(n))
     .filter(n => names.includes(n.name!.text)).map(n => n.getText(ast)).join('\n')
   const outer = ast.statements.find((n): n is ts.TryStatement => ts.isTryStatement(n))!
-  const code = `const { AgentDirectorError, submissionUnconfirmedFactsOf, existsSync, captureLiveLife,
+  const code = `const { readReceiptRow, isStoreBusyEnvelope, Date, Bun, AgentDirectorError, submissionUnconfirmedFactsOf, existsSync, captureLiveLife,
       writeNoticeEvidence, barrierFacts } = context;
     let failureFacts = {}, failureStep = 'notice control', failureState = 'waiting';
     ${declarations}
@@ -315,6 +319,7 @@ async function startup(fault: StartupFault, command = 'notice-end', image = true
       resolve() { loads.push('resolve'); if (fault === 'resolve' || fault === 'any-package') throw Error(canary); return 'inert:ad' },
       async load(name: string) {
         loads.push(name)
+        if (name === './ad-read-retry.ts') return readRetry
         if (name.startsWith('./')) return {} // Local fixture functions are never called in these startup cases.
         if (fault === 'any-package') throw Error(canary)
         if (name === 'inert:ad') {

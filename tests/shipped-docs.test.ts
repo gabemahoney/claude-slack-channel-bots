@@ -3235,6 +3235,17 @@ function threadAudienceProblems(text: string): string[] {
 }
 
 describe('exported thread reason wording', () => {
+  test.each([
+    ['MCP instructions', (): string => MCP_INSTRUCTIONS],
+    ['tag description', (): string => TAG_DESCRIPTION],
+    ['persona example', (): string => readRepoFile('skills/EXAMPLE_CLAUDE.md')],
+    ['reply reference', (): string => operatorText('docs/bots.md')],
+  ] as const)('%s requires choosing a reply place and explains both values', (_name, read) => {
+    const text = read()
+    for (const term of ['reply_in', 'channel', 'thread', 'thread_ts', 'DM', 'files']) expect(text).toContain(term)
+    expect(text).not.toMatch(/thread_ts when it has one|thread_ts` when it arrived|in `?thread_ts`? if given|otherwise in a thread under the first text message/)
+  })
+
   const surfaces = [['MCP instructions', MCP_INSTRUCTIONS], ['tag description', TAG_DESCRIPTION]] as const
   const meaning = /a reply in a thread the bot is in/i
 
@@ -11680,6 +11691,12 @@ describe('shipped delivery and MCP guidance', () => {
   )
   test.each([...MESSAGES_WAITING_STATES])('Messages waiting includes the state %s', state => {
     expect(requiredSection(delivery(), '### Messages waiting', DEBUG_SKILL_FILE)).toContain(state)
+  })
+  test('Messages waiting documents its startup grace, immediate holds and zero opt-out', () => {
+    const section = requiredSection(delivery(), '### Messages waiting', DEBUG_SKILL_FILE)
+    for (const text of ['messages_waiting_grace_period', '120 seconds', '2 minutes', '`0`', 'server restart', 'latched', 'held on invalid flags', 'held after a failed kill']) expect(section.toLowerCase()).toContain(text.toLowerCase())
+    expect(readRepoFile(SERVER_SETTINGS_DOC)).toContain('| `messages_waiting_grace_period` | number | `120` |')
+    expect(skill()).toContain('messages_waiting_grace_period must be a finite non-negative number.')
   })
 
   test('MCP guidance keeps accepted messages while disconnected and omits stream recovery', () => {

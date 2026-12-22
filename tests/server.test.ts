@@ -5135,7 +5135,7 @@ describe('native reconnect mapping (b.a4b)', () => {
     let settled = false
     const dispose = new AbortController()
     const original = client.callTool({ name, arguments: name === 'reply'
-      ? { chat_id: SHARED_CHANNEL_IDS.primary, text: label }
+      ? { reply_in: 'channel', chat_id: SHARED_CHANNEL_IDS.primary, text: label }
       : deliveryAttempt(label, SHARED_CHANNEL_IDS.primary, 'mentions') }, undefined, { signal: signal ?? dispose.signal })
     originalCalls.push(original)
     void original.then(result => { settled = true; results.push(result) }, error => {

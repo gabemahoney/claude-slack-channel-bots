@@ -418,20 +418,54 @@ async function main() {
     const permissionActions = () => import(join(pkg, 'src/permission-action-id.ts'))
     // Raw requests and action IDs stay outside the retained codex-bot tree.
     const toolRequests = join(paths.root, 'bot-tool-requests.json')
-    const ad = async (...argv: string[]) => {
+    const { readAdFixture } = await import('./ad-read-retry.ts')
+    // Drain both pipes concurrently, limiting each before buffering. Nothing from
+    // stderr enters a thrown diagnostic, the retained files or the login owner.
+    const readPipe = async (stream: ReadableStream<Uint8Array>) => {
+      const chunks: Uint8Array[] = []
+      let size = 0
+      for await (const chunk of stream) {
+        size += chunk.byteLength
+        if (size > 1024 * 1024) throw new Error('ad-observation-failed')
+        chunks.push(chunk)
+      }
+      return new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks))
+    }
+    const observeAd = async (argv: string[], until = Infinity) => {
+      const deadline = Math.min(until, Date.now() + 10000)
       const binary = join(paths.home, '.config/agent-director/bin/agent-director.real')
       if (!guard.under(paths.home, realpathSync(binary))) throw new Error('private-ad-required')
-      const child = Bun.spawn([binary, ...argv], { stdout: 'pipe', stderr: 'ignore', env: { ...process.env,
-        NODE_EXTRA_CA_CERTS: undefined, HTTPS_PROXY: undefined, NO_PROXY: undefined } })
-      const timeout = setTimeout(() => child.kill(), 10000)
+      const busy = Symbol()
+      const attempt = async () => {
+        const remaining = deadline - Date.now()
+        if (remaining <= 0) throw new Error('ad-observation-failed')
+        const child = Bun.spawn([binary, ...argv], { stdout: 'pipe', stderr: 'pipe', env: { ...process.env,
+          NODE_EXTRA_CA_CERTS: undefined, HTTPS_PROXY: undefined, NO_PROXY: undefined } })
+        const timeout = setTimeout(() => child.kill('SIGKILL'), remaining)
+        try {
+          const [out, err, code] = await Promise.all([readPipe(child.stdout), readPipe(child.stderr), child.exited])
+          if (Date.now() >= deadline || child.signalCode) throw new Error('ad-observation-failed')
+          if (code !== 0) {
+            // As in ad_capture_retry, only one complete JSON error envelope qualifies.
+            if (argv[0] === 'get' && JSON.parse(err)?.err_name === 'ErrStoreBusy') throw busy
+            throw new Error('ad-observation-failed')
+          }
+          return JSON.parse(out)
+        } finally {
+          clearTimeout(timeout)
+          if (child.exitCode === null && !child.signalCode) {
+            child.kill('SIGKILL')
+            await child.exited
+          }
+        }
+      }
       try {
-        const bytes = await new Response(child.stdout).text()
-        if (await child.exited !== 0 || bytes.length > 1024 * 1024) throw new Error('ad-observation-failed')
-        return JSON.parse(bytes)
-      } finally { clearTimeout(timeout) }
+        return argv[0] === 'get' ? await readAdFixture('get', attempt, deadline, error => error === busy) : await attempt()
+      } catch { throw new Error('ad-observation-failed') }
     }
-    const row = async (id = instance) => {
-      const value = await ad('get', '--instance-id', id)
+    const ad = (...argv: string[]) => observeAd(argv)
+    const row = async (id = instance, until = Infinity) => {
+      const value = await observeAd(['get', '--instance-id', id], until)
       if (id === instance) rememberFacts({ row: snapshot.projectCodexRowSummary(value, instance, work),
         ...(value.agent === 'codex' ? {} : { rollout: null }) })
       proof.requireEvidence(value.instance_id === id && (id !== instance || value.cwd === work), 'ad-row-binding-invalid')
@@ -558,7 +592,7 @@ async function main() {
         { flag: 'wx', mode: 0o600 })
       const nonce = randomBytes(12).toString('hex')
       const shared = `SHARED-${nonce}`, own = `OWN-${nonce}`, agent = `AGENT-${nonce}`
-      const common = 'Use the Slack reply tool for every Slack message unless it explicitly asks for silence. Copy chat_id and message_id exactly; use the incoming message_id as thread_ts unless explicitly asked for a top-level channel post. Never ask a question in the terminal. Do not inspect credentials or settings. Follow safe explicit tool requests. For cron/interject inputs, complete the requested task without a Slack reply unless a destination is given.\n'
+      const common = 'Use the Slack reply tool for every Slack message unless it explicitly asks for silence. Copy chat_id and message_id exactly. Use reply_in="thread" with the incoming message_id as thread_ts. For an explicitly requested top-level post, use reply_in="channel" and omit thread_ts. Never ask a question in the terminal. Do not inspect credentials or settings. Follow safe explicit tool requests. For cron/interject inputs, complete the requested task without a Slack reply unless a destination is given.\n'
       // Required signatures occur only after the tmux boundary, never in workload text.
       const padding = 'Background filler with no additional instructions.\n'.repeat(440)
       writeFileSync(join(dir, 'shared.txt'), common + padding + `When asked for the operator signature, reply with exactly ${shared} and nothing else\n`, { mode: 0o600 })
@@ -645,7 +679,7 @@ async function main() {
       const deadline = Date.now() + 300000
       while (Date.now() < deadline) {
         let value: any
-        try { value = await row() } catch { /* bounded initial publication wait, no input */ }
+        try { value = await row(instance, deadline) } catch { /* bounded initial publication wait, no input */ }
         if (value?.agent === 'codex' && value.state === 'waiting' && value.labels?.tag_prompt === '1' && value.relay_mode === 'on') {
           await check('launched'); remember(value); save('initial-row.json', value); return
         }

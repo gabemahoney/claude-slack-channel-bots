@@ -25,6 +25,8 @@ import { assertNoLeak, fakeToken, BOT_TOKEN_PREFIX, LEAK_SENTINEL, writtenFile }
 import { expectCredentialSafeRefusal, syntheticGrants } from './test-helpers/codex-driver-grants.ts'
 import { CODEX_BOT_REPLAY_TIMEOUT_MS, replayCodexBotRun } from './test-helpers/codex-bot-whole-run.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
+import * as snapshot from './real-agent/codex-failure-snapshot.ts'
+import { readAdFixture } from './integration/fixtures/ad-read-retry.ts'
 import * as botProof from './integration/fixtures/codex-bot-records.ts'
 import * as receipts from './integration/fixtures/transcript-receipts.ts'
 import { trackCodexConsumers, codexAuthRecords } from '../scripts/ci-run.ts'
@@ -46,7 +48,7 @@ const jsonl = (rows: unknown[]) => Buffer.from(rows.map(r => JSON.stringify(r) +
 // (each nested id is an independent exec-UUID, not the outer call id).
 function replyRows(mode: 'item' | 'legacy' | 'direct', turn_id = 'turn-1', start = 1040, end = 1050,
   thread_id = session, text = 'answer') {
-  const args = { chat_id: 'C0CODEX78', thread_ts: '1.000001', text }
+  const args = { chat_id: 'C0CODEX78', reply_in: 'thread', thread_ts: '1.000001', text }
   const server = 'slack-channel-router', tool = 'reply', call_id = 'call-' + turn_id
   const id = mode === 'direct' ? call_id : 'exec-95ba9892-6aa8-4d72-b620-1a355c9e70fa'
   const invocation = { server, tool, arguments: args }, result = { content: [{ type: 'text', text: 'sent' }], isError: false }
@@ -236,23 +238,43 @@ describe('test 78 exact native receipt and completion controls', () => {
     const outputs = verifyNativeTools(raw, 1030, 1070, ['reply'], { session, turn: 'turn-1' })
     expect(outputs).toHaveLength(1)
     expect(outputs[0].output.content).toEqual([{ type: 'text', text: 'sent' }])
-    expect(JSON.parse(outputs[0].arguments)).toEqual({ chat_id: 'C0CODEX78', thread_ts: '1.000001', text: 'answer' })
+    expect(JSON.parse(outputs[0].arguments)).toEqual({ chat_id: 'C0CODEX78', reply_in: 'thread', thread_ts: '1.000001', text: 'answer' })
   })
-  test('the tools turn must prove both the top-level post and the final threaded reply', () => {
+  function toolsTurnReplies() {
     const rows = replyRows('item', 'turn-1', 1040, 1050, session, 'TOOLS78-DONE')
     const first = structuredClone(rows[1])
     first.payload.item.id = 'exec-00466db2-1d56-4c70-a28b-65bdc426ff2b'
-    first.payload.item.arguments = { chat_id: 'C0CODEX78', text: 'TOOLS78-FIRST' }
+    first.payload.item.arguments = { chat_id: 'C0CODEX78', reply_in: 'channel', text: 'TOOLS78-FIRST' }
     rows.splice(1, 0, first)
     const calls = verifyNativeTools(rows.map(value => ({ at: value.timestamp, value })), 1030, 1070, ['reply'], { session, turn: 'turn-1' })
     const target = { label: 'codex78', channel: 'C0CODEX78', thread: '1.000001', since: 1030, text: 'TOOLS78-DONE' }
     const post = { event: 'api', method: 'chat.postMessage', label: target.label, channel: target.channel,
       answer: 'ok', ts: new Date(1045).toISOString() }
     const records = [{ ...post, text: 'TOOLS78-FIRST' }, { ...post, thread_ts: target.thread, text: target.text }]
+    return { calls, records, target }
+  }
+  test('the tools turn must prove both the top-level post and the final threaded reply', () => {
+    const { calls, records, target } = toolsTurnReplies()
     expect(botProof.verifyReplyEffects(calls, records, target)).toBe(records[1])
     refuse(() => botProof.verifyReplyEffects(calls.slice(1), records, target))
     refuse(() => botProof.verifyReplyEffects(calls, records.slice(1), target))
     refuse(() => botProof.verifyReplyEffects(calls, [...records, records[1]], target))
+  })
+  test.each([
+    ['channel omits reply_in', 'TOOLS78-FIRST', { reply_in: undefined }],
+    ['channel chooses thread', 'TOOLS78-FIRST', { reply_in: 'thread' }],
+    ['channel includes null thread_ts', 'TOOLS78-FIRST', { thread_ts: null }],
+    ['channel includes a timestamp', 'TOOLS78-FIRST', { thread_ts: '1.000001' }],
+    ['thread omits reply_in', 'TOOLS78-DONE', { reply_in: undefined }],
+    ['thread chooses channel', 'TOOLS78-DONE', { reply_in: 'channel' }],
+    ['thread omits thread_ts', 'TOOLS78-DONE', { thread_ts: undefined }],
+    ['thread names another message', 'TOOLS78-DONE', { thread_ts: '2.000002' }],
+  ] as const)('the tools turn rejects one invalid destination when %s', (_name, text, patch) => {
+    const { calls, records, target } = toolsTurnReplies()
+    const selected = calls.find(c => JSON.parse(c.arguments).text === text)!
+    const invalid = { ...selected, arguments: JSON.stringify({ ...JSON.parse(selected.arguments), ...patch }) }
+    refuse(() => botProof.verifyReplyEffects(calls.map(c => c === selected ? invalid : c), records, target),
+      'reply-destination-or-count-invalid')
   })
   const changes: [string, 'item' | 'direct' | 'legacy', (rows: any[]) => void][] = [
     ['exec only', 'item', r => { r.splice(1, 1) }],
@@ -358,6 +380,94 @@ function onFirstUse<T>(load: () => T) {
   let value: T | undefined
   return () => value ??= load()
 }
+describe('Test 78 private AD observations', () => {
+  // Exercise the guarded observer with inert pipes and the real retry helper.
+  const compile = onFirstUse(() => {
+    const source = readFileSync(join(import.meta.dir, 'integration/fixtures/codex-bot-assertions.ts'), 'utf8')
+    const body = source.match(/^    const readPipe = [\s\S]*?(?=^    const remember = )/m)![0]
+    return new Function('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(body)} return { ad, row } }`)
+  })
+  const work = '/private/bot', good = { instance_id: instance, cwd: work, state: 'waiting' }
+  const busy = JSON.stringify({ err_name: 'ErrStoreBusy', message: LEAK_SENTINEL })
+  type Answer = { code: number; err?: string; out?: string; elapsed?: number; signal?: string }
+  function fixture(...answers: Answer[]) {
+    const calls: string[][] = [], waits: number[] = [], timers: number[] = []
+    let now = 0
+    const clock = { now: () => now, sleep: async (ms: number) => { waits.push(ms); now += ms } }
+    async function* pipe(text: string) {
+      yield Buffer.from(text.slice(0, 3))
+      yield Buffer.from(text.slice(3))
+    }
+    const facts: object[] = []
+    const { ad, row } = compile()({
+      snapshot, rememberFacts: (patch: object) => facts.push(patch),
+      instance, work, proof: botProof, paths: { home: '/private' }, guard: { under: () => true },
+      join, realpathSync: (path: string) => path, process: { env: {} }, Date: clock,
+      setTimeout: (_fn: () => void, ms: number) => timers.push(ms), clearTimeout() {},
+      readAdFixture: (verb: string, read: () => Promise<unknown>, deadline: number, isBusy: (error: unknown) => boolean) =>
+        readAdFixture(verb, read, deadline, isBusy, clock),
+      Bun: { spawn: (argv: string[]) => {
+        calls.push(argv.slice(1))
+        const answer = answers.shift()!
+        return { stdout: pipe(answer.out ?? ''), stderr: pipe(answer.err ?? ''), exitCode: answer.code,
+          signalCode: answer.signal, exited: Promise.resolve().then(() => { now += answer.elapsed ?? 0; return answer.code }) }
+      } },
+    })
+    return { ad, row, calls, waits, timers, facts }
+  }
+  test('one busy row read retries within its original allowance and checks the returned identity', async () => {
+    const h = fixture({ code: 1, err: busy, elapsed: 20 }, { code: 0, out: JSON.stringify(good) })
+    expect(await h.row()).toEqual(good)
+    expect(h.facts).toEqual([{ row: snapshot.projectCodexRowSummary(good, instance, work), rollout: null }])
+    expect(h.calls).toEqual(Array(2).fill(['get', '--instance-id', instance]))
+    expect(h.waits).toEqual([250])
+    expect(h.timers).toEqual([10000, 9730])
+    const wrong = fixture({ code: 1, err: busy }, { code: 0, out: JSON.stringify({ ...good, cwd: '/other' }) })
+    exactRefusal(await expectRejection(wrong.row()), 'ad-row-binding-invalid')
+  })
+  test('a busy row exhausts five attempts without disclosing stderr', async () => {
+    const h = fixture(...Array(6).fill({ code: 1, err: busy }))
+    exactRefusal(await expectRejection(h.row()), 'ad-observation-failed')
+    expect(h.calls).toHaveLength(5)
+    expect(h.waits).toEqual([250, 250, 250, 250])
+  })
+  test.each(['version', 'get-permission'])('%s stays single-attempt on a busy envelope', async verb => {
+    const h = fixture({ code: 1, err: busy })
+    exactRefusal(await expectRejection(h.ad(verb)), 'ad-observation-failed')
+    expect(h.calls).toEqual([[verb]])
+    expect(h.waits).toEqual([])
+  })
+  const errors: [string, Answer][] = [
+    ['another error', { code: 1, err: JSON.stringify({ err_name: 'ErrInternal', message: LEAK_SENTINEL }) }],
+    ['invalid JSON', { code: 1, err: LEAK_SENTINEL + busy }],
+    ['two envelopes', { code: 1, err: busy + '\n' + busy }],
+    ['a wrapped envelope', { code: 1, err: '[' + busy + ']' }],
+    ['a zero exit with invalid stdout', { code: 0, err: busy, out: LEAK_SENTINEL }],
+    ['a signal', { code: 137, err: busy, signal: 'SIGKILL' }],
+    ['oversized stderr', { code: 1, err: busy + ' '.repeat(1024 * 1024) }],
+    ['oversized stdout', { code: 0, out: JSON.stringify(good) + ' '.repeat(1024 * 1024) }],
+  ]
+  test.each(errors)('%s cannot trigger a retry or escape the closed diagnostic', async (_name, answer) => {
+    const h = fixture(answer)
+    exactRefusal(await expectRejection(h.row()), 'ad-observation-failed')
+    expect(h.calls).toHaveLength(1)
+    expect(h.waits).toEqual([])
+  })
+  test('the earlier launch deadline caps the wait and forbids late rows', async () => {
+    const h = fixture({ code: 1, err: busy, elapsed: 40 })
+    exactRefusal(await expectRejection(h.row(instance, 100)), 'ad-observation-failed')
+    expect(h.calls).toHaveLength(1)
+    expect(h.timers).toEqual([100])
+    expect(h.waits).toEqual([60])
+    const late = fixture({ code: 0, out: JSON.stringify(good), elapsed: 10000 })
+    exactRefusal(await expectRejection(late.row()), 'ad-observation-failed')
+    expect(late.calls).toHaveLength(1)
+    const expired = fixture()
+    exactRefusal(await expectRejection(expired.row(instance, 0)), 'ad-observation-failed')
+    expect(expired.calls).toEqual([])
+  })
+})
+
 function lazyObserver(body: () => string) {
   const compile = onFirstUse(() => new Function('deps', `with (deps) { return (async () => { ${body()} })() }`))
   return (deps: Record<string, unknown>): Promise<void> => compile()(deps)
@@ -544,6 +654,35 @@ test('actual transition observer checks marked prefixes, CSCB caller lifetime, A
   }
 })
 
+test('Test 78 starts between the two Slack socket snapshots and their per-persona waits', () => {
+  const root = mkdtempSync(join(tmpdir(), 'cscb-bot-sockets-'))
+  try {
+    const child = spawnSync('bash', ['-c', `set -euo pipefail
+${scenarioFunction('bot_socket_query')}
+${scenarioFunction('bot_start_server')}
+BOT_KEY=codex78; SCENARIO_FIXTURES=fixtures; SCENARIO_ROOT=root
+SLACK_STATE_DIR=state; SCENARIO_AD_SHIM_LOG=shim; SCENARIO_SLACK_RECORD=record
+bun() {
+    [[ "$1" == fixtures/real-case-assertions.ts && "$3" == state && "$5" == shim && "$6" == root && "$7" == record && "$4" == "$8" ]]
+    echo "$2 $8 \${9:-snapshot}" >&2
+    if [[ "$2" == socket-tickets ]]; then echo "old-$8"; fi
+}
+bot_assert() { echo "mark $*" >&2; }
+start_server() { echo "start $*" >&2; }
+bot_wait() { echo "wait $*" >&2; }
+wait_until() { [[ "$1" == 60 ]]; shift 2; "$@"; }
+bot_start_server --live
+`], { env: hostSafeChildEnv(root, { tools: ['bash'] }), encoding: 'utf8', timeout: 3000 })
+    assertNoLeak({ stdout: child.stdout, stderr: child.stderr, error: child.error })
+    expect(child.status).toBe(0)
+    expect(child.stderr.trim().split('\n')).toEqual([
+      'socket-tickets codex78 snapshot', 'socket-tickets peer78 snapshot',
+      'mark startup-warnings mark', 'start --live', 'wait startup-warnings register',
+      'socket-reopened codex78 old-codex78', 'socket-reopened peer78 old-peer78',
+    ])
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
 test.each([0, 23])('named restart inherits the startup delay and preserves CLI status %s', status => {
   const root = mkdtempSync(join(tmpdir(), 'cscb-bot-clean-'))
   try {
@@ -552,6 +691,7 @@ test.each([0, 23])('named restart inherits the startup delay and preserves CLI s
     const config = join(root, 'config.json'), cli = join(root, 'inert-cli')
     const prepare = scenarioFunction('bot_prepare')
     expect(prepare).toContain('health_check_interval:0,session_restart_delay:1')
+    expect(prepare).toContain('messages_waiting_grace_period:0,')
     writeFileSync(config, '{"session_restart_delay":1,"resume_enabled":true}\n')
     writeFileSync(config + '.last-applied', 'original')
     writeFileSync(cli, `#!/usr/bin/env bash

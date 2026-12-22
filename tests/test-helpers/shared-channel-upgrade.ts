@@ -403,6 +403,7 @@ export const UPGRADE_REFUSED_SETTINGS: Readonly<Record<string, string>> = {
   personas: 'the case sets the personas',
   channel_mode: 'the case sets the channel mode',
   box_admin_channel: '0.18.0 does not support it',
+  messages_waiting_grace_period: '0.18.0 does not support it',
   allow_invited_channels: 'it has been removed',
   invited: 'it has been removed',
   claude_director_poll_interval_ms: 'it has been removed (renamed agent_director_poll_interval_ms)',

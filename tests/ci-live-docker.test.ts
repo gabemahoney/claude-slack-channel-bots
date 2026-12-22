@@ -4051,14 +4051,14 @@ describe('the /ci images (source audit)', () => {
     ])
   }
 
-  test('b.bvq: every FROM consumer is discovered, including candidate, and uses v20', () => {
+  test('b.bvq: every FROM consumer is discovered, including candidate, and uses v21', () => {
     const files = discoverBaseConsumers()
     expect([...files.keys()].sort()).toEqual(FROM_CONSUMERS)
     expect(consumerProblems(files)).toEqual([])
-    expect(BASE_IMAGE).toBe('cscb-ci-base:v20')
+    expect(BASE_IMAGE).toBe('cscb-ci-base:v21')
   })
 
-  test('b.jjf: current base builders and live diagnostics agree on v20', () => {
+  test('b.jjf: current base builders and live diagnostics agree on v21', () => {
     for (const file of [CI_BASE_BUILD_STEP, 'scripts/real-agent-matrix.ts', 'ci-live/lib/docker.ts', 'docker/Dockerfile.live']) {
       const tags = repoFile(file).match(/cscb-ci-base:v[0-9]+/g) ?? []
       expect(tags.length, file).toBeGreaterThan(0)
@@ -4072,7 +4072,7 @@ describe('the /ci images (source audit)', () => {
     expect(consumerProblems(files)).toContain('unlisted base consumer: docker/Dockerfile.unlisted')
   })
 
-  test.each(['v9', 'v10', 'v11', 'v12', 'v13', 'v14', 'v15', 'v16', 'v17', 'v18', previousBaseTag().split(':')[1]])('b.bvq: an obsolete %s FROM is refused', tag => {
+  test.each(['v9', 'v10', 'v11', 'v12', 'v13', 'v14', 'v15', 'v16', 'v17', 'v18', 'v19', previousBaseTag().split(':')[1]])('b.bvq: an obsolete %s FROM is refused', tag => {
     const file = FROM_CONSUMERS[0]!
     expect(consumerProblems(new Map([[file, `FROM cscb-ci-base:${tag}\n`]]))).toContain(`${file}: cscb-ci-base:${tag}`)
   })

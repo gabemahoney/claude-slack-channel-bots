@@ -1050,9 +1050,87 @@ t14_upgrade_fixture_reported() {
     [[ "${state}" == waiting || "${state}" == working || "${state}" == ask_user || "${state}" == check_permission ]]
 }
 
+# A missing recovery tick is acceptable only for the same stable P episode,
+# after every possible producer finished and a final complete snapshot.
+t14_p_evidence_ready() {
+    local step="$1" from_ms="$2" callers="$3" pass n row stamp
+    for pass in 1 2; do
+        T14_P_TICKS="$(ad_pending_mark_ticks "${P_ID}" "${from_ms}")" || exit 1
+        n="$(jq -s 'length' <<< "${T14_P_TICKS}")" || exit 1
+        (( n <= 1 )) || fail "${step}: duplicate P recovery ticks"
+        if (( n )); then
+            jq -e --arg id "${P_ID}" --arg session "${P_SESSION}" '
+                .instance_id == $id and
+                .prior_state == "pending" and .new_state == "missing" and
+                (.source == "ad_recovery" or .source == "ad_find_missing") and
+                (if .reconciliation_reason == "tmux_name_held" then
+                    .tmux_session_name == $session
+                elif .reconciliation_reason == "tmux_absent" then
+                    ((has("tmux_session_name") | not) or .tmux_session_name == $session)
+                else false end)
+            ' <<< "${T14_P_TICKS}" > /dev/null || fail "${step}: contradictory P recovery tick"
+            stamp="$(ad_mark_time_ms "$(jq -r '.ts' <<< "${T14_P_TICKS}")")" || exit 1
+            (( stamp >= from_ms && stamp <= $(_scenario_now_ms) )) || fail "${step}: P recovery tick outside the start window"
+            return 0
+        fi
+        (( pass == 1 )) || return 0
+        row="$(ad_store_peek "${P_ID}")" || exit 1
+        jq -e --argjson seed "${T14_P_SEED_ROW}" '
+            .state == "missing" and (.launch_started_at // null) == null and (.launch_token // null) == null and
+            [.instance_id, .tmux_session_name, (.session_id // ""), .cwd, .labels] ==
+            ($seed | [.instance_id, .tmux_session_name, (.session_id // ""), .cwd, .labels])
+        ' <<< "${row}" > /dev/null || fail "${step}: P's seeded no-launch episode changed"
+        ad_mark_producers_finished "${callers}" || return 1
+    done
+}
+
+# The passive missing observation precedes the verifier get. Confirmations
+# identify the store mark; a present tick adds its original caller check.
+t14_p_marked() {
+    local step="$1" row passive from_ms observed_ms cut pos time parent verb role cli ended proof
+    from_ms="$(awk -v t="${MARK_TIME}" 'BEGIN { printf "%.0f", int(t * 1000) }')"
+    passive="$(ad_store_peek "${P_ID}")" || exit 1
+    observed_ms="$(_scenario_now_ms)"
+    cut="$(ad_shim_mark)"
+    jq -e --arg id "${P_ID}" --arg session "${P_SESSION}" --argjson seed "${T14_P_SEED_ROW}" '
+        .instance_id == $id and .tmux_session_name == $session and .state == "missing" and
+        (.launch_started_at // null) == null and (.launch_token // null) == null and
+        $seed.state == "pending" and ($seed.launch_started_at // null) == null and
+        [.instance_id, .tmux_session_name, (.session_id // ""), .cwd, .labels] ==
+        ($seed | [.instance_id, .tmux_session_name, (.session_id // ""), .cwd, .labels])
+    ' <<< "${passive}" > /dev/null || fail "${step}: passive P mark belongs to another no-launch episode"
+    ad_capture get --instance-id "${P_ID}"
+    (( AD_RC == 0 )) || fail "${step}: P's verifier get failed"
+    row="$(cat "${AD_OUT}")"
+    jq -e --arg id "${P_ID}" --arg session "${P_SESSION}" --argjson seed "${T14_P_SEED_ROW}" '
+        .instance_id == $id and .tmux_session_name == $session and .state == "missing" and
+        (.launch_started_at // null) == null and
+        [.instance_id, .tmux_session_name, (.session_id // ""), .cwd, .labels] ==
+        ($seed | [.instance_id, .tmux_session_name, (.session_id // ""), .cwd, .labels]) and
+        .confirmations.state.status == "confirmed" and .confirmations.state.source == "tmux" and
+        .confirmations.state.reason == null and (.confirmations.state | has("reason") and has("confirmed_at"))
+    ' <<< "${row}" > /dev/null || fail "${step}: no confirmed tmux missing mark of the seeded P row"
+    T14_P_MARK_MS="$(ad_mark_time_ms "$(jq -r '.confirmations.state.confirmed_at' <<< "${row}")")" || exit 1
+    (( T14_P_MARK_MS >= from_ms && T14_P_MARK_MS <= observed_ms )) || fail "${step}: confirmed P mark outside the start window"
+    T14_P_MARK_CALLERS="$(ad_confirmed_mark_callers "${row}" pending "${MARK_AD}" "${cut}")" \
+        || fail "${step}: no unambiguous caller could have made P's confirmed mark"
+    while IFS=$'\t' read -r pos time parent verb role cli ended; do
+        [[ "${role}" == cscb ]] || fail "${step}: a candidate marking call at shim line ${pos} (${verb}) is not CSCB's"
+    done <<< "${T14_P_MARK_CALLERS}"
+    wait_until "${ROW_WAIT_S}" "${step}: P's recovery tick is unavailable while a possible producer is still running" \
+        t14_p_evidence_ready "${step}" "${from_ms}" "${T14_P_MARK_CALLERS}"
+    if [[ -n "${T14_P_TICKS}" ]]; then
+        proof="$(ad_mark_caller "${T14_P_TICKS}" "${MARK_AD}" - "${cut}")" \
+            || fail "${step}: no caller could have made P's corroborating tick"
+        while IFS=$'\t' read -r pos time parent verb role; do
+            [[ "${role}" == cscb ]] || fail "${step}: a tick candidate at shim line ${pos} (${verb}) is not CSCB's"
+        done <<< "${proof}"
+    fi
+}
+
 leg_upgrade_sweep() {
     local step="upgrade start sweep" ua_state id m n before kills entry_head alert expected prefix body
-    local ids sid pane head tail p_row tick caller pos time verb role latch_case latch_op reuse_calls
+    local ids sid pane head tail p_row latch_case latch_op reuse_calls
 
     for id in "${UA_ID}" "${UB_ID}" "${Q_ID}"; do
         wait_until "${ROW_WAIT_S}" "${step}: rebuilt ${id} did not report in" t14_upgrade_fixture_reported "${id}"
@@ -1065,6 +1143,7 @@ leg_upgrade_sweep() {
         p_row="$(ad_store_peek "${P_ID}")" || exit 1
         jq -e '.state == "pending" and ((.launch_started_at // "") == "")' <<< "${p_row}" > /dev/null 2>&1 \
             || fail "${step}: after the migration the store does not hold ${P_ID} pending with no launch start: ${p_row}"
+        T14_P_SEED_ROW="${p_row}"
     else
         ad_capture status --instance-id "${P_ID}"
         [[ "${AD_RC}" == 0 ]] && jq -e '.state == "pending" and ((.launch_started_at // "") == "")' "${AD_OUT}" > /dev/null \
@@ -1140,8 +1219,8 @@ leg_upgrade_sweep() {
 
     # P latched from its own listed row; no CSCB kill of P's row; its one
     # launch-start-not-recorded post at its destination. From 0.18.0 the
-    # start sweep's read checks P's row and marks it missing (a CSCB call,
-    # `ad_mark_caller`): no launch-start latch/notice, but P's reuse spawn
+    # start sweep's read checks P's row and marks it missing (confirmed store
+    # evidence, with a corroborating tick when retained): no launch-start latch/notice, but P's reuse spawn
     # meets its old session and latches as leftover with a CONFLICT notice.
     t14_value expected startSweepLatchedFromOwnRowLine.launch-start-not-recorded "${P_NAME}" "${P_ID}"
     n="$(t14_count_after "${SLACK_STATE_DIR}/server.log" "${MARK_LOG}" "${expected}")"
@@ -1149,12 +1228,7 @@ leg_upgrade_sweep() {
     t14_value body launchStartNotRecordedNoticeText "${P_KEY}"
     if ad_release_at_least 0.18.0; then
         [[ "${n}" == 0 ]] || fail "${step}: ${n} line(s) of ${P_NAME} latched from its own listed row, not none"
-        tick="$(ad_missing_tick "${P_ID}" "$(awk -v t="${MARK_TIME}" 'BEGIN { printf "%.0f", int(t * 1000) }')")" \
-            || fail "${step}: no ad.find_missing.tick record marked ${P_ID} missing after the mark"
-        caller="$(ad_mark_caller "${tick}" "${MARK_AD}")" || fail "${step}: no agent-director call after the mark could have made it: ${tick}"
-        while IFS=$'\t' read -r pos time _ verb role; do
-            [[ "${role}" == cscb ]] || fail "${step}: a call that could have made the mark (shim line ${pos}, ${verb} at ${time}) is not CSCB's"
-        done <<< "${caller}"
+        t14_p_marked "${step}"
         n="$(t14_count_posts "${MARK_RECORD}" "" "${prefix}${body}")"
         [[ "${n}" == 0 ]] || fail "${step}: ${n} launch-start-not-recorded post(s) for ${P_NAME}, not none"
         t14_value latch_case LATCH_CASE_LEFTOVER
@@ -1170,7 +1244,7 @@ leg_upgrade_sweep() {
             t14_post_holding_arrived "${MARK_RECORD}" "${P_CHANNEL}" "${prefix}${body}"
         n="$(t14_count_channel_posts "${MARK_RECORD}" "${P_CHANNEL}")"
         [[ "${n}" == 1 ]] || fail "${step}: ${n} post(s) for ${P_NAME}, not its one leftover CONFLICT notice"
-        echo "${TEST_NAME}: ${step}: CSCB's ${verb} at shim line ${pos} marked ${P_ID} missing; ${P_NAME}'s reuse spawn latched as ${latch_case}"
+        echo "${TEST_NAME}: ${step}: ${P_ID} missing confirmed at ${T14_P_MARK_MS} ms with CSCB-only candidates; ${P_NAME}'s reuse spawn latched as ${latch_case}"
     else
         [[ "${n}" == 1 ]] || fail "${step}: ${n} line(s) of ${P_NAME} latched from its own listed row, not 1"
         wait_until "${POST_WAIT_S}" "${step}: no launch-start-not-recorded post for ${P_NAME} reached ${P_CHANNEL}" \

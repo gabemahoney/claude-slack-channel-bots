@@ -330,10 +330,12 @@ Downgrade only to a target supporting the current queue format: after `submitted
    To go back to 0.19.5, the release before this one, make these edits to `config.json` in one change:
    - Stop and remove every Codex Bot entirely, its whole entry, because 0.19.5 cannot run Codex Bots.
    - Remove `agent` from every remaining Bot.
-   - Remove `queued_ack_reaction`, `ack_reaction`, `append_system_prompt_file`, `system_prompt_mode` and `codex_home` from every remaining Bot that sets them, keeping the top-level settings. Also remove top-level `box_admin_channel` if set, because 0.19.5 rejects it.
+   - Remove `queued_ack_reaction`, `ack_reaction`, `append_system_prompt_file`, `system_prompt_mode` and `codex_home` from every remaining Bot that sets them, keeping the top-level settings. Also remove the top-level keys `box_admin_channel` and `messages_waiting_grace_period` if present, because 0.19.5 rejects both.
    - Nothing else changes: 0.19.5 accepts `agent_delivery` and `busy_send_timing`.
 
-   Read the pending preview, confirm on the running current release, and verify the applied configuration no longer holds `agent`, a Codex Bot or any of those per-Bot keys before installing 0.19.5. Never hand-edit the adopted record or remove supported top-level defaults. Verify `config.json.last-applied` contains neither persona prompt key, neither persona reaction key nor top-level `box_admin_channel` before an earlier loader reads either file. Leave supported top-level reaction defaults in place when removing persona overrides.
+   Read the pending preview, confirm on the running current release, and verify the applied configuration no longer holds `agent`, a Codex Bot or any of those per-Bot keys before installing 0.19.5. Never hand-edit the adopted record or remove supported top-level defaults.
+
+   Verify `config.json.last-applied` contains neither persona prompt key, neither persona reaction key nor either unsupported top-level key before an earlier loader reads either file. Leave supported top-level reaction defaults in place when removing persona overrides.
 
    The 0.19.5 queue reader can read records saved with the queued reaction Off. It may record its own queued emoji, which this release uses for cleanup after a later upgrade.
 

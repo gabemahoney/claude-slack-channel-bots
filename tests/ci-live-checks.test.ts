@@ -1505,13 +1505,16 @@ describe('Check 24: typed-delivery waiting and original-item recovery', () => {
     original?: boolean
     seq?: number
     origDelay?: string
+    earlyNotice?: boolean
   }
   function scenario(opts: Options = {}, recovery = false) {
     const clock = virtualClock()
+    const graceEnds = clock.now() + 2 * MINUTE
     const notice = { ts: '1700000200.000001', text: opts.notice ?? check24WaitingNotice('2m'), user: opts.noticeUser ?? A.userId }
     const workspace = scriptedHuman(clock, { [DRY_RUN_IDS.aHome]: opts.home ?? [notice], [COORD]: opts.coord ?? [] })
     const api: HumanApi = { call: async (method, params) => {
       const answer = await workspace.api.call(method, params)
+      if (!recovery && !opts.earlyNotice && method === 'conversations.history' && params?.channel === DRY_RUN_IDS.aHome && clock.now() < graceEnds) return { ...answer, messages: [] }
       if (method === 'conversations.history' && params?.latest === TS && opts.reactionUser) {
         return { ...answer, messages: [{ ts: TS, text: 'waiting-message check waiting-marker-7Q3Z', user: DRY_RUN_IDS.humanUserId, reactions: [{ name: 'eyes', users: [opts.reactionUser] }] }] }
       }
@@ -1559,6 +1562,7 @@ describe('Check 24: typed-delivery waiting and original-item recovery', () => {
   })
 
   test.each([
+    ['early waiting notice', { earlyNotice: true }, 'during the default grace period'],
     ['missing acceptance', { received: [] }, '0 correlated message-received'],
     ['wrong persona', { received: [deliveryLog('message-received', 'b', COORD, TS)] }, '0 correlated message-received'],
     ['wrong conversation', { received: [deliveryLog('message-received', 'a', DRY_RUN_IDS.aHome, TS)] }, '0 correlated message-received'],

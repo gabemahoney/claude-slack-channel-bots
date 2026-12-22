@@ -94,3 +94,39 @@ mirror at that time. It does not prove every public mirror healthy,
 install-error fallback, production budget adequacy, `/ci` or TLA certification.
 Dry-check Python with `python3 -I -m py_compile`, the scenario script and
 Dockerfile RUN bodies with `bash -n`; syntax checks are not runtime proof.
+
+## Controlled acquisition unit fixture
+
+`live-progress.ts` supports `tests/ubuntu-apt-install.test.ts` with an inert
+acquisition process. It is separate from the real-apt scheduler probe above
+and is not copied into the context by `prepare.py`.
+
+Each requested sample writes real growth under the scratch lists or archives
+tree, optionally writes apt `dlstatus` records to fd 3, and advances the
+child-only clock before acknowledging the helper's traversal. The consumer
+waits for acknowledgement while its recorded dispatcher is alive, cancels
+when that owner ends, and is bounded by the owning `timed()` backstop.
+
+The helper still runs its real watcher, process groups and GNU timeout. In
+the controlled-grace soft/hard-edge and twelve-second reserve cases, the
+timeout shim records the helper's requested argv before running GNU timeout
+with `-k 0s 0s` (both wall timers disabled).
+
+The helper sends TERM at a soft edge; the controlled deadline adapter supplies
+TERM at a hard edge (the hard and reserve rows). The helper's own KILL follows
+five controlled grace seconds. The first grace advance waits for the
+stubborn grandchild's recorded TERM receipt.
+
+Separate `controlledProgressWindow` rows cover burst/cache expiry and
+last-mirror update/install/setup ceilings using `controlledWindow`'s
+growth-phase option. Their timeout shim also records requested argv before
+running GNU timeout with `-k 0s 0s`; scripted samples update the selected
+command's progress file and clock after readiness.
+
+Completed and partial Ubuntu/third-party index markers and archive markers
+let the tests observe retention across attempts.
+
+The cases cover slow-everywhere completion, one extension per acquisition,
+hard-edge and stall enforcement, unusable forecasts, retained-list refresh
+and status-file cleanup. The fixture uses no network or host apt; retained
+marker assertions do not prove native cross-mirror reuse or HTTP Range resume.

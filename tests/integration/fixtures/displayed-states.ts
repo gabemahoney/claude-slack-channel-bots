@@ -11,6 +11,7 @@ if (!existsSync('/etc/cscb-ci-image')) {
   console.error('FAIL: displayed-states: refused outside the CI image')
   process.exit(2)
 }
+const { readAdFixture, isStoreBusyEnvelope } = await import('./ad-read-retry.ts')
 
 /** Exact registered-hook microseconds; the harness clock is evidence only. */
 function permissionStopStampGap(permissionAt: unknown, stopAt: unknown): number {
@@ -50,7 +51,7 @@ process.on('exit', () => writeFileSync(captureFile,
   inspect({ errors, trail, log, results }, { depth: null, maxArrayLength: null, maxStringLength: null })))
 const pkg = process.env.CSCB_PKG_DIR ?? '/test-repo/node_modules/claude-slack-channel-bots'
 const mod = (name: string): Promise<any> => import(join(pkg, 'src', name + '.ts'))
-const { Client } = await import(import.meta.resolve('agent-director', join(pkg, 'src', 'agent-director-client.ts')))
+const { Client, AgentDirectorError } = await import(import.meta.resolve('agent-director', join(pkg, 'src', 'agent-director-client.ts')))
 const { WebClient } = await import(import.meta.resolve('@slack/web-api', join(pkg, 'src', 'server.ts')))
 const configModule = await mod('config')
 const identity = await mod('persona-identity')
@@ -86,6 +87,10 @@ const legacy = process.argv[2] === 'legacy'
 assert(['current', 'legacy'].includes(process.argv[2]!), 'unknown scenario contract')
 const record = JSON.parse(readFileSync(process.env.DISPLAY_RELEASE_RECORD!, 'utf8'))
 const evidence = (kind: string, fields: object) => console.log('recorded: displayed-state ' + JSON.stringify({ kind, at: Date.now(), instance_id: instance, ...fields }))
+function fixtureRead<T>(verb: string, read: () => Promise<T>, deadline = Date.now() + callTimeoutMs): Promise<T> {
+  return readAdFixture(verb, read, deadline, error => isStoreBusyEnvelope(error, AgentDirectorError),
+    { now: () => Date.now(), sleep: ms => Bun.sleep(ms) })
+}
 const raw = await Client.create({ storePath: singleton.DEFAULT_STORE_PATH, createIfMissing: false, callTimeoutMs,
   logger: { debug() {}, info() {}, warn() {}, error() {} } })
 assert.equal(raw.binaryVersion, record.version, 'selected client runtime differs from verified installed binary')
@@ -97,15 +102,15 @@ if (legacy) {
   // get/status over a real harness worker, then the shell drives that command.
   const client = singleton.normaliseDisplayedStates(await Client.create({ storePath: singleton.DEFAULT_STORE_PATH,
     createIfMissing: false, callTimeoutMs, logger: { debug() {}, info() {}, warn() {}, error() {} } }))
-  const first = capture(await raw.get({ instance_id: instance }))
+  const first = capture(await fixtureRead('get', () => raw.get({ instance_id: instance })))
   assert.equal(first.state, 'waiting')
   assert(first.session_id && first.jsonl_path)
   const session = first.session_id
   const control = join(process.env.DISPLAY_BIN!, 'stub-claude-hooks.' + session)
   const records = () => existsSync(control + '.jsonl') ? readFileSync(control + '.jsonl', 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)) : []
-  const until = async (label: string, predicate: () => Promise<boolean>, ms = 20000) => {
+  const until = async (label: string, predicate: (deadline: number) => Promise<boolean>, ms = 20000) => {
     const end = Date.now() + ms
-    do { if (await predicate()) return; await Bun.sleep(200) } while (Date.now() < end)
+    do { if (await predicate(end)) return; await Bun.sleep(200) } while (Date.now() < end)
     throw new Error('legacy normalization timeout: ' + label)
   }
   const command = async (value: string) => {
@@ -117,17 +122,17 @@ if (legacy) {
     evidence('registered-hook', hook)
   }
   const state = async (displayed: string, normalized: string) => {
-    await until(displayed, async () => (await raw.get({ instance_id: instance })).state === displayed)
-    const before = capture(await raw.get({ instance_id: instance }))
-    const after = capture(await client.get({ instance_id: instance }))
-    const status = capture(await client.status({ instance_id: instance }))
+    await until(displayed, async deadline => (await fixtureRead('get', () => raw.get({ instance_id: instance }), deadline)).state === displayed)
+    const before = capture(await fixtureRead('get', () => raw.get({ instance_id: instance })))
+    const after = capture(await fixtureRead('get', () => client.get({ instance_id: instance })))
+    const status = capture(await fixtureRead('status', () => client.status({ instance_id: instance })))
     assert.equal(before.state, displayed); assert.equal(after.state, normalized); assert.equal(status.state, normalized)
     for (const field of ['instance_id', 'session_id', 'agent', 'cwd', 'labels', 'tmux_session_name', 'jsonl_path',
       'since', 'request_token', 'unchanged_minutes', 'displayed_state', 'permission_requests']) {
       assert.deepEqual(after[field], before[field], 'normalizer changed ' + field)
     }
     assert.equal(after.instance_id, instance); assert.equal(after.session_id, session)
-    const rows = capture(await raw.list({ label: ['service=cscb', `persona=${key}`] })).spawns
+    const rows = capture(await fixtureRead('list', () => raw.list({ label: ['service=cscb', `persona=${key}`] }))).spawns
     assertListStates(rows, { state: displayed })
     evidence('legacy-teardown-normalization', { route: 'installed-module; stop --stop-bots', session_id: session,
       raw_state: before.state, normalized_state: after.state, status_state: status.state,
@@ -139,10 +144,10 @@ if (legacy) {
     await command('working')
     await state('idle_screen', 'working')
     await command('stop')
-    await until('Stop', async () => (await raw.get({ instance_id: instance })).state === 'waiting')
+    await until('Stop', async deadline => (await fixtureRead('get', () => raw.get({ instance_id: instance }), deadline)).state === 'waiting')
     await command('permission-1'); await command('fallback-1')
-    await until('fallen back', async () => {
-      const row = await raw.get({ instance_id: instance })
+    await until('fallen back', async deadline => {
+      const row = await fixtureRead('get', () => raw.get({ instance_id: instance }), deadline)
       return row.permission_requests.length === 1 && row.permission_requests[0].delivery === 'fallen_back'
     })
     await Bun.sleep(31000) // real configured legacy aging threshold, unchanged
@@ -150,7 +155,7 @@ if (legacy) {
     // fallback-1 ended/reaped its hook, so complete-1 cannot wait it again.
     // Registered state-only hooks restore waiting for the teardown consumer.
     await command('working'); await command('stop')
-    await until('waiting for teardown', async () => (await raw.get({ instance_id: instance })).state === 'waiting')
+    await until('waiting for teardown', async deadline => (await fixtureRead('get', () => raw.get({ instance_id: instance }), deadline)).state === 'waiting')
     evidence('reachability', { route: 'stop --stop-bots', serving: false,
       removed: ['legacy serving startup', 'delivery factory', 'working receipt extension', 'permission poller discovery/HTTP posts'],
       reason: 'Agent Delivery floor rejects all legacy serving consumers before they run' })
@@ -167,13 +172,13 @@ function bind(row: any) {
   assertSessionIdentity(row, { instance, session, persona: key, cwd: work, tmuxSession: initial.tmux_session_name })
   return row
 }
-async function read() { return bind(capture(await raw.get({ instance_id: instance }))) }
-async function until(label: string, condition: () => Promise<boolean>, ms = 20000) {
+async function read(deadline = Date.now() + callTimeoutMs) { return bind(capture(await fixtureRead('get', () => raw.get({ instance_id: instance }), deadline))) }
+async function until(label: string, condition: (deadline: number) => Promise<boolean>, ms = 20000) {
   const deadline = Date.now() + ms
-  do { if (await condition()) return; await Bun.sleep(200) } while (Date.now() < deadline)
+  do { if (await condition(deadline)) return; await Bun.sleep(200) } while (Date.now() < deadline)
   throw new Error(`timed out: ${label}`)
 }
-const initial = await raw.get({ instance_id: instance })
+const initial = await fixtureRead('get', () => raw.get({ instance_id: instance }))
 assert.equal(initial.state, 'waiting')
 assert(initial.session_id && initial.jsonl_path, 'real SessionStart did not publish a session/transcript')
 session = initial.session_id
@@ -213,9 +218,9 @@ async function observeState(expected: string) {
   const row = await read()
   assert.equal(row.state, legacy ? expected : expected === 'idle_screen' ? 'working' : expected)
   if (!legacy && expected === 'idle_screen') assert.equal((row as any).displayed_state, 'idle_screen')
-  const status = capture(await raw.status({ instance_id: instance }))
+  const status = capture(await fixtureRead('status', () => raw.status({ instance_id: instance })))
   assert.equal(status.state, row.state)
-  bind(await raw.get({ instance_id: instance })) // bind the status read to the unchanged session
+  bind(await fixtureRead('get', () => raw.get({ instance_id: instance }))) // bind the status read to the unchanged session
   if (!legacy && expected === 'idle_screen') assert.equal((status as any).displayed_state, 'idle_screen')
   evidence('get-status', { session_id: session, get: projection(row), status: projection(status) })
   return row
@@ -228,7 +233,7 @@ function listProjection(row: any) {
 }
 async function observeList(client: any, state: string, expected: { state: string; displayed_state?: string } | null) {
   await read()
-  const rows = capture(await client.list({ state: [state], label: ['service=cscb', `persona=${key}`] })).spawns
+  const rows = capture(await fixtureRead('list', () => client.list({ state: [state], label: ['service=cscb', `persona=${key}`] }))).spawns
   assertListStates(rows, expected)
   for (const row of rows) {
     assert.equal(row.instance_id, instance)
@@ -258,8 +263,8 @@ try {
   assert.equal(accepted.status, 'accepted')
   await queue.append(key, { v: 1, kind: 'fixed', seq: accepted.seq, parts: [text] })
   engine.wake(key)
-  await until('actual hook working and AD idle_screen', async () => {
-    const row = await read()
+  await until('actual hook working and AD idle_screen', async deadline => {
+    const row = await read(deadline)
     return (legacy ? row.state : (row as any).displayed_state) === 'idle_screen'
   })
   await observeState('idle_screen')
@@ -273,8 +278,8 @@ try {
   await observeList(raw, 'idle_screen', rawWorking)
   await observeList(raw, 'working', legacy ? null : rawWorking)
   await observeList(deliveryClient, 'working', legacy ? { state: 'working' } : rawWorking)
-  assert.equal(bind(await deliveryClient.get({ instance_id: instance })).state, 'working')
-  assert.equal((await deliveryClient.status({ instance_id: instance })).state, 'working')
+  assert.equal(bind(await fixtureRead('get', () => deliveryClient.get({ instance_id: instance }))).state, 'working')
+  assert.equal((await fixtureRead('status', () => deliveryClient.status({ instance_id: instance }))).state, 'working')
   evidence(legacy ? 'expected-negative' : 'current-filters', { session_id: session,
     reason: legacy ? 'unnormalized-working-filter-omits-idle_screen' : 'raw-and-displayed-filters-match', normalized_working: true })
   const workingStart = Date.now()
@@ -303,7 +308,7 @@ try {
   const receipts = readFileSync(initial.jsonl_path, 'utf8').trim().split('\n').map(line => JSON.parse(line))
   assert.equal(receipts.filter(row => row.uuid === delivered[0].receipt.uuid && row.sessionId === session && row.message?.content === text).length, 1)
   evidence('exact-receipt', { session_id: session, delivered: delivered[0], text_sends: sent.length })
-  await until('Stop reports waiting', async () => (await read()).state === 'waiting')
+  await until('Stop reports waiting', async deadline => (await read(deadline)).state === 'waiting')
 
   // Real HTTP Slack stub; the only injected boundary is Slack, plus the
   // documented client seam for raw and normalized runtime comparisons.
@@ -321,7 +326,7 @@ try {
     poller._resetPollerState()
     poller.startPermissionPoller({ serverLabelValue: identity.cscbServerLabelValue(realpathSync(process.env.SLACK_STATE_DIR!)), getClient: () => ({
       async list(params: any) {
-        const result = capture(await client.list(params))
+        const result = capture(await fixtureRead('list', () => client.list(params)))
         if (!allowEmpty || result.spawns.length > 0) {
           assertListStates(result.spawns, expectedState === null ? null : { state: expectedState })
         }
@@ -335,6 +340,7 @@ try {
         listDone++
         return result
       },
+      // Forward production poller gets once so fixture retries cannot hide its errors.
       get: async (params: any) => capture(await client.get(params)),
       getPermission: async (params: any) => capture(await client.getPermission(params)),
     }), clientFor: (wanted: string) => wanted === key ? web : undefined,
@@ -360,7 +366,7 @@ try {
   }
   async function requests(count: number) {
     let row: any
-    await until(`real open request count ${count}`, async () => { row = await read(); return row.permission_requests.length === count })
+    await until(`real open request count ${count}`, async deadline => { row = await read(deadline); return row.permission_requests.length === count })
     assert.deepEqual(row.permission_requests.map((r: any) => JSON.parse(r.tool_input).command).sort(),
       Array.from({ length: count }, (_, index) => `printf fixture-${index + 1}`))
     const tokens = row.permission_requests.map((r: any) => r.request_token)

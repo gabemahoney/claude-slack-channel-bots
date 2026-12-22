@@ -589,6 +589,6 @@ test('test-32 pre-allows only the harmless router acknowledgements; reply stays 
   const prepare = text.slice(text.indexOf('\nreal_prepare '), text.indexOf('\n', text.indexOf('edit_message', text.indexOf('\nreal_prepare '))))
   expect(prepare.match(/mcp__[\w-]+/g)).toEqual(['mcp__slack-channel-router__react', 'mcp__slack-channel-router__edit_message'])
   expect(text.match(/^real_prepare\b/gm)).toHaveLength(1)
-  expect(text).toContain('include thread_ts only when present. Call no other tool.\'')
+  expect(text).toContain('choose reply_in="thread" with its thread_ts for a thread, or reply_in="channel" without thread_ts for the main conversation (DMs too). Call no other tool.\'')
   expect(text).toContain('case_assert reply-permission-resume')
 })

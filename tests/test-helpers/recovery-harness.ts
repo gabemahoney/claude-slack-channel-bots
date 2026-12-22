@@ -10,6 +10,7 @@ import { createDeliveryQueue } from '../../src/delivery-queue.ts'
 import { createDeliveryPreparation } from '../../src/delivery-intake.ts'
 import { cannedReadPaneResult } from './ad-results.ts'
 import { IDLE_PANE } from './working-row-panes.ts'
+import { getOwnRowSettleServices, setOwnRowSettleServices } from '../../src/own-row-settle.ts'
 
 import { expect } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs'
@@ -160,7 +161,7 @@ import {
   deferPendingRow,
   type TmuxUnavailableRetryDeps,
 } from '../../src/server.ts'
-import { _resetCscbServerLabelValue, setCscbServerLabelValue } from '../../src/session-manager.ts'
+import { _resetCscbServerLabelValue, setCscbServerLabelValue, buildRecoveryUpgradeInspector } from '../../src/session-manager.ts'
 import { durableWriteFileSync } from '../../src/atomic-write.ts'
 import {
   createOldLifeHoldSet,
@@ -404,6 +405,8 @@ export interface RecoveryHarnessOptions {
    * `_setWaitForWaitingTimeoutMs`) needs the real one.
    */
   harnessNow?: boolean
+  /** Drive bounded recovery-read waits on the harness clock; restore reader timing at cleanup. */
+  readRetryClock?: boolean
 
   pendingRowRule?: boolean
   /**
@@ -1413,6 +1416,20 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
   // memo's window. Undone by `cleanup()` (`_resetNow`).
   const harnessNow = options.harnessNow === true
   if (harnessNow) _setNow(clock.now)
+  const readRetryTimers = new Set<unknown>()
+  const previousReadTiming = getOwnRowSettleServices()
+  if (options.readRetryClock) setOwnRowSettleServices({
+    ...previousReadTiming,
+    clock: {
+      now: clock.now,
+      setTimeout: (callback, delayMs) => {
+        const handle = clock.setTimeout(() => { readRetryTimers.delete(handle); callback() }, delayMs)
+        readRetryTimers.add(handle)
+        return handle
+      },
+      clearTimeout: handle => { readRetryTimers.delete(handle); clock.clearTimeout(handle) },
+    },
+  })
   // The bounded retry of a kill waits on the harness clock,
   // each wait between tries tracked so `drive` can move the clock to it. As
   // main() binds it: the restart kill adapter gets this clock (below); the
@@ -1665,9 +1682,11 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
     runningAgentProfile: runningAgentProfileOf,
     isSessionAlive: isSessionAliveAdapter,
     isSessionConnected: (key) => connected.has(key),
+    // As main() binds it: inspect provenance before pending/connected shortcuts.
+    inspectUpgrade: buildRecoveryUpgradeInspector(),
 
     // As main builds it: with the latch's latched query.
-    reconnectSession: _buildReconnectSessionAdapter(appliedPersona, (key) => latch.isLatched(key), appliedPersona),
+    reconnectSession: _buildReconnectSessionAdapter(appliedPersona, (key) => latch.isLatched(key), appliedPersona, { retryStoreBusy: true }),
     // As main() binds it: the verdict an escalate-dead relaunch carries is
     // passed on unchanged, into the ladder.
     launchSession: (key, _cwd, _sessionId, deadEvidence) => launchSession(key, appliedConfig(), { canLaunch: canRelaunch, deadEvidence }),
@@ -1876,14 +1895,14 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
     return due
   }
 
-  /** The earliest due time of a pending wait between a kill's tries, or undefined. */
-  function nextKillRetryDue(): number | undefined {
-    return nextDueOf(killRetryTimers)
+  /** The earliest driven kill/read retry wait, or undefined. */
+  function nextCallRetryDue(): number | undefined {
+    return nextDueOf(new Set([...killRetryTimers, ...readRetryTimers]))
   }
 
   /**
-   * Await `work`, moving the clock to each pending wait between a kill's
-   * tries as it is set, in 1 ms real-time steps for at most
+   * Await `work`, moving the clock to each pending kill/read retry
+   * wait as it is set, in 1 ms real-time steps for at most
    * `settleMs` steps that find no wait pending.
    */
   async function drive<T>(work: Promise<T>): Promise<T> {
@@ -1900,7 +1919,7 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
     for (let idle = 0; idle < settleMs && !settled; ) {
       await clock.flush()
       if (settled) break
-      const due = nextKillRetryDue()
+      const due = nextCallRetryDue()
       if (due !== undefined) {
         await advance(due - clock.now())
         continue
@@ -1913,8 +1932,8 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
   }
 
   /**
-   * Await `work`, moving the clock to each pending live-row sequence timer as
-   * it is set, in 1 ms real-time steps for at most `settleMs` steps that find
+   * Await `work`, moving the clock to each pending live-row sequence or read
+   * retry timer as it is set, in 1 ms real-time steps for at most `settleMs` steps that find
    * no sequence timer pending.
    */
   async function driveSequence<T>(work: Promise<T>): Promise<T> {
@@ -1931,7 +1950,7 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
     for (let idle = 0; idle < settleMs && !settled; ) {
       await clock.flush()
       if (settled) break
-      const due = nextDueOf(sequenceTimers)
+      const due = nextDueOf(new Set([...sequenceTimers, ...readRetryTimers]))
       if (due !== undefined) {
         await advance(due - clock.now())
         continue
@@ -2584,6 +2603,7 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
       resetStubSpawnPath()
       _resetFindMissingMemo()
       if (harnessNow) _resetNow()
+      if (options.readRetryClock) setOwnRowSettleServices(previousReadTiming)
       resetAdSettingsForTests()
       releaseRecoveryAmbient(ambient)
       rmSync(root, { recursive: true, force: true })

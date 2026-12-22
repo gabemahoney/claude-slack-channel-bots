@@ -19,7 +19,7 @@ if (return 0 2>/dev/null); then
   builtin printf '%s\n' 'non-runnable: sourcing is unsupported. Run bash scripts/ci-base-build.sh.' >&2
   return 1
 fi
-BASE_TAG=cscb-ci-base:v20  # bump when docker/Dockerfile.test.base or one of its pins (ARG defaults) changes; package.json is not read
+BASE_TAG=cscb-ci-base:v21  # bump when docker/Dockerfile.test.base or one of its pins (ARG defaults) changes; package.json is not read
 check_base_inputs() {
   if ! [ -f docker/Dockerfile.test.base.dockerignore ] || [ -L docker/Dockerfile.test.base.dockerignore ]; then
     echo "non-runnable: base build input inventory unavailable" >&2

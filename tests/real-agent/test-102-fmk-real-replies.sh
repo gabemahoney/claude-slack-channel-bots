@@ -11,7 +11,7 @@ real_persona peer
 PEER_KEY="${REAL_KEY}"
 PEER_LABEL="${REAL_LABEL}"
 PEER_BOT="${REAL_BOT_USER_ID}"
-real_persona reply 'For every relayed channel message use mcp__slack-channel-router__reply exactly once with text E6-REPLY: followed immediately by the outer message_id, passing its chat_id, message_id and thread_ts when present. Do not just answer in the terminal.'
+real_persona reply 'For every relayed channel message use mcp__slack-channel-router__reply exactly once with text E6-REPLY: followed immediately by the outer message_id, passing its chat_id and message_id, and explicitly choosing reply_in="thread" with its thread_ts for a thread or reply_in="channel" without thread_ts for the main conversation (DMs too). Do not just answer in the terminal.'
 real_write_config '{"resume_enabled":false}'
 real_start_stub
 touch "${SCENARIO_ROOT}/expected-posts.jsonl"

@@ -950,6 +950,7 @@ describe('server-wide settings keep their start-time values after a confirmed ap
         port: 4200,
         session_restart_delay: 5,
         health_check_interval: 30,
+        messages_waiting_grace_period: 45,
         exit_timeout: 7,
         stop_timeout: 9,
         cozempic_prescription: 'aggressive',

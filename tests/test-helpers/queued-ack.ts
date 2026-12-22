@@ -233,7 +233,7 @@ export async function makeQueuedAckHarness(options: QueuedAckOptions = {}) {
       await e.clock.flush()
     },
     reply(args: Record<string, unknown> = {}, key = 'alpha') {
-      return callTool('reply', { chat_id: event.channel, message_id: event.ts, text: 'answer', ...args }, key)
+      return callTool('reply', { reply_in: 'channel', chat_id: event.channel, message_id: event.ts, text: 'answer', ...args }, key)
     },
     react(args: Record<string, unknown> = {}, key = 'alpha') {
       return callTool('react', { chat_id: event.channel, message_id: event.ts, emoji: 'thumbsup', ...args }, key)

@@ -1,11 +1,13 @@
 /**
- * Test 77's pure predicates (tests/integration/test-77-fmk-persona-reactions.sh),
+ * Test 70's reply builder and Test 77's pure predicates (tests/integration/test-77-fmk-persona-reactions.sh),
  * each run as its actual declaration under bash and jq over synthetic Slack stub
  * records and queue snapshots: the true case, and a false case for each broken
  * property. Only those declarations execute: no integration script, AD, tmux,
  * server, Slack stub, worker or model runs.
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv'
+import { SESSION_TOOL_DEFINITIONS } from '../src/registry.ts'
 import { spawnSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -16,8 +18,8 @@ const SCRIPT_PATH = join(import.meta.dir, 'integration/test-77-fmk-persona-react
 const SCRIPT = readFileSync(SCRIPT_PATH, 'utf8')
 
 /** The script's own top-level declaration of `name`, verbatim. */
-function declaration(name: string): string {
-  const found = SCRIPT.match(new RegExp(`^${name}\\(\\) \\{\\n[\\s\\S]*?^\\}`, 'm'))
+function declaration(name: string, script = SCRIPT): string {
+  const found = script.match(new RegExp(`^${name}\\(\\) \\{\\n[\\s\\S]*?^\\}`, 'm'))
   if (!found) throw Error(`missing declaration ${name}`)
   return found[0]
 }
@@ -64,6 +66,32 @@ const SHARED = 'C0T77SHARED'
 const BRAVO_DM = 'D0T77BRAVO'
 const ALPHA_DM = 'D0T77ALPHA'
 const TS = '1765800000.000101'
+
+test.each([SHARED, BRAVO_DM])('Test 70 sends a valid top-level reply to %s', channel => {
+  const source = readFileSync(join(import.meta.dir, 'integration/test-70-persona-reactions.sh'), 'utf8')
+  const reply = SESSION_TOOL_DEFINITIONS.find(tool => tool.name === 'reply')!
+  const child = spawnSync('/bin/bash', ['--noprofile', '--norc', '-c', `set -euo pipefail
+${declaration('reply', source)}
+TEST_NAME=test-70; REPLY_TOOL=reply; POST_METHOD=chat.postMessage; RECORD_WAIT_S=1; ANSWER_OK=ok
+exec 3>&1
+stub_session_call() {
+    [[ "$2" == reply ]] || exit 1
+    echo "$3" >&3
+    echo '{"isError":false}'
+}
+wait_until() { :; }
+reply step unused bravo "$1" "$2"
+`, 'reply', channel, TS], { env: hostSafeChildEnv(home, { tools: ['jq'] }), encoding: 'utf8', timeout: 5000 })
+  expect(child.error).toBeUndefined()
+  expect(child.signal).toBeNull()
+  expect(child.stderr).toBe('')
+  expect(child.status).toBe(0)
+  const args = JSON.parse(child.stdout)
+  const validate = new AjvJsonSchemaValidator().getValidator(reply.inputSchema)
+  expect(validate(args).valid).toBe(true)
+  expect(args).toEqual({ chat_id: channel, text: `test-70 reply to ${TS}`, message_id: TS, reply_in: 'channel' })
+  expect(Object.hasOwn(args, 'thread_ts')).toBe(false)
+})
 
 interface Call {
   seq: number; method: 'reactions.add' | 'reactions.remove'; name: string

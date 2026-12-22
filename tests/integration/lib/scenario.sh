@@ -53,10 +53,11 @@
 # - installs an EXIT trap that stops every server the scenario started, kills
 #   every process it registered with `track_pid`, in fmk mode stops the
 #   scenario's tmux server and runs the closing enforcement (see "Closing
-#   assertions"), runs the `on_exit` hooks, prints bounded redacted server
-#   and original AD shim log blocks on failure unless SCENARIO_LOG_TAIL_LINES=0,
-#   and removes SCENARIO_ROOT. The trap signals only a process that is still
-#   the scenario's own (see "PIDs" below).
+#   assertions"), runs the `on_exit` hooks, prints bounded redacted server,
+#   original AD shim, AD trail and original shim `.ends` blocks on failure
+#   unless SCENARIO_LOG_TAIL_LINES=0, and removes SCENARIO_ROOT. See
+#   tests/README.md, Scenario helper, for retention details. The trap signals
+#   only a process that is still the scenario's own (see "PIDs" below).
 #
 # fmk mode. Sourcing also:
 # - exports HOME as SCENARIO_HOME, `$SCENARIO_ROOT/home`, so no step reads or
@@ -1213,7 +1214,7 @@
 #                                      print the rows of the CSCB-parented calls of <verb> between the
 #                                      two marks, for a verb that carries no instance id (find-missing,
 #                                      list, version)
-#   ad_mark_caller <tick> [<from-mark> [<by>]]
+#   ad_mark_caller <tick> [<from-mark> [<by> [<through-mark>]]]
 #                                      from 0.18.0, every call that could have made an
 #                                      `ad.find_missing.tick` record <tick> (one JSON object; the
 #                                      record names no caller): each shim `call` line after
@@ -1231,7 +1232,10 @@
 #                                      over every line.
 #                                      Pass as <by> the time an observation of the mark had ended (a
 #                                      read that returned missing): a call started after it cannot
-#                                      have made the mark. List filters must admit the tick's prior
+#                                      have made the mark. An optional physical <through-mark> taken
+#                                      after a passive missing read excludes a later verifier get,
+#                                      even when audit emission gives the tick a later timestamp.
+#                                      List filters must admit the tick's prior
 #                                      state and the row's current labels. The optional sidecar
 #                                      <shim-log>.ends pairs end upper bounds to original call byte
 #                                      offsets, PID, PPID and start. Drop only a valid end strictly
@@ -1244,6 +1248,28 @@
 #                                      and remaining candidates may overlap: fail
 #                                      ambiguous when they have different parents and any is not
 #                                      CSCB's. List limits/display filters cannot be reconstructed.
+#   ad_confirmed_mark_callers <get-row> <prior-state> <from-mark> <through-mark>
+#                                      every caller that could have made a confirmed missing mark,
+#                                      bounded by confirmations.state.confirmed_at and the passive
+#                                      observation's physical cut before the verifier's get. Unlike
+#                                      a tick, a confirmation does not identify the verb family: use
+#                                      the union of read/pause recovery and find-missing/sweep calls.
+#                                      Same selectors, ownership ambiguity and exact optional ends
+#                                      as ad_mark_caller; only ends strictly before the confirmation
+#                                      millisecond exclude calls. Prints the same five columns plus
+#                                      the CLI PID and its exact end upper bound in microseconds
+#                                      (`-` when unknown). This is store evidence, never a fake tick.
+#   ad_mark_time_ms <utc-millisecond-stamp>
+#                                      parse a required UTC millisecond timestamp to epoch ms
+#   ad_pending_mark_ticks <instance-id> <from-ms>
+#                                      raw state-bearing recovery ticks in the episode; validate
+#                                      timestamps before the lower bound and leave wrong fields
+#                                      and duplicates for the caller to reject
+#   ad_mark_producer_gone <cli-pid>       read-only ESRCH/zombie proof of process completion;
+#                                      live/reused/inaccessible PIDs remain unknown
+#   ad_mark_producers_finished <seven-column-callers>
+#                                      every candidate has an exact completion upper bound or
+#                                      read-only gone proof; absence of a sidecar proves nothing
 #   tmux_shim_targets <session-name|session-id|window-id|pane-id> [<from-mark> [<to-mark>]]
 #                                      print, for each tmux shim `call` line between the marks (every
 #                                      line of that log is a CSCB process's or agent-director's for
@@ -1945,6 +1971,7 @@ _scenario_cleanup() {
         if [[ "${SCENARIO_LOG_TAIL_LINES:-40}" != 0 && -n "${SCENARIO_ROOT:-}" && -d "${SCENARIO_ROOT}" ]]; then
             bun "${SCENARIO_FIXTURES:-}/failure-evidence.ts" "${SCENARIO_ROOT}" \
                 "${_SCENARIO_REAL_AD_SHIM_LOG-${SCENARIO_AD_SHIM_LOG:-}}" "${SLACK_STATE_DIR:-}" \
+                "${SCENARIO_AD_ROOT:-}" \
                 ${_SCENARIO_STATE_DIRS[@]+"${_SCENARIO_STATE_DIRS[@]}"} >&2 2>/dev/null \
                 || echo '  | [failure evidence incomplete: collector unavailable]' >&2
         fi
@@ -6234,25 +6261,49 @@ _scenario_mark_list_selects() {
     done
 }
 
+# The confirmation entry point supplies observation fields through locals;
+# the tick entry point retains its source-specific selection and projection.
+ad_confirmed_mark_callers() {
+    local _scenario_confirmed_row="$1" _scenario_confirmed_prior="$2"
+    require_ci_image ad_confirmed_mark_callers
+    require_scenario_home ad_confirmed_mark_callers
+    ad_mark_caller "" "$3" - "$4"
+}
+
 ad_mark_caller() {
     local tick="${1:-}" from="${2:--}" by="${3:--}" step="ad_mark_caller" id source ts prior tick_ms by_us="" lines=() i role
     local found=() other="" offsets=() offset=0 end_lines=() end_line end_text end_us end_key ended
     local LC_ALL=C # byte offsets, including multibyte argv, not character counts
     local -A parents=() call_keys=() end_bounds=() end_seen=()
+    local through="${4:--}" row_text
     require_ci_image "${step}"
     require_scenario_home "${step}"
     _scenario_check_mark "${step}" "<from-mark>" "${from}"
+    _scenario_check_mark "${step}" "<through-mark>" "${through}"
     if [[ "${by}" != - ]]; then
         _scenario_to_us "${by}" || fail "${step}: <by> '${by}' is not a time with six decimals, or -"
         by_us="${_SCENARIO_US}"
     fi
-    id="$(jq -er '.instance_id // ""' <<< "${tick}" 2> /dev/null)" \
-        && source="$(jq -er '.source // ""' <<< "${tick}")" && ts="$(jq -er '.ts // ""' <<< "${tick}")" \
-        || fail "${step}: the tick is not one trail record: ${tick}"
-    [[ -n "${id}" && -n "${ts}" ]] || fail "${step}: the tick names no instance id or ts: ${tick}"
-    prior="$(jq -r '.prior_state // ""' <<< "${tick}")"
-    [[ "${source}" == ad_recovery || "${source}" == ad_find_missing ]] \
-        || fail "${step}: the tick's source is '${source}', not ad_recovery or ad_find_missing: ${tick}"
+    if [[ -n "${_scenario_confirmed_row:-}" ]]; then
+        step=ad_confirmed_mark_callers
+        jq -e 'type == "object" and .state == "missing" and
+            .confirmations.state.status == "confirmed" and .confirmations.state.reason == null and
+            (.confirmations.state.source | type == "string" and length > 0)' \
+            <<< "${_scenario_confirmed_row}" > /dev/null || fail "${step}: no confirmed missing state"
+        id="$(jq -er '.instance_id | select(type == "string" and length > 0)' <<< "${_scenario_confirmed_row}")" \
+            && ts="$(jq -er '.confirmations.state.confirmed_at | select(type == "string" and length > 0)' <<< "${_scenario_confirmed_row}")" \
+            || fail "${step}: the confirmation names no instance or time"
+        source=confirmation
+        prior="${_scenario_confirmed_prior}"
+    else
+        id="$(jq -er '.instance_id // ""' <<< "${tick}" 2> /dev/null)" \
+            && source="$(jq -er '.source // ""' <<< "${tick}")" && ts="$(jq -er '.ts // ""' <<< "${tick}")" \
+            || fail "${step}: the tick is not one trail record: ${tick}"
+        [[ -n "${id}" && -n "${ts}" ]] || fail "${step}: the tick names no instance id or ts: ${tick}"
+        prior="$(jq -r '.prior_state // ""' <<< "${tick}")"
+        [[ "${source}" == ad_recovery || "${source}" == ad_find_missing ]] \
+            || fail "${step}: the tick's source is '${source}', not ad_recovery or ad_find_missing: ${tick}"
+    fi
     tick_ms="$(date -u -d "${ts}" +%s%3N 2> /dev/null)" && [[ "${tick_ms}" =~ ^[0-9]+$ ]] \
         || fail "${step}: the tick's ts '${ts}' does not read as a time"
     _scenario_query_prep "${step}"
@@ -6296,7 +6347,7 @@ ad_mark_caller() {
         done
     fi
     for i in "${!lines[@]}"; do
-        _scenario_in_window "$(( i + 1 ))" "${from}" - || continue
+        _scenario_in_window "$(( i + 1 ))" "${from}" "${through}" || continue
         _scenario_split_line "${lines[i]}"
         [[ "${_L_KIND}" == call ]] || continue
         (( _L_US < (tick_ms + 1) * 1000 )) || continue
@@ -6307,16 +6358,19 @@ ad_mark_caller() {
         _scenario_ad_verb
         _scenario_ad_id
         case "${source}:${_L_VERB}" in
-            ad_find_missing:find-missing | ad_find_missing:sweep) ;;
-            ad_recovery:list) _scenario_mark_list_selects "${id}" "${prior}" || continue ;;
-            ad_recovery:status | ad_recovery:get | ad_recovery:pause) [[ "${_L_ID}" == "${id}" ]] || continue ;;
+            ad_find_missing:find-missing | ad_find_missing:sweep | confirmation:find-missing | confirmation:sweep) ;;
+            ad_recovery:list | confirmation:list) _scenario_mark_list_selects "${id}" "${prior}" || continue ;;
+            ad_recovery:status | ad_recovery:get | ad_recovery:pause | confirmation:status | confirmation:get | confirmation:pause)
+                [[ "${_L_ID}" == "${id}" ]] || continue ;;
             *) continue ;;
         esac
         role=other
         _scenario_role_at "${_L_PPID}" "${_L_US}" && role=cscb
         [[ "${role}" == cscb ]] || other="${_L_PPID}"
         parents["${_L_PPID}"]=1
-        found+=("$(( i + 1 ))"$'\t'"$(_scenario_us_text "${_L_US}")"$'\t'"${_L_PPID}"$'\t'"${_L_VERB}"$'\t'"${role}")
+        row_text="$(( i + 1 ))"$'\t'"$(_scenario_us_text "${_L_US}")"$'\t'"${_L_PPID}"$'\t'"${_L_VERB}"$'\t'"${role}"
+        [[ "${source}" != confirmation ]] || row_text+=$'\t'"${_L_PID}"$'\t'"${ended:--}"
+        found+=("${row_text}")
     done
     (( ${#found[@]} > 0 )) || return 1
     if [[ -n "${other}" ]] && (( ${#parents[@]} > 1 )); then
@@ -6701,6 +6755,63 @@ ad_missing_tick() {
         || fail "ad_missing_tick ${id}: jq could not read the ticks"
     [[ -n "${out}" ]] || return 1
     printf '%s\n' "${out}"
+}
+
+# Strict UTC millisecond timestamps; never interpret a missing stamp as now.
+ad_mark_time_ms() {
+    [[ "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$ ]] \
+        || fail "pending mark: invalid UTC millisecond timestamp"
+    date -u -d "$1" +%s%3N || fail "pending mark: invalid timestamp"
+}
+
+# Only ESRCH or a zombie proves a CLI cannot publish more audit bytes.
+# Live, reused or inaccessible PIDs stay uncertain.
+ad_mark_producer_gone() {
+    require_ci_image ad_mark_producer_gone
+    require_scenario_home ad_mark_producer_gone
+    python3 - "$1" << 'PY'
+import errno, os, sys
+pid = int(sys.argv[1])
+try:
+    os.kill(pid, 0)
+except OSError as error:
+    sys.exit(0 if error.errno == errno.ESRCH else 1)
+try:
+    with open(f"/proc/{pid}/stat") as source:
+        state = source.read().rsplit(")", 1)[1].split()[0]
+except (OSError, IndexError):
+    sys.exit(1)
+sys.exit(0 if state == "Z" else 1)
+PY
+}
+
+# Input is ad_confirmed_mark_callers' seven-column projection. An exact
+# completion pair proves exit; otherwise probe without signalling the CLI.
+ad_mark_producers_finished() {
+    require_ci_image ad_mark_producers_finished
+    require_scenario_home ad_mark_producers_finished
+    local pos time parent verb role pid ended
+    while IFS=$'\t' read -r pos time parent verb role pid ended; do
+        [[ "${pid}" =~ ^[1-9][0-9]*$ ]] || fail 'pending mark: candidate has no CLI PID'
+        [[ "${ended}" != - ]] || ad_mark_producer_gone "${pid}" || return 1
+    done <<< "$1"
+}
+
+# Retain state-bearing ticks before validating their expected values. Wrong
+# state/reason/source and duplicates must not turn into an absent record.
+ad_pending_mark_ticks() {
+    require_ci_image ad_pending_mark_ticks
+    require_scenario_home ad_pending_mark_ticks
+    local id="$1" after="$2" ticks
+    [[ "${after}" =~ ^[0-9]+$ ]] || fail 'pending mark: invalid lower time bound'
+    ticks="$(ad_trail_events ad.find_missing.tick "${id}")" || exit 1
+    jq -c --argjson after "${after}" '
+        def ms: .ts | if type != "string" then error("missing timestamp") else . end |
+            if test("^[^.]+\\.[0-9]{3}Z$") then . else error("invalid timestamp") end |
+            capture("^(?<s>[^.]+)\\.(?<f>[0-9]{3})Z$") |
+            ((.s + "Z" | fromdateiso8601) * 1000 + (.f | tonumber));
+        select(.prior_state != null or .new_state != null or .reconciliation_reason == "tmux_name_held") |
+        select(ms >= $after)' <<< "${ticks}" || fail 'pending mark: malformed state-bearing tick'
 }
 
 # ---------------------------------------------------------------------------

@@ -9,7 +9,7 @@ allowed-tools: [Bash]
 
 Use this skill for the live pre-deploy checks in `testplans/live-acceptance.md`
 against the **test workspace** only. A fresh container installs the package
-as a customer would. It uses the `/ci` base `cscb-ci-base:v20` with the new
+as a customer would. It uses the `/ci` base `cscb-ci-base:v21` with the new
 native Codex install. To isolate production bots, the container has its own
 HOME, config, tmux, agent-director store and port. It uses the default Docker
 network without `--network=host`, published ports or a host `~/.claude` mount.
@@ -147,7 +147,7 @@ installed Google Chrome, headless; no browser download):
 ## Procedure
 
 1. Check docker (`docker info`) and the `/ci` base image with
-   `bun scripts/safe-docker-inspect.ts docker image inspect cscb-ci-base:v20`.
+   `bun scripts/safe-docker-inspect.ts docker image inspect cscb-ci-base:v21`.
    If inspection fails, stop and relay the failure; never fall back to
    raw Docker inspection. If the base is confirmed missing, `/ci` builds
    it when its prerequisites pass; inspect it again through the wrapper

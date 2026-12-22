@@ -123,6 +123,15 @@ ${main}
 `)
     const expected = join(h.root, '1.json')
     writeFileSync(expected, JSON.stringify(outcome === 'wrong readback' ? { ...e.expected, body: 'wrong' } : e.expected))
+    writeFileSync(join(h.root, 'corpus.json'), JSON.stringify([{ msg: { chat_id: 'C0POSTGATE' } }]))
+    writeFileSync(join(h.root, 'posts.jsonl'), JSON.stringify({ event: 'api', method: 'chat.postMessage',
+      channel: 'C0POSTGATE', text: JSON.stringify(e.expected) }) + '\n')
+    writeFileSync(join(h.root, 'posts-driver.ts'), `
+import { runFixture } from ${JSON.stringify(join(tests, 'test-helpers/test33-receipt-boundary.ts'))}
+const result = await runFixture('fixtures/real-case-assertions.ts', ['posts', process.env.HOME!, 'control', '', '', ...process.argv.slice(2)])
+for (const line of result.err) console.error(line)
+process.exitCode = result.code
+`)
     mkdirSync(join(h.root, '.claude'))
     symlinkSync(h.transcriptRoot, join(h.root, '.claude/projects'))
     const at = 1796740100000, ts = '1796740100.000000', reminder = '<channel source="slack-channel-router">Please reply</channel>'
@@ -157,7 +166,8 @@ ${main}
     expect(end).toBeGreaterThan(start)
     const script = [
       'set -eu', `REAL_KEY=${h.key}`, 'AI_CRITERION=20', 'n=1', `EXPECTED=${q(h.root)}`,
-      'REAL_RECEIPTS=receipts', 'SCENARIO_AD_SHIM_LOG=shim',
+      'REAL_RECEIPTS=receipts', 'SCENARIO_SLACK_RECORD="$HOME/posts.jsonl"',
+      `case_assert() { [[ "$1" == posts ]] || return 1; shift; ${q(process.execPath)} "$HOME/posts-driver.ts" "$@" || return $?; echo posts-passed; }`,
       `SCENARIO_AD_SHIM_LOG=${q(h.shimLog)}`, 'REAL_DELIVERY_WAIT_S=3', 'REAL_DELIVERY_MAX_WAIT_S=5', 'SCENARIO_POLL_S=1', 'clock=0',
       '_scenario_check_timeout() { :; }', '_scenario_now_ms() { echo "$clock"; }',
       'fail() { echo "$*" >&2; exit 1; }', '_real_delivery_diagnostic() { echo diagnostic; }',
@@ -173,13 +183,14 @@ ${main}
     const scriptPath = join(h.root, 'ai-scenario.sh')
     writeFileSync(scriptPath, script)
     const result = spawnSync('/bin/bash', [scriptPath], {
-      env: hostSafeChildEnv(h.root, { tools: ['cp'], extras: { SLACK_STATE_DIR: h.root, REAL_AGENT_MODEL_PIN: e.model } }),
+      env: hostSafeChildEnv(h.root, { tools: ['cp', 'jq'], extras: { SLACK_STATE_DIR: h.root, REAL_AGENT_MODEL_PIN: e.model } }),
       encoding: 'utf8', timeout: 3500,
     })
     expect(result.error).toBeUndefined()
     expect(result.stderr).toContain('no valid message-delivered timestamp')
     expect(result.stderr).toContain('record-exit:75')
     if (caller === 'diagnostic') expect(result.stdout.match(/completion-proven/g)).toHaveLength(1)
+    expect(result.stdout.includes('posts-passed')).toBe(caller !== 'diagnostic' && outcome === 'settles')
     if (outcome === 'settles') {
       expect(result.status).toBe(0)
       expect(result.stderr).toContain('record-exit:0')

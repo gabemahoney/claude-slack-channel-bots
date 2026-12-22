@@ -164,6 +164,7 @@ export function makePersonaConfig(overrides: Partial<PersonaConfig> = {}, baseDi
     bind: '127.0.0.1',
     port: 3100,
     session_restart_delay: 60,
+    messages_waiting_grace_period: 120,
     health_check_interval: 120,
     exit_timeout: 120,
     stop_timeout: 30,

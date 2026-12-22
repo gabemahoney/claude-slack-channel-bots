@@ -62,6 +62,7 @@ export async function runEnabledReconnectBranch(options: {
   if (currentAt < ownershipEnd || currentEnd > start) throw new Error('reconnect current closure absent')
   observeRunningAgentRow(key, row)
   const deps = {
+    options: {},
     PersonaEligibilityChanged, DeliveryBudgetWait, OwnRowSettleCancelled, isSupportedPersona, ownRowRetryReadGoes,
     captured: { life, request: life.coveredReconnect(key), run: life.coveredReconnectRun(key) },
     deliveryLifecycle: life, ownsMcpReconnect, mayScheduleMcpReconnect, isLiveRowSequenceRunning,

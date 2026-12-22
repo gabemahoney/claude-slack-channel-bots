@@ -1815,7 +1815,7 @@ const READ_ONLY_ROUND: PendingRowModelVerb[] = ['status', 'get']
 /** The verbs of a retry whose rule round laps an empty pane, runs and reads: no keystroke. */
 const LAP_RUN_ROUND: PendingRowModelVerb[] = ['status', 'get', 'find-missing', 'get']
 /** The model's verbs of such a round whose lap read-pane a case answered itself (an error, never reaching the model). */
-const FAILED_LAP_RUN_ROUND: PendingRowModelVerb[] = ['status', 'get', 'find-missing', 'get']
+const FAILED_LAP_RUN_ROUND: PendingRowModelVerb[] = ['status', 'get', 'get', 'find-missing', 'get']
 
 /** P's rule round lines (`[slack] pending-row: <ref> rule (<origin>)`) in `h.errors`. */
 function ruleLinesOf(h: RecoveryHarness, p: string, origin: PendingRowInputOrigin = PENDING_ROW_RULE_ORIGIN_RETRY): string[] {
@@ -2343,7 +2343,8 @@ describe('CSCB\'s own stuck launch at B: the relaunching post, one checked kill,
 
     expect(row.callTimes('kill')).toEqual([atB])
     expect(abortKillLinesOf(h, p)).toEqual([killedLineStart(p, false)])
-    expect(roundVerbsFrom(h, row, atB).slice(0, ABORT_ROUND_TO_RESUME.length)).toEqual(ABORT_ROUND_TO_RESUME)
+    const expected: PendingRowModelVerb[] = ['status', 'get', ...ABORT_ROUND_TO_RESUME.slice(1)]
+    expect(roundVerbsFrom(h, row, atB).slice(0, expected.length)).toEqual(expected)
     expect(relaunchingPostsOf(h, p)).toEqual([relaunchingTextOf(p)])
     expect(heldPostsOf(h, p)).toEqual([])
   })
@@ -2644,7 +2645,8 @@ describe('a failed launch\'s pending row, never CSCB\'s own, waited out through 
     expect(recovered.at).toBeGreaterThanOrEqual(launchStartMs + adGraceMsInEffect())
     expect(recovered.at).toBeLessThan(launchStartMs + adLaunchBoundMsInEffect())
     // The round's lap, run and get read the row missing; then the restart decision's plain spawn collides, its get reads the row and it resumes.
-    expect(recovered.verbs.slice(0, LAP_RUN_ROUND.length + 3)).toEqual([...LAP_RUN_ROUND, 'spawn', 'get', 'resume'])
+    const expected: PendingRowModelVerb[] = ['status', 'get', ...LAP_RUN_ROUND.slice(1), 'spawn', 'get', 'resume']
+    expect(recovered.verbs.slice(0, expected.length)).toEqual(expected)
     expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: row.instanceId, delivery: 'busy_send', send_mode: 'steer_turn' }])
     expect([row.getRow().session_id, h.reuseSpawns(), row.callTimes('kill')]).toEqual([OWN_SESSION_ID, [], []])
     expect([heldPostsOf(h, p), relaunchingPostsOf(h, p), getFailureCount(p)]).toEqual([[], [], 0])

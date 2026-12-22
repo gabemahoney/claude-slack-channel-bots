@@ -347,7 +347,10 @@ export function verifyReplyEffects(calls: readonly NativeTool[], records: readon
   return expected.map(target => {
     const matching = replies.filter(c => {
       const args = JSON.parse(c.arguments)
-      return args.chat_id === target.channel && (args.thread_ts ?? null) === target.thread && args.text === target.text
+      const destination = target.thread === null
+        ? args.reply_in === 'channel' && !Object.hasOwn(args, 'thread_ts')
+        : args.reply_in === 'thread' && args.thread_ts === target.thread
+      return args.chat_id === target.channel && destination && args.text === target.text
     })
     const post = verifySlackReply(records, target)
     requireEvidence(matching.length === 1 && Date.parse(post.ts) >= matching[0].at

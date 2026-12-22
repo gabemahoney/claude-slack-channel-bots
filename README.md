@@ -101,7 +101,7 @@ Consult [agent-director's documentation](https://github.com/gabemahoney/agent-di
 - `working_directory` must exist; the persona's selected Agent runs there.
 - `agent_delivery` is required on every Claude persona: choose `"typed"` or `"busy_send"`, with no default. Codex omits both `agent_delivery` and `busy_send_timing`. See [Agent Delivery](docs/configuration.md#personas-configjson) for their meanings.
 - `channels` is the shared list in both modes, each entry choosing `off`, `mentions`, `all` or `thread_hybrid`; see [Delivery values in both modes](docs/channel-modes.md#delivery-values-in-both-modes) for their meaning. Invite the persona's Slack app to each channel it should serve.
-- `permission_prompts` is where the persona's permission prompts and notices go: one of its channels, or `"dm"` with a `dm` section.
+- `permission_prompts` is where the persona's permission prompts and ordinary notices go: one of its channels, or `"dm"` with a `dm` section. See the [box-admin notice exceptions](docs/server-settings.md#server-wide-settings).
 
 Replace the channel ID and paths with your own. [Configuration](docs/configuration.md) has every persona field and a complete example; [Channel modes](docs/channel-modes.md) covers open mode.
 

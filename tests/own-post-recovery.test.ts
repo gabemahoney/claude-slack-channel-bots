@@ -107,7 +107,7 @@ function lookups(run: ReloadRun, key = 'alpha') {
 }
 function posted(run: ReloadRun, key = 'alpha') { return run.stub(key).calls.postMessage.filter(p => 'text' in p && p.text === body) }
 function reply(run: ReloadRun, parent?: string, key = 'alpha') {
-  return run.callTool(key, 'reply', { chat_id: channel, text: body, ...(parent ? { thread_ts: parent } : {}) })
+  return run.callTool(key, 'reply', { reply_in: 'channel', chat_id: channel, text: body, ...(parent ? { reply_in: 'thread', thread_ts: parent } : {}) })
 }
 async function unknown(run: ReloadRun, parent?: string, key = 'alpha') {
   run.stub(key).script.post.push({ kind: 'network' })
@@ -505,7 +505,7 @@ describe.each(['strict', 'open'] as const)('%s own-post crash recovery', mode =>
     setup(mode)
     const run = await start({ dryRun: true, uploads: true })
     run.registerSession('alpha')
-    const result = await run.callTool('alpha', 'reply', { chat_id: channel, text: body, files: [uploadFile()] })
+    const result = await run.callTool('alpha', 'reply', { reply_in: 'channel', chat_id: channel, text: body, files: [uploadFile()] })
     await flush(run)
     expect(result).toEqual({ isError: false, text: `[dry-run] Would send message to ${channel}` })
     expect(errors.map(args => args.join(' '))).toContain(`[slack] dry-run: reply to ${channel} (${body.length} chars)`)
@@ -548,7 +548,7 @@ function uploadFile() {
 /** A files-only reply, whose one file is uploaded as a new channel message; Slack's completion names `fileId`, or `completion` answers instead. */
 function upload(run: ReloadRun, completion?: WebApiOutcome, key = 'alpha') {
   run.stub(key).script.completeUpload.push(completion ?? { kind: 'ok', result: { files: [{ id: fileId }] } })
-  return run.callTool(key, 'reply', { chat_id: channel, text: '', files: [uploadFile()] })
+  return run.callTool(key, 'reply', { reply_in: 'channel', chat_id: channel, text: '', files: [uploadFile()] })
 }
 function uploads(run: ReloadRun, key = 'alpha') { return run.stub(key).calls.filesUploadV2 }
 function histories(run: ReloadRun, key = 'alpha') { return run.stub(key).calls.conversationsHistory }

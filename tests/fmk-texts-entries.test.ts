@@ -330,6 +330,57 @@ describe('test-29 Channel Stamp printer', () => {
   })
 })
 
+describe('typed applied configuration printer', () => {
+  // Run the real entry declarations, never the image entrypoint. The authority
+  // boundary is injected so malformed values reach the entry's type checks.
+  const source = ts.createSourceFile('printer.ts', readFileSync(PRINTER_PATH, 'utf8'), ts.ScriptTarget.Latest, true)
+  const names = ['expectArguments', 'sharedConfigurationValue']
+  const declarations = source.statements.filter(s => ts.isFunctionDeclaration(s) ? names.includes(s.name?.text ?? '') :
+    ts.isVariableStatement(s) && s.declarationList.declarations.some(d => names.includes(d.name.getText(source))))
+  const js = ts.transpileModule(declarations.map(d => d.getText(source)).join('\n'), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  }).outputText
+  function reader(applied: Record<string, unknown>) {
+    const reads: string[][] = []
+    const entry = new Function('readSharedConfiguration', 'packageFunction', 'PrinterFailure', 'PRINTER_FAIL_EXIT', 'usageFail',
+      `${js}\nreturn sharedConfigurationValue;`)(
+      async (_context: unknown, ...paths: string[]) => { reads.push(paths); return { applied } },
+      async () => config.channelModeOf, Error, 1, (message: string) => { throw new Error(message) },
+    ) as { synopsis: string; print(args: string[], context: object): Promise<string> }
+    return { reads, entry, print: (setting: string) => entry.print(['config', 'record', setting], {}) }
+  }
+
+  test.each([
+    ['port', 4200, '4200'], ['resume_enabled', false, 'false'],
+    ['channel_mode', 'strict', 'strict'], ['channel_mode', 'open', 'open'],
+    ['stop_hook_bootstrap', false, 'false'], ['stop_hook_bootstrap', true, 'true'],
+    ['messages_waiting_grace_period', 0, '0'], ['messages_waiting_grace_period', 120, '120'],
+    ['messages_waiting_grace_period', 0.125, '0.125'], ['messages_waiting_grace_period', 1e21, '1e+21'],
+  ] as const)('prints applied %s=%s without coercing its type', async (setting, value, expected) => {
+    const r = reader({ [setting]: value })
+    expect(await r.print(setting)).toBe(expected)
+    expect(r.reads).toEqual([['config', 'record']])
+    assertNoLeak(expected)
+  })
+
+  test.each([
+    ...[undefined, null, 0, 1, 'false', 'true', [], {}].map(value => ['stop_hook_bootstrap', value] as const),
+    ...[undefined, null, false, true, '0', '120', [], {}, NaN, Infinity, -Infinity, -0.01]
+      .map(value => ['messages_waiting_grace_period', value] as const),
+  ])('rejects wrong type/range for %s=%s', async (setting, value) => {
+    await expectRejectionToThrow(reader({ [setting]: value }).print(setting), 'shared configuration setting has an unexpected type')
+  })
+
+  test('synopsis lists the closed typed projection and invalid requests read nothing', async () => {
+    expect(declarations).toHaveLength(names.length)
+    const r = reader({})
+    expect(r.entry.synopsis).toBe('<config-path> <record-path> <port|resume_enabled|channel_mode|stop_hook_bootstrap|messages_waiting_grace_period>')
+    await expectRejectionToThrow(r.print('credentials_file'), 'setting must be')
+    await expectRejectionToThrow(r.entry.print(['config', 'record'], {}), 'sharedConfigurationValue')
+    expect(r.reads).toEqual([])
+  })
+})
+
 /** The `src/` modules the printer reads, by the file name it passes. */
 const MODULES: Readonly<Record<string, Readonly<Record<string, unknown>>>> = {
   'abandon-message.ts': abandonMessage,

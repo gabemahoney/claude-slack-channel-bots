@@ -1256,6 +1256,29 @@ describe('loadPersonaConfig', () => {
   })
 
   describe('server-wide settings', () => {
+    test.each(['strict', 'open'] as const)('Messages waiting grace defaults, validates and records in %s mode', channel_mode => {
+      const input = makePersonaConfigInput({ channel_mode }, dir)
+      const start = load(input)
+      expect(start.messages_waiting_grace_period).toBe(120)
+      for (const value of [0, 0.5, 120, 10000000]) {
+        const next = load({ ...input, messages_waiting_grace_period: value })
+        expect(next.messages_waiting_grace_period).toBe(value)
+        expect(configInEffect(start, next).messages_waiting_grace_period).toBe(120)
+        const parsed = parsePersonaConfigBytes(Buffer.from(JSON.stringify({ ...input, messages_waiting_grace_period: value })), 'record', dir, { home, record: true })
+        expect(parsed.messages_waiting_grace_period).toBe(value)
+      }
+      for (const value of [null, -1, '120', true, {}, []]) {
+        expect(loadError({ ...input, messages_waiting_grace_period: value })).toBe(
+          `loadPersonaConfig: invalid persona config in "${join(dir, 'config.json')}": Persona config validation error: messages_waiting_grace_period must be a finite non-negative number.`)
+      }
+      const nonfinite = JSON.stringify({ ...input, messages_waiting_grace_period: 120 }).replace('"messages_waiting_grace_period":120', '"messages_waiting_grace_period":1e999')
+      let refusal = ''
+      try { parsePersonaConfigBytes(nonfinite, 'record', dir, { home, record: true }) } catch (error) { refusal = (error as Error).message }
+      expect(refusal).toContain('messages_waiting_grace_period must be a finite non-negative number.')
+      const own = { ...input, personas: input.personas.map(p => ({ ...p, messages_waiting_grace_period: 0 })) }
+      expect(loadError(own)).toContain('messages_waiting_grace_period')
+      expect(loadError(own)).toContain('unknown')
+    })
     test.each([undefined, 'C0ADMIN01', 'G0ADMIN01'])('optional box-admin channel accepts %s and reload records it for the next server start', channel => {
       const start = load(makePersonaConfigInput({}, dir))
       const next = load({ ...makePersonaConfigInput({}, dir), box_admin_channel: channel })
@@ -1328,6 +1351,7 @@ describe('loadPersonaConfig', () => {
         session_restart_delay: 5,
         health_check_interval: 30,
         box_admin_channel: 'C0ADMIN01',
+        messages_waiting_grace_period: 30,
         exit_timeout: 10,
         stop_timeout: 5,
         mcp_config_path: '~/mcp.json',

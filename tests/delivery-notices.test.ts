@@ -24,6 +24,7 @@ import { durableIo } from './test-helpers/durable-io.ts'
 import { partialReceiptText, partialReceiptSuffix } from './test-helpers/partial-receipt.ts'
 import { asWebClient, makeStubSlack, makeDeferredWebApiCall, openedDm } from './test-helpers/slack-stub.ts'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
+import { MAX_TIMER_DELAY_MS } from '../src/persona-retry-schedule.ts'
 import { appendTranscript, pastedText, promptEntry, replyEntry } from './test-helpers/working-row-panes.ts'
 import { THREAD_ROOTS } from './test-helpers/thread-memory.ts'
 import * as abandonmentNotices from '../src/delivery-notices.ts'
@@ -40,7 +41,7 @@ import { errSubmissionUnconfirmed, errSpawnNotInteractive, errSpawnNotFound, err
 import { makeRecoveryHarness } from './test-helpers/recovery-harness.ts'
 import { CODEX_BOTS_VERSION, DEV_PLACEHOLDER_VERSION } from './test-helpers/agent-director-versions.ts'
 const runs: DeliveryNoticeHarness[] = []
-async function run(options: Parameters<typeof makeDeliveryNoticeHarness>[0] = {}) { const h = await makeDeliveryNoticeHarness(options); runs.push(h); return h }
+async function run(options: Parameters<typeof makeDeliveryNoticeHarness>[0] = {}) { const h = await makeDeliveryNoticeHarness({ messagesWaitingGracePeriod: 0, ...options }); runs.push(h); return h }
 afterEach(async () => { for (const r of runs.splice(0)) { try {
   const path = join(r.root, 'queue')
   assertNoLeak({ logs: r.logs, posts: r.h.allPosts(), lines: r.rig.lines, queue: existsSync(path) ? writtenFile(path) : undefined })
@@ -1130,6 +1131,153 @@ const waiting: [string, Partial<DeliveryReportState>, Partial<DeliveryStatus>][]
   ['held on invalid flags', { invalidFlags: true }, {}], ['held after a failed kill', { killFailed: true }, {}],
   ['waiting on an old life', { oldLife: true }, {}], ['waiting for its upgrade replacement', { upgrade: true }, {}],
 ]
+describe('b.a4n Messages waiting grace', () => {
+  const grace = 120_000
+  const notices = (r: DeliveryNoticeHarness) => r.h.posts(r.alpha).filter(p => p.text.includes('*Messages waiting*'))
+  async function down(options: Parameters<typeof makeDeliveryNoticeHarness>[0] = {}) {
+    const r = await run({ messagesWaitingGracePeriod: undefined, ...options })
+    const item = await r.accept({ text: 'PRIVATE grace body' })
+    r.waiting(item, 'state', { row: 'ended' })
+    return { r, item }
+  }
+  test('Done 1: restart and durable delivery within the default grace stays silent', async () => {
+    const { r, item } = await down()
+    await r.h.clock.advance(grace - 1)
+    expect(notices(r)).toEqual([])
+    r.waiting(item, 'state', { row: 'waiting' })
+    await r.complete(item)
+    await r.h.clock.advance(grace * 2)
+    expect(notices(r)).toEqual([])
+  })
+  test('Done 2: once at the default deadline, with current count, state and oldest age', async () => {
+    const r = await run({ messagesWaitingGracePeriod: undefined })
+    const item = await r.accept({ received_at: r.h.clock.now() - 4 * 3600_000, text: 'PRIVATE grace body' })
+    r.waiting(item, 'state', { row: 'ended' })
+    for (let i = 0; i < 3; i++) { await r.h.clock.advance(30_000); r.waiting(item, 'state', { row: 'missing' }) }
+    await r.accept({ key: { chat_id: 'C0TEST001', ts: '1700000000.000002' } })
+    r.states.get(r.alpha)!.restartsOff = true
+    await r.h.clock.advance(29_999)
+    expect(notices(r)).toEqual([])
+    await r.h.clock.advance(1); await r.flush()
+    expect(notices(r).map(p => p.text)).toEqual([formatPersonaNotice(r.config.personas[0]!, buildMessagesWaitingNotice(r.ref(), 2, 4 * 3600_000 + grace, 'down with automatic restarts off'))])
+    r.waiting(item, 'state', { row: 'missing' }); await r.h.clock.advance(grace * 3)
+    expect(notices(r)).toHaveLength(1)
+    expect(r.h.posts(r.beta)).toEqual([])
+    expect(JSON.stringify(r.h.allPosts())).not.toContain('PRIVATE grace body')
+  })
+  test('Done 3: zero posts synchronously without advancing the episode clock', async () => {
+    const r = await run({ messagesWaitingGracePeriod: 0 }), item = await r.accept()
+    const at = r.h.clock.now()
+    r.waiting(item, 'state', { row: 'ended' })
+    expect(r.rig.episodes.hasPosted(r.alpha, 'messages-waiting')).toBe(true)
+    expect(r.h.clock.now()).toBe(at)
+    await r.flush(); expect(notices(r)).toHaveLength(1)
+  })
+  test.each(waiting)('Q2: %s uses its required timing', async (label, state, status) => {
+    const r = await run({ messagesWaitingGracePeriod: undefined }), item = await r.accept()
+    Object.assign(r.states.get(r.alpha)!, state)
+    r.waiting(item, 'state', status); await r.flush()
+    const immediate = ['latched', 'held on invalid flags', 'held after a failed kill'].includes(label)
+    expect(notices(r)).toHaveLength(immediate ? 1 : 0)
+    await r.h.clock.advance(grace - 1); expect(notices(r)).toHaveLength(immediate ? 1 : 0)
+    await r.h.clock.advance(1); await r.flush(); expect(notices(r)).toHaveLength(1)
+  })
+  test.each(['latched', 'invalidFlags', 'killFailed'] as const)('Q2: transition to %s overrides a running grace immediately', async hold => {
+    const { r, item } = await down()
+    await r.h.clock.advance(1)
+    r.states.get(r.alpha)![hold] = true
+    r.waiting(item, 'held', { row: 'ended' })
+    expect(r.rig.episodes.hasPosted(r.alpha, 'messages-waiting')).toBe(true)
+    await r.flush(); expect(notices(r)).toHaveLength(1)
+  })
+  test('Q1: observed running bot restarts the grace without resetting a posted episode', async () => {
+    const { r, item } = await down()
+    await r.h.clock.advance(100_000)
+    r.waiting(item, 'state', { row: 'working' })
+    r.waiting(item, 'state', { row: 'ended' })
+    await r.h.clock.advance(grace - 1); expect(notices(r)).toEqual([])
+    await r.h.clock.advance(1); await r.flush(); expect(notices(r)).toHaveLength(1)
+    r.waiting(item, 'state', { row: 'working' }); r.waiting(item, 'state', { row: 'ended' })
+    await r.h.clock.advance(grace); expect(notices(r)).toHaveLength(1)
+  })
+  test('Q1: delayed-state changes, missing status, pending and service-down do not invent recovery', async () => {
+    const { r, item } = await down()
+    await r.h.clock.advance(30_000)
+    r.states.get(r.alpha)!.oldLife = true; r.waiting(item, 'held', { row: 'pending' })
+    await r.h.clock.advance(30_000)
+    r.states.get(r.alpha)!.oldLife = false
+    r.waiting(item, 'state', { row: 'pending' })
+    r.reporting.engineEvent({ type: 'poll', key: r.alpha, seq: item.accepted.seq, reason: 'state' })
+    r.states.get(r.alpha)!.up = false; r.waiting(item, 'state', { row: 'waiting' })
+    await r.h.clock.advance(59_999); expect(notices(r)).toEqual([])
+    r.states.get(r.alpha)!.up = true; r.waiting(item, 'state', { row: 'ended' })
+    await r.h.clock.advance(1); await r.flush(); expect(notices(r)).toHaveLength(1)
+  })
+  test.each(['forget', 'stop', 'close', 'abandon', 'target'] as const)('%s cancels a pending episode and fences its callback', async ending => {
+    const { r, item } = await down()
+    if (ending === 'forget') { r.reporting.forget(r.alpha); r.rig.episodes.forget(r.alpha) }
+    if (ending === 'stop') r.reporting.stop()
+    if (ending === 'close') r.rig.episodes.close()
+    if (ending === 'abandon') await r.queue.abandon(r.alpha, item.accepted.seq, r.h.clock.now())
+    if (ending === 'target') {
+      const next = await r.accept({ key: { chat_id: 'C0TEST001', ts: '1700000000.000002' } })
+      r.waiting(next, 'state', { row: 'working' })
+    }
+    await r.h.clock.advance(grace * 2); expect(notices(r)).toEqual([])
+  })
+  test('an over-limit grace chains one bounded timer and posts once exactly at its deadline', async () => {
+    const graceSeconds = 3_000_000, graceMs = graceSeconds * 1000
+    const r = await run({ messagesWaitingGracePeriod: graceSeconds }), item = await r.accept()
+    // Settle the independent Delivery stuck timer before starting the grace.
+    await r.h.clock.runNext(); await r.flush()
+    expect(r.h.clock.now()).toBe(DELIVERY_STUCK_AFTER_MS)
+    expect(r.h.posts(r.alpha).filter(p => p.text.includes('*Delivery stuck*'))).toHaveLength(1)
+    expect(r.h.clock.pending()).toEqual([])
+    r.waiting(item, 'state', { row: 'ended' })
+    const deadline = r.h.clock.now() + graceMs
+    const pendingGrace = () => {
+      const pending = r.h.clock.pending()
+      expect(pending).toHaveLength(1)
+      expect(pending[0]!.delayMs).toBeGreaterThan(0)
+      expect(pending[0]!.delayMs).toBeLessThanOrEqual(MAX_TIMER_DELAY_MS)
+      return pending[0]!
+    }
+    for (let step = 0; step < Math.floor(graceMs / MAX_TIMER_DELAY_MS); step++) {
+      expect(pendingGrace().dueAt).toBeLessThan(deadline)
+      await r.h.clock.runNext(); await r.flush()
+      expect(notices(r)).toEqual([])
+    }
+    expect(pendingGrace().dueAt).toBe(deadline)
+    await r.h.clock.advanceTo(deadline - 1)
+    expect(notices(r)).toEqual([])
+    expect(pendingGrace().dueAt).toBe(deadline)
+    await r.h.clock.runNext(); await r.flush()
+    expect(r.h.clock.now()).toBe(deadline)
+    expect(notices(r).map(p => p.text)).toEqual([formatPersonaNotice(r.config.personas[0]!, buildMessagesWaitingNotice(r.ref(), 1, deadline - item.accepted.received_at, 'down'))])
+    expect(r.h.clock.pending()).toEqual([])
+    r.waiting(item, 'state', { row: 'ended' })
+    await r.h.clock.advance(graceMs); await r.flush()
+    expect(notices(r)).toHaveLength(1)
+    expect(r.h.clock.pending()).toEqual([])
+  })
+  test('an early timer rearms, and a cancelled callback cannot post into a re-added persona', async () => {
+    const base = createFakeClock()
+    let early = true, stale: (() => void) | undefined
+    const clock = { ...base, setTimeout(callback: () => void, delay: number) {
+      if (delay === grace && early) { early = false; stale = callback; return base.setTimeout(callback, 1) }
+      return base.setTimeout(callback, delay)
+    } }
+    const { r, item } = await down({ clock })
+    await base.advance(1); expect(notices(r)).toEqual([])
+    await base.advance(grace - 2); expect(notices(r)).toEqual([])
+    r.reporting.forget(r.alpha); r.rig.episodes.forget(r.alpha)
+    r.reporting.received(r.alpha, item, 'recovered')
+    r.waiting(item, 'state', { row: 'ended' })
+    stale!(); await r.flush(); expect(notices(r)).toEqual([])
+    await base.advance(grace - 1); expect(notices(r)).toEqual([])
+    await base.advance(1); await r.flush(); expect(notices(r)).toHaveLength(1)
+  })
+})
 test.each(waiting)('%s: waiting immediately, extra work/state alone does not start another episode', async (state, report, status) => {
   const r = await run(), item = await r.accept()
   Object.assign(r.states.get(r.alpha)!, report)

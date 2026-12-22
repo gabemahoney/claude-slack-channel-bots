@@ -1,4 +1,4 @@
-FROM cscb-ci-base:v20
+FROM cscb-ci-base:v21
 COPY --chmod=0755 docker/install-real-codex.sh /opt/cscb-ci/
 RUN bash /opt/cscb-ci/install-real-codex.sh --verify /opt/codex/0.179.0/codex
 # Self-contained heavy context: the same packed production package as /ci,

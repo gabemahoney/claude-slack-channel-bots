@@ -13,7 +13,7 @@
  *   the delivery and settings it had.
  * - Downgrade: the runbook's steps for going back to 0.19.5 (remove every
  *   Codex Bot; remove `agent` from the rest; remove the five per-Bot keys
- *   0.19.5 lacks and the top-level `box_admin_channel`)
+ *   0.19.5 lacks and both unsupported top-level keys)
  *   turn a configuration that uses every key this release accepts, a Bot it
  *   holds for its missing agent included, into one 0.19.5's own loader
  *   serves, `agent_delivery` and `busy_send_timing` included. Skipping any
@@ -221,22 +221,23 @@ describe('upgrading from 0.19.4', () => {
 })
 
 /**
- * Along with removing `box_admin_channel` at the top level, step 3 removes
+ * Along with the two unsupported top-level keys, step 3 removes
  * these keys from every Bot left after step 1. The first four are settings whose
  * top-level settings of the same names stay. `codex_home` is left only on a
  * Bot this release holds for a missing, miscased or unknown agent, since it
  * refuses the key on a Claude Bot.
  */
+const STEP_3_TOP_LEVEL_KEYS: readonly string[] = ['box_admin_channel', 'messages_waiting_grace_period']
 const STEP_3_BOT_KEYS: readonly string[] = ['queued_ack_reaction', 'ack_reaction', 'append_system_prompt_file', 'system_prompt_mode', 'codex_home']
 
 interface DowngradeSteps {
   removeCodexBots: boolean
   removeAgent: boolean
   removeBotKeys: readonly string[]
-  removeBoxAdminChannel: boolean
+  removeTopLevelKeys: readonly string[]
 }
 const DOCUMENTED_STEPS: DowngradeSteps = {
-  removeCodexBots: true, removeAgent: true, removeBotKeys: STEP_3_BOT_KEYS, removeBoxAdminChannel: true,
+  removeCodexBots: true, removeAgent: true, removeBotKeys: STEP_3_BOT_KEYS, removeTopLevelKeys: STEP_3_TOP_LEVEL_KEYS,
 }
 
 /** The runbook's edit for going back to 0.19.5, or that edit with a step skipped. */
@@ -247,7 +248,7 @@ function downgradeTo0195(config: Json, steps: DowngradeSteps = DOCUMENTED_STEPS)
     if (steps.removeAgent) delete persona.agent
     for (const key of steps.removeBotKeys) delete persona[key]
   }
-  if (steps.removeBoxAdminChannel) delete topLevel.box_admin_channel
+  for (const key of steps.removeTopLevelKeys) delete topLevel[key]
   return { ...topLevel, personas: kept }
 }
 
@@ -256,6 +257,7 @@ const MAXIMAL_TOP_LEVEL = {
   bind: '127.0.0.2',
   port: 18431,
   session_restart_delay: 45,
+  messages_waiting_grace_period: 30,
   health_check_interval: 20,
   exit_timeout: 7,
   stop_timeout: 9,
@@ -328,7 +330,7 @@ describe('downgrading to 0.19.5', () => {
       .toEqual(['agent', ...STEP_3_BOT_KEYS].sort())
     expect(known0195.filter(key => !knownHere.includes(key))).toEqual([])
     expect([...STEP_3_BOT_KEYS].sort()).toEqual([...current.PERSONA_OWN_SETTING_KEYS, 'codex_home'].sort())
-    expect([...current.PERSONA_TOP_LEVEL_KEYS].sort()).toEqual([...release0195.PERSONA_TOP_LEVEL_KEYS, 'box_admin_channel'].sort())
+    expect([...current.PERSONA_TOP_LEVEL_KEYS].sort()).toEqual([...release0195.PERSONA_TOP_LEVEL_KEYS, ...STEP_3_TOP_LEVEL_KEYS].sort())
     expect({
       dm: current.PERSONA_DM_KEYS, channel: current.CHANNEL_ENTRY_KEYS, delivery: current.DELIVERY_MODES,
       agentDelivery: current.AGENT_DELIVERY_VALUES, timing: current.BUSY_SEND_TIMING_VALUES, mode: current.CHANNEL_MODES,
@@ -361,6 +363,7 @@ describe('downgrading to 0.19.5', () => {
     const before = loadHere(encode(maximalConfig()))
     const downgraded = downgradeTo0195(maximalConfig())
     expect(before.box_admin_channel).toBe(MAXIMAL_TOP_LEVEL.box_admin_channel)
+    expect(before.messages_waiting_grace_period).toBe(MAXIMAL_TOP_LEVEL.messages_waiting_grace_period)
     expect(Object.keys(downgraded).sort()).toEqual([...release0195.PERSONA_TOP_LEVEL_KEYS].sort())
     const edited = encode(downgraded)
     // Confirmed on the running release first: it holds each remaining Bot for its missing agent.
@@ -400,8 +403,9 @@ describe('downgrading to 0.19.5', () => {
     ['step 2, keeping agent', { ...DOCUMENTED_STEPS, removeAgent: false }, unknownField('writer', 'agent')],
     ...STEP_3_BOT_KEYS.map((key): [string, DowngradeSteps, string] =>
       [`step 3 for ${key}`, { ...DOCUMENTED_STEPS, removeBotKeys: STEP_3_BOT_KEYS.filter(other => other !== key) }, unknownField(firstRemainingBotSetting(key), key)]),
-    ['step 3 for top-level box_admin_channel', { ...DOCUMENTED_STEPS, removeBoxAdminChannel: false },
-      'unknown top-level field(s) in config.json: "box_admin_channel".'],
+    ...STEP_3_TOP_LEVEL_KEYS.map((key): [string, DowngradeSteps, string] =>
+      [`step 3 for top-level ${key}`, { ...DOCUMENTED_STEPS, removeTopLevelKeys: STEP_3_TOP_LEVEL_KEYS.filter(other => other !== key) },
+        `unknown top-level field(s) in config.json: "${key}".`]),
   ]
   test.each(SKIPPED_STEPS)('skipping %s leaves a file this release confirms but 0.19.5 rejects', (_step, steps, message) => {
     const edited = encode(downgradeTo0195(maximalConfig(), steps))

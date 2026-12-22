@@ -8,6 +8,15 @@ import { BOT_MCP_URL_LABEL_KEY, botMcpUrl, botMcpUrlLabelValue } from '../src/bo
 import { botSystemPromptPath, createLaunchPromptPreparer } from '../src/bot-system-prompt.ts'
 import { personaPromptFilePath, configDirLabelValue, EFFORT_LABEL_KEY, MODEL_LABEL_KEY, PERSONA_INSTANCE_ID_PREFIX, personaInstanceId, personaKey, personaSpawnEnv, personaTmuxSessionName, PROMPT_SUGGESTION_OFF_ENV, renderPersonaRef, SERVICE_LABEL, startValueLabels, type StartLabelKey } from '../src/persona-identity.ts'
 import { refusePersona, requireSupportedPersona, refusedPersona, makeMultiPersonaConfig, makePersonaConfigInput, makeStandInPersonaConfig } from './test-helpers/persona-config.ts'
+import { errStoreBusy, errSubmissionUnconfirmed } from './test-helpers/agent-director-stub.ts'
+import { runWithStoreBusyReadStop } from '../src/own-row-store-busy.ts'
+import * as busyReadService from '../src/own-row-store-busy.ts'
+import { LIVE_ROW_STOP_HOLD_ENDED, LIVE_ROW_READ_SKIPPED } from '../src/live-row-sequence.ts'
+import { getOwnRowSettleServices, setOwnRowSettleServices } from '../src/own-row-settle.ts'
+import { AD_STATE_SETTLE_MAX_MS } from '../src/ad-settings.ts'
+import { runOutsideAttempts, runInLatchRecheck } from '../src/unavailable-retry.ts'
+import { AD_CALL_TRIES, AD_CALL_TRY_SPACING_MS } from '../src/ad-call-tries.ts'
+import { cancelOwnRowSettles } from '../src/own-row-settle.ts'
 import { createHash } from 'node:crypto'
 import { _resetCscbServerLabelValue, setCscbServerLabelValue } from '../src/session-manager.ts'
 import * as deliveryInputNotices from '../src/ad-input-notices.ts'
@@ -25868,6 +25877,13 @@ describe('guard: reconnect final awaited get', () => {
     observeRunningAgentRow(p, row)
     h.script({ statusResult: cannedStatusResult({ state: 'waiting' }), getResult: row })
     const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+    const typed = Promise.withResolvers<void>()
+    const sendKeys = h.stub.client.sendKeys.bind(h.stub.client)
+    h.stub.client.sendKeys = async params => {
+      const result = await sendKeys(params)
+      if (params.no_enter) typed.resolve()
+      return result
+    }
     const get = h.stub.client.get.bind(h.stub.client)
     let finalReads = 0
     h.stub.client.get = async params => {
@@ -25894,6 +25910,7 @@ describe('guard: reconnect final awaited get', () => {
     const reachFinalRead = async () => {
       const work = run()
       await clock.flush()
+      await typed.promise
       expect(h.stub.calls.sendKeysCalls).toEqual([{ instance_id: personaInstanceId(p), text: RECONNECT_TEXT, no_enter: true }])
       expect(life.owner(p)).toBe('reconnect')
       await clock.advance(ENTER_DELAY_MS)
@@ -26348,7 +26365,7 @@ describe('CI round 3: create-timeout recovery uses the first retry past B', () =
       // Both retries past G but before B freshly read the still-pending row.
       for (const at of retryTimes.slice(2)) {
         expect(row.calls.filter(call => call.at === at).map(call => [call.verb, call.state])).toEqual([
-          ['status', 'pending'], ['get', 'pending'], ['find-missing', 'pending'], ['get', 'pending'],
+          ['status', 'pending'], ['get', 'pending'], ['get', 'pending'], ['find-missing', 'pending'], ['get', 'pending'],
         ])
       }
       await h.advance(121_000 - 1 - h.clock.now())
@@ -26372,7 +26389,7 @@ describe('CI round 3: create-timeout recovery uses the first retry past B', () =
       }, '').split(' — ')[0]!
       expect(h.errors.filter(line => line.startsWith(checkedSuccess))).toHaveLength(1)
       expect(row.calls.filter(call => call.at >= eligible).map(call => [call.verb, call.state])).toEqual([
-        ['status', 'pending'], ['get', 'pending'], ['find-missing', 'pending'], ['get', 'pending'],
+        ['status', 'pending'], ['get', 'pending'], ['get', 'pending'], ['find-missing', 'pending'], ['get', 'pending'],
         ['kill', 'pending'], ['get', 'ended'], ['find-missing', 'ended'], ['get', 'ended'], ['spawn', 'ended'],
       ])
       expect(row.calls.filter(call => call.verb === 'kill').map(call => call.params)).toEqual([{ instance_id: row.instanceId }])
@@ -29605,5 +29622,952 @@ describe('direct MCP profile guards preserve the exact typing boundary', () => {
       expect([h.notices, h.controller.isArmed(p), getFailureCount(p)]).toEqual([[], false, 0])
       assertNoLeak(h.captured())
     } finally { await life.stop(); setDeliveryLifecycle(undefined) }
+  })
+})
+
+// b.kgd: start-sweep enrichment has its own recovery read allowance. Ordinary
+// delivery reads and the whole-store list retain their single-call ceilings.
+describe('b.kgd busy-store read boundaries', () => {
+  afterEach(recoveryAfterEach)
+
+  test('a busy Full Row get retries and enriches before the start-sweep cwd verdict', async () => {
+    const { h, p } = buildRecoveryCase({ harnessNow: true, readRetryClock: true })
+    const full = harnessRow(h, harnessPersona(h, p), { cwd: h.home, tmux_session_name: 'busy-full-row-session' })
+    let reads = 0
+    h.script({ listResult: { spawns: [cannedListRow(full, 'light')] },
+      getFn: () => ++reads === 1 ? errStoreBusy('get') : full })
+
+    expect(await h.drive(h.startSweep())).toEqual(sweepResult({ listed: 1, killed: 1 }))
+
+    expect(h.stub.calls.getCalls).toEqual([{ instance_id: full.instance_id }, { instance_id: full.instance_id }])
+    expect(h.stub.calls.killCalls).toEqual([{ instance_id: full.instance_id }])
+    expect(h.startupErrors().filter(line => line.includes(ORPHAN_CLEANUP_READ_FAILED_LABEL))).toEqual([])
+    expect(h.errors.join('\n')).toContain(full.tmux_session_name)
+  })
+
+  test('a busy start-sweep list still makes one call and records its startup error', async () => {
+    const { h } = buildRecoveryCase({ harnessNow: true, readRetryClock: true })
+    h.script({ listError: errStoreBusy('list') })
+
+    expect(await h.drive(h.startSweep())).toEqual(sweepResult())
+
+    expect(h.stub.calls.listCalls).toHaveLength(1)
+    expect(h.stub.calls.getCalls).toEqual([])
+    expect(h.stub.calls.killCalls).toEqual([])
+    expect(h.startupErrors()).toHaveLength(1)
+    expect(h.startupErrors()[0]).toContain(ORPHAN_CLEANUP_LIST_FAILED_LABEL)
+  })
+
+  test.each(['turn-end', 'delivery'] as const)('a busy %s own-row get keeps the SR-8 N3 single-call ceiling', async site => {
+    const scope = createDeliveryAdScope()
+    const { h, p } = buildRecoveryCase({ harnessNow: true, readRetryClock: true, deliveryScope: scope })
+    const error = errStoreBusy('get')
+    h.script({ getError: error })
+    let admissions = 0
+    const read = () => readPersonaOwnRow(p, { site, what: 'own row' })
+
+    const result = site === 'delivery'
+      ? await scope.run(p, h.stub.client as unknown as Client, () => { admissions++ }, read)
+      : await read()
+
+    expect(result).toEqual({ kind: personaService.OWN_ROW_READ_REFUSED, error })
+    expect(h.stub.calls.getCalls).toEqual([{ instance_id: personaInstanceId(p) }])
+    expect(admissions).toBe(site === 'delivery' ? 1 : 0)
+    expect(h.clock.pendingCount()).toBe(0)
+  })
+})
+
+
+describe('b.kgd bounded recovery get retries', () => {
+  afterEach(recoveryAfterEach)
+
+  function fixture() {
+    const { h, p } = buildRecoveryCase({ harnessNow: true, readRetryClock: true })
+    const times: number[] = []
+    const read = () => runInAttempt(p, 'recovery', () => readPersonaOwnRow(p, {
+      site: 'b.kgd', what: 'recovery get', retryStoreBusy: true,
+    }))
+    const noAction = () => {
+      expect([h.stub.calls.killCalls, h.stub.calls.spawnCalls, h.stub.calls.resumeCalls, h.stub.calls.sendKeysCalls]).toEqual([[], [], [], []])
+    }
+    return { h, p, times, read, noAction }
+  }
+
+  test('busy on every recovery try is refused after the bound and reported once', async () => {
+    const { h, p, times, read, noAction } = fixture()
+    const error = errStoreBusy('get')
+    h.script({ getFn: () => { times.push(h.clock.now()); return error } })
+
+    expect(await h.drive(read())).toEqual({ kind: personaService.OWN_ROW_READ_REFUSED, error })
+
+    expect(h.stub.calls.getCalls).toEqual(Array.from({ length: AD_CALL_TRIES }, () => ({ instance_id: personaInstanceId(p) })))
+    expect(times).toEqual(Array.from({ length: AD_CALL_TRIES }, (_, index) => index * AD_CALL_TRY_SPACING_MS))
+    expect(h.clock.now()).toBe((AD_CALL_TRIES - 1) * AD_CALL_TRY_SPACING_MS)
+    expect(h.clock.firedCount()).toBe(AD_CALL_TRIES - 1)
+    expect(h.clock.pending().filter(timer => timer.delayMs === AD_CALL_TRY_SPACING_MS)).toEqual([])
+    expect(h.triggers).toHaveLength(1)
+    expect(unclassifiedStartedLines(h, p)).toHaveLength(1)
+    expect(unclassifiedStartedLines(h, p)[0]).toContain('ErrStoreBusy')
+    expect(h.unclassifiedErrorOpen(p)).toBe(true)
+    noAction()
+  })
+
+  test.each(['busy then call timeout', 'base-name impostor'] as const)('%s ends without another retry and reports the final error once', async shape => {
+    const { h, p, times, read, noAction } = fixture()
+    const error = shape === 'busy then call timeout'
+      ? errCallTimeout('get')
+      : Object.assign(new Error('ordinary failure'), { name: 'ErrStoreBusy' })
+    h.script({ getFn: () => {
+      times.push(h.clock.now())
+      return shape === 'busy then call timeout' && times.length === 1 ? errStoreBusy('get') : error
+    } })
+
+    expect(await h.drive(read())).toEqual({ kind: personaService.OWN_ROW_READ_REFUSED, error })
+
+    expect(times).toEqual(shape === 'busy then call timeout' ? [0, AD_CALL_TRY_SPACING_MS] : [0])
+    expect(h.stub.calls.getCalls).toHaveLength(times.length)
+    expect(h.clock.firedCount()).toBe(times.length - 1)
+    expect(h.clock.pending().filter(timer => timer.delayMs === AD_CALL_TRY_SPACING_MS)).toEqual([])
+    expect(h.triggers).toHaveLength(1)
+    expect(unclassifiedStartedLines(h, p)).toEqual([])
+    noAction()
+  })
+
+  test('ownership cancellation removes the busy wait and suppresses later gets and reporting', async () => {
+    const { h, p, times, read, noAction } = fixture()
+    h.script({ getFn: () => { times.push(h.clock.now()); return errStoreBusy('get') } })
+    const work = read()
+    await h.clock.flush()
+    expect(h.clock.pending().map(timer => timer.delayMs)).toEqual([AD_CALL_TRY_SPACING_MS])
+
+    cancelOwnRowSettles(p)
+    expect(await work).toEqual({ kind: personaService.OWN_ROW_READ_SKIPPED })
+
+    expect(h.clock.pendingCount()).toBe(0)
+    await h.clock.advance(AD_CALL_TRIES * AD_CALL_TRY_SPACING_MS)
+    expect(times).toEqual([0])
+    expect(h.stub.calls.getCalls).toEqual([{ instance_id: personaInstanceId(p) }])
+    expect(h.triggers).toEqual([])
+    expect(unclassifiedStartedLines(h, p)).toEqual([])
+    expect(h.unclassifiedErrorOpen(p)).toBe(false)
+    noAction()
+  })
+
+  test('a non-busy opted-in recovery read makes one get and arms no wait', async () => {
+    const { h, p, times, read, noAction } = fixture()
+    const row = harnessRow(h, harnessPersona(h, p), { state: 'waiting' })
+    h.script({ getFn: () => { times.push(h.clock.now()); return row } })
+
+    expect(await h.drive(read())).toEqual({ kind: OWN_ROW_READ_ROW, row, latched: false })
+
+    expect(times).toEqual([0])
+    expect(h.stub.calls.getCalls).toEqual([{ instance_id: personaInstanceId(p) }])
+    expect(h.clock.firedCount()).toBe(0)
+    expect(h.clock.pendingCount()).toBe(0)
+    expect(h.triggers).toEqual([])
+    noAction()
+  })
+
+  test('every start-sweep Full Row try busy protects the row with one startup error and one list', async () => {
+    const { h, p, times, noAction } = fixture()
+    const full = harnessRow(h, harnessPersona(h, p), { cwd: h.home })
+    h.script({ listResult: { spawns: [cannedListRow(full, 'light')] },
+      getFn: () => { times.push(h.clock.now()); return errStoreBusy('get') } })
+
+    expect(await h.startSweep()).toEqual(sweepResult({ listed: 1, kept: 1 }))
+
+    expect(h.stub.calls.listCalls).toHaveLength(1)
+    expect(h.stub.calls.getCalls).toHaveLength(AD_CALL_TRIES)
+    expect(times).toEqual(Array.from({ length: AD_CALL_TRIES }, (_, index) => index * AD_CALL_TRY_SPACING_MS))
+    expect(h.clock.firedCount()).toBe(AD_CALL_TRIES - 1)
+    expect(h.clock.pendingCount()).toBe(0)
+    expect(h.startupErrors()).toHaveLength(1)
+    expect(h.startupErrors()[0]).toContain(ORPHAN_CLEANUP_READ_FAILED_LABEL)
+    expect(unclassifiedStartedLines(h, p)).toEqual([])
+    noAction()
+  })
+})
+
+describe('b.kgd recovery busy-read operation races', () => {
+  let life: DeliveryLifecycle | undefined
+  const restoreGets: Array<() => void> = []
+  afterEach(async () => {
+    await life?.stop(); life = undefined
+    setDeliveryLifecycle(undefined)
+    for (const restore of restoreGets.splice(0)) restore()
+    recoveryAfterEach()
+  })
+
+  function fixture() {
+    return buildRecoveryCase({ harnessNow: true, readRetryClock: true, alertThresholdMs: false })
+  }
+  function waits(h: RecoveryHarness) {
+    return h.clock.pending().filter(timer => timer.delayMs === AD_CALL_TRY_SPACING_MS)
+  }
+  function nativeGet(h: RecoveryHarness, read: (params: Parameters<Client['get']>[0]) => Promise<GetResult>) {
+    const get = spyOn(h.stub.client, 'get').mockImplementation(params => {
+      h.stub.calls.getCalls.push(params)
+      return read(params)
+    })
+    restoreGets.push(() => get.mockRestore())
+    return get
+  }
+  function effects(h: RecoveryHarness) {
+    return structuredClone({
+      kill: h.stub.calls.killCalls, spawn: h.stub.calls.spawnCalls,
+      resume: h.stub.calls.resumeCalls, keys: h.stub.calls.sendKeysCalls,
+      triggers: h.triggers, notices: h.notices, episodes: h.episodeNotices,
+      retired: h.retiredKeyWrites, startupErrors: h.startupErrors(),
+      latched: h.keys.map(key => h.latch.isLatched(key)),
+    })
+  }
+  async function quietAfter(h: RecoveryHarness, before: ReturnType<typeof effects>, gets: number) {
+    await h.clock.advance(AD_CALL_TRIES * AD_CALL_TRY_SPACING_MS)
+    expect(h.stub.calls.getCalls).toHaveLength(gets)
+    expect(waits(h)).toEqual([])
+    expect(effects(h)).toEqual(before)
+  }
+  async function siblingControl(h: RecoveryHarness, key: string) {
+    for (const restore of restoreGets.splice(0)) restore()
+    const row = harnessRow(h, harnessPersona(h, key), { state: 'waiting' })
+    h.script({ getResult: row, getFn: () => row })
+    expect(await readPersonaOwnRow(key, { site: 'b.kgd control', what: 'independent own row' }))
+      .toEqual({ kind: OWN_ROW_READ_ROW, row, latched: false })
+  }
+
+  test.each([LIVE_ROW_STOP_TEARDOWN, LIVE_ROW_STOP_SHUTDOWN, LIVE_ROW_STOP_HOLD_ENDED] as const)('registry stop %s immediately removes a sequence busy wait with its real reason and preserves an independent same-key read', async reason => {
+    const { h, p } = fixture()
+    const row = harnessRow(h, harnessPersona(h, p), { state: 'waiting' })
+    const independent = Promise.withResolvers<GetResult>()
+    let control = false
+    nativeGet(h, () => control ? independent.promise : Promise.reject(errStoreBusy('get')))
+    const run = h.startSequence(p, { entryStep: LIVE_ROW_SEQUENCE_ENTRY_GET, lastReadState: 'waiting' })
+    await h.clock.flush()
+    expect(waits(h)).toHaveLength(1)
+    control = true
+    const read = readPersonaOwnRow(p, { site: 'b.kgd control', what: 'same-key native get' })
+    await h.clock.flush()
+    expect(h.stub.calls.getCalls).toHaveLength(2)
+
+    const before = effects(h)
+    const stopping = run.stop(reason)
+    expect(waits(h)).toEqual([])
+    expect(await stopping).toBe(true)
+    const outcome = await run.outcome
+    independent.resolve(row)
+    expect(await read).toEqual({ kind: OWN_ROW_READ_ROW, row, latched: false })
+    expect(outcome).toMatchObject({ kind: LIVE_ROW_OUTCOME_STOPPED, reason })
+    await quietAfter(h, before, 2)
+    expect(h.triggers).toEqual([])
+  })
+
+  const qualificationStops = (['during qualification', 'before retry answer'] as const).flatMap(when =>
+    ([LIVE_ROW_STOP_TEARDOWN, LIVE_ROW_STOP_SHUTDOWN, LIVE_ROW_STOP_HOLD_ENDED] as const).map(reason => [when, reason] as const))
+  test.each(qualificationStops)('positive-T stop %s (%s) settles the registry before T and preserves an independent same-key read', async (when, reason) => {
+    const { h, p } = fixture()
+    const timing = getOwnRowSettleServices(), scheduled: number[] = []
+    setOwnRowSettleServices({ ...timing, effectiveWaitMs: () => AD_STATE_SETTLE_MAX_MS,
+      clock: { ...timing.clock, setTimeout: (callback, ms) => { scheduled.push(ms); return timing.clock.setTimeout(callback, ms) } } })
+    const pending = harnessRow(h, harnessPersona(h, p), { state: 'pending', launch_started_at: undefined })
+    const waiting = harnessRow(h, harnessPersona(h, p), { state: 'waiting' })
+    const retry = Promise.withResolvers<GetResult>(), independent = Promise.withResolvers<GetResult>()
+    let gets = 0
+    nativeGet(h, () => ++gets === 1 ? Promise.reject(errStoreBusy('get')) : gets === 2 ? retry.promise : independent.promise)
+    const run = h.startSequence(p, { entryStep: LIVE_ROW_SEQUENCE_ENTRY_GET, lastReadState: 'waiting' })
+    let outcome: Awaited<typeof run.outcome> | undefined, stopSettled = false
+    let control: ReturnType<typeof readPersonaOwnRow> | undefined
+    void run.outcome.then(value => { outcome = value })
+    try {
+      await h.clock.flush()
+      expect(waits(h)).toHaveLength(1)
+      await h.clock.advance(AD_CALL_TRY_SPACING_MS)
+      expect(gets).toBe(2)
+      expect(h.clock.pendingCount()).toBe(0)
+      if (when === 'during qualification') {
+        retry.resolve(pending)
+        await h.clock.flush()
+        expect(h.clock.pending().map(timer => timer.delayMs)).toEqual([AD_STATE_SETTLE_MAX_MS])
+      }
+      control = readPersonaOwnRow(p, { site: 'b.kgd positive-T control', what: 'independent same-key native get' })
+      await h.clock.flush()
+      expect(gets).toBe(3)
+      const before = effects(h), now = h.clock.now()
+      const stopping = run.stop(reason).then(value => { stopSettled = value })
+      // An existing qualifier must disappear synchronously with the signal.
+      expect(h.clock.pendingCount()).toBe(0)
+      if (when === 'before retry answer') retry.resolve(pending)
+      await h.clock.flush()
+      // Check completion before moving T; eventual settlement is insufficient.
+      expect(h.clock.now()).toBe(now)
+      expect(h.clock.pendingCount()).toBe(0)
+      expect(scheduled.filter(ms => ms === AD_STATE_SETTLE_MAX_MS)).toHaveLength(when === 'during qualification' ? 1 : 0)
+      expect(outcome).toMatchObject({ kind: LIVE_ROW_OUTCOME_STOPPED, reason })
+      expect(stopSettled).toBe(true)
+      expect(h.sequenceRunning(p)).toBe(false)
+      expect(gets).toBe(3)
+      expect(effects(h)).toEqual(before)
+      await stopping
+      independent.resolve(waiting)
+      expect(await control).toEqual({ kind: OWN_ROW_READ_ROW, row: waiting, latched: false })
+      await h.clock.advance(AD_STATE_SETTLE_MAX_MS)
+      expect(gets).toBe(3)
+      expect(h.clock.pendingCount()).toBe(0)
+      expect(effects(h)).toEqual(before)
+    } finally {
+      retry.resolve(waiting); independent.resolve(waiting)
+      const stopping = run.stop(reason)
+      await h.clock.flush()
+      // Failure-only cleanup lets the red run end without leaking its known
+      // uncancelled qualifier. This does not satisfy the assertions above.
+      if (outcome === undefined) await h.clock.advance(AD_STATE_SETTLE_MAX_MS)
+      await stopping; await run.outcome; await control
+    }
+  })
+
+  test.each([['initial', false], ['retry', true]] as const)('hold-ended preserves an already-dispatched %s non-busy answer', async (_stage, retry) => {
+    const { h, p, b } = fixture()
+    const stop = createLiveRowSequenceStop(), held = Promise.withResolvers<GetResult>()
+    const row = harnessRow(h, harnessPersona(h, p), { state: 'waiting' })
+    let gets = 0
+    nativeGet(h, () => retry && ++gets === 1 ? Promise.reject(errStoreBusy('get')) : held.promise)
+    const work = h.sequenceDeps.readRow(p, `persona=${p}`, stop)
+    await h.clock.flush()
+    if (retry) {
+      expect(waits(h)).toHaveLength(1)
+      await h.clock.advance(AD_CALL_TRY_SPACING_MS)
+    }
+    expect(h.stub.calls.getCalls).toHaveLength(retry ? 2 : 1)
+    stop.stop(LIVE_ROW_STOP_HOLD_ENDED)
+    expect(waits(h)).toEqual([])
+    const before = effects(h)
+    held.resolve(row)
+    expect(await work).toEqual({ kind: LIVE_ROW_READ_ROW, row })
+    await quietAfter(h, before, retry ? 2 : 1)
+    await siblingControl(h, b)
+  })
+
+  test.each([['initial', false], ['retry', true]] as const)('a native %s busy answer after hold-ended authorizes no timer or report', async (_stage, retry) => {
+    const { h, p, b } = fixture()
+    const stop = createLiveRowSequenceStop(), held = Promise.withResolvers<GetResult>()
+    let gets = 0
+    nativeGet(h, () => retry && ++gets === 1 ? Promise.reject(errStoreBusy('get')) : held.promise)
+    const work = runInAttempt(p, 'recovery', () => h.sequenceDeps.readRow(p, `persona=${p}`, stop))
+    await h.clock.flush()
+    if (retry) await h.clock.advance(AD_CALL_TRY_SPACING_MS)
+    stop.stop(LIVE_ROW_STOP_HOLD_ENDED)
+    expect(waits(h)).toEqual([])
+    const before = effects(h)
+    held.reject(errStoreBusy('get'))
+    expect(await work).toEqual({ kind: LIVE_ROW_READ_SKIPPED, stopReason: LIVE_ROW_STOP_HOLD_ENDED })
+    await quietAfter(h, before, retry ? 2 : 1)
+    expect(unclassifiedStartedLines(h, p)).toEqual([])
+    await siblingControl(h, b)
+  })
+
+  test('a late-attempt stop scope suppresses the busy refusal and reporting', async () => {
+    const { h, p, b } = fixture()
+    const stop = createLiveRowSequenceStop()
+    let gets = 0, queued = false
+    h.script({ getFn: () => { gets++; return errStoreBusy('get') } })
+    const work = runWithStoreBusyReadStop({
+      goes() {
+        if (gets === AD_CALL_TRIES && !queued) {
+          queued = true
+          queueMicrotask(() => stop.stop(LIVE_ROW_STOP_HOLD_ENDED))
+        }
+        return stop.reason === undefined
+      },
+      onStop: listener => stop.onStop(listener),
+    }, () => runInAttempt(p, 'recovery', () => readPersonaOwnRow(p, {
+      site: 'b.kgd', what: 'final-busy promise boundary', retryStoreBusy: true,
+    })))
+    expect(await h.drive(work)).toEqual({ kind: personaService.OWN_ROW_READ_SKIPPED, retryCancelled: 'stopped' })
+    expect(queued).toBe(true)
+    expect(gets).toBe(AD_CALL_TRIES)
+    expect(h.clock.firedCount()).toBe(AD_CALL_TRIES - 1)
+    expect(h.triggers).toEqual([])
+    await quietAfter(h, effects(h), AD_CALL_TRIES)
+    await siblingControl(h, b)
+  })
+
+  test('a late-attempt full caller predicate suppresses the busy refusal and reporting', async () => {
+    const { h, p, b } = fixture()
+    let gets = 0, goes = true, queued = false
+    h.script({ getFn: () => { gets++; return errStoreBusy('get') } })
+    const before = effects(h)
+    const work = runInAttempt(p, 'recovery', () => readPersonaOwnRow(p, {
+      site: 'b.kgd', what: 'final-busy caller admission', retryStoreBusy: true,
+      busyRetryGoes: () => {
+        if (gets === AD_CALL_TRIES && !queued) {
+          queued = true
+          queueMicrotask(() => { goes = false })
+        }
+        return goes
+      },
+    }))
+    expect(await h.drive(work)).toEqual({ kind: personaService.OWN_ROW_READ_SKIPPED })
+    expect(queued).toBe(true)
+    expect(gets).toBe(AD_CALL_TRIES)
+    expect(h.clock.firedCount()).toBe(AD_CALL_TRIES - 1)
+    await quietAfter(h, before, AD_CALL_TRIES)
+    expect(unclassifiedStartedLines(h, p)).toEqual([])
+    await siblingControl(h, b)
+  })
+
+  test.each(['fresh', 'before-text', 'before-Enter', 'submission-outcome'] as const)('an own-row hold prevents another reconnect get at %s', async stage => {
+    const { h, p, b } = fixture()
+    life = createDeliveryLifecycle({ clock: h.clock }); setDeliveryLifecycle(life)
+    const row = harnessRow(h, harnessPersona(h, p), { state: 'waiting', busy_send: 'not_covered', relay_mode: 'on' })
+    let gets = 0, uncertain = false
+    const busyAt = stage === 'fresh' ? 1 : stage === 'before-text' ? 2 : 3
+    h.script({
+      getFn: () => ++gets === busyAt ? errStoreBusy('get') : row,
+      sendKeysFn: params => {
+        if (stage === 'submission-outcome' && params.no_enter && !uncertain) {
+          uncertain = true
+          return errSubmissionUnconfirmed({ outcome: 'submission_unconfirmed', keys_sent: true,
+            submission_confirmed: false, enter_may_have_been_sent: true })
+        }
+        return {}
+      },
+    })
+    const work = runInAttempt(p, 'recovery', () => reconnectMcpWithCause(p, WAITING_READ, `persona=${p}`, { retryStoreBusy: true }))
+    await h.clock.flush()
+    if (stage === 'before-Enter') await h.clock.advance(ENTER_DELAY_MS)
+    expect(gets).toBe(busyAt)
+    expect(waits(h)).toHaveLength(1)
+    holdOldAt(h, personaInstanceId(p), p, p)
+    const before = effects(h)
+    await h.clock.advance(AD_CALL_TRY_SPACING_MS)
+    expect((await work).outcome).toBe('transient')
+    await quietAfter(h, before, busyAt)
+    expect(h.oldLifeHolds.holdOf(personaInstanceId(p))).toBeDefined()
+    expect(unclassifiedStartedLines(h, p)).toEqual([])
+    await siblingControl(h, b)
+  })
+
+  test('an authorized configured-own old-life reader still retries its held own row', async () => {
+    const { h, p, b } = fixture()
+    const row = harnessRow(h, harnessPersona(h, p), { state: 'ended' })
+    let gets = 0
+    holdOldAt(h, row.instance_id, p, p)
+    h.script({ getFn: () => ++gets === 1 ? errStoreBusy('get') : row })
+    const work = h.startOldLifeWait(row.instance_id)
+    await h.clock.flush()
+    expect(waits(h)).toHaveLength(1)
+    await h.clock.advance(AD_CALL_TRY_SPACING_MS)
+    await work
+    expect(h.stub.calls.getCalls).toEqual([{ instance_id: row.instance_id }, { instance_id: row.instance_id }])
+    expect(h.oldLifeHolds.holdOf(row.instance_id)).toBeUndefined()
+    expect(h.triggers).toEqual([])
+    await quietAfter(h, effects(h), 2)
+    await siblingControl(h, b)
+  })
+
+  test('cancelling a sweep starter P removes the sibling Q busy wait and preserves an independent Q read', async () => {
+    const { h, p, b } = fixture()
+    const row = harnessRow(h, harnessPersona(h, b), { state: 'waiting' })
+    const independent = Promise.withResolvers<GetResult>()
+    let control = false
+    h.script({ findMissingResult: cannedFindMissing({ unverified_ids: [row.instance_id] }) })
+    nativeGet(h, () => control ? independent.promise : Promise.reject(errStoreBusy('get')))
+    h.setAction(async key => {
+      await bypassingFindMissingSweep(key, 'b.kgd P sweeps Q', key)
+      return { kind: 'again', reason: 'b.kgd sweep finished' }
+    })
+    h.controller.arm(p, { kind: UNAVAILABLE_RETRY_CAUSE_CONFIG })
+    await h.clock.advanceTo(h.controller.view(p)!.dueAt!)
+    expect(waits(h)).toHaveLength(1)
+    control = true
+    const read = readPersonaOwnRow(b, { site: 'b.kgd control', what: 'Q independent get' })
+    await h.clock.flush()
+    const before = effects(h)
+    h.controller.stop(p, 'b.kgd original entry stopped')
+    expect(waits(h)).toEqual([])
+    await h.controller.whenRunSettled(p)
+    independent.resolve(row)
+    expect(await read).toEqual({ kind: OWN_ROW_READ_ROW, row, latched: false })
+    expect(h.stub.calls.getCalls).toEqual([{ instance_id: row.instance_id }, { instance_id: row.instance_id }])
+    await quietAfter(h, before, 2)
+    expect(h.triggers).toEqual([])
+  })
+
+  test.each(['diagnosis', 'not-resumable'] as const)('sequence stop cancels a final-launch %s busy get', async site => {
+    const { h, p, b } = fixture()
+    const stop = createLiveRowSequenceStop(), entered = Promise.withResolvers<void>()
+    h.script({ getFn: () => { entered.resolve(); return errStoreBusy('get') },
+      resumeError: site === 'diagnosis' ? errJsonlMissing() : errSpawnNotResumable() })
+    const row = harnessRow(h, harnessPersona(h, p), { state: 'ended' })
+    const work = h.sequenceDeps.launch(p, LIVE_ROW_LAUNCH_RESUME, { kind: 'state', state: row.state, row }, `persona=${p}`, stop)
+    await entered.promise
+    await h.clock.flush()
+    expect(h.stub.calls.resumeCalls).toHaveLength(1)
+    expect(h.stub.calls.getCalls).toHaveLength(1)
+    expect(waits(h)).toHaveLength(1)
+    const before = effects(h)
+    stop.stop(LIVE_ROW_STOP_TEARDOWN)
+    expect(waits(h)).toEqual([])
+    await work
+    await quietAfter(h, before, 1)
+    expect(h.stub.calls.spawnCalls).toEqual([])
+    expect(h.triggers).toEqual([])
+    await siblingControl(h, b)
+  })
+
+  test('tag-upgrade sequence stop cancels its between-kill busy metadata get', async () => {
+    const { h, p, b } = fixture()
+    const stop = createLiveRowSequenceStop()
+    h.script({ killError: errTmuxKillFailed(), getError: errStoreBusy('get') })
+    const killed = Promise.withResolvers<void>()
+    h.script({ killFn: () => { killed.resolve(); return errTmuxKillFailed() } })
+    const work = runInAttempt(p, 'recovery', () => h.sequenceDeps.killWithRetry(p, {
+      tagUpgrade: true, lastReadState: 'waiting', wait: h.killRetryClock,
+      keepGoing: () => stop.reason === undefined, ref: `persona=${p}`, stop,
+    }))
+    await killed.promise
+    await h.clock.flush()
+    await h.clock.advance(KILL_RETRY_SPACING_MS)
+    expect(h.stub.calls.killCalls).toHaveLength(1)
+    expect(h.stub.calls.getCalls).toHaveLength(1)
+    expect(waits(h)).toHaveLength(1)
+    const before = effects(h)
+    stop.stop(LIVE_ROW_STOP_TEARDOWN)
+    expect(waits(h)).toEqual([])
+    await work
+    await quietAfter(h, before, 1)
+    expect(h.triggers).toEqual([])
+    await siblingControl(h, b)
+  })
+
+  test.each(['authoritative hold end', 'last-waiter teardown'] as const)('%s immediately stops a busy configured-own old-life wait with an independent reader control', async via => {
+    const { h, p, b } = fixture()
+    const row = harnessRow(h, harnessPersona(h, b), { state: 'waiting' })
+    const held = Promise.withResolvers<GetResult>()
+    let control = false
+    holdOldAt(h, row.instance_id, b, p)
+    nativeGet(h, () => control ? held.promise : Promise.reject(errStoreBusy('get')))
+    expect(oldLifeHoldStep(harnessPersona(h, p), 'b.kgd last waiter')).toBe(true)
+    const work = h.oldLifeWaitSettled(row.instance_id)
+    await h.clock.flush()
+    expect(waits(h)).toHaveLength(1)
+    expect(h.oldLifeHolds.holdOf(row.instance_id)?.waiting).toEqual([p])
+    control = true
+    const independent = readPersonaOwnRow(b, { site: 'b.kgd control', what: 'B independent get' })
+    await h.clock.flush()
+    const now = h.clock.now()
+    if (via === 'authoritative hold end') {
+      // A removed waiter cannot launch in the hold-end handoff; B remains up.
+      h.remove(p)
+      personaService.noteOldLifeRowRead(row.instance_id, { kind: personaService.OLD_LIFE_ROW_READ_STATE, state: 'ended' }, 'b.kgd independent evidence')
+    } else {
+      expect((await reconnectMcpWithCause(b, WAITING_READ)).outcome).toBe('transient')
+      expect(h.oldLifeHolds.holdOf(row.instance_id)?.waiting).toEqual([p, b])
+      h.remove(p); h.teardown(p)
+      // B's own held row makes B a waiter too. P's teardown cannot stop
+      // B's wait; B's later removal/teardown is the actual last waiter.
+      expect(waits(h)).toHaveLength(1)
+      h.remove(b); h.teardown(b)
+    }
+    expect(waits(h)).toEqual([])
+    const outcome = await work
+    expect(h.clock.now()).toBe(now)
+    held.resolve(row)
+    expect(await independent).toEqual({ kind: OWN_ROW_READ_ROW, row, latched: false })
+    expect(outcome).toMatchObject({ kind: LIVE_ROW_OUTCOME_STOPPED,
+      reason: via === 'authoritative hold end' ? LIVE_ROW_STOP_HOLD_ENDED : LIVE_ROW_STOP_TEARDOWN })
+    h.controller.stopAll('b.kgd stop waiter timers')
+    await quietAfter(h, effects(h), 2)
+    expect(unclassifiedStartedLines(h, b)).toEqual([])
+  })
+
+  test.each([['with', true], ['without', false]] as const)('lazy labelled stray cancellation retains its caller %s an associated own row', async (_shape, withOwn) => {
+    const { h, p, b } = fixture()
+    const own = harnessRow(h, harnessPersona(h, p), { state: 'waiting' })
+    const stray = { ...own, instance_id: `${own.instance_id}_old` }
+    const sibling = harnessRow(h, harnessPersona(h, b), { state: 'waiting', cwd: h.home })
+    const entered = Promise.withResolvers<void>()
+    h.script({ listResult: { spawns: [...(withOwn ? [own] : []), stray, sibling].map(row => cannedListRow(row, 'light')) },
+      getFn: params => {
+        if (params.instance_id === stray.instance_id) { entered.resolve(); return errStoreBusy('get') }
+        return params.instance_id === sibling.instance_id ? sibling : own
+      } })
+    // The same production start-sweep call as h.startSweep, without its
+    // auto-driver, so cancellation is observed before any pacing timer fires.
+    const work = personaService.reconcileOrphans(h.config, h.killRetryClock)
+    await entered.promise; await h.clock.flush()
+    expect(waits(h)).toHaveLength(1)
+    cancelOwnRowSettles(p)
+    expect(waits(h)).toEqual([])
+    await h.drive(work)
+    expect(h.stub.calls.getCalls.filter(call => call.instance_id === stray.instance_id)).toHaveLength(1)
+    expect(h.stub.calls.killCalls).toEqual([{ instance_id: sibling.instance_id }])
+    expect(h.oldLifeHolds.holdOf(stray.instance_id)).toBeUndefined()
+    expect(h.retiredKeyWrites).toEqual([])
+    expect(h.startupErrors()).toEqual([])
+    expect(h.keys.map(key => h.latch.isLatched(key))).toEqual([false, false])
+    await quietAfter(h, effects(h), h.stub.calls.getCalls.length)
+    await siblingControl(h, b)
+  })
+
+  test('lazy associated-stray eligibility loss prevents the next get and inner diagnostic', async () => {
+    const { h, p, b } = fixture()
+    const own = harnessRow(h, harnessPersona(h, p), { state: 'waiting' })
+    const stray = { ...own, instance_id: `${own.instance_id}_old` }
+    const entered = Promise.withResolvers<void>()
+    h.script({ listResult: { spawns: [own, stray].map(row => cannedListRow(row, 'light')) },
+      getFn: params => {
+        if (params.instance_id === stray.instance_id) { entered.resolve(); return errStoreBusy('get') }
+        return own
+      } })
+    const work = personaService.reconcileOrphans(h.config, h.killRetryClock)
+    await entered.promise; await h.clock.flush()
+    expect(waits(h)).toHaveLength(1)
+    personaService.setPersonaEligibilityQuery(key => key !== p)
+    // Eligibility alone is a predicate, not a cancellation notification.
+    await h.clock.advance(AD_CALL_TRY_SPACING_MS)
+    await work
+    expect(h.stub.calls.getCalls.filter(call => call.instance_id === stray.instance_id)).toHaveLength(1)
+    expect(h.oldLifeHolds.holdOf(stray.instance_id)).toBeUndefined()
+    expect(h.startupErrors()).toEqual([])
+    expect(h.stub.calls.killCalls).toEqual([])
+    expect(h.retiredKeyWrites).toEqual([])
+    await quietAfter(h, effects(h), 2)
+    await siblingControl(h, b)
+  })
+
+  test.each(['hold', 'lease', 'admission'] as const)('busy then ambiguous pending rechecks %s during T before a qualification get', async gate => {
+    const { h, p, b } = fixture()
+    setOwnRowSettleServices({ ...getOwnRowSettleServices(), effectiveWaitMs: () => AD_STATE_SETTLE_MAX_MS })
+    const pending = harnessRow(h, harnessPersona(h, p), { state: 'pending', launch_started_at: undefined })
+    const waiting = harnessRow(h, harnessPersona(h, p), { state: 'waiting' })
+    let gets = 0, release: (() => void) | undefined
+    h.script({ getFn: () => ++gets === 1 ? errStoreBusy('get') : gets === 2 ? pending : waiting })
+    if (gate !== 'admission') { life = createDeliveryLifecycle({ clock: h.clock }); setDeliveryLifecycle(life) }
+    const work = gate === 'admission'
+      ? personaService.buildRecoveryUpgradeInspector()(p)
+      : runInAttempt(p, 'recovery', () => reconnectMcpWithCause(p, WAITING_READ, `persona=${p}`, { retryStoreBusy: true }))
+    await h.clock.flush()
+    expect(waits(h)).toHaveLength(1)
+    await h.clock.advance(AD_CALL_TRY_SPACING_MS)
+    expect(gets).toBe(2)
+    expect(h.clock.pending().some(timer => timer.delayMs === AD_STATE_SETTLE_MAX_MS)).toBe(true)
+    let competing: ReturnType<typeof h.startSequence> | undefined
+    let held: ReturnType<typeof Promise.withResolvers<GetResult>> | undefined
+    if (gate === 'hold') holdOldAt(h, personaInstanceId(p), p, p)
+    if (gate === 'lease') release = life!.acquire(p, 'delivery')
+    if (gate === 'admission') {
+      held = Promise.withResolvers<GetResult>()
+      nativeGet(h, () => held!.promise)
+      competing = h.startSequence(p, { entryStep: LIVE_ROW_SEQUENCE_ENTRY_GET, lastReadState: 'waiting' })
+      await h.clock.flush()
+      expect(h.sequenceRunning(p)).toBe(true)
+    }
+    const before = effects(h), count = h.stub.calls.getCalls.length
+    await h.clock.advance(AD_STATE_SETTLE_MAX_MS)
+    // Stop/release the independent operation before assertions, including on
+    // the pre-fix tree where the forbidden confirmation has been dispatched.
+    if (competing) {
+      const stopped = competing.stop(LIVE_ROW_STOP_TEARDOWN)
+      held!.resolve(waiting)
+      await stopped; await competing.outcome
+    }
+    await work
+    release?.()
+    expect(h.stub.calls.getCalls).toHaveLength(count)
+    expect(effects(h)).toEqual(before)
+    await quietAfter(h, before, count)
+    await siblingControl(h, b)
+  })
+
+  test('latching held-row owner B during busy sends the old-life wait through its latched branch and arms only P', async () => {
+    const { h, p, b } = fixture()
+    const id = personaInstanceId(b)
+    holdOldAt(h, id, b, p)
+    h.script({ getError: errStoreBusy('get') })
+    expect(oldLifeHoldStep(harnessPersona(h, p), 'b.kgd B held')).toBe(true)
+    const work = h.oldLifeWaitSettled(id)
+    await h.clock.flush()
+    expect(waits(h)).toHaveLength(1)
+    h.controller.stop(p, 'b.kgd isolate latched end arm')
+    const arms = h.triggers.length
+    expect(h.latchSet.setFromConflict(b, recheckConflict('resume', 'no-valid-id'), {
+      refusedOperation: REFUSED_OPERATION_RESUME, rowState: WAITING_READ,
+    })).toBe(CONFLICT_LATCH_SET_LATCHED)
+    await h.clock.advance(AD_CALL_TRY_SPACING_MS)
+    const outcome = await work
+    expect(outcome).toMatchObject({ kind: LIVE_ROW_OUTCOME_STOPPED, reason: LIVE_ROW_STOP_LATCHED })
+    expect(h.triggers.slice(arms).map(trigger => trigger.key)).toEqual([p])
+    expect(h.controller.isArmed(p)).toBe(true)
+    expect(h.controller.isArmed(b)).toBe(false)
+    expect(h.oldLifeHolds.holdOf(id)?.waiting).toEqual([p])
+    expect(h.stub.calls.getCalls).toEqual([{ instance_id: id }])
+    h.controller.stopAll('b.kgd finished latch policy')
+    await quietAfter(h, effects(h), 1)
+    await siblingControl(h, p)
+  })
+
+  test.each(['launch', 'sequence'] as const)('a competing %s during inspector busy pacing prevents another provenance get', async competingKind => {
+    const { h, p, b } = fixture()
+    h.script({ getError: errStoreBusy('get') })
+    const inspecting = personaService.buildRecoveryUpgradeInspector()(p)
+    await h.clock.flush()
+    expect(waits(h)).toHaveLength(1)
+    const held = Promise.withResolvers<GetResult>()
+    nativeGet(h, () => held.promise)
+    const spawns = competingKind === 'launch' ? holdSpawns(h.stub.client) : undefined
+    const launch = competingKind === 'launch' ? h.launch(p) : undefined
+    const sequence = competingKind === 'sequence' ? h.startSequence(p, { entryStep: LIVE_ROW_SEQUENCE_ENTRY_GET, lastReadState: 'waiting' }) : undefined
+    if (spawns) await spawns.entered(personaInstanceId(p))
+    else await h.clock.flush()
+    const count = h.stub.calls.getCalls.length, before = effects(h)
+    await h.clock.advance(AD_CALL_TRY_SPACING_MS)
+    await inspecting
+    expect(h.stub.calls.getCalls).toHaveLength(count)
+    expect(effects(h)).toEqual(before)
+    if (sequence) {
+      const stopping = sequence.stop(LIVE_ROW_STOP_TEARDOWN)
+      held.resolve(harnessRow(h, harnessPersona(h, p), { state: 'waiting' }))
+      await stopping; await sequence.outcome
+    }
+    if (spawns) { spawns.release(personaInstanceId(p)); await launch }
+    expect(h.triggers).toEqual(competingKind === 'launch' ? [{ key: p, kind: UNAVAILABLE_RETRY_CAUSE_PENDING_ROW }] : [])
+    h.controller.stopAll('b.kgd competing launch finished')
+    await quietAfter(h, effects(h), count)
+    await siblingControl(h, b)
+  })
+
+  test('direct work retains the private stop while runOutsideAttempts leaves it', async () => {
+    const { h, p, b } = fixture()
+    const stop = createLiveRowSequenceStop()
+    let subscriptions = 0
+    const scoped = {
+      goes: () => stop.reason === undefined,
+      onStop(listener: () => void) { subscriptions++; const remove = stop.onStop(listener); return () => { subscriptions--; remove() } },
+    }
+    h.script({ getError: errStoreBusy('get') })
+    const read = (key: string) => readPersonaOwnRow(key, { site: 'b.kgd private scope', what: 'metadata', retryStoreBusy: true })
+    const direct = runWithStoreBusyReadStop(scoped, async () => await read(p))
+    const independent = runWithStoreBusyReadStop(scoped, () => runOutsideAttempts(() => read(b)))
+    await h.clock.flush()
+    expect(waits(h)).toHaveLength(2)
+    expect(subscriptions).toBe(1)
+    stop.stop(LIVE_ROW_STOP_TEARDOWN)
+    expect(waits(h)).toHaveLength(1)
+    expect(subscriptions).toBe(0)
+    expect(await direct).toEqual({ kind: personaService.OWN_ROW_READ_SKIPPED, retryCancelled: 'stopped' })
+    const row = harnessRow(h, harnessPersona(h, b), { state: 'waiting' })
+    h.script({ getError: undefined, getFn: () => row })
+    await h.clock.advance(AD_CALL_TRY_SPACING_MS)
+    expect(await independent).toEqual({ kind: OWN_ROW_READ_ROW, row, latched: false })
+    expect(h.stub.calls.getCalls.map(call => call.instance_id)).toEqual([personaInstanceId(p), personaInstanceId(b), personaInstanceId(b)])
+    await quietAfter(h, effects(h), 3)
+  })
+
+  test.each(['success', 'exhaustion'] as const)('private stop listeners and timers are removed after busy %s', async answer => {
+    const { h, p, b } = fixture()
+    const stop = createLiveRowSequenceStop(), error = errStoreBusy('get')
+    const row = harnessRow(h, harnessPersona(h, p), { state: 'waiting' })
+    let gets = 0, subscriptions = 0
+    h.script({ getFn: () => ++gets === 1 || answer === 'exhaustion' ? error : row })
+    const work = runWithStoreBusyReadStop({ goes: () => stop.reason === undefined,
+      onStop(listener) {
+        subscriptions++
+        const remove = stop.onStop(listener)
+        return () => { subscriptions--; remove() }
+      } }, () => readPersonaOwnRow(p, { site: 'b.kgd private scope', what: answer, retryStoreBusy: true }))
+    await h.clock.flush()
+    expect(subscriptions).toBe(1)
+    expect(waits(h)).toHaveLength(1)
+    expect(await h.drive(work)).toEqual(answer === 'success'
+      ? { kind: OWN_ROW_READ_ROW, row, latched: false }
+      : { kind: personaService.OWN_ROW_READ_REFUSED, error })
+    expect(gets).toBe(answer === 'success' ? 2 : AD_CALL_TRIES)
+    expect(subscriptions).toBe(0)
+    expect(waits(h)).toEqual([])
+    const before = effects(h)
+    stop.stop(LIVE_ROW_STOP_TEARDOWN)
+    expect(subscriptions).toBe(0)
+    await quietAfter(h, before, gets)
+    await siblingControl(h, b)
+  })
+
+  test.each(['delivery', 'latch-recheck'] as const)('the real %s scope overrides an explicit recovery read busy opt-in', async context => {
+    const scope = createDeliveryAdScope()
+    const { h, p, b } = buildRecoveryCase({ harnessNow: true, readRetryClock: true, alertThresholdMs: false, deliveryScope: scope })
+    const error = errStoreBusy('get')
+    let admissions = 0
+    h.script({ getError: error })
+    if (context === 'latch-recheck') h.latchSet.setFromConflict(p, recheckConflict('resume', 'no-valid-id'), {
+      refusedOperation: REFUSED_OPERATION_RESUME, rowState: WAITING_READ,
+    })
+    const read = () => readPersonaOwnRow(p, { site: 'b.kgd hard exclusion', what: context, retryStoreBusy: true })
+    const result = context === 'delivery'
+      ? await scope.run(p, h.stub.client as unknown as Client, () => { admissions++ }, read)
+      : await runInLatchRecheck({ key: p, isLatched: key => h.latch.isLatched(key), permit: { holds: () => true } }, read)
+    expect(result).toEqual({ kind: personaService.OWN_ROW_READ_REFUSED, error })
+    expect(h.stub.calls.getCalls).toEqual([{ instance_id: personaInstanceId(p) }])
+    expect(admissions).toBe(context === 'delivery' ? 1 : 0)
+    expect(h.clock.pendingCount()).toBe(0)
+    await quietAfter(h, effects(h), 1)
+    expect(admissions).toBe(context === 'delivery' ? 1 : 0)
+    await siblingControl(h, b)
+  })
+
+  test('a delivery-origin sweep excludes busy retry for another persona post-sweep get', async () => {
+    const scope = createDeliveryAdScope()
+    const { h, p, b } = buildRecoveryCase({ harnessNow: true, readRetryClock: true, alertThresholdMs: false, deliveryScope: scope })
+    let admissions = 0
+    h.script({ findMissingResult: cannedFindMissing({ unverified_ids: [personaInstanceId(b)] }), getError: errStoreBusy('get') })
+    await scope.run(p, h.stub.client as unknown as Client, () => { admissions++ }, () => bypassingFindMissingSweep(p, 'b.kgd delivery sweep', p))
+    expect(h.stub.calls.findMissingCalls).toEqual([{}])
+    expect(h.stub.calls.getCalls).toEqual([{ instance_id: personaInstanceId(b) }])
+    // The initiating delivery owns the sweep admission; Q's ancillary get
+    // retains its normal client path, with no nested busy retry allowance.
+    expect(admissions).toBe(1)
+    expect(h.clock.pendingCount()).toBe(0)
+    await quietAfter(h, effects(h), 1)
+    expect(admissions).toBe(1)
+    await siblingControl(h, b)
+  })
+
+  test.each(['stop scope', 'caller predicate'] as const)('after the helper rejects its final busy error, revoked %s prevents outer reporting', async authority => {
+    const { h, p, b } = fixture()
+    const stop = createLiveRowSequenceStop(), error = errStoreBusy('get')
+    let goes = true, completedHelpers = 0, gets = 0
+    h.script({ getFn: () => { gets++; return error } })
+    const realRetry = busyReadService.retryStoreBusyRead
+    const retry = spyOn(busyReadService, 'retryStoreBusyRead').mockImplementation(<T>(
+      read: () => Promise<T>, ownership: Parameters<typeof realRetry>[1], predicate: () => boolean, onBusy?: () => void,
+    ): Promise<T> => realRetry(read, ownership, predicate, onBusy).catch(standing => {
+      // This handler runs only after the real helper's complete rejection,
+      // including its final continuation check. Keep that same native error
+      // standing, and revoke before the outer own-row catch can resume.
+      completedHelpers++
+      expect(standing).toBe(error)
+      expect(gets).toBe(AD_CALL_TRIES)
+      if (authority === 'stop scope') stop.stop(LIVE_ROW_STOP_HOLD_ENDED)
+      else goes = false
+      throw standing
+    }))
+    const before = effects(h)
+    try {
+      const work = runWithStoreBusyReadStop({ goes: () => stop.reason === undefined, onStop: listener => stop.onStop(listener) },
+        () => runInAttempt(p, 'recovery', () => readPersonaOwnRow(p, {
+          site: 'b.kgd outer final busy boundary', what: authority, retryStoreBusy: true, busyRetryGoes: () => goes,
+        })))
+      const result = await h.drive(work)
+      expect(completedHelpers).toBe(1)
+      expect(gets).toBe(AD_CALL_TRIES)
+      expect(h.clock.firedCount()).toBe(AD_CALL_TRIES - 1)
+      expect(h.triggers).toEqual([])
+      expect(unclassifiedStartedLines(h, p)).toEqual([])
+      expect(result).toEqual({ kind: personaService.OWN_ROW_READ_SKIPPED,
+        ...(authority === 'stop scope' ? { retryCancelled: 'stopped' } : {}),
+      })
+      await quietAfter(h, before, AD_CALL_TRIES)
+    } finally { retry.mockRestore() }
+    await siblingControl(h, b)
+  })
+
+  test.each(['clean', 'busy'] as const)('the harness production recovery reconnect adapter continues its %s read in the same run', async mode => {
+    const { h, p, b } = fixture()
+    life = createDeliveryLifecycle({ clock: h.clock }); setDeliveryLifecycle(life)
+    const row = harnessRow(h, harnessPersona(h, p), { state: 'waiting', busy_send: 'not_covered', relay_mode: 'on' })
+    const typed = Promise.withResolvers<void>(), times: number[] = []
+    h.connectOnNextEnter(p)
+    h.script({ statusResult: cannedStatusResult({ state: 'waiting' }),
+      getFn: () => { times.push(h.clock.now()); return mode === 'busy' && times.length === 3 ? errStoreBusy('get') : row },
+      sendKeysFn: params => { if (params.no_enter) typed.resolve(); return {} },
+    })
+    const work = runRestartRetry(p, harnessPersona(h, p).working_directory, () => false)
+    try {
+      await h.clock.flush()
+      if (mode === 'busy') {
+        expect(h.stub.calls.statusCalls).toHaveLength(2)
+        expect(times).toEqual([0, 0, 0])
+        expect(waits(h)).toHaveLength(1)
+        expect(h.triggers).toEqual([])
+        expect(unclassifiedStartedLines(h, p)).toEqual([])
+        await h.clock.advance(AD_CALL_TRY_SPACING_MS)
+      }
+      await typed.promise
+      await h.clock.advance(ENTER_DELAY_MS)
+      expect(await work).toBe(RESTART_OUTCOME_RECONNECTED)
+      expect(times).toEqual(mode === 'busy'
+        ? [0, 0, 0, AD_CALL_TRY_SPACING_MS, AD_CALL_TRY_SPACING_MS, AD_CALL_TRY_SPACING_MS + ENTER_DELAY_MS]
+        : [0, 0, 0, 0, ENTER_DELAY_MS])
+      expect(h.stub.calls.getCalls).toEqual(times.map(() => ({ instance_id: row.instance_id })))
+      expect(h.stub.calls.statusCalls).toEqual([{ instance_id: row.instance_id }, { instance_id: row.instance_id }])
+      expect(h.stub.calls.sendKeysCalls).toEqual([
+        { instance_id: row.instance_id, text: RECONNECT_TEXT, no_enter: true },
+        { instance_id: row.instance_id, key: 'Enter' },
+      ])
+      expect([h.stub.calls.killCalls, h.stub.calls.spawnCalls, h.stub.calls.resumeCalls, h.triggers, h.notices]).toEqual([[], [], [], [], []])
+      expect(unclassifiedStartedLines(h, p)).toEqual([])
+      expect(h.unclassifiedErrorOpen(p)).toBe(false)
+      expect(h.clock.pendingCount()).toBe(0)
+      await quietAfter(h, effects(h), times.length)
+    } finally {
+      await h.clock.advance(AD_CALL_TRIES * AD_CALL_TRY_SPACING_MS + ENTER_DELAY_MS)
+      await work
+      h.controller.stopAll('b.kgd recovery adapter case finished')
+    }
+    await siblingControl(h, b)
+  })
+
+  test.each(['unchanged', 'new request', 'new run'] as const)('the opted-in covered adapter uses the real own-row reader and guards a %s during busy', async change => {
+    const { h, p, b } = fixture()
+    life = createDeliveryLifecycle({ clock: h.clock }); setDeliveryLifecycle(life)
+    const row = harnessRow(h, harnessPersona(h, p), { state: 'waiting', busy_send: 'covered', session_id: 'b.kgd-covered-session' })
+    let paused = false
+    const times: number[] = []
+    h.script({ binaryVersion: COVERED_AD_VERSION, statusResult: cannedStatusResult({ state: 'waiting' }),
+      getFn: () => {
+        times.push(h.clock.now())
+        return times.length === 3 ? errStoreBusy('get') : { ...row, state: paused ? 'ended' : 'waiting' }
+      },
+      pauseFn: () => { paused = true; return {} },
+    })
+    life.requestCoveredReconnect(p, 'b.kgd-original-request', row.session_id)
+    const lookup = (key: string) => harnessPersona(h, key)
+    const adapter = _buildReconnectSessionAdapter(lookup, key => h.latch.isLatched(key), lookup, { retryStoreBusy: true })
+    const work = runInAttempt(p, 'recovery', () => adapter(p))
+    await h.clock.flush()
+    expect(times).toEqual([0, 0, 0])
+    expect(waits(h)).toHaveLength(1)
+    expect(h.stub.calls.pauseCalls).toEqual([])
+    expect(h.stub.calls.resumeCalls).toEqual([])
+    const original = life.coveredReconnectRun(p)
+    expect(original).toBeDefined()
+    let replacement: typeof original
+    if (change === 'new request') life.requestCoveredReconnect(p, 'b.kgd-new-request', row.session_id)
+    if (change === 'new run') {
+      life.finishCoveredReconnectRun(p, original!)
+      replacement = life.beginCoveredReconnect(p, row.session_id)
+      expect(replacement).toBeDefined()
+      expect(replacement).not.toBe(original)
+    }
+    const before = effects(h)
+    await h.clock.advance(AD_CALL_TRY_SPACING_MS)
+    expect(await work).toBe(change === 'unchanged' ? 'success' : 'transient')
+    if (change === 'unchanged') {
+      expect(times).toEqual([0, 0, 0, AD_CALL_TRY_SPACING_MS, AD_CALL_TRY_SPACING_MS])
+      expect(h.stub.calls.pauseCalls).toEqual([{ instance_id: row.instance_id, only_if_waiting: true }])
+      expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: row.instance_id, delivery: 'busy_send', send_mode: 'steer_turn' }])
+      expect(life.coveredReconnect(p)).toBeUndefined()
+    } else {
+      expect(times).toEqual([0, 0, 0])
+      expect(effects(h)).toEqual(before)
+      if (change === 'new request') expect(life.coveredReconnect(p)?.identity).toBe('b.kgd-new-request')
+      else expect(life.coveredReconnectRun(p)).toBe(replacement)
+    }
+    expect(h.stub.calls.getCalls).toEqual(times.map(() => ({ instance_id: row.instance_id })))
+    expect([h.stub.calls.sendKeysCalls, h.stub.calls.killCalls, h.stub.calls.spawnCalls, h.triggers, h.notices]).toEqual([[], [], [], [], []])
+    expect(unclassifiedStartedLines(h, p)).toEqual([])
+    expect(h.unclassifiedErrorOpen(p)).toBe(false)
+    expect(life.owner(p)).toBe('free')
+    expect(waits(h)).toEqual([])
+    await quietAfter(h, effects(h), times.length)
+    await siblingControl(h, b)
   })
 })

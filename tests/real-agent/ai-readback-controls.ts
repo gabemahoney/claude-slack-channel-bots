@@ -222,7 +222,8 @@ try {
   console.log('PASS: actual AI-local guard accepts completed own turn and earlier DM after a later thread')
   // A valid JSON tool request needs a linked final native completion.
   const tool = reply(); tool.message.stop_reason = 'tool_use'
-  tool.message.content = [{ type: 'tool_use', id: 'reply-tool', name: 'mcp__slack-channel-router__reply', input: { text: JSON.stringify(bang) } }]
+  tool.message.content = [{ type: 'tool_use', id: 'reply-tool', name: 'mcp__slack-channel-router__reply',
+    input: { chat_id: accepted.channel, message_id: accepted.ts, reply_in: 'channel', text: JSON.stringify(bang) } }]
   const result = native('user', 'tool-result', 31000, { parentUuid: 'response', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'reply-tool', content: 'posted' }] } })
   writeNative([take, tool, result, reply('completed', 32000, { parentUuid: 'tool-result', message: { role: 'assistant', model, stop_reason: 'end_turn', content: [{ type: 'text', text: 'Posted.' }] } })])
   succeeded(guard(), 'valid completed reply tool chain')

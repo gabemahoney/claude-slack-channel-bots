@@ -441,29 +441,28 @@ describe('an item accepted for a retired key asks for a restart that never resum
 // ===========================================================================
 
 describe('an item accepted for P whose restart reads P\'s row pending', () => {
-  /** A harness whose routing read of P fails and whose restart read finds P's row `pending`; P's `get`s answer `row`, then `missing`. */
-  function build(row: (h: RecoveryHarness, key: string) => CannedGetResult, retired = false): { h: RecoveryHarness; key: string; ref: string } {
+  /** A harness whose routing read of P fails and whose restart read finds P's row `pending`; P's `get`s answer `row` until its sweep marks it missing. */
+  function build(row: (h: RecoveryHarness, key: string) => CannedGetResult, retired = false, runs: () => number = () => 0): { h: RecoveryHarness; key: string; ref: string } {
     const h = makeRecovery({ sessionRestartDelay: FAST_DELAY_S })
     const [key] = h.keys as [string]
     if (retired) h.retireKey(key)
-    let gets = 0
     h.script({
       statusQueue: [cannedErr(errInternal()), cannedOk(cannedStatusResult({ state: AGENT_DIRECTOR_PENDING_STATE }))],
-      getFn: () => (gets++ === 0 ? row(h, key) : personaRow(h, key, { state: LIVENESS_DEAD_ROW_MISSING })),
+      getFn: () => runs() === 0 ? row(h, key) : personaRow(h, key, { state: LIVENESS_DEAD_ROW_MISSING }),
     })
     return { h, key, ref: renderPersonaRef(personaOf(h, key).name, key) }
   }
 
   const PENDING_ROW = (h: RecoveryHarness, key: string) => personaRow(h, key, { state: AGENT_DIRECTOR_PENDING_STATE })
 
-  test('a covered row: the message reports starting now; its restart reads the row once and arms P pending-only, with no kill, launch or keystroke; nothing raised', async () => {
+  test('a covered row: the message reports starting now; its restart reads provenance and the pending row and arms P pending-only, with no kill, launch or keystroke; nothing raised', async () => {
     const { h, key } = build(PENDING_ROW)
 
     await expectStartingNow(h, key)
     await waitFor(() => !isRestartPendingOrActive(key), 1000)
 
     expect(h.stub.calls.statusCalls).toHaveLength(2)
-    expect(h.stub.calls.getCalls).toHaveLength(1)
+    expect(h.stub.calls.getCalls).toHaveLength(2)
     expect([h.stub.calls.killCalls, h.stub.calls.spawnCalls, h.stub.calls.resumeCalls, h.stub.calls.sendKeysCalls]).toEqual([[], [], [], []])
     expect(h.sequenceRunning(key)).toBe(false)
     expectOnlyThePendingOnlyWatch(h, key, 1)
@@ -473,8 +472,9 @@ describe('an item accepted for P whose restart reads P\'s row pending', () => {
     ['in another working directory', PENDING_ROW_REASON_CWD_MISMATCH, (h, key) => personaRow(h, key, { state: AGENT_DIRECTOR_PENDING_STATE, cwd: h.home }), false],
     ['a retired key\'s old life (recorded with no mark)', PENDING_ROW_REASON_RETIRED_OLD_LIFE, PENDING_ROW, true],
   ])('a row not covered, %s: its restart sends it through the live-row sequence with the reason\'s line, types nothing into it and launches nothing itself; the sequence ends in one reuse of P\'s id', async (_label, reason, row, retired) => {
-    const { h, key, ref } = build(row, retired)
-    const hold = holdFindMissing(h.stub.client)
+    let hold: ReturnType<typeof holdFindMissing> | undefined
+    const { h, key, ref } = build(row, retired, () => hold?.calls.length ?? 0)
+    hold = holdFindMissing(h.stub.client)
 
     await expectStartingNow(h, key)
     await waitFor(() => !isRestartPendingOrActive(key), 1000)

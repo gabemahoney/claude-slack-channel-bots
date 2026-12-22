@@ -12,12 +12,22 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 - Development only: `/ci-live` adds Claude-hosted and Codex-hosted Guided Setup paths for a new Codex Bot, with terminal-only credential/sign-in handoffs and required same-run pair evidence; native acceptance is pending. See [Guided Setup live checks](ci-live/README.md#run-the-guided-setup-pair).
 
+- Restart/recovery and startup own-row reads now retry brief agent-director store contention within the same logical read, so a transient `ErrStoreBusy` no longer defers recovery by a full retry round or skips startup row reconciliation (b.kgd).
+
+- Development only: integration Tests 0, 14 and 16 verify recovery marks through confirmed agent-director store evidence, with strict caller checks and recovery trail records corroborating when retained. Failed scenarios retain bounded, masked AD trail and original shim/completion evidence before scenario-root deletion (b.3mw).
+
+- **Breaking:** Every `reply` call now requires `reply_in`: `"channel"` for the main conversation (including a DM), or `"thread"` with `thread_ts` naming the thread. Missing/invalid choices, unnamed threads and `"channel"` with `thread_ts` are refused before posting anything. Files follow that choice; with `"channel"`, they post top level instead of under the first text message. `message_id` never selects a place. Update custom bot prompts and tool callers; see [Tools](docs/bots.md#tools).
+
+- *Messages waiting* now gives down bots and old-life or upgrade-replacement waits a 2-minute grace, so a short restart can finish without that notice. The server-wide `messages_waiting_grace_period` is in seconds, defaults to `120`, and accepts `0` for immediate notices. Confirmed changes take effect at the next server start. Latched, invalid-flags and failed-kill holds remain immediate; other alerts keep their timing. See [Messages waiting](skills/debug-slack-channel-bots/SKILL.md#messages-waiting) (b.a4n).
+
+- After an unclean stop, *Thread Memory changed while stopped* goes only to `box_admin_channel` and `server.log`, once per affected persona; when unset or equal to the persona's own Notice Destination, it goes to the log only. The other, changed wording keeps its persona destination and log. See [server settings](docs/server-settings.md#server-wide-settings) (b.qr3).
+
 - Resume now handles AD's `ErrSessionInUse` refusal with the uncounted `session-in-use` retry cause, preserving the persona's row, conversation and queue. It never kills or attaches to the holder or starts a replacement in response. Covered reconnect defers through its existing retry owner.
 
   This needs AD executing the session guard: older AD retains the duplicate-session defect; older CSCB paired with guarded AD remains non-destructive but covered reconnect can reach its deadline and report `automatic reconnect disabled`. This refusal handling needs no further client-pin or AD-floor change. See [compatibility](docs/agent-director.md#resume-of-a-session-another-row-records) and [recovery](skills/debug-slack-channel-bots/SKILL.md#resume-refused-because-another-row-records-the-session).
 
 - **Breaking:** CSCB requires Bun >=1.4.1. Server start refuses an older runtime with `cscb-bun-version-too-old`; upgrade Bun in the server launcher environment before starting. On Bun 1.3.x, a Slack post can be resent and malformed Codex config TOML is accepted. See [Prerequisites](README.md#prerequisites) (b.gkj).
-- Development builds now use `cscb-ci-base:v20`, which pins Bun 1.4.4 along with the AD-gate template. The host-safety preload refuses `bun test` on Bun below 1.4.1 with exit 78 after its HOME check. [Unit tests](tests/README.md#running-the-unit-suite) support jq 1.6 or 1.7.x and Bash 5.1 or 5.2, with native-jq expectations matching the verified host version and naming the prerequisite for missing or unsupported jq (b.gkj).
+- Development builds now use `cscb-ci-base:v21`, which pins Bun 1.4.4 along with the AD-gate template. The host-safety preload refuses `bun test` on Bun below 1.4.1 with exit 78 after its HOME check. [Unit tests](tests/README.md#running-the-unit-suite) support jq 1.6 or 1.7.x and Bash 5.1 or 5.2, with native-jq expectations matching the verified host version and naming the prerequisite for missing or unsupported jq (b.gkj).
 
 - Added *Handover held*: one alert after a covered `handover_in_progress` wait with pending Turn Start lasts more than about 15 minutes, and a clear line afterward. Notices name the persona, hold duration, held count and human restart remedy. Optional server-wide `box_admin_channel` adds a second destination; unset keeps only the persona destination. See [Handover held](docs/troubleshooting.md#handover-held) (b.j75).
 
@@ -25,7 +35,7 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 - Development only: add the serving Codex integration gate, `test-78-fmk-real-codex-bot.sh`, covering channel/DM delivery, Slack tools, relay, edited instructions, queued Agent Switch, per-Bot reminders, recovery and N3; native qualification remains at the merge gate. See [Test 78](tests/README.md#serving-codex-bot-test-78).
 
-- **Development only.** The combined `cscb-ci-base:v20` pairs Bun 1.4.4 with the [native Codex CLI `0.179.0` release](docker/README.md#what-the-base-holds), up from Codex `0.159.2` on v16. The build checks the published archive digest before extraction.
+- **Development only.** The combined `cscb-ci-base:v21` pairs Bun 1.4.4 with the [native Codex CLI `0.179.0` release](docker/README.md#what-the-base-holds), up from Codex `0.159.2` on v16. The build checks the published archive digest before extraction.
 
   CI verifies the selected executable and complete package, including `codex-code-mode-host`, and records the release identity in run evidence.
 
@@ -43,7 +53,7 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 - Fixed Busy Send holding a previous Typed send indefinitely because unrelated older transcripts had been removed or could no longer contain its receipt. Current and recorded-send transcripts remain required; a decided receipt records delivery or permits one covered resend. The `covered-legacy-held` log now distinguishes `receipt-incomplete` from `receipt-unavailable` and identifies incomplete candidates and reasons. See [Held legacy input](docs/troubleshooting.md#held-legacy-input) (b.ehq).
 
-- **Development only.** The v20 base retains the published agent-director runtime and client pins at `0.21.2` and bounded Ubuntu apt fail-over through [`docker/ubuntu-apt-install.sh`](docker/README.md#bounded-ubuntu-apt-builds) (b.jjf). Scheduler lane, heavy, Collab1 and AD gate contexts use the same helper.
+- **Development only.** The v21 base retains the published agent-director runtime and client pins at `0.21.2` and bounded Ubuntu apt fail-over through [`docker/ubuntu-apt-install.sh`](docker/README.md#bounded-ubuntu-apt-builds) (b.jjf). Scheduler lane, heavy, Collab1 and AD gate contexts use the same helper.
 
   The TLA job image remains unchanged (follow-up b.4ix).
 
@@ -73,7 +83,9 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 - The maintained [Downgrading to an earlier release](docs/migration.md#downgrading-to-an-earlier-release) now saves a supported current restoration snapshot before Agent removal. Phase 3 carries forward the confirmed configuration with delivery choices intact for 0.19.5; only older targets needing the earlier channel format use the preserved upgrade references. All compatibility restrictions, explicit bot stop and stopped restoration still apply.
 
-  To go back to 0.19.5, first fix or remove each Bot without a supported `agent`, because this release skips its model/effort and delivery/timing checks. Next, remove every Codex Bot, then remove `agent`, `queued_ack_reaction`, `ack_reaction`, `append_system_prompt_file`, `system_prompt_mode` and `codex_home` from every remaining Bot. Also remove top-level `box_admin_channel` if set, because 0.19.5 rejects it. Confirm on the running current release and verify its absence in `config.json.last-applied` before installing 0.19.5. Unchanged Bots keep their sessions and Conversations but remain out of service until the earlier release runs.
+  To go back to 0.19.5, first fix or remove each Bot without a supported `agent`, because this release skips its model/effort and delivery/timing checks. Next, remove every Codex Bot, then remove `agent`, `queued_ack_reaction`, `ack_reaction`, `append_system_prompt_file`, `system_prompt_mode` and `codex_home` from every remaining Bot.
+
+  Also remove the top-level keys `box_admin_channel` and `messages_waiting_grace_period` if present, because 0.19.5 rejects both. Confirm on the running current release and verify both keys are absent from `config.json.last-applied` before installing 0.19.5. Unchanged Bots keep their sessions and Conversations but remain out of service until the earlier release runs.
 
   Going back to 0.19.4 or earlier also removes `agent_delivery` and `busy_send_timing`.
 
@@ -130,9 +142,21 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 - A launch wait with conflicting row readings, or readings whose order cannot be determined, now skips that launch. A later ordinary check retries without resuming or replacing from the conflicting evidence.
 - Release operators: `/publish prepare` now runs `SR-2.8` before Phase 1 preflight and requires an unsandboxed shell with Docker daemon access. Prepare requires the pinned base to exist; `/ci` may still build an absent base. `BASE_RECORD_READ_FAILED` now names the image, operation and cause, with distinct Docker-unreachable and "base image absent; build it" recovery; see [the pinned-release check](docker/README.md#pinned-agent-director-release-check) (b.htp).
 
+- Development only: the apt helper collects phase completion status once and refuses a raw wait status of 127 or an unaccountable completion with `CSCB-APT result=invalid reason=phase-wait-failed`, exit 2. Individual supervising waits withhold their diagnostics, and terminal cleanup discards outstanding shell job notifications while preserving phase output and real group verification.
+
+  Forked child processes no longer run the helper's EXIT cleanup or act on the parent's phase group or status storage. Source analysis and a deterministic native experiment establish the fork-to-exec mechanism for the `wait_for: No record of process` warning; the candidate's native fork-gate result and new Bash 5.1.16 plain/loaded 300×2 regression proof remain required. See [the helper contract](docker/README.md#bounded-ubuntu-apt-builds) (b.zj9).
+
+- Development only: Ubuntu apt builds can finish when every mirror is slow but a progressing download is projected to finish within its hard allowance. An `update` or download-only `install` phase can extend its soft share once, using apt acquisition status; the 540 s total, later mirrors' reserves, explicit caps and stall checks still apply.
+
+  Share rotation keeps completed and partial indexes, and successful NodeSource setup keeps its indexes; every attempt still requires a strict refresh. The informational `CSCB-APT attempt=<n> phase=<update|install> result=share-extended source=apt-status eta=<s.cc> remaining=<s.cc>` line records an extension. See [the helper and bounds](docker/README.md#bounded-ubuntu-apt-builds) (b.ief).
+
+- Development only: the apt helper gives a KILLed process group up to 5 s to exit before starting the next mirror, ending verification as soon as no live member remains. With default bounds and two or three mirrors, cleanup allowance `G=11 s` and reserve per later mirror `R=41 s` leave work edges at 499 s for two mirrors and 458 s for three.
+
+  The conservative build total is now `2 × (540 + 11) + 572 = 1674 s`, leaving 126 s below the 1800 s build cap. See [termination and reserve bounds](docker/README.md#bounded-ubuntu-apt-builds) (b.wbu).
+
 - Development only: Ubuntu apt builds rotate on failure, insufficient apt-file progress or a network phase's fair share of the remaining 540 s invocation budget. When reserves fit, network and local phases also preserve later mirrors' turns, including termination time; tiny override budgets retain total-budget precedence. Mirrors stopped only for their share or reserve are retried after the others. Progress sums positive byte deltas and recognizes completed-file changes, so apt's file cleanup does not erase active setup work (b.89g). Package downloads and local installation have separate bounds; the optional update/download/setup caps are unset by default.
 
-  The CI base moves to `cscb-ci-base:v20`; rebuild it on each host through the [base build procedure](docker/README.md#how-the-base-gets-the-release). Runtime/client pins stay unchanged. See [the helper and bounds](docker/README.md#bounded-ubuntu-apt-builds) (b.2i5).
+  The CI base moves to `cscb-ci-base:v21`; rebuild it on each host through the [base build procedure](docker/README.md#how-the-base-gets-the-release). Runtime/client pins stay unchanged. See [the helper and bounds](docker/README.md#bounded-ubuntu-apt-builds) (b.2i5).
 
 - Startup cleanup and permission polling now skip another server's labelled rows in a shared agent-director store. Every fresh/reused launch carries `cscb_server`, derived from its real state directory; resumed rows keep their labels. Rows from earlier releases without that label enter startup cleanup only when their persona is configured here; unconfigured persona rows stay untouched and unrecorded as retired, with a `reconcileOrphans: skipping row` log line. Rows without either server or persona labels retain their existing cleanup. For two servers under one Linux user, use distinct real state directories and persona keys, and upgrade **every sharing server**: an older server still ignores ownership. Same-key instances and the shared templates remain unisolated; see the [supported layout and limits](docs/cli.md#pid-file) (b.agu).
 
@@ -679,10 +703,12 @@ Downgrade only to a target supporting the current queue format: after `submitted
    To go back to 0.19.5, the release before this one, make these edits to `config.json` in one change:
    - Stop and remove every Codex Bot entirely, its whole entry, because 0.19.5 cannot run Codex Bots.
    - Remove `agent` from every remaining Bot.
-   - Remove `queued_ack_reaction`, `ack_reaction`, `append_system_prompt_file`, `system_prompt_mode` and `codex_home` from every remaining Bot that sets them, keeping the top-level settings. Also remove top-level `box_admin_channel` if set, because 0.19.5 rejects it.
+   - Remove `queued_ack_reaction`, `ack_reaction`, `append_system_prompt_file`, `system_prompt_mode` and `codex_home` from every remaining Bot that sets them, keeping the top-level settings. Also remove the top-level keys `box_admin_channel` and `messages_waiting_grace_period` if present, because 0.19.5 rejects both.
    - Nothing else changes: 0.19.5 accepts `agent_delivery` and `busy_send_timing`.
 
-   Read the pending preview, confirm on the running current release, and verify the applied configuration no longer holds `agent`, a Codex Bot or any of those per-Bot keys before installing 0.19.5. Never hand-edit the adopted record or remove supported top-level defaults. Verify `config.json.last-applied` contains neither persona prompt key, neither persona reaction key nor top-level `box_admin_channel` before an earlier loader reads either file. Leave supported top-level reaction defaults in place when removing persona overrides.
+   Read the pending preview, confirm on the running current release, and verify the applied configuration no longer holds `agent`, a Codex Bot or any of those per-Bot keys before installing 0.19.5. Never hand-edit the adopted record or remove supported top-level defaults.
+
+   Verify `config.json.last-applied` contains neither persona prompt key, neither persona reaction key nor either unsupported top-level key before an earlier loader reads either file. Leave supported top-level reaction defaults in place when removing persona overrides.
 
    The 0.19.5 queue reader can read records saved with the queued reaction Off. It may record its own queued emoji, which this release uses for cleanup after a later upgrade.
 

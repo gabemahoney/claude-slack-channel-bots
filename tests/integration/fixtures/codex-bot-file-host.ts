@@ -56,7 +56,8 @@ export function verifyUpload(input: UploadEvidence) {
   if (!Number.isFinite(input.since) || !Number.isFinite(input.until) || input.since > input.until
     || reply.name !== 'reply' || !(reply.at >= input.since && reply.resultAt >= reply.at && reply.resultAt <= input.until)
     || reply.output?.isError === true || !Array.isArray(reply.output?.content)
-    || args?.chat_id !== input.channel || args?.thread_ts !== input.thread || args?.text !== 'UPLOAD78-DONE'
+    || args?.chat_id !== input.channel || args?.reply_in !== 'thread' || args?.thread_ts !== input.thread
+    || args?.text !== 'UPLOAD78-DONE'
     || JSON.stringify(args?.files) !== JSON.stringify([input.filePath])) refuse()
   const uploads = input.uploads.filter(u => u.event === 'upload')
   if (uploads.length !== 1 || uploads[0].sha256 !== input.sha256 || uploads[0].byte_count !== input.bytes

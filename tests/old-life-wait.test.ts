@@ -2365,7 +2365,8 @@ describe('(hatch A3), a persona already running when its directory becomes held 
   test('P\'s row live, its session connected: once D is held, P\'s restart run makes no call for P, starts the wait and arms P, and P\'s worker is not killed; once the hold ends P is retried at once, finds its session connected and its timer stops', async () => {
     const { h, p, old } = heldOld(OLD_ROWS[1]![1])
     h.setConnected(p, true)
-    h.script({ statusResult: cannedStatusResult(), getResult: old.row() })
+    h.script({ statusResult: cannedStatusResult(), getFn: ({ instance_id }) =>
+      instance_id === old.instanceId ? old.row() : personaRow(h, p, { state: 'waiting' }) })
     const hold = holdFindMissing(h.stub.client)
 
     expect(await runRestartRetry(p, personaOf(h, p).working_directory, isLaunchInFlight)).toBe(RESTART_OUTCOME_SEQUENCE_WAITING)
@@ -2381,7 +2382,7 @@ describe('(hatch A3), a persona already running when its directory becomes held 
 
     expect(h.holdEndRetries).toEqual([{ key: p, at: endedAt, result: UNAVAILABLE_RETRY_RUN_NOW_RAN }])
     expect(h.attempts.map((a) => [a.key, a.at])).toEqual([[p, endedAt]])
-    expect(personaCallCounts(h, p)).toEqual({ statusCalls: 1 })
+    expect(personaCallCounts(h, p)).toEqual({ statusCalls: 1, getCalls: 1 })
     expect([h.stub.calls.killCalls.filter((k) => k.instance_id === personaInstanceId(p)), h.stub.calls.sendKeysCalls, spawnsOf(h, p)]).toEqual([[], [], []])
     expect(h.controller.isArmed(p)).toBe(false)
   })

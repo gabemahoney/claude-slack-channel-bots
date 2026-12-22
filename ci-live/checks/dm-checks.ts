@@ -366,7 +366,7 @@ export const check16: CheckDef<CheckContext> = {
     const o = await askForOutboundCall(
       ctx,
       second.userId,
-      `Call your reply tool once with chat_id \`${second.userId}\` and the text \`DMs-off outbound check\`. Call it even if you expect it to fail. Then reply here with the word done.`,
+      `Call your reply tool once with chat_id \`${second.userId}\` and reply_in="channel" and the text \`DMs-off outbound check\`. Call it even if you expect it to fail. Then reply here with the word done.`,
     )
     askEvidence(f, o.asks)
     if (o.next === 'silent') {
@@ -551,7 +551,7 @@ export const check20: CheckDef<CheckContext> = {
     const o = await askForOutboundCall(
       ctx,
       second.userId,
-      `Call your reply tool once with chat_id \`${second.userId}\` and the text \`DMs-on outbound check\`. Then reply here with the word done.`,
+      `Call your reply tool once with chat_id \`${second.userId}\` and reply_in="channel" and the text \`DMs-on outbound check\`. Then reply here with the word done.`,
     )
     askEvidence(f, o.asks)
     if (o.next === 'silent') {

@@ -9,7 +9,7 @@ The top-level setting `channel_mode` selects `strict` or `open` for every person
 | Selector | `channel_mode` set to `strict`, the default | `channel_mode` set to `open` |
 | Listening | Listed channels with non-off applied choices | Public or private channels the app is in, not externally shared, with non-off applied choices |
 | Channel choices | Shared `channels` and `delivery` in both modes | The same shared choices |
-| Prompts and notices | Required `permission_prompts` | The same destination |
+| Prompts and ordinary notices | Required `permission_prompts` | The same destination |
 
 Both modes share one list and destination. A newly verified member without a choice starts at `off` in strict or `mentions` in open, using the mode when the join is applied. Duplicate joins and mode switches preserve choices, including `off`.
 
@@ -104,7 +104,7 @@ Keep each persona's Slack app internal to the workspace, not distributed: a dist
 
 ## Permission prompts in both modes
 
-`permission_prompts` is required in both modes. Prompts and server notices, including *Message not saved* notices and restart-limit warnings, use that same destination.
+`permission_prompts` is required in both modes. Prompts and ordinary server notices, including *Message not saved* notices and restart-limit warnings, use that same destination. See [server settings](server-settings.md#server-wide-settings) for the box-admin notice exceptions.
 
 - **A channel ID:** a listed channel for a fresh submission, including one set to `off`. Invite the app there so Slack can accept its posts. Everyone there sees the prompts and notices.
 - **`dm`:** a DM to `dm.contact`, requiring `dm.enabled: true` and a contact.
@@ -115,7 +115,7 @@ A validated unchanged channel destination stays selected after a verified leave 
 
 ## Example in open mode
 
-A complete `config.json` in open mode, with two personas. `triage` runs on Claude, has a listed destination channel set to `mentions` and takes no DMs. `concierge` runs on Codex with its own Agent Folder, takes DMs and explicitly sends prompts and notices to its contact. Codex does not inherit a top-level `claude_config_dir`. Invite each app to the channels it should use; listening requires a non-off applied choice.
+A complete `config.json` in open mode, with two personas. `triage` runs on Claude, has a listed destination channel set to `mentions` and takes no DMs. `concierge` runs on Codex with its own Agent Folder, takes DMs and explicitly sends prompts and ordinary notices to its contact. Codex does not inherit a top-level `claude_config_dir`. Invite each app to the channels it should use; listening requires a non-off applied choice.
 
 The Claude persona explicitly chooses its required [Agent Delivery](configuration.md#personas-configjson); Codex uses typed delivery and omits both Claude-only delivery settings.
 

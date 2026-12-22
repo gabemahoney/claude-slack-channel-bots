@@ -6,7 +6,7 @@ import type { ResumePreparationCause } from '../../src/ad-error-class.ts'
 import { mkdirSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { AgentDirectorError, ErrAlreadyDecided, ErrBunVersionTooOld, ErrCallTimeout, ErrCwdNotADirectory, ErrCwdNotFound, ErrInstanceIdCollision, ErrInvalidFlags, ErrInternal, ErrConfigMalformed, ErrSchemaMismatch, ErrJsonlMissing, ErrJsonlNeverWritten, ErrNoOpenPermissionRequest, ErrNoSessionId, ErrPauseTimeout, ErrRelayFallenBack, ErrRelayModeOff, ErrSendKeysWhileRelayed, ErrSpawnNotFound, ErrSpawnDeniedFlag, ErrSpawnNotInteractive, ErrSpawnNotPausable, ErrSpawnNotResumable, ErrSystemInstallDisappeared, ErrSystemInstallNotFound, ErrSystemInstallTooOld, ErrSystemInstallUnreachable, ErrTmuxCaptureFailed, ErrTmuxNotAvailable, ErrTmuxSendKeys, ErrTmuxSessionCreate, ErrTemplateExists, ErrTemplateMalformed, ErrTemplateNameUnsafe, ErrUnknownErrorName, ErrSubmissionUnconfirmed, type UnreachableReason, type ClientOptions, type Confirmation, type Confirmations, type ContextReading, type DecideParams, type DecideResult, type FindMissingParams, type FindMissingResult, type GetParams, type GetResult, type KillParams, type KillResult, type ListParams, type ListRow, type ListResult, type MakeTemplateParams, type MakeTemplateResult, type PauseParams, type PauseResult, type ReadPaneParams, type ReadPaneResult, type ResumeParams, type ResumeResult, type SendKeysParams, type SendKeysResult, type SpawnParams, type SpawnResult, type StatusParams, type StatusResult, type VersionParams, type VersionResult } from 'agent-director'
-import { ErrCantSend, ErrSessionInUse, ErrDeliveryMissing, ErrDeliveryUnsupported, ERR_SCHEMA_MISMATCH_NAME, ERR_TMUX_KILL_FAILED_NAME, ERR_TMUX_SESSION_CONFLICT_NAME, ERR_TMUX_UNRESPONSIVE_NAME, ErrTmuxKillFailed, ErrTmuxSessionConflict, ErrTmuxUnresponsive, ErrDialogMaybeOpen, ErrPaneChanged } from '../../src/agent-director-errors.ts'
+import { ErrCantSend, ErrSessionInUse, ErrDeliveryMissing, ErrDeliveryUnsupported, ErrStoreBusy, ERR_SCHEMA_MISMATCH_NAME, ERR_TMUX_KILL_FAILED_NAME, ERR_TMUX_SESSION_CONFLICT_NAME, ERR_TMUX_UNRESPONSIVE_NAME, ErrTmuxKillFailed, ErrTmuxSessionConflict, ErrTmuxUnresponsive, ErrDialogMaybeOpen, ErrPaneChanged } from '../../src/agent-director-errors.ts'
 import type { PermissionRequestRow } from '../../src/permission-poller.ts'
 import { type GetPermissionParams, type GetPermissionResult, resetClientForTests, setClientForTests } from '../../src/agent-director-client.ts'
 import type { Persona } from '../../src/config.ts'
@@ -369,6 +369,11 @@ export function errSystemInstallTooOld(detected: string = '0.5.0', required: str
 /** Build an ErrSystemInstallUnreachable with a UnreachableReason value. */
 export function errSystemInstallUnreachable(reason: UnreachableReason = 'other', diagnostic: string | null = null, binaryPath: string = '/usr/local/bin/agent-director'): ErrSystemInstallUnreachable {
   return new ErrSystemInstallUnreachable(binaryPath, reason, { diagnostic })
+}
+
+/** Build the transient store-lock envelope returned by AD reads. */
+export function errStoreBusy(verb: string = 'get'): ErrStoreBusy {
+  return new ErrStoreBusy(verb, 'ErrStoreBusy', 'connection operation: context deadline exceeded')
 }
 
 /** Build an ErrCallTimeout (any verb; per-call timeout exceeded). */

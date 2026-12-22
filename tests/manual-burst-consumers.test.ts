@@ -70,6 +70,8 @@ jq -nc --arg text "$DISPLAY_TEXT" --arg hash "$DISPLAY_TEXT_HASH" '{text:$text,h
     // observer coverage. As before, the archive transport is outside this seam.
     .replace('key, token, archive]', 'key, token, _archive]')
   writeFileSync(controller, `import * as fs from 'node:fs'
+import { readReceiptRow, isStoreBusyEnvelope } from ${JSON.stringify(join(base, 'fixtures/ad-read-retry.ts'))}
+import { AgentDirectorError } from ${JSON.stringify(import.meta.resolve('agent-director'))}
 import { join, resolve, dirname, sep } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { redactSlackLogText } from ${JSON.stringify(join(import.meta.dir, '../src/slack-log-redaction.ts'))}

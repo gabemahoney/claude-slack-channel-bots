@@ -61,11 +61,14 @@ export const SITE_SLICES = {
   ai106: { script: 'real-agent/ai-scenario.sh',
     after: ["'second exact DM copy never reached transcript' case_assert at-least-one-duplicate\n", 'real_wait_idle "${REAL_KEY}"\n'],
     before: 'elif [[ "${AI_CRITERION}" == 23 ]]',
-    requires: ['real_dm "${REAL_LABEL}"', 'real_wait_delivery "${REAL_KEY}" 2', 'case_assert at-least-one-duplicate'],
+    requires: ['real_dm "${REAL_LABEL}"', 'real_wait_delivery "${REAL_KEY}" 2', 'case_assert posts', 'case_assert at-least-one-duplicate'],
     // ai_readback runs ai-readback.ts, which audits every receipt, then reads
     // the native reply. Only that audit is the race's subject; the reply needs
     // a native assistant turn, so the bridge runs the real audit alone.
-    preset: ['EXPECTED="$HOME/ai-expected"', 'mkdir -p "${EXPECTED}"', 'ai_readback() { _bridged readback "$@"; }'], tools: ['mkdir'] },
+    // The receipt-race fixture supplies one matching synthetic API post;
+    // the slice runs the actual posts assertion through the fixture bridge.
+    preset: ['EXPECTED="$HOME/ai-expected"', 'mkdir -p "${EXPECTED}"', 'SCENARIO_SLACK_RECORD="$HOME/ai-posts.jsonl"',
+      'ai_readback() { _bridged readback "$@"; }'], tools: ['mkdir', 'jq'] },
 } as const satisfies Record<string, RealSlice>
 export type Site = keyof typeof SITE_SLICES
 

@@ -850,8 +850,8 @@ afterEach(() => {
 })
 
 // ---------------------------------------------------------------------------
-// Restart timers follow the guide's short-real-timer exception. Only the
-// history clock is virtual; human-clamp arming is recorded synchronously.
+// Restart timers, clean-exit checks and history share virtual time: a real
+// pause between the two timer arms cannot reverse their virtual deadlines.
 describe('session-connected restart cancellation (b.a4b)', () => {
   const KEY = 'persona_connected'
   const OTHER = 'persona_other'
@@ -867,31 +867,43 @@ describe('session-connected restart cancellation (b.a4b)', () => {
       spyOn(console, 'error').mockImplementation((...args) => { lines.push(args.map(String).join(' ')) }),
     ]
     _setRestartNow(clock.now)
+    _setRestartTimerClock(clock)
     _setCleanExitRelaunchDelay(FAST_DELAY_S / 2)
   })
   afterEach(() => {
     try {
       _resetRestartState()
+      expect(clock.pendingCount()).toBe(0)
       assertNoLeak(lines)
     } finally { for (const spy of spies.reverse()) spy.mockRestore() }
   })
   const cancels = () => lines.filter(line => line.startsWith('[slack] Cancelled restart timer'))
 
-  test.each([false, true])('cancels a pending schedule (human-clamped=%s) and its check exactly once, leaving the other persona alone', async humanTrigger => {
+  test.each([
+    [false, 0],
+    [true, 0],
+    [false, 8], // A real pause between OTHER's restart arm and its check arm.
+  ] as const)('cancels a pending schedule (human-clamped=%s, arm-pause=%s ms) and its check exactly once, leaving the other persona alone', async (humanTrigger, pauseMs) => {
     const opts = { restartDelay: FAST_DELAY_S, isSessionAliveResult: LIVENESS_READING_LIVE, isSessionConnectedResult: true }
     const deps = makeDeps(opts)
     initRestart(deps)
-    scheduleRestart(OTHER, '/cwd/other')
+    let arms = 0
+    if (pauseMs > 0) _setRestartTimerClock({
+      setTimeout(callback, ms) {
+        const handle = clock.setTimeout(callback, ms)
+        if (++arms === 1) Bun.sleepSync(pauseMs)
+        return handle
+      },
+      clearTimeout: clock.clearTimeout,
+    })
+    try { scheduleRestart(OTHER, '/cwd/other') }
+    finally { _setRestartTimerClock(clock) }
+    if (pauseMs > 0) expect(arms).toBe(2)
     if (humanTrigger) {
       opts.restartDelay = BASE_S
-      const delays: number[] = []
-      const timer = spyOn(globalThis, 'setTimeout').mockImplementation(((_callback: unknown, delay: number) => {
-        delays.push(delay)
-        return 0
-      }) as unknown as typeof setTimeout)
-      try { scheduleRestart(KEY, '/cwd/connected', undefined, { humanTrigger: true }) }
-      finally { timer.mockRestore() }
-      expect(delays).toEqual([HUMAN_TRIGGER_DELAY_CEILING * 1000])
+      const before = new Set(clock.pending().map(timer => timer.id))
+      scheduleRestart(KEY, '/cwd/connected', undefined, { humanTrigger: true })
+      expect(clock.pending().filter(timer => !before.has(timer.id)).map(timer => timer.delayMs)).toEqual([HUMAN_TRIGGER_DELAY_CEILING * 1000])
     } else scheduleRestart(KEY, '/cwd/connected')
     expect(isRestartPendingOrActive(KEY)).toBe(true)
     expect(cancelRestartTimer(KEY, { reason: 'session-connected' })).toBe(true)
@@ -900,13 +912,16 @@ describe('session-connected restart cancellation (b.a4b)', () => {
     expect(cancelRestartTimer(KEY, { reason: 'session-connected' })).toBe(false)
     expect(cancelRestartTimer('never-scheduled', { reason: 'session-connected' })).toBe(false)
     expect(cancels()).toEqual([`[slack] Cancelled restart timer for persona=${KEY}`])
-    await Bun.sleep(WAIT_MS)
+    await clock.advance(FAST_DELAY_S * 1000 / 2)
+    expect(deps.isSessionAliveCalls).toEqual([OTHER])
+    await clock.advance(FAST_DELAY_S * 1000 / 2)
     expect(deps.isSessionAliveCalls).toEqual([OTHER, OTHER])
     expect(deps.reconnectSessionCalls).toEqual([])
     expect(deps.launchSessionCalls).toEqual([])
     expect(deps.killSessionCalls).toEqual([])
     expect(cancels()).toHaveLength(1)
     expect(isRestartPendingOrActive(OTHER)).toBe(false)
+    expect(clock.pendingCount()).toBe(0)
   })
 
   test('retains the failure count and cap-notified latch; teardown still forgets them through its separate accounting reset', () => {
@@ -915,6 +930,7 @@ describe('session-connected restart cancellation (b.a4b)', () => {
     expect(shouldNotifyCap(KEY, RESTART_FAILURE_CAP)).toBe(true)
     scheduleRestart(KEY, '/cwd/connected')
     expect(cancelRestartTimer(KEY, { reason: 'session-connected' })).toBe(true)
+    expect(clock.pendingCount()).toBe(0)
     expect(getFailureCount(KEY)).toBe(RESTART_FAILURE_CAP)
     expect(isAtCap(KEY, RESTART_FAILURE_CAP)).toBe(true)
     expect(shouldNotifyCap(KEY, RESTART_FAILURE_CAP)).toBe(false)
@@ -931,21 +947,23 @@ describe('session-connected restart cancellation (b.a4b)', () => {
     const deps = makeDeps({ restartDelay: BASE_S, isSessionAliveResult: LIVENESS_READING_DEAD_ENDED })
     initRestart(deps)
     scheduleRestart(KEY, '/cwd/connected')
-    await Bun.sleep(WAIT_MS)
+    await clock.advance(FAST_DELAY_S * 1000 / 2)
     expect(deps.launchSessionCalls.map(call => call.key)).toEqual([KEY])
     scheduleRestart(KEY, '/cwd/connected')
     expect(isRestartPendingOrActive(KEY)).toBe(true)
     expect(cancelRestartTimer(KEY, { reason: 'session-connected' })).toBe(true)
     scheduleRestart(KEY, '/cwd/connected')
     expect(lines.filter(line => line === cleanExitLoopGuardLine(KEY, 0, BASE_S, BASE_S))).toHaveLength(2)
-    await Bun.sleep(WAIT_MS)
+    await clock.advance(FAST_DELAY_S * 1000 / 2)
     expect(deps.isSessionAliveCalls).toEqual([KEY, KEY])
     expect(deps.launchSessionCalls.map(call => call.key)).toEqual([KEY])
     expect(cancelRestartTimer(KEY)).toBe(true)
+    expect(clock.pendingCount()).toBe(0)
     scheduleRestart(KEY, '/cwd/connected')
-    await Bun.sleep(WAIT_MS)
+    await clock.advance(FAST_DELAY_S * 1000 / 2)
     expect(deps.launchSessionCalls.map(call => call.key)).toEqual([KEY, KEY])
     expect(isRestartPendingOrActive(KEY)).toBe(false)
+    expect(clock.pendingCount()).toBe(0)
   })
 
   test('invalidates a clean-exit probe that was awaiting liveness when the session connected', async () => {
@@ -955,14 +973,16 @@ describe('session-connected restart cancellation (b.a4b)', () => {
     deps.isSessionAlive = async key => { deps.isSessionAliveCalls.push(key); entered.resolve(); return probe.promise }
     initRestart(deps)
     scheduleRestart(KEY, '/cwd/connected')
+    await clock.advance(FAST_DELAY_S * 1000 / 2)
     await entered.promise
     expect(cancelRestartTimer(KEY, { reason: 'session-connected' })).toBe(true)
     probe.resolve(LIVENESS_READING_DEAD_ENDED)
-    await Bun.sleep(WAIT_MS)
+    await clock.flush()
     expect(deps.isSessionAliveCalls).toEqual([KEY])
     expect(deps.launchSessionCalls).toEqual([])
     expect(deps.reconnectSessionCalls).toEqual([])
     expect(isRestartPendingOrActive(KEY)).toBe(false)
+    expect(clock.pendingCount()).toBe(0)
   })
 
   test.each(['active', 'serializer-queued'] as const)('leaves already-fired %s work active; its connected-session skip still prevents reconnect/launch', async mode => {
@@ -981,7 +1001,7 @@ describe('session-connected restart cancellation (b.a4b)', () => {
     }
     initRestart(deps)
     scheduleRestart(KEY, '/cwd/connected', undefined, { humanTrigger: true })
-    await Bun.sleep(WAIT_MS)
+    await clock.advance(FAST_DELAY_S * 1000)
     await entered.promise
     try {
       expect(isRestartPendingOrActive(KEY)).toBe(true)
@@ -995,6 +1015,7 @@ describe('session-connected restart cancellation (b.a4b)', () => {
     expect(deps.launchSessionCalls).toEqual([])
     expect(lines).toContain(`[slack] Session already reconnected — skipping restart for persona=${KEY}`)
     expect(isRestartPendingOrActive(KEY)).toBe(false)
+    expect(clock.pendingCount()).toBe(0)
   })
 })
 
@@ -3545,15 +3566,20 @@ describe('the restart path\'s relaunch after each escalate-dead verdict meets Er
     // P's row as its spawn wrote it, its Bot MCP URL label included (a Claude row ignores it).
     const spawnedLabels = { ...cannedGetResult({}, persona, h.home).labels, mcp_url: botMcpUrlLabelValue(botMcpUrl(h.config)) }
     const spawnedRow = (overrides: Record<string, unknown>) => cannedGetResult({ labels: spawnedLabels, ...overrides }, persona, h.home)
+    let rereadSent = false
     h.script({
       spawnQueue: [cannedErr<SpawnResult>(errInstanceIdCollision())],
-      getQueue: [
-        cannedOk(spawnedRow({ state: reach.state, agent: CLAUDE_PROFILE.agent })),
-        ...(reach.script.sendKeysError ? Array(2).fill(cannedOk(spawnedRow({ state: 'waiting', agent: CLAUDE_PROFILE.agent }))) : []),
-        cannedOk(spawnedRow({ state: LIVENESS_DEAD_ROW_ENDED })),
-        cannedOk(spawnedRow(reread(h, persona))),
-      ],
-      getResult: spawnedRow({ state: LIVENESS_DEAD_ROW_ENDED, session_id: 'a-session-id' }),
+      // The store stays live until the sweep, then ended until resume loses
+      // its race. Provenance reads observe that same store state.
+      getFn: () => {
+        if (calls.findMissingCalls.length === 0) return spawnedRow({ state: reach.state, agent: CLAUDE_PROFILE.agent })
+        if (calls.resumeCalls.length === 0) return spawnedRow({ state: LIVENESS_DEAD_ROW_ENDED })
+        if (!rereadSent) {
+          rereadSent = true
+          return spawnedRow(reread(h, persona))
+        }
+        return spawnedRow({ state: LIVENESS_DEAD_ROW_ENDED, session_id: 'a-session-id' })
+      },
       statusFn: () => cannedStatusResult({ state: calls.findMissingCalls.length > 0 ? LIVENESS_DEAD_ROW_MISSING : reach.state }),
       resumeQueue: [cannedErr(errSpawnNotResumable())],
       ...reach.script,
@@ -6748,21 +6774,22 @@ describe('on the recovery harness, a pending reading at either probe goes throug
   /**
    * A harness whose liveness read of P reads `pending` with `START` at
    * `point` (at the re-probe: `working` until a find-missing run was made,
-   * its `read-pane` answering GONE); P's `get`s answer `rows` in order, then
-   * `missing`. `runs` counts the find-missing runs made, held ones included.
+   * its `read-pane` answering GONE); P's `get`s keep the pending row
+   * until the sequence's sweep marks it missing. `runs` includes held runs.
    */
-  function build(point: ProbePoint, rows: ReadonlyArray<(h: RecoveryHarness, key: string) => ReturnType<typeof personaRow>>, runs: () => number = () => 0) {
+  function build(point: ProbePoint, row: (h: RecoveryHarness, key: string) => ReturnType<typeof personaRow>, runs: () => number = () => 0) {
     const h = (harness = makeRecoveryHarness({ alertThresholdMs: false }))
     const persona = requireSupportedPersona(h.config.personas[0])
     const p = persona.key
     recordFailure(p)
     const pending = cannedStatusResult({ state: AGENT_DIRECTOR_PENDING_STATE, launch_started_at: START })
-    let gets = 0
     h.script({
       getFn: () => {
         if (point !== 'the first probe' && h.stub.calls.findMissingCalls.length + runs() === 0) return personaRow(h, p, { state: 'waiting' })
-        const row = rows[gets++]
-        return row === undefined ? personaRow(h, p, { state: LIVENESS_DEAD_ROW_MISSING }) : row(h, p)
+        const pendingStage = point === 'the first probe' ? 0 : 1
+        return h.stub.calls.findMissingCalls.length + runs() > pendingStage
+          ? personaRow(h, p, { state: LIVENESS_DEAD_ROW_MISSING })
+          : row(h, p)
       },
       ...(point === 'the first probe'
         ? { statusResult: pending }
@@ -6789,14 +6816,14 @@ describe('on the recovery harness, a pending reading at either probe goes throug
     expect(h.errors.filter((l) => l === reprobePendingLine(p))).toHaveLength(point === 'the first probe' ? 0 : 1)
   }
 
-  test.each(PROBE_POINTS)('%s reads a covered pending row → pending-deferred; one deferral naming the launch start, one get, P armed pending-only; no kill, launch, keystroke or sequence; nothing counted', async (point) => {
-    const { h, p, cwd } = build(point, [COVERED])
+  test.each(PROBE_POINTS)('%s reads a covered pending row → pending-deferred; one deferral naming the launch start, the upgrade and pending gets, P armed pending-only; no kill, launch, keystroke or sequence; nothing counted', async (point) => {
+    const { h, p, cwd } = build(point, COVERED)
 
     expect(await runRestartRetry(p, cwd, isLaunchInFlight)).toBe(RESTART_OUTCOME_PENDING_DEFERRED)
 
     expectReprobeLine(h, p, point)
     expectOneDeferral(h, p)
-    expect(h.stub.calls.getCalls).toHaveLength(point === 'the first probe' ? 1 : 4)
+    expect(h.stub.calls.getCalls).toHaveLength(point === 'the first probe' ? 2 : 5)
     expect(h.triggers).toEqual([{ key: p, kind: UNAVAILABLE_RETRY_CAUSE_PENDING_ROW }])
     expectPendingOnlyWatch(h, p)
     expect([h.stub.calls.killCalls, h.stub.calls.spawnCalls, h.stub.calls.resumeCalls]).toEqual([[], [], []])
@@ -6807,7 +6834,7 @@ describe('on the recovery harness, a pending reading at either probe goes throug
 
   test.each(PROBE_POINTS)('%s reads a pending row in another working directory (not covered) → pending-deferred; one deferral, the uncovered line and one sequence start at step 1 (conversation not kept, context recovery); the run makes no launch or keystroke and arms nothing; the sequence ends in one reuse', async (point) => {
     let hold: ReturnType<typeof holdFindMissing> | undefined
-    const { h, p, ref, cwd } = build(point, [ELSEWHERE], () => hold?.calls.length ?? 0)
+    const { h, p, ref, cwd } = build(point, ELSEWHERE, () => hold?.calls.length ?? 0)
     hold = holdFindMissing(h.stub.client)
 
     const run = runRestartRetry(p, cwd, isLaunchInFlight)
@@ -6923,7 +6950,7 @@ describe('an UNAVAILABLE or UNCLASSIFIED send-keys or relaunch in the restart ru
       // no sweep, no kill, no spawn or resume.
       expect(h.stub.calls.statusCalls).toHaveLength(2)
       expect(h.stub.calls.sendKeysCalls).toHaveLength(1)
-      expect(callCounts(h)).toEqual({ getCalls: 3, sendKeysCalls: 1, statusCalls: 2 })
+      expect(callCounts(h)).toEqual({ getCalls: 4, sendKeysCalls: 1, statusCalls: 2 })
       expect(h.errors.filter((l) => l.startsWith('[slack] escalate-dead'))).toEqual([])
       expect(h.triggers).toEqual([{ key: p, kind: cause }])
       expectNothingCounted(h, p)
@@ -7837,13 +7864,17 @@ describe('the restart path makes no attempt while P\'s live-row sequence runs', 
     ['a scheduled restart', undefined],
     ['a human-triggered restart request', { humanTrigger: true }],
   ])('%s for P whose timer fires while its sequence runs: the work answers sequence-waiting with no probe, reconnect, kill or launch, nothing recorded and nothing toward the cap; Q beside it restarts as before', async (_entry, opts) => {
+    const clock = createFakeClock()
+    _setRestartTimerClock(clock)
     recordFailure(P)
     const deps = sequenceDeps((key) => key === P)
     initRestart(deps)
 
     scheduleRestart(P, CWD[P]!, undefined, opts)
     scheduleRestart(Q, CWD[Q]!, undefined, opts)
-    await Bun.sleep(WAIT_MS)
+    await clock.advance(FAST_DELAY_S * 1000)
+    expect(outcomes).toEqual([{ key: Q, outcome: RESTART_OUTCOME_LAUNCHED }])
+    await clock.advance(FAST_DELAY_S * 1000)
 
     // Q, with no failure on record, fires first.
     expect(outcomes).toEqual([{ key: Q, outcome: RESTART_OUTCOME_LAUNCHED }, { key: P, outcome: RESTART_OUTCOME_SEQUENCE_WAITING }])
@@ -7851,6 +7882,7 @@ describe('the restart path makes no attempt while P\'s live-row sequence runs', 
     expect(deps.killSessionCalls).toEqual([])
     expect(deps.launchSessionCalls.map((call) => call.key)).toEqual([Q])
     expect(asked).toEqual([...Q_RUN_ASKS, P])
+    expect(clock.pendingCount()).toBe(0)
   })
 
   test.each<[string, boolean, RestartRetryOutcome]>([
@@ -8079,13 +8111,17 @@ describe('the restart path makes no attempt while an old life holds P\'s working
     ['a scheduled restart', undefined],
     ['a human-triggered restart request (the lost-message trigger\'s)', { humanTrigger: true }],
   ])('%s for a held P: the work answers sequence-waiting with no probe, reconnect, kill or launch, nothing recorded and nothing toward the cap, the hook asked once; Q beside it restarts as before', async (_entry, opts) => {
+    const clock = createFakeClock()
+    _setRestartTimerClock(clock)
     recordFailure(P)
     const deps = heldDeps((key) => key === P)
     initRestart(deps)
 
     scheduleRestart(P, CWD[P]!, undefined, opts)
     scheduleRestart(Q, CWD[Q]!, undefined, opts)
-    await Bun.sleep(WAIT_MS)
+    await clock.advance(FAST_DELAY_S * 1000)
+    expect(outcomes).toEqual([{ key: Q, outcome: RESTART_OUTCOME_LAUNCHED }])
+    await clock.advance(FAST_DELAY_S * 1000)
 
     // Q, with no failure on record, fires first.
     expect(outcomes).toEqual([{ key: Q, outcome: RESTART_OUTCOME_LAUNCHED }, { key: P, outcome: RESTART_OUTCOME_SEQUENCE_WAITING }])
@@ -8093,6 +8129,7 @@ describe('the restart path makes no attempt while an old life holds P\'s working
     expect(deps.killSessionCalls).toEqual([])
     expect(deps.launchSessionCalls.map((call) => call.key)).toEqual([Q])
     expect(asked).toEqual([...Q_RUN_ASKS, P])
+    expect(clock.pendingCount()).toBe(0)
   })
 
   test('the retry entry for a held P: sequence-waiting, with no agent-director call, nothing recorded and the hook asked once', async () => {
@@ -8391,7 +8428,7 @@ describe('a restart run whose own liveness read latches P stops there', () => {
     ['the first probe', { liveReads: 0, refusedSend: false, calls: { statusCalls: 1 } }],
     // The probe reads working (live, P not connected), the reconnect adapter
     // reads working too; its read-pane answers GONE and it sweeps once.
-    ["re-probe after an escalate-dead reconnect", { liveReads: 2, refusedSend: true, calls: { getCalls: 3, statusCalls: 3, sendKeysCalls: 1, findMissingCalls: 1 } }],
+    ["re-probe after an escalate-dead reconnect", { liveReads: 2, refusedSend: true, calls: { getCalls: 4, statusCalls: 3, sendKeysCalls: 1, findMissingCalls: 1 } }],
   ]
 
   test.each(RESTART_ENTRIES.flatMap(([entry, run]) => PROBES.map(([probe, opts]) => [entry, probe, run, opts] as const)))(
@@ -8439,7 +8476,7 @@ describe('a restart run whose own liveness read latches P stops there', () => {
 
       expect(outcomes).toEqual([{ key: p, outcome: RESTART_OUTCOME_PENDING_DEFERRED }])
       expect(deferred).toEqual([p])
-      expect(callCounts(h)).toEqual({ statusCalls: 1 })
+      expect(callCounts(h)).toEqual({ statusCalls: 1, getCalls: 1 })
       expect(h.latch.isLatched(p)).toBe(false)
       expect(h.latchEvents).toEqual([])
       expect(h.episodeNotices).toEqual([])

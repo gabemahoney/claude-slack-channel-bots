@@ -27,6 +27,10 @@ import { assertNoLeak, sentinelInMessage } from './test-helpers/credentials.ts'
 import { stubCallCount } from './test-helpers/agent-director-stub.ts'
 
 const { primary: A, secondary: B, private: C } = SHARED_CHANNEL_IDS
+// Measured cost: about 25–40 ms (scheduler median 28 ms). A host stall reached
+// 5.1 s in scheduler job j20261220202338-097272. This is a host-stall backstop,
+// not the case's cost: 20 s leaves over 3× margin above the stall plus work.
+const DECLARED_DELIVERY_CASE_TIMEOUT_MS = 20_000
 let h: ReloadHarness
 let runs: ReloadRun[]
 let allowedPosts: Map<ReloadRun, unknown[]>
@@ -106,7 +110,7 @@ test.each(DELIVERY_MODES.flatMap(from => DELIVERY_MODES.map(to => [from, to] as 
   const restarted = await reopen(run)
   expect(choice(restarted)).toBe(to); expect(order(restarted)).toBe(appliedOrder)
   expect(authority(restarted).operatorIntent().requested).toBe(false)
-})
+}, DECLARED_DELIVERY_CASE_TIMEOUT_MS)
 
 test.each(['cancel', 'revise'] as const)('%s replaces durable intent, invalidates its old review and survives refresh/replay/reopen', async action => {
   const alpha = persona(); h.materialize(alpha); const bytes = h.writeConfig({ personas: [alpha] })
@@ -559,10 +563,10 @@ test('exact recovered removal holds its acquired retiring guard through teardown
   h.writeConfig({ personas: [alpha, beta] }); await tick(run); await confirm(run)
   expect(run.channelDelivery.isRetiring('alpha')).toBe(false)
   expect(run.slackPosts()).toEqual([])
-  expect((await run.callTool('alpha', 'reply', { chat_id: 'U0OPERATOR', text: 'old life' }, old)).isError).toBe(true)
+  expect((await run.callTool('alpha', 'reply', { reply_in: 'channel', chat_id: 'U0OPERATOR', text: 'old life' }, old)).isError).toBe(true)
   run.registerSession('alpha')
   allowedPosts.set(run, [replyPost(stubOpenedDmId('U0OPERATOR'), 'current life')])
-  expect((await run.callTool('alpha', 'reply', { chat_id: 'U0OPERATOR', text: 'current life' })).isError).toBe(false)
+  expect((await run.callTool('alpha', 'reply', { reply_in: 'channel', chat_id: 'U0OPERATOR', text: 'current life' })).isError).toBe(false)
 })
 
 test.each(['off', 'replacement', 'unchanged'] as const)('reply callback await refreshes authority after %s and retains the invocation fact', async change => {
@@ -572,7 +576,7 @@ test.each(['off', 'replacement', 'unchanged'] as const)('reply callback await re
   const calls: string[] = []
   const run = await start({ dryRun: false, onReplyCall: async key => { calls.push(key); entered(); await held } })
   const original = run.registerSession('alpha'), life = authority(run).incarnation('alpha')
-  const replying = run.callTool('alpha', 'reply', { chat_id: A, text: '  original reply 😀\n' }, original)
+  const replying = run.callTool('alpha', 'reply', { reply_in: 'channel', chat_id: A, text: '  original reply 😀\n' }, original)
   await started
   expect(run.stub('alpha').calls.postMessage).toEqual([])
   if (change === 'off') {
@@ -602,7 +606,7 @@ test.each(['dm-open', 'dm-disabled', 'successful-post'] as const)('replacement d
   else stub.script.post.push(deferred.outcome)
   const target = boundary !== 'successful-post' ? 'U0OPERATOR' : A
   if (boundary === 'successful-post') allowedPosts.set(run, [replyPost(A, '  preserved reply 😀\n')])
-  const replying = run.callTool('alpha', 'reply', { chat_id: target, text: '  preserved reply 😀\n', message_id: '1700000000.000001' })
+  const replying = run.callTool('alpha', 'reply', { reply_in: 'channel', chat_id: target, text: '  preserved reply 😀\n', message_id: '1700000000.000001' })
   await until(() => (boundary !== 'successful-post' ? stub.calls.conversationsOpen : stub.calls.postMessage).length === 1)
   const life = authority(run).incarnation('alpha')
   const replacement = boundary === 'dm-disabled' ? { ...alpha, dm: { enabled: false, contact: 'U0OPERATOR' }, permission_prompts: A } :

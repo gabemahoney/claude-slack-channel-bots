@@ -133,6 +133,15 @@ export async function replayCodexBotRun(mode: 'success' | 'leg-failure' | 'early
       writeFileSync(join(scenarioRoot, 'real-slack-stub/record.jsonl'), '')
       writeFileSync(join(scenarioRoot, 'real-slack-stub/ready.json'), JSON.stringify({ api_url: 'http://127.0.0.1:1/api/' })); return ''
     }
+    if (file === 'real-case-assertions.ts' && (command === 'socket-tickets' || command === 'socket-reopened')) {
+      const label = args[5]
+      if (args[1] !== label || (label !== 'codex78' && label !== 'peer78')
+          || args[4] !== join(scenarioRoot, 'real-slack-stub/record.jsonl')) throw new Error('unexpected socket query')
+      const tickets = JSON.stringify([label + '-' + notifierBoots])
+      if (command === 'socket-tickets') return tickets
+      if (args[6] !== JSON.stringify([label + '-' + (notifierBoots - 1)])) throw new Error('stale socket baseline')
+      return ''
+    }
     if (file === 'fmk-texts.ts') return '1'
     if (file === '-e' || file === 'sr8-evidence.ts') return ''
     if (file !== 'codex-bot-assertions.ts') throw new Error('unexpected external command: ' + file)

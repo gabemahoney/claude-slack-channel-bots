@@ -88,12 +88,23 @@ bot_retain_evidence() {
     bun "${SCENARIO_FIXTURES}/../../real-agent/bot-failure-evidence.ts" \
         "${output}/${name}" "${SLACK_STATE_DIR}" "${SCENARIO_AD_SHIM_LOG}" "${@:2}"
 }
+# The PID file can precede Slack readiness. After the old server stops,
+# take both ticket sets and wait for new live sockets before pushing to either bot.
+bot_socket_query() {
+    bun "${SCENARIO_FIXTURES}/real-case-assertions.ts" "$1" "${SLACK_STATE_DIR}" "$2" \
+        "${SCENARIO_AD_SHIM_LOG}" "${SCENARIO_ROOT}" "${SCENARIO_SLACK_RECORD:?}" "$2" "${@:3}"
+}
 # The owner must already be active (initial watch-launch has armed). Registration
 # waits for both exact persona posts, since start_server only waits for listening.
 bot_start_server() {
+    local bot peer
+    bot="$(bot_socket_query socket-tickets "${BOT_KEY}")"
+    peer="$(bot_socket_query socket-tickets peer78)"
     bot_assert startup-warnings mark
     start_server "$@"
     bot_wait startup-warnings register
+    wait_until 60 'no new Slack socket for codex78' bot_socket_query socket-reopened "${BOT_KEY}" "${bot}"
+    wait_until 60 'no new Slack socket for peer78' bot_socket_query socket-reopened peer78 "${peer}"
 }
 bot_failure_exit() {
     bot_assert failure-snapshot "${BOT_FAILED_LEG:-${BOT_FAILURE_PHASE:-start}}" || :
@@ -155,9 +166,10 @@ SH
         jq -n --arg bot "$(fake_token bot "${label}")" --arg app "$(fake_token app "${label}")" \
             '{bot_token:$bot,app_token:$app}' | write_file "${creds}" 600
     done
+    # Both switches wait for the queued-message notice before restarting the server.
     jq -n --arg root "${SCENARIO_ROOT}" --arg home "${HOME}" --arg model "${CODEX_TEST_MODEL}" --argjson port "${SCENARIO_PORT}" \
         '{bind:"127.0.0.1",port:$port,channel_mode:"strict",health_check_interval:0,session_restart_delay:1,
-          exit_timeout:5,stop_timeout:15,stop_hook_bootstrap:false,resume_enabled:true,
+          messages_waiting_grace_period:0,exit_timeout:5,stop_timeout:15,stop_hook_bootstrap:false,resume_enabled:true,
           append_system_prompt_file:($root+"/codex-bot/shared.txt"),
           personas:[{name:"codex78",agent:"codex",model:$model,codex_home:($home+"/.codex"),
             credentials_file:($root+"/codex-bot/codex78.credentials.json"),working_directory:($root+"/work/codex78"),
@@ -342,7 +354,7 @@ bot_tool_turn() {
     bot_assert tools "${BOT_TS}" "${phase}"
 }
 bot_tools_body() {
-    bot_tool_turn exercise 4 'Use reply to post exactly TOOLS78-FIRST as a top-level channel message (omit thread_ts). Use edit_message to change that post to exactly TOOLS78-EDITED and react with white_check_mark on the incoming message. Use fetch_messages to read channel history. Then use set_channel_delivery to set mentions in this channel with a fresh attempt_id and intent assignment. Call each non-reply tool once in order. Finally reply in the incoming thread with exactly TOOLS78-DONE and nothing else' TOOLS78-DONE
+    bot_tool_turn exercise 4 'Use reply to post exactly TOOLS78-FIRST with reply_in="channel" and omit thread_ts. Use edit_message to change that post to exactly TOOLS78-EDITED and react with white_check_mark on the incoming message. Use fetch_messages to read channel history. Then use set_channel_delivery to set mentions in this channel with a fresh attempt_id and intent assignment. Call each non-reply tool once in order. Finally use reply_in="thread" in the incoming thread with exactly TOOLS78-DONE and nothing else' TOOLS78-DONE
     bot_push codex78 "${BOT_CHANNEL}" 'This unmentioned message must be ignored.' no
     sleep 3
     bot_assert routing
@@ -592,7 +604,7 @@ bot_restart() {
             ;;
         *) return 1 ;;
     esac
-    # Only AD waiting is consulted. In particular, no MCP preflight precedes
+    # Only AD determines Agent readiness. No MCP preflight precedes
     # the first post-restart input to the still-running native process.
     bot_wait ready
     bot_push codex78 "${BOT_CHANNEL}" 'What conversation-only fact did I ask you to remember? Reply with exactly that fact in Slack, without other text.'

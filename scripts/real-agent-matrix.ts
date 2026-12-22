@@ -690,7 +690,7 @@ export async function runMatrix(options: MatrixOptions, io: MatrixLoginIO = {}):
       const survivors = await run(codexLoginContainerListArgs(), 30_000, true, false, true)
       assertNoCodexLoginContainers(survivors.code, survivors.text)
     }
-    if ((await run(['docker', 'image', 'inspect', 'cscb-ci-base:v20', '--format', '{{.Id}}'], 30_000)).code !== 0) {
+    if ((await run(['docker', 'image', 'inspect', 'cscb-ci-base:v21', '--format', '{{.Id}}'], 30_000)).code !== 0) {
       if ((await run(['bash', 'scripts/ci-base-build.sh'], 30 * 60_000)).code !== 0) throw new Error('Heavy base build failed')
     }
     checkStage()

@@ -1682,7 +1682,7 @@ describe('handlePermissionClick — stale click', () => {
       checkSecrecy()
       expect(run.session('alpha')).toBe(session); expect(run.stub('alpha').socket).toBe(socket)
       expect(run.controller.sharedChannels()!.choice(original.key, alpha.channels![0]!.id)).toBe('off')
-      expect((await run.callTool('alpha', 'reply', { chat_id: posted.channelId, text: 'ordinary reply' })).isError).toBe(true)
+      expect((await run.callTool('alpha', 'reply', { reply_in: 'channel', chat_id: posted.channelId, text: 'ordinary reply' })).isError).toBe(true)
       const deps = { receivingPersonaKey: original.key, getPersona, clientFor, log: () => {}, emitTrail: () => {} }
       expect(await handlePermissionClick(encodePermissionActionId('allow', instance, TOKEN_A), { ...deps, receivingPersonaKey: config.key('beta') })).toBe(true)
       expect(decide.calls).toEqual([])
@@ -1705,7 +1705,7 @@ describe('handlePermissionClick — stale click', () => {
       expect(run.stub('alpha').calls.postMessage).toEqual([])
       expect(run.stub('beta').calls.update).toEqual([])
       run.registerSession('alpha')
-      expect((await run.callTool('alpha', 'reply', { chat_id: unclicked.channelId, text: 'ordinary reply after restart' })).isError).toBe(true)
+      expect((await run.callTool('alpha', 'reply', { reply_in: 'channel', chat_id: unclicked.channelId, text: 'ordinary reply after restart' })).isError).toBe(true)
       checkSecrecy()
     } finally {
       stopPermissionPoller(); _resetPollerState(); await run?.stop(); await config.cleanup()
