@@ -1,5 +1,10 @@
 import { observeRunningAgentRow } from '../src/running-agent.ts'
 import type { Client } from 'agent-director'
+import { describeReportedAdFailure } from '../src/ad-error-class.ts'
+import { _forceResumeForPersona } from '../src/session-manager.ts'
+import { handoffAcceptedLine, handoffFailedLine, handoffNotAppliedLine } from '../src/handoff-outcome.ts'
+import { errResumeFromMismatch } from './test-helpers/agent-director-stub.ts'
+import { bindHandoff, expectHandoffLines } from './test-helpers/recovery-harness.ts'
 import { expect, test } from 'bun:test'
 import { getFailureCount } from '../src/backoff.ts'
 import { MCP_SERVER_NAME } from '../src/config.ts'
@@ -42,6 +47,69 @@ function regression<T extends { name: string }>(cases: readonly T[], body: (inpu
 async function caught(run: () => Promise<unknown>): Promise<unknown> {
   try { await run(); return undefined } catch (error) { return error }
 }
+
+regression((['budget', 'cancel'] as const).flatMap(kind => (['shared', 'covered', 'fallback'] as const).map(site =>
+  ({ kind, site, name: `${site} resume deferred by ${kind} preserves the pending call's identity` }))), async ({ site, kind }) => {
+  const scope = createDeliveryAdScope()
+  const h = makeRecoveryHarness({ deliveryScope: scope, harnessNow: true })
+  const key = h.keys[0]!, persona = personaOf(h, key)
+  const life = createDeliveryLifecycle({ clock: h.clock })
+  const first = bindHandoff(h, key)
+  const error = errResumeFromMismatch(first.fromAgent)
+  const refusal = handoffFailedLine(key, first, describeReportedAdFailure(error), 'adoption-refusal')
+  const signal = kind === 'budget' ? new DeliveryBudgetWait(4321) : new OwnRowSettleCancelled()
+  const staged = site === 'fallback'
+  let row = personaRow(h, key, { busy_send: 'covered', state: 'waiting', session_id: 'staged-session' })
+  let block = site === 'shared'
+  const prepared: string[] = []
+  const client = h.stub.client as unknown as Client
+  const run = async () => site === 'shared' ? _forceResumeForPersona(persona, h.config)
+    : reconnectMcpWithCause(key, latchRowStateRead('waiting'))
+  try {
+    _setDeliveryLifecycle(life)
+    setSystemPromptPreparer(p => { prepared.push(p.key); return [] })
+    h.script({ binaryVersion: COVERED_AD_VERSION,
+      getFn: () => { if (!staged && row.state === 'ended') block = true; return row },
+      pauseFn: () => { row = { ...row, state: 'ended' }; return {} },
+      resumeFn: params => {
+        if (staged && params.resume_from) { block = true; throw error }
+        return { instance_id: row.instance_id }
+      },
+    })
+    const thrown = await caught(() => scope.run(key, client, () => { if (block) throw signal }, run))
+    expect(thrown).toBe(signal)
+    expect(h.stub.calls.resumeCalls).toHaveLength(staged ? 1 : 0)
+    expect(prepared).toEqual([])
+    expect(h.retiredKeys.handoffBinding(key)).toEqual(staged ? undefined : first)
+    expectHandoffLines(h, ...(staged ? [refusal] : []))
+    expect([h.notices, getFailureCount(key), h.controller.isArmed(key)]).toEqual([[], 0, false])
+    const before = structuredClone(h.stub.calls)
+    const newer = staged ? bindHandoff(h, key, 'later') : undefined
+    const expired = !staged && kind === 'cancel'
+    if (expired) await h.clock.advance(first.windowMs)
+    expect(h.stub.calls).toEqual(before)
+    let admissions = 0
+    const result = await scope.run(key, client, () => { admissions++ }, run)
+    assertNoLeak({ captured: h.captured(), result })
+    if (site === 'shared') expect(result).toMatchObject({ called: true, result: { action: 'resumed' } })
+    else expect(result).toEqual({ outcome: 'ok' })
+    const calls = h.stub.calls
+    expect(admissions).toBe(1 + calls.getCalls.length - before.getCalls.length)
+    expect(calls.pauseCalls).toHaveLength(site === 'shared' ? 0 : 1)
+    expect(calls.resumeCalls).toHaveLength(staged ? 2 : 1)
+    expect(calls.resumeCalls.at(-1)).toEqual({ instance_id: row.instance_id, delivery: persona.agent_delivery, send_mode: 'steer_turn',
+      ...(!staged && !expired ? { resume_from: first.fromAgent } : {}) })
+    // Covered recovery preserves the prompt files through the fallback.
+    expect(prepared).toEqual(site === 'shared' ? [key] : [])
+    expect(h.retiredKeys.handoffBinding(key)).toEqual(newer)
+    expectHandoffLines(h, staged ? refusal : expired ? handoffNotAppliedLine(key, first, 'past-window', h.clock.now())
+      : handoffAcceptedLine(key, first))
+  } finally {
+    setSystemPromptPreparer(undefined)
+    await life.stop(); _setDeliveryLifecycle(undefined)
+    try { assertNoLeak(h.captured()) } finally { h.cleanup() }
+  }
+})
 
 regression((['budget', 'cancel'] as const).map(kind => ({ kind, name: `same id reuse propagates ${kind} without an AD outcome` })), async ({ kind }) => {
     const scope = createDeliveryAdScope()

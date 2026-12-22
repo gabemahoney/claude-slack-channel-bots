@@ -72,6 +72,7 @@ import semver from 'semver'
 import { DEV_SENTINEL_VERSION } from 'agent-director'
 
 import * as adVersionGate from '../src/ad-version-gate.ts'
+import { RESUME_FROM_MIN_VERSION } from '../src/covered-delivery.ts'
 import {
   AGENT_DELIVERY_FLOOR_VERSION,
   AGENT_DELIVERY_RUNBOOK_DOC,
@@ -355,6 +356,23 @@ describe('Agent Delivery floor comparison and messages', () => {
     expect(pair).toBe(dependency)
     expect(pair).toBe(INSTALL_PAIR_AD_VERSION)
     expect(pair).not.toBe(AGENT_DELIVERY_FLOOR_VERSION)
+    const pinned = semver.parse(dependency)
+    expect(pinned).not.toBeNull()
+    expect(pinned!.version).toBe(dependency)
+    expect(pinned!.build).toEqual([])
+    expect(pinned!.prerelease).toEqual(['rc', 3])
+    const core = `${pinned!.major}.${pinned!.minor}.${pinned!.patch}`
+    for (const candidate of [dependency, `${core}-rc.2`]) {
+      expect(adVersionGate.meetsPhase1Floor(candidate)).toBe(true)
+      expect(adVersionGate.meetsAgentDeliveryFloor(candidate)).toBe(true)
+      expect(adVersionGate.meetsCodexBotsFloor(candidate)).toBe(true)
+    }
+    expect(RESUME_FROM_MIN_VERSION).toBe(core)
+    expect(adVersionGate.meetsAdFeatureVersion(dependency, RESUME_FROM_MIN_VERSION)).toBe(true)
+    const below = pinned!.patch > 0 ? `${pinned!.major}.${pinned!.minor}.${pinned!.patch - 1}`
+      : `${pinned!.major}.${pinned!.minor - 1}.999`
+    expect(adVersionGate.meetsAdFeatureVersion(below, RESUME_FROM_MIN_VERSION)).toBe(false)
+    expect(semver.lte(CLIENT_MIN_VERSION, PHASE1_FLOOR_VERSION)).toBe(true)
   })
 
   test('pins the release, class and joint installation section once', () => {

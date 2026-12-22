@@ -6,7 +6,7 @@
 import { readFileSync } from 'node:fs'
 import { PersonaEligibilityChanged } from '../../src/outage-state.ts'
 import { isSupportedPersona, type Persona, type PersonaConfig } from '../../src/config.ts'
-import { deliveryLaunchFailureNameOf, describeAdFailureForLog, isLaunchTimeoutError } from '../../src/ad-error-class.ts'
+import { deliveryLaunchFailureNameOf, describeAdFailureForLog } from '../../src/ad-error-class.ts'
 import type { GetResult } from 'agent-director'
 import type { DeliveryLifecycle } from '../../src/delivery-lifecycle.ts'
 import { AGENT_DIRECTOR_DEAD_STATES } from '../../src/liveness-reading.ts'
@@ -62,7 +62,7 @@ export async function runEnabledReconnectBranch(options: {
   if (currentAt < ownershipEnd || currentEnd > start) throw new Error('reconnect current closure absent')
   observeRunningAgentRow(key, row)
   const deps = {
-    options: {},
+    handoff: { requestId: undefined }, options: {},
     PersonaEligibilityChanged, DeliveryBudgetWait, OwnRowSettleCancelled, isSupportedPersona, ownRowRetryReadGoes,
     captured: { life, request: life.coveredReconnect(key), run: life.coveredReconnectRun(key) },
     deliveryLifecycle: life, ownsMcpReconnect, mayScheduleMcpReconnect, isLiveRowSequenceRunning,
@@ -101,7 +101,7 @@ export async function runEnabledReconnectBranch(options: {
   }
   const body = new Bun.Transpiler({ loader: 'ts' }).transformSync('async function executeBranch() {\n' +
     source.slice(ownershipAt, ownershipEnd) + source.slice(currentAt, currentEnd) + '\n' +
-    helper('currentLaunchPersona') + '\n' + helper('appliedPersonaForResume') + '\n' + helper('resumeWithCurrentDelivery') + '\n' +
+    helper('currentLaunchPersona') + '\n' + helper('appliedPersonaForResume') + '\n' + helper('resumeWithHandoff') + '\n' +
     closure('skipProfile') + '\n' + closure('defer') + '\n' + source.slice(open + 1, close) + '}')
   const execute = new Function(...Object.keys(deps), body + '\nreturn executeBranch()')
   return await execute(...Object.values(deps)) as ReconnectResult

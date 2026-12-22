@@ -69,7 +69,9 @@ const API = 'https://api.github.com/repos/gabemahoney/agent-director'
 export const adGitHubReleaseUrl = (version: string) => `${API}/releases/tags/v${version}`
 export const adNpmVersionUrl = (version: string) => `https://registry.npmjs.org/agent-director/${version}`
 export const AD_BASE_RECORD_PATH = '/opt/agent-director/client/release.json'
-const VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
+const VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-rc\.(0|[1-9]\d*))?$/
+// Base-record filenames follow the same strict version grammar as the pins.
+const CLIENT_TARBALL = new RegExp(`^/opt/agent-director/client/agent-director-${VERSION.source.slice(1, -1)}\\.tgz$`)
 const COMMIT = /^[0-9a-f]{40}$/
 const SHA256 = /^[0-9a-f]{64}$/
 const INTEGRITY = /^sha512-[A-Za-z0-9+/]{86}==$/
@@ -229,7 +231,7 @@ export function compareBaseAdRecord(pins: AdPins, bytes: Uint8Array): AdCheckRes
     client_tarball: `/opt/agent-director/client/agent-director-${pins.clientVersion}.tgz`, client_tarball_sha256: pins.clientTarballSha256 }
   for (const field of Object.keys(expected) as (keyof AdBaseReleaseRecord)[]) {
     const pattern = field === 'version' || field === 'client_version' ? VERSION : field === 'commit' ? COMMIT :
-      field === 'client_tarball' ? /^\/opt\/agent-director\/client\/agent-director-(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\.tgz$/ : SHA256
+      field === 'client_tarball' ? CLIENT_TARBALL : SHA256
     if (typeof record[field] !== 'string' || !pattern.test(record[field])) return fail('BASE_RECORD_INVALID', 'base', field)
   }
   for (const field of Object.keys(expected) as (keyof AdBaseReleaseRecord)[]) {

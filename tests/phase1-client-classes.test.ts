@@ -1,22 +1,19 @@
 /**
- * phase1-client-classes.test.ts — the agent-director error classes
- * `src/agent-director-errors.ts` exports for the classifier are the pinned
- * client's own.
+ * Check the error classes that `src/agent-director-errors.ts` re-exports
+ * against the installed agent-director client.
  *
- * One identity check per class: seven re-exports
- * (`ErrTmuxKillFailed`, `ErrTmuxUnresponsive`, `ErrTmuxSessionConflict`,
- * `ErrTmuxSendKeys`, `ErrTmuxCaptureFailed`, `ErrTmuxSessionCreate`,
- * `ErrUnknownErrorName`) and `ErrSendKeysWhileRelayed` are each the class
- * `agent-director` exports by that name, and the client declares it (a
- * subclass of its `AgentDirectorError`). A copy, a subclass or any other
- * class in its place fails its row.
+ * Each row checks that the client's class extends `AgentDirectorError`
+ * and that CSCB re-exports that exact class. The table covers
+ * `ErrResumeFromMismatch`, `ErrSendKeysWhileRelayed` and the seven Phase 1
+ * re-exports (`ErrTmuxKillFailed`, `ErrTmuxUnresponsive`, `ErrTmuxSessionConflict`,
+ * `ErrTmuxSendKeys`, `ErrTmuxCaptureFailed`, `ErrTmuxSessionCreate` and
+ * `ErrUnknownErrorName`).
  *
- * The same identities, and the client-built errors' classification, are
- * checked on the installed package in the cscb-ci image
- * (`tests/integration/fixtures/phase1-client-check.ts`; its pure checker is
- * tested in `tests/phase1-client-check.test.ts`). That the three
- * Phase-1-only classes are plain named re-exports, read no other way and
- * never replaced by a CSCB class is pinned by `tests/fmk-source-audit.test.ts`.
+ * `tests/integration/fixtures/phase1-client-check.ts` checks the seven Phase 1
+ * identities and the classification of client-built errors in the cscb-ci
+ * image. `tests/phase1-client-check.test.ts` tests its pure checker.
+ * `tests/fmk-source-audit.test.ts` requires plain named re-exports for the
+ * three Phase-1-only classes and rejects other reads or CSCB substitutes.
  *
  * Never reads `Client` or `resolveSystemBinary`.
  *
@@ -31,6 +28,7 @@ import {
   ErrRowChanged,
   ErrTemplateUnreadable,
   ErrSendKeysWhileRelayed,
+  ErrResumeFromMismatch,
   ErrTmuxCaptureFailed,
   ErrTmuxKillFailed,
   ErrTmuxSendKeys,
@@ -42,6 +40,7 @@ import {
 
 describe('each class src/agent-director-errors.ts re-exports is the pinned client\'s own', () => {
   test.each([
+    ['ErrResumeFromMismatch', ErrResumeFromMismatch, agentDirector.ErrResumeFromMismatch],
     ['ErrTmuxKillFailed', ErrTmuxKillFailed, agentDirector.ErrTmuxKillFailed],
     ['ErrTmuxUnresponsive', ErrTmuxUnresponsive, agentDirector.ErrTmuxUnresponsive],
     ['ErrTmuxSessionConflict', ErrTmuxSessionConflict, agentDirector.ErrTmuxSessionConflict],

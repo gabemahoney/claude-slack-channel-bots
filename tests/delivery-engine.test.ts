@@ -34,7 +34,10 @@ import { THREAD_CHANNELS, THREAD_ROOTS } from './test-helpers/thread-memory.ts'
 import { assertNoLeak, BOT_TOKEN_PREFIX, fakeToken, LEAK_SENTINEL } from './test-helpers/credentials.ts'
 import { abandonMessageTermsIn } from './test-helpers/abandon-message-terms.ts'
 import { clearLatchTermsIn } from './test-helpers/clear-latch-terms.ts'
-import { makeRecoveryHarness, personaOf, personaRow, retryNow } from './test-helpers/recovery-harness.ts'
+import { errResumeFromMismatch } from './test-helpers/agent-director-stub.ts'
+import { describeReportedAdFailure } from '../src/ad-error-class.ts'
+import { handoffAcceptedLine, handoffFailedLine } from '../src/handoff-outcome.ts'
+import { bindHandoff, expectHandoffLines, makeRecoveryHarness, personaOf, personaRow, retryNow } from './test-helpers/recovery-harness.ts'
 import { balancedAfter, onlyCallArguments, stripComments } from './test-helpers/source-audit.ts'
 import { appendTranscript, codexPromptEntry, endedTurn, promptEntry, queueOperationEntry, replyEntry, writeTranscript } from './test-helpers/working-row-panes.ts'
 import { _buildReconnectSessionAdapter } from '../src/server.ts'
@@ -1597,10 +1600,13 @@ function productionAbsentRecovery(
 /** Restart with an unconfirmed text attempt and a stale AD waiting row.
  * Only AD's Enter outcome establishes that the old session is gone. */
 async function goneRecovery(options: {
+  adoption?: 'accepted' | 'refused'
   delay?: number; pending?: boolean; holdKill?: boolean; refusedKills?: number; keyError?: () => Error; recoverAbsent?: boolean
 } = {}) {
   const h = makeRecoveryHarness({ personas: [{}], sessionRestartDelay: options.delay ?? 0, harnessNow: true })
   const key = h.keys[0]!, persona = personaOf(h, key)
+  const binding = options.adoption && bindHandoff(h, key)
+  const mismatch = binding && errResumeFromMismatch(binding.fromAgent)
   const lifecycle = createDeliveryLifecycle({ clock: h.clock })
   setDeliveryLifecycle(lifecycle)
   setDeliveryPersonaLookup(k => k === key ? persona : undefined)
@@ -1649,7 +1655,13 @@ async function goneRecovery(options: {
       row = { ...row, state: 'missing' }
       return {}
     },
-    resumeFn() {
+    resumeFn(params) {
+      if (params.resume_from && options.adoption === 'refused') throw mismatch
+      if (params.resume_from) {
+        path = join(h.stateDir, 'adopted-session.jsonl')
+        writeTranscript(path, [])
+        row = { ...row, session_id: 'adopted-session', jsonl_path: path }
+      }
       resumed = true
       row = { ...row, state: 'waiting', launch_started_at: new Date(h.clock.now()).toISOString() }
       return { instance_id: row.instance_id }
@@ -1686,6 +1698,7 @@ async function goneRecovery(options: {
   })
   return {
     h, key, queue, engine, lifecycle, keys, owners, errors, recoveryCalls, absentResults, killEntered, releaseKill,
+    binding, mismatch, transcript: () => path,
     failed: () => failed, resumed: () => resumed, restarts: () => restartAsks, handoffs: () => handoffs,
     absentHandoffs: () => absentHandoffs,
     setAbsent(value: boolean) { absent = value },
@@ -1726,9 +1739,12 @@ async function goneRecovery(options: {
 }
 
 describe('AD GONE during durable startup recovery', () => {
-  test.each([0, 60].flatMap(delay => [false, true].map(pending => [delay, pending] as const)))(
-    'delay=%s, ordinary restart pending=%s: checked recovery resumes the conversation and drains FIFO', async (delay, pending) => {
-      const f = await goneRecovery({ delay, pending })
+  test.each([
+    ...[0, 60].flatMap(delay => [false, true].map(pending => ({ delay, pending, adoption: undefined }))),
+    ...(['accepted', 'refused'] as const).map(adoption => ({ delay: 0, pending: false, adoption })),
+  ])(
+    'delay=$delay, restart pending=$pending, adoption=$adoption: checked recovery resumes and drains FIFO', async options => {
+      const f = await goneRecovery(options)
       try {
         expect(f.queue.openCount(f.key)).toBe(3)
         await f.failRecoveryEnter()
@@ -1742,7 +1758,12 @@ describe('AD GONE during durable startup recovery', () => {
         expect(f.restarts()).toBe(0)
         expect(f.h.stub.calls.killCalls).toHaveLength(1)
         expect(f.h.stub.calls.findMissingCalls).toHaveLength(1)
-        expect(f.h.stub.calls.resumeCalls).toHaveLength(1)
+        expect(f.h.stub.calls.resumeCalls.map(c => c.resume_from)).toEqual(options.adoption === 'refused'
+          ? [f.binding!.fromAgent, undefined] : [f.binding?.fromAgent])
+        if (f.binding) expectHandoffLines(f.h, options.adoption === 'refused'
+          ? handoffFailedLine(f.key, f.binding, describeReportedAdFailure(f.mismatch!), 'adoption-refusal')
+          : handoffAcceptedLine(f.key, f.binding))
+        else expectHandoffLines(f.h)
         expect(f.h.stub.calls.resumeCalls[0]!.instance_id).toBe(f.h.stub.calls.killCalls[0]!.instance_id)
         expect(f.h.stub.calls.deleteCalls).toEqual([])
         expect(f.h.stub.calls.readPaneCalls).toEqual([])
@@ -1751,7 +1772,9 @@ describe('AD GONE during durable startup recovery', () => {
         // The resumed conversation checks the retained draft with Enter
         // before receipt expiry permits retyping the head.
         expect(f.keys).toEqual(['Enter', 'Enter', 'message 0', 'Enter', 'message 1', 'Enter', 'message 2', 'Enter'])
-        expect(readQueue(f.h.stateDir, f.key).filter(r => r.kind === 'delivered').map(r => r.seq)).toEqual([1, 2, 3])
+        const delivered = readQueue(f.h.stateDir, f.key).filter(r => r.kind === 'delivered')
+        expect(delivered.map(r => [r.seq, r.receipt.path])).toEqual([1, 2, 3].map(seq => [seq, f.transcript()]))
+        assertNoLeak([f.h.captured(), f.errors, delivered])
         expect(f.errors).toEqual([])
       } finally { await f.cleanup() }
     },

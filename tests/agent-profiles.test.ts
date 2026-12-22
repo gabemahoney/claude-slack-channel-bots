@@ -41,6 +41,7 @@ test('registered Agents retain their launch identities and profile declarations'
     userSkillsSubdir: '.claude/skills',
     templateName: 'slack-channel-bot',
     deliverySettings: true,
+    supportsHandoffRestart: true,
     templates: [
       { name: 'slack-channel-bot', delivery: 'busy_send' },
       { name: 'slack-channel-bot-typed', delivery: 'typed' },
@@ -73,6 +74,7 @@ test('registered Agents retain their launch identities and profile declarations'
     userSkillsSubdir: '.agents/skills',
     templateName: 'slack-channel-bot-codex',
     deliverySettings: false,
+    supportsHandoffRestart: false,
     templates: [{ name: 'slack-channel-bot-codex' }],
     deliveryLaunchParams: expect.any(Function),
     templatePermissions: { allowReply: false, deny: [] },

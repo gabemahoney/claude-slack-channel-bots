@@ -34,6 +34,8 @@ export interface CoveredReconnectRun {
   onRetired?(): void
   exhausted?: boolean
   resumePending?: boolean
+  /** A refused adoption still owes its ordinary call if local admission had to wait. */
+  ordinaryResumePending?: boolean
   resumeRefused?: unknown
   priorConnection?: object
   resumeAttempt?: { instance: string; rowStartedAt: string; pausedAt?: string | null; connection?: object; unknown: boolean; reconcileBy?: number }

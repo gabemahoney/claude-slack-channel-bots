@@ -209,14 +209,14 @@ RUN --mount=type=secret,id=gh_token set -eu; \
 # agent-director on PATH is the release's, that no other PATH directory holds
 # one, and that no agent-director-admin is on PATH.
 # Release identity: keep this block together. Build steps and test helpers read it.
-ARG AD_VERSION=0.21.2
-ARG AD_COMMIT=a33647db88aa23f5931b1dd0ce20f88b893396de
-ARG AD_SHA256=c6b8f7fb48c0bd70bb0bce1d674874bd6464ffafb541e4f8ffaa0a00ee2e4585
-ARG AD_ADMIN_SHA256=88026a595551065eaf95ec55b445041928637183fa9d871240f40fe51d9f2390
+ARG AD_VERSION=0.22.0-rc.3
+ARG AD_COMMIT=e420dd8ecb0ec605f7347c6febb22245048a4345
+ARG AD_SHA256=bc837ded62f093cfcf21a9f70e047def43760004a478af876d1bf177df782cac
+ARG AD_ADMIN_SHA256=9ca81342698d51253977682b6d8fda124025f37a3307d3c0129eace6cd4d84db
 ARG AD_INSTALL_SH_SHA256=1c07ff25ffaaf78c5196cc7e79dfe8543ed382e51d4b1d4d5db915f19bcf2423
-ARG AD_CLIENT_VERSION=0.21.2
-ARG AD_CLIENT_TGZ_SHA256=dbf3b181c230b6bfb469f3f4434c52d64c4e227de95c10e761a30dfbdabfc046
-ARG AD_CLIENT_INTEGRITY=sha512-VQ0TdgqpCa88B1q762caOsxpMNs1fVQGoI9tPKzum2PIs0BBGqWVHbIwWodcjrztDV0ZBh0tE88FodLa2atoJQ==
+ARG AD_CLIENT_VERSION=0.22.0-rc.3
+ARG AD_CLIENT_TGZ_SHA256=9e56a35a6f610697899e53d697616510ce32e36ddaaa74d743a2ad5345d36b3b
+ARG AD_CLIENT_INTEGRITY=sha512-H+C3k91mhGca15VyFOUlobZKGFp90GbCLAO7uzNTUzF04/AY72ewzRW/t81EbYispR6YDnFG6/2FIMh981Oivg==
 
 # Optional verified kit in the same named context; release remains the default.
 ARG AD_SOURCE=release

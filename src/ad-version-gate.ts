@@ -140,7 +140,7 @@ export const CODEX_BOTS_UPGRADE_INSTRUCTION =
   `Upgrade agent-director to ${CODEX_BOTS_FLOOR_VERSION} or later, then start CSCB again.`
 
 /** The released install pair, bound by tests to the exact agent-director client pin. */
-export const AGENT_DELIVERY_INSTALL_PAIR_VERSION = '0.21.2'
+export const AGENT_DELIVERY_INSTALL_PAIR_VERSION = '0.22.0-rc.3'
 
 /** The joint CSCB and agent-director install instructions. */
 export const AGENT_DELIVERY_RUNBOOK_DOC = 'docs/migration.md'

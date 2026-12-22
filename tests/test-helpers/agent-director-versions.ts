@@ -109,20 +109,28 @@ export const COVERED_AD_RC_VERSION = `${COVERED_AD_VERSION}-rc.1`
  * Delivery floor (`AGENT_DELIVERY_FLOOR_VERSION`) as the minimum, and the
  * startup refusal still names that floor in its install instruction. */
 export const INSTALL_PAIR_AD_VERSION = AGENT_DELIVERY_INSTALL_PAIR_VERSION
+/** Previous released pair used by the rollback runbook, independent of the current pin. */
+export const ROLLBACK_INSTALL_PAIR_AD_VERSION = '0.21.1'
 /** Unequal released identities for latest-check and exact-pin rejection controls. */
 export const AD_FIXTURE_OTHER_VERSION = '0.18.7'
-export const AD_FIXTURE_NEWER_VERSION = '0.21.3'
+export const AD_FIXTURE_NEWER_VERSION = '0.22.1'
 /** Inert CLI probe identity for the busy-send candidate decoder controls. */
 export const BUSY_SEND_AD_CANDIDATE_VERSION = '0.19.0-rc.kii.e2'
 
+/** Synthetic published-rc identity with multi-digit parts and rc number, for
+ * version-form controls and gate harness runs; no real release, independent of every pin and floor. */
+export const SYNTHETIC_AD_RC_VERSION = '10.20.30-rc.11'
+/** The plain release of SYNTHETIC_AD_RC_VERSION. */
+export const SYNTHETIC_AD_VERSION = SYNTHETIC_AD_RC_VERSION.replace(/-.*$/, '')
+
 /** Immutable public-byte controls in tests/fixtures/ad-latest; independent of CI pin moves. */
 export const HISTORICAL_AD_LATEST_RELEASE = Object.freeze({
-  version: '0.21.1', clientVersion: '0.21.1', commit: 'd5a8038014ac47afd793526b777edb58aa050330',
-  binarySha256: 'e3b2238573dab4f2881578c13691d7cd0c32605a7745532a9c5eeca837fd081e',
-  adminSha256: 'f9059682c6534588511a17cddea3b1f38e9b7f5f58a06e3f15466c4bf1dad98b',
-  installerSha256: 'e0b8e966e3bcab7c2b9a05cce4321cb4c7676e49fad033e9870cdb4af45eb2ff',
-  clientTarballSha256: 'b490c3eceebb9675919a6c57b745237a6a414186feefad9420d35ac1c10c4847',
-  clientIntegrity: 'sha512-gHBJKiRsH8icAUyZB/RCJg26Yw2Q6uR8rTEcnBNe60C0VD+f6O/nAzuhvqQso7Pm8N+3NLvc5HDE9UF5kQVMjA==',
+  version: '0.22.0-rc.3', clientVersion: '0.22.0-rc.3', commit: 'e420dd8ecb0ec605f7347c6febb22245048a4345',
+  binarySha256: 'bc837ded62f093cfcf21a9f70e047def43760004a478af876d1bf177df782cac',
+  adminSha256: '9ca81342698d51253977682b6d8fda124025f37a3307d3c0129eace6cd4d84db',
+  installerSha256: '1c07ff25ffaaf78c5196cc7e79dfe8543ed382e51d4b1d4d5db915f19bcf2423',
+  clientTarballSha256: '9e56a35a6f610697899e53d697616510ce32e36ddaaa74d743a2ad5345d36b3b',
+  clientIntegrity: 'sha512-H+C3k91mhGca15VyFOUlobZKGFp90GbCLAO7uzNTUzF04/AY72ewzRW/t81EbYispR6YDnFG6/2FIMh981Oivg==',
 })
 
 /** Last release with displayed values in state and aged permission prompts. */

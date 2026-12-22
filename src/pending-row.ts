@@ -243,14 +243,13 @@ export type PendingRowCover =
   | { readonly answer: typeof PENDING_ROW_UNDECIDED; readonly reason: PendingRowUndecidedReason }
 
 /**
- * How the row compares with the persona, as the session manager's one row
- * comparison answers it (`compareRowToPersona`, `src/session-manager.ts`),
- * passed in so this module stays pure.
+ * The fields this rule uses from `compareRowToPersona` in
+ * `src/resume-blockers.ts`. The server passes them in so this rule stays pure.
  */
 export interface PendingRowComparison {
-  /**; a returned production comparison always supplies it. */
+  /** Whether the row has the current tag prompt label. The comparison always supplies it. */
   readonly tagPrompt?: boolean
-  /** The row's `cwd` and the persona's working directory have the same real path. */
+  /** The paths match, including a lexical match while both are unresolved. */
   readonly cwdMatches: boolean
   /** The `cwd` condition cannot be evaluated now. */
   readonly cwdCheckDeferred: boolean

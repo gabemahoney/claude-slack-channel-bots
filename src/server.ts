@@ -152,6 +152,7 @@ import {
   readPersonaRowState,
   requestResumeConnectionRead,
   markResumeIntentionallyStopped,
+  unreportedResumeFallbackFor,
   reconcileOrphans,
   retryPendingRowStep,
   runPendingRowRuleAtRetry,
@@ -176,6 +177,7 @@ import {
   type OldLifeWaitUnclassifiedErrors,
   waitsOnKillFailedHold,
   setSystemPromptPreparer,
+  setHandoffOutcomeSink,
   setRetiredKeyStore,
   setSessionNotifier,
   spawnForPersona,
@@ -439,6 +441,7 @@ import {
   type ChannelDeliveryStore,
 } from './channel-delivery.ts'
 import { createReloadTickDriver } from './reload-timer.ts'
+import { createHandoffOutcomeSink, reportHandoffDiscards } from './handoff-outcome.ts'
 import { createOldLifeHoldSet, readRetiredKeysAtStart, type OldLifeHoldSet, type RetiredKeyStore } from './retired-keys.ts'
 import { PRODUCTION_SLACK_CLIENT_FACTORY } from './persona-slack-clients.ts'
 import { initOutageState, getOutageFlags, setOutageFlag, clearOutageFlag, raiseAdConfigMalformed, raiseTmuxUnavailable, resetAllToHealthy, withOutageDetection, reportAgentDirectorError } from './outage-state.ts'
@@ -3404,6 +3407,8 @@ export async function main(): Promise<void> {
   // restart drops every hold; the start sweep rebuilds the ones still needed
   // from its list and the retired-key record.
   const oldLifeHolds: OldLifeHoldSet = createOldLifeHoldSet({ log: (line) => console.error(line) })
+  // Startup recovery can retire keys during resolveStart, before the ordinary start pass.
+  const handoffOutcomeSink = createHandoffOutcomeSink({ stateDir: STATE_DIR, log: line => console.error(line) })
 
   // The agent-director store owns session-id state; CSCB keeps no
   // sessions.json registry.
@@ -3445,13 +3450,13 @@ export async function main(): Promise<void> {
   // retired keys (removed personas, a rename's old key, destructive modifies'
   // old halves, and an added persona's key held only in memory) in
   // `retiredKeys`, the one store loaded above, before it rewrites the
-  // last-applied record, and restores the store when that rewrite fails. The
-  // store writes with durableWriteFileSync, the controller's default writer.
-  // The start resolution records nothing.
+  // last-applied record. A definite failure restores only retirements,
+  // never discarded handoffs. Both writers use durableWriteFileSync.
   const reload = createReloadController({
     paths: reloadFilePaths(CONFIG_PATH),
     membership: () => channelMembership,
     retiredKeys,
+    handoffOutcomeSink,
     queueOpenCount: key => deliveryQueue?.openCount(key) ?? 0,
     onQueueRetained: key => deliveryQueue?.retained(key),
     // apply step 1 begins its old-life holds in the one hold
@@ -3546,6 +3551,18 @@ export async function main(): Promise<void> {
   // Effective values, before queue replay, any callback or any Launch Call;
   // a confirmed apply records none itself.
   for (const persona of start.config.personas) recordReactionsInForce(persona)
+  // Include configured personas refused service. The whole batch uses one
+  // wall-clock reading and reports removals even if they are held in memory.
+  if (shuttingDown) return
+  if (!isDryRun()) {
+    const configuredKeys = new Set(start.config.personas.map(p => p.key))
+    const cleanup = retiredKeys.discardHandoffBindingsAtStart(configuredKeys, Date.now())
+    if (cleanup.failureLine) {
+      try { console.error(cleanup.failureLine) } catch { /* still report the discards */ }
+    }
+    reportHandoffDiscards(handoffOutcomeSink, cleanup.discarded)
+  }
+  if (shuttingDown) return
   setPersonaEligibilityQuery(personaServiceEligibility(key => getAppliedPersona(key) !== undefined, key => personaConfig?.personas.some(persona => persona.key === key) ?? false))
   reportRefusedPersonas(personaConfig.personas, line => console.error(line), recordStartupError)
   threadMemory.readAtStart()
@@ -3871,6 +3888,8 @@ export async function main(): Promise<void> {
   // row the server reads already clears; with no store installed no read
   // would clear, and an entry whose new life reads live would stay retired.
   setRetiredKeyStore(retiredKeys)
+  // Launches use the same binding record and both log destinations as startup and named restarts.
+  setHandoffOutcomeSink(handoffOutcomeSink)
   // the one old-life hold set built above, the one the reload
   // controller begins apply step 1's holds in, installed with no branch
   // before the start sweep (which rebuilds the holds a restart dropped, from
@@ -4632,10 +4651,21 @@ export async function main(): Promise<void> {
       }
 
       if (url.pathname === NAMED_RESTART_ROUTE) {
+        // Admission uses cached facts and personaConfig's configInEffect
+        // settings. The handler writes through the installed store before
+        // marking; it makes no AD call and reads no fresh applied record.
         return handleNamedRestart(req, server.requestIP(req)?.address, {
           getPersonaConfig: () => personaConfig,
           isShuttingDown: () => shuttingDown,
           markIntentionallyStopped: markResumeIntentionallyStopped,
+          getBinaryVersion: () => getClient().binaryVersion,
+          getHandoffSettings: () => personaConfig!,
+          isRetiredKey: key => retiredKeyReadingOf(key).recorded,
+          unreportedResumeFallbackFor,
+          handoffStore: retiredKeys,
+          handoffOutcomeSink,
+          now: Date.now,
+          log: line => console.error(line),
         })
       }
 
@@ -4915,7 +4945,7 @@ export async function main(): Promise<void> {
   // No sweep once a shutdown has begun.
   if (shuttingDown) return
   try {
-    await reconcileOrphans(personaConfig, KILL_RETRY_SYSTEM_CLOCK, () => shuttingDown)
+    await reconcileOrphans(personaConfig, KILL_RETRY_SYSTEM_CLOCK, () => shuttingDown, handoffOutcomeSink)
   } catch (err) {
     console.error(`[slack] Warning: orphan reconciliation failed: ${describeThrownValue(err)}`)
   }

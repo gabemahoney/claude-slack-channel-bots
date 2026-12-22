@@ -116,6 +116,9 @@ import {
   RETIRED_KEY_CAUSE_DESTRUCTIVE_MODIFY,
   RETIRED_KEY_CAUSE_REMOVED,
   RETIRED_KEYS_LOG_PREFIX,
+  HANDOFF_REMOVALS_HELD,
+  retiredKeysCannotRestoreLine,
+  serializeRetiredKeys,
   RETIRED_KEYS_WRITE_FAILED,
   type OldLifeHold,
   type RetiredKeyCause,
@@ -167,7 +170,9 @@ import {
   type ReloadRunOptions,
   type WriteFailure,
 } from './test-helpers/reload-harness.ts'
-import { readRetiredKeysRecord, retiredKeysRecordOf, RFC3339_UTC, writeRetiredKeysRecord } from './test-helpers/retired-keys.ts'
+import { builtAround } from './test-helpers/line-parts.ts'
+import { HANDOFF_NOT_APPLIED_PREFIX, HANDOFF_OUTCOME_LOG_FILE_NAME, handoffNotAppliedLine } from '../src/handoff-outcome.ts'
+import { handoffBindingFor, handoffLines, readHandoffBindings, readRetiredKeysRecord, retiredKeysRecordOf, RFC3339_UTC, writeRetiredKeysRecord } from './test-helpers/retired-keys.ts'
 import {
   makeChannelMessage,
   makeAppMention,
@@ -1389,6 +1394,116 @@ function recordWriteFailedLines(run: ReloadRun): string[] {
   return run.logsOf(RELOAD_RECORD_WRITE_FAILED)
 }
 
+/** Service suspension, credential recovery and deferred settings keep the same persona life. */
+function keepHandoff(run: ReloadRun, key: string): () => void {
+  const binding = handoffBindingFor(key, run.clock.now())
+  expect(run.retiredKeys.putHandoffBinding(key, binding).outcome).toBe('written')
+  const before = readFileSync(h.retiredKeysFile)
+  const from = run.checkpoint()
+  return () => {
+    expect(run.retiredKeys.handoffBinding(key)).toEqual(binding)
+    expect(readFileSync(h.retiredKeysFile)).toEqual(before)
+    expect(run.since(from).writes.filter(w => w.path === h.retiredKeysFile)).toEqual([])
+    expect(run.logs.filter(line => line.startsWith(HANDOFF_NOT_APPLIED_PREFIX))).toEqual([])
+    expect(handoffLines(h.stateDir)).toEqual([])
+    assertNoLeak(run.captured())
+  }
+}
+
+describe('confirmed retirement and handoff removal', () => {
+  beforeEach(useConfigDirs)
+
+  test.each(['success', 'outcome append fails', 'retirement fails', 'activation fails', 'restore fails'] as const)(
+    'removal and destructive change are one image before fan-out, with one outcome each — %s',
+    async mode => {
+      const images: Uint8Array[] = []
+      let armed = false
+      const { run, personas } = await running(['alpha', 'bravo', 'charlie'], {
+        ...REAL_LAUNCH,
+        beforeWrite(path, bytes) {
+          if (!armed) return
+          if (path === h.retiredKeysFile) {
+            images.push(bytes)
+            if (images.length === 1 && mode === 'retirement fails') h.failWrites({ path, step: 'openSync', call: 1 })
+          }
+          if (path === h.paths.lastApplied && activationRecord(bytes, path)) {
+            if (mode === 'activation fails') h.failWrites({ path, step: 'openSync', call: 1 })
+            if (mode === 'restore fails') h.failWrites({ step: 'openSync' })
+          }
+        },
+      })
+      const [alpha, , charlie] = personas
+      const peer = watchUntouched(run, 'alpha')
+      const composition = run.composition!
+      const calls = personas.map(p => composition.instanceCallsOf(p.name).length)
+      const at = run.clock.now()
+      const bindings = new Map(personas.map(p => [h.key(p.name), handoffBindingFor(p.name, at, 1)]))
+      for (const [key, binding] of bindings) expect(run.retiredKeys.putHandoffBinding(key, binding).outcome).toBe('written')
+      await previewConfig(run, [alpha!, movedDirectory(charlie!)])
+      expectNoPostNoLeak(run)
+      expect(handoffLines(h.stateDir)).toEqual([])
+      const appendFails = mode === 'outcome append fails'
+      const logPath = join(h.stateDir, HANDOFF_OUTCOME_LOG_FILE_NAME)
+      if (appendFails) h.replaceWithDirectory(logPath)
+      const checkAppend = () => {
+        if (appendFails) expect(nodeFs.statSync(logPath).isDirectory()).toBe(true)
+        else expect(handoffLines(h.stateDir)).toEqual(expected)
+      }
+      const alphaKey = h.key('alpha'), bravoKey = h.key('bravo'), charlieKey = h.key('charlie')
+      const kept = new Map([[alphaKey, bindings.get(alphaKey)!]])
+      const expected = [bravoKey, charlieKey].map(key => handoffNotAppliedLine(key, bindings.get(key)!, 'persona-state-torn-down', at))
+      const first = serializeRetiredKeys(recordedNow(run, {
+        [bravoKey]: RETIRED_KEY_CAUSE_REMOVED, [charlieKey]: RETIRED_KEY_CAUSE_DESTRUCTIVE_MODIFY,
+      }), kept)
+      const checkpoint = run.checkpoint()
+      h.confirm()
+      armed = true
+      await run.ticks.tick()
+      armed = false
+      h.clearWriteFailure()
+      const since = run.since(checkpoint)
+      expect(images[0]).toEqual(first)
+      const outcomes = () => run.logs.filter(line => line.startsWith(HANDOFF_NOT_APPLIED_PREFIX))
+      expect(outcomes()).toEqual(expected)
+      checkAppend()
+      expect(readHandoffBindings(h.stateDir)).toEqual(kept)
+      expect(run.retiredKeys.handoffBinding(alphaKey)).toEqual(kept.get(alphaKey))
+      for (const key of [bravoKey, charlieKey]) expect(run.retiredKeys.handoffBinding(key)).toBeUndefined()
+      peer()
+      expect(instanceCallsSince(run, 'alpha', calls[0]!)).toEqual([])
+      if (mode === 'success' || appendFails) {
+        expect(run.appliedKeys()).toEqual([alphaKey, charlieKey])
+        expect(since.lifecycle.map(r => [r.op, r.key])).toEqual([
+          ['teardown', bravoKey], ['teardown', charlieKey], ['bring-up', charlieKey], ['launch', charlieKey],
+        ])
+        expect(instanceCallsSince(run, 'bravo', calls[1]!)).toEqual(['kill ok'])
+        expect(instanceCallsSince(run, 'charlie', calls[2]!)).toEqual(['kill ok', 'reuse-spawn ok'])
+        expect(run.logsOf(RELOAD_APPLIED)).toHaveLength(1)
+        expect(recordWriteFailedLines(run)).toEqual([])
+      } else {
+        expect(images).toEqual([first, serializeRetiredKeys(new Map(), kept)])
+        expect(run.appliedKeys()).toEqual([alphaKey, bravoKey, charlieKey])
+        expect(since.lifecycle).toEqual([])
+        expect(instanceCallsSince(run, 'bravo', calls[1]!)).toEqual([])
+        expect(instanceCallsSince(run, 'charlie', calls[2]!)).toEqual([])
+        expect(recordWriteFailedLines(run)).toHaveLength(1)
+        const storeLines = run.logs.filter(line => line.startsWith(RETIRED_KEYS_LOG_PREFIX))
+        expect(storeLines).toHaveLength(2)
+        if (mode === 'retirement fails') expect(storeLines[0]).toEndWith(HANDOFF_REMOVALS_HELD)
+        if (mode === 'restore fails') {
+          expect(storeLines[1]).toMatch(builtAround(detail => retiredKeysCannotRestoreLine(JSON.stringify(h.retiredKeysFile), detail)))
+        }
+        expect(run.retiredKeys.keys()).toEqual(mode === 'restore fails' ? [bravoKey, charlieKey] : [])
+        expect(run.logs.indexOf(expected[1]!)).toBeLessThan(run.logs.indexOf(storeLines[1]!))
+      }
+      expect(run.retiredKeys.putHandoffBinding(alphaKey, kept.get(alphaKey)!).outcome).toBe('written')
+      expect(outcomes()).toEqual(expected)
+      checkAppend()
+      expectNoPostNoLeak(run, { images, files: h.serverSideFiles(h.paths.config, ...personas.map(p => p.credentials_file)) })
+    },
+  )
+})
+
 describe('confirmed apply failure observer', () => {
   const points = ['beginReviewAttempt', 'retired-keys', 'commitReview'] as const
   test.each(points.flatMap(point => [false, true].map(throws => ({ point, throws }))))('$point reports once after its existing line; throwing=$throws preserves the failed apply', async ({ point, throws }) => {
@@ -1901,10 +2016,10 @@ describe('a failed apply undoes its recording', () => {
   // The restore clauses' one literal pin; every other case builds them.
   test('the failed rewrite line\'s restore clauses: put back, and its restore failed (pin)', () => {
     expect(reloadRetiredKeysPutBackClause('/state/retired-keys.json')).toBe(
-      '; the retired-key record "/state/retired-keys.json" is put back to what it held before this apply: the keys this apply recorded are removed again, and keys recorded before it stay',
+      '; restored the retirements held before this apply in "/state/retired-keys.json"',
     )
     expect(reloadRetiredKeysPutBackFailedClause('/state/retired-keys.json')).toBe(
-      '; putting the retired-key record "/state/retired-keys.json" back to what it held before this apply failed, so the keys this apply recorded stay retired',
+      '; restoring the retirements held before this apply in "/state/retired-keys.json" failed, so newly recorded keys stay retired',
     )
   })
 
@@ -3872,6 +3987,7 @@ describe("step 5 brings up a credentials-broken persona whose credentials change
     const [, bravo] = personas
     const [alphaKey, bravoKey] = keysOf('alpha', 'bravo')
     if (breakRunning !== undefined) await breakRunning(run)
+    const checkBinding = keepHandoff(run, bravoKey)
     expect(run.bringUps.state(bravoKey)?.outcome).toBe('broken')
     const alphaBefore = slackSideOf(run, 'alpha')
     const { tokens, label } = h.rotateCredentials(bravo!)
@@ -3887,6 +4003,7 @@ describe("step 5 brings up a credentials-broken persona whose credentials change
       { op: 'bring-up', key: bravoKey, phase: 'start' },
       { op: 'bring-up', key: bravoKey, phase: 'settled' },
     ])
+    checkBinding()
     // Its leftover state is cleared first, then the same bring-up and a recorded launch; no agent-director call (no kill or delete).
     expect(run.composition!.calls).toEqual([
       ['bringUps.cancel', bravoKey],
@@ -5893,6 +6010,7 @@ describe('a claude_config_dir change keeps the session until the next launch', (
     expect(lastSpawnAllowOf(run, 'alpha')).toEqual(alphaAllow)
     expect(lastSpawnAllowOf(run, 'bravo')).toEqual(spawnAllowFor(ownConfigDir('bravo')))
     const edited = h.persona('bravo', change())
+    const checkBinding = keepHandoff(run, bravoKey)
     const rows = () => ({ alpha: h.rowOf('alpha'), bravo: h.rowOf('bravo') })
     const rowsBefore = rows()
     const sessions = { alpha: run.session('alpha'), bravo: run.session('bravo') }
@@ -5924,6 +6042,7 @@ describe('a claude_config_dir change keeps the session until the next launch', (
     expect(run.logsOf(RELOAD_APPLIED)).toHaveLength(1)
     await expectNothingPendingAfter(run)
 
+    checkBinding()
     // Its next launch, through the restart path from an ended row: the new value.
     if (uncreated) expect(existsSync(edited.claude_config_dir!)).toBe(false)
     h.seedRow(bravo!, { state: 'ended' })
@@ -8053,6 +8172,7 @@ describe('same-identity Agent Delivery service confirmation (real lifecycle and 
       openFile(path) { opens.push(path); return nodeFs.openSync(path, nodeFs.constants.O_RDONLY | nodeFs.constants.O_NONBLOCK) },
     } })
     const key = h.key('bravo'), authority = run.controller.sharedChannels()!
+    const checkBinding = keepHandoff(run, key)
     await run.joinThread('bravo', ownChannel('bravo'), THREAD_ROOTS.primary)
     expect(await run.accept('bravo', injectedInput({ text: 'retained accepted work' }))).toMatchObject({ status: 'accepted', seq: 1 })
     await run.notice('bravo', 'cache the current destination')
@@ -8088,6 +8208,7 @@ describe('same-identity Agent Delivery service confirmation (real lifecycle and 
       const refused = run.serverConfig()!.personas.find(p => p.key === key)!
       expect(refused.agentStatus).toBe('refused')
       if (refused.agentStatus !== 'refused') throw new Error('expected refused declaration')
+      checkBinding()
       expect(run.logs).toContain(personaAgentRefusedLogLine(refused.refusal.message))
       expect(run.bringUps.state(key)).toMatchObject({ outcome: 'broken', causes: { agent: { class: PERSONA_AGENT_REFUSED } } })
       expect(run.session('bravo')).toBeUndefined()
@@ -8151,6 +8272,7 @@ describe('same-identity Agent Delivery service confirmation (real lifecycle and 
       // must open that destination rather than reusing the former lookup.
       await run.notice('bravo', 'after restoration')
       expect(rotated.calls.conversationsOpen).toHaveLength(1)
+      checkBinding()
       expect(run.retiredKeys.snapshot().entries.size).toBe(0)
       await expectNothingPendingAfter(run)
       assertNoLeak(run.captured({ hold: writtenFile(input.path(key)) }))

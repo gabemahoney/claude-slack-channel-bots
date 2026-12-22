@@ -162,6 +162,9 @@ import {
   type TmuxUnavailableRetryDeps,
 } from '../../src/server.ts'
 import { _resetCscbServerLabelValue, setCscbServerLabelValue, buildRecoveryUpgradeInspector } from '../../src/session-manager.ts'
+import {
+  setHandoffOutcomeSink,
+} from '../../src/session-manager.ts'
 import { durableWriteFileSync } from '../../src/atomic-write.ts'
 import {
   createOldLifeHoldSet,
@@ -270,7 +273,11 @@ import { builtAround } from './line-parts.ts'
 import { makeNotifierStack } from './persona-notifier.ts'
 import { launchStartText, type PendingRowModel } from './pending-row-model.ts'
 import { makeChannelMessage, makeStubSlack, type StubSlack } from './slack-stub.ts'
-import { writeRetiredKeysRecord, type RetiredKeySeed } from './retired-keys.ts'
+import type { HandoffBinding, HandoffBindingRecord } from '../../src/handoff-binding.ts'
+import {
+  createHandoffOutcomeSink, HANDOFF_ACCEPTED_PREFIX, HANDOFF_FAILED_PREFIX, HANDOFF_NOT_APPLIED_PREFIX, HANDOFF_UNKNOWN_PREFIX,
+} from '../../src/handoff-outcome.ts'
+import { handoffBindingFor, handoffLines, writeRetiredKeysRecord, type RetiredKeySeed } from './retired-keys.ts'
 
 /** Clock flushes `advance` waits at most for the in-flight retry runs, before and after each firing. */
 const DEFAULT_SETTLE_FLUSHES = 20
@@ -395,6 +402,8 @@ export interface RecoveryHarnessOptions {
    * empty record) when unset.
    */
   retiredKeys?: (keys: readonly string[]) => Readonly<Record<string, RetiredKeySeed>>
+  /** The handoffs section of the same startup record, including across server lives. */
+  handoffs?: (keys: readonly string[]) => HandoffBindingRecord
   /**
    * Put the session manager's clock (`_setNow`) on the harness clock at
    * build, and back on the real one at `cleanup()` (`_resetNow`), so each
@@ -1354,14 +1363,18 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
     durableWriteFileSync(path, bytes)
     retiredKeyWrites.push({ path, ok: true })
   }
-  if (options.retiredKeys !== undefined) writeRetiredKeysRecord(stateDir, options.retiredKeys(keys))
-  const retiredKeysStart = readRetiredKeysAtStart(stateDir, { log: (line) => console.error(line), write: writeRetiredKeys })
+  if (options.retiredKeys || options.handoffs) {
+    writeRetiredKeysRecord(stateDir, options.retiredKeys?.(keys) ?? {}, options.handoffs?.(keys))
+  }
+  const retirementLog = (line: string) => console.error(line)
+  const retiredKeysStart = readRetiredKeysAtStart(stateDir, { log: retirementLog, write: writeRetiredKeys, now: clock.now })
   if (retiredKeysStart.kind !== 'loaded') {
     releaseRecoveryAmbient(ambient)
     rmSync(root, { recursive: true, force: true })
     throw new Error('recovery harness: the retired-key record the case seeded cannot be read')
   }
   const retiredKeys = retiredKeysStart.store
+  const handoffOutcomeSink = createHandoffOutcomeSink({ stateDir, log: retirementLog, now: clock.now })
   // As main builds it, right after the store: the one
   // old-life hold set, in memory only, its lines to `console.error` (so to
   // `errors`), directories compared by the production real-path resolver.
@@ -1596,6 +1609,7 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
   // As main installs it, right after the configured-persona query: any key's own row read live other than pending while the store
   // has the key recorded with its mark set clears its entry.
   setRetiredKeyStore(retiredKeys)
+  setHandoffOutcomeSink(handoffOutcomeSink)
   // As main() installs it, right after the store and before the start sweep
   // every row read the session manager makes ends or
   // re-points a hold, and the start sweep begins its holds here.
@@ -2220,7 +2234,7 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
     markOldLifeKillFailed: (instanceId) => oldLifeHolds.markKillFailed(instanceId),
     // As main runs it: over the applied configuration, on
     // the kill-retry clock, its shutdown query the shutting-down flag.
-    startSweep: (isShuttingDown = () => shuttingDown) => drive(reconcileOrphans(appliedConfig(), killRetryClock, isShuttingDown)),
+    startSweep: (isShuttingDown = () => shuttingDown) => drive(reconcileOrphans(appliedConfig(), killRetryClock, isShuttingDown, handoffOutcomeSink)),
     versionRecheck(initial = { version: CODEX_BOTS_VERSION }) {
       // As main() installs it: one re-check, never two (a leftover install
       // would answer the triggers instead of this one).
@@ -2641,6 +2655,23 @@ function recordingNoticeEpisodes(
 // ---------------------------------------------------------------------------
 // Shared case helpers over a harness
 // ---------------------------------------------------------------------------
+
+/** Acknowledged state at the harness clock, using the running server's one store. */
+export function bindHandoff(h: RecoveryHarness, key: string, id = 'first', windowMs?: number): HandoffBinding {
+  const binding = handoffBindingFor(id, h.clock.now(), windowMs)
+  expect(h.retiredKeys.putHandoffBinding(key, binding).outcome).toBe(RETIRED_KEYS_WRITTEN)
+  return binding
+}
+
+/** Both destinations in event order. Include all requests so a stray second outcome fails. */
+export function expectHandoffLines(h: RecoveryHarness, ...lines: string[]): void {
+  const prefixes = [HANDOFF_ACCEPTED_PREFIX, HANDOFF_FAILED_PREFIX, HANDOFF_UNKNOWN_PREFIX, HANDOFF_NOT_APPLIED_PREFIX]
+  const server = h.errors.filter(line => prefixes.some(prefix => line.startsWith(prefix)))
+  const file = handoffLines(h.stateDir)
+  assertNoLeak({ server, file, captured: h.captured() })
+  expect(server).toEqual(lines)
+  expect(file).toEqual(lines)
+}
 
 /** Persona `key` of the harness's configuration. */
 export function personaOf(h: RecoveryHarness, key: string): Persona {

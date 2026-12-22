@@ -28,10 +28,14 @@ import { buildAdInputHoldNotice, buildAdInputOutcomeLine, buildAdInputHoldCleare
  * The previous tmux-direct implementation has been replaced with calls to the
  * agent-director TypeScript library `Client` singleton. Spawns are
  * keyed by persona: instance ID `cscb_<key>`, tmux session
- * `slack_bot_<key>`, `relay_mode='on'`, and the labels `service=cscb`,
- * `persona=<key>` and `config_dir=<12 hex of the real effective
- * claude_config_dir>`, and no other label. Per-persona reconciliation uses
- * the collision-then-act dispatch:
+ * `slack_bot_<key>`, `relay_mode='on'`. `buildSpawnParams` supplies the
+ * labels, including the tag prompt, config directory and Start Values
+ * that `compareRowToPersona` checks. Per-persona reconciliation uses
+ * the collision-then-act dispatch. At both resume call points, the first
+ * eligible call spends the Launch Attempt's Handoff Binding and adds only
+ * `resume_from`. Only a marked Adoption Refusal leads to one ordinary
+ * resume at that site. The tables below apply to the standing answer,
+ * including an unknown result, with no extra handoff observation.
  *
  *   1. Try `client.spawn(...)` directly: a plain first spawn from
  * `buildSpawnParams`, with no reuse flag, so a row that
@@ -61,11 +65,11 @@ import { buildAdInputHoldNotice, buildAdInputOutcomeLine, buildAdInputHoldCleare
  *      the persona (a configured persona's own row reading `pending` with no
  *      launch start, or carrying a `provenance_conflict` note, or an UNUSABLE
  *      NAME answer) ends the ladder with `latched` before anything below,
- *      the `cwd` and `config_dir` guards included. A row whose `cwd`
- *      differs from the persona's working directory by real path is replaced
- * whatever its state, with no row deleted. Otherwise branch on the observed state (ended/missing
+ *      the `cwd` and `config_dir` guards included. The collision guard
+ *      checks the tag prompt first, then the working directory, then
+ *      retirement. After those checks branch on the observed state (ended/missing
  *      → resume, or the replacement when `resume_enabled` is false; waiting
- *      → /mcp reconnect via sendKeys; working →
+ *      → Typed reconnect or covered conditional pause and resume; working →
  *      wait for agent-director to report waiting, then reconnect;
  *      check_permission/ask_user → one one-line `read-pane` of the row:
  *      no-op on a pane or a read that could not answer, and a findMissing
@@ -90,8 +94,8 @@ import { buildAdInputHoldNotice, buildAdInputOutcomeLine, buildAdInputHoldCleare
  *      live but holds no dead evidence reads the row again first, and the
  * fresh state decides. No ladder path deletes
  *      a row or kills one, and none launches over a live row. The `resume`'s
- * outcomes follow the contract through one handler shared with the live-row
- *      sequence's launch (`resumeAtSite`). A resume's `ErrSpawnNotResumable`
+ *      outcomes go through `resumeAtSite`, shared with the live-row sequence,
+ *      latch re-check and forced seam. A Target `ErrSpawnNotResumable`
  * re-reads the row: `pending` goes to the ladder's
  *      `pending` step, with nothing counted or posted; another live state
  *      starts the live-row sequence, with the conversation kept, only when
@@ -99,8 +103,8 @@ import { buildAdInputHoldNotice, buildAdInputOutcomeLine, buildAdInputHoldCleare
  *      nothing is killed, deleted or launched, the retry timer is armed with
  *      the lost-race cause, and the ladder answers `retrying`, uncounted.
  *      Every plain spawn (the first, the retry after the collision `get`
- *      found no row, the one after `resume` found none, at both `resume`
- * sites) uses the outcome table through one handler
+ *      found no row, the one after a Target `resume` found none)
+ *      uses the outcome table through one handler
  *      (`plainSpawnOutcomeAt`): a later plain spawn's collision re-runs this
  *      get-then-act once, and a plain spawn's collision in that re-run arms
  *      the collision cause and answers `retrying`, uncounted; no collision,
@@ -135,11 +139,10 @@ import { buildAdInputHoldNotice, buildAdInputOutcomeLine, buildAdInputHoldCleare
  *      (`src/persona-episodes.ts`). A `status` error in the working-row wait
  *      is no refusal: the wait goes on, or at its timeout ends
  * `not-reconnected` (`waitForWaitingAndReconnect`). The
- *      reconnect keystroke is one `send-keys`, never retried, decided by
- * reconnect row (`reconnectMcpWithCause`): it never
- *      raises a spawn-failure notice, and its `transient` answer ends the
- *      ladder `latched` for a latched persona and otherwise `retrying`,
- *      uncounted.
+ *      Typed reconnect sends text and Enter separately. Covered reconnect
+ *      resumes directly without a resume-count record. Its launch failures
+ *      use the existing recovery path. The ladder maps transient outcomes
+ *      through `transientReconnectResult`.
  * 4. A CONFLICT (`ErrTmuxSessionConflict`) at any
  *      spawn or resume the ladder makes (the first spawn, the retry spawn
  *      after the collision `get` found no row, the spawn after `resume`
@@ -238,7 +241,10 @@ import { buildAdInputHoldNotice, buildAdInputOutcomeLine, buildAdInputHoldCleare
  * `readPersonaOwnPane`. Only AD success and error classes are consumed;
  * pane text is discarded. CONFLICT and UNUSABLE NAME latch the persona.
  *
- * Both row checks go through `compareRowToPersona`. At most one launch per
+ * Both row checks use `compareRowToPersona` from `resume-blockers.ts`,
+ * re-exported here for existing callers. That module gives the first
+ * blocker in each of the collision and resume orders. This ladder owns
+ * the server observations and actions at each point. At most one launch per
  * persona is in flight: a concurrent call for the same key
  * joins the running ladder. AD pre-trust handles folder trust; other
  * startup dialogs await a human. Every launch
@@ -448,7 +454,7 @@ import { buildAdInputHoldNotice, buildAdInputOutcomeLine, buildAdInputHoldCleare
 
 import { ENTER_DELAY_MS, TYPED_RECONNECT_CONFIRM_MS, TYPED_RECONNECT_POLL_MS } from './delivery-constants.ts'
 import { REPLY_TOOL_PREALLOWED_LABEL } from './reply-reminder.ts'
-import type { DeliveryLifecycle, ReconnectInput } from './delivery-lifecycle.ts'
+import type { CoveredReconnectRun, DeliveryLifecycle, ReconnectInput } from './delivery-lifecycle.ts'
 import { DeliveryBudgetWait } from './delivery-call-budget.ts'
 import { retryStoreBusyRead, StoreBusyReadCancelled, runWithStoreBusyReadStop, storeBusyReadGoes, captureStoreBusyReadStops } from './own-row-store-busy.ts'
 import { deliveryTextWasRefused, mayScheduleMcpReconnect, ownsMcpReconnect, retireProfileSkippedReconnect, type McpReconnectOwnership } from './delivery-engine.ts'
@@ -471,6 +477,7 @@ import type {
   FindMissingResult,
   GetResult,
   ListRow,
+  ResumeParams,
   ResumeResult,
   SpawnParams,
   SpawnResult,
@@ -486,40 +493,39 @@ import {
   type PersonaConfig,
   type StrictRealPathFs,
   MCP_SERVER_NAME,
-  resolveRealPathStrict,
   resolveServerStateDir,
-  tryResolveRealPath,
 } from './config.ts'
 import { REPLY_TOOL_ALLOW_RULE } from './agent-director-template.ts'
 import type { LaunchPromptContext, LaunchPromptPreparation } from './bot-system-prompt.ts'
 import { capturePromptFilesForCollision, promptFileFailureLine, type PromptFileCollision } from './bot-system-prompt.ts'
 export type { LaunchPromptPreparation } from './bot-system-prompt.ts'
 import { BOT_MCP_URL_LABEL_KEY, botMcpUrl, botMcpUrlLabelValue } from './bot-mcp-url.ts'
+import {
+  compareRowToPersona, compareRowCwd, mcpUrlDiffers, type BotMcpUrlComparisonContext, type RowAgentKind,
+  findCollisionResumeBlocker,
+  findResumePointBlocker,
+  rowHasSessionId,
+  type RowPersonaComparison,
+} from './resume-blockers.ts'
 import { _resetReactionsInForce, forgetReactionsInForce, recordReactionsInForce } from './persona-reactions.ts'
 import { checkPersonaConfigDir, type ConfigDirCheckResult } from './persona-bringup.ts'
 import type { PersonaCheckFailure } from './persona-diagnostics.ts'
 import {
   CSCB_SERVER_LABEL_KEY,
   CONFIG_DIR_LABEL_PREFIX,
-  EFFORT_LABEL_KEY,
-  MODEL_LABEL_KEY,
   PERSONA_INSTANCE_ID_PREFIX,
   PERSONA_LABEL_KEY,
   PERSONA_LABEL_PREFIX,
   SERVICE_LABEL,
   configDirLabelValue,
-  effortLabelValue,
-  modelLabelValue,
   personaInstanceId,
   personaSpawnEnv,
   personaTmuxSessionName,
   renderPersonaRef,
-  resolveClaudeConfigDir,
   resolvePersonaAgentFolder,
   personaPromptFilePath,
   startValueLabels,
   tmuxExactSessionTarget,
-  type StartLabelKey,
 } from './persona-identity.ts'
 import { getClient } from './agent-director-client.ts'
 import {
@@ -582,12 +588,14 @@ import {
   RESUME_CAUSE_LAUNCH_ADAPTER_UNAVAILABLE,
   resumePreparationCauseOf,
   type ResumePreparationCause,
+  classifyResumeFromError,
   sessionInUseDetailsOf,
   classifyWithInvalidFlagsRecheck,
   conflictDescriptionOf,
   describeAdErrorClassification,
   describeAdFailureForLog,
   describeAgentDirectorFailure,
+  describeReportedAdFailure,
   deliveryLaunchFailureNameOf,
   isAdErrorInstance,
   isInvalidFlagsError,
@@ -815,6 +823,10 @@ import {
   type OldLifeHoldSet,
   type RetiredKeyStore,
 } from './retired-keys.ts'
+import { isHandoffBindingInWindow, type HandoffBinding } from './handoff-binding.ts'
+import {
+  handoffAcceptedLine, handoffFailedLine, handoffUnknownLine, reportHandoffDiscards, type HandoffOutcomeSink,
+} from './handoff-outcome.ts'
 import {
   RETRY_BLOCK_LAUNCH,
   RETRY_BLOCK_LIVE_ROW_SEQUENCE,
@@ -1062,9 +1074,7 @@ import {
   type NeverEarlyWaitClock,
 } from './ad-settings.ts'
 import { startupSummaryEnding, type StartupSummaryEndingCounts } from './startup-summary-ending.ts'
-import { realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { resolve as resolvePath } from 'node:path'
 
 export const STARTUP_ERROR_SPAWN_FAILED = 'spawn-failed'
 export const ESCALATE_DEAD_REPROBE_DECIDES = "sweeping and escalating (escalate-dead); the restart path's re-probe decides"
@@ -1134,6 +1144,19 @@ export { AGENT_DIRECTOR_LIVE_STATES }
 
 export { DIALOG_READY_TIMEOUT_MS }
 
+// Compatibility exports for callers of the original session-manager API.
+// The CLI can import the comparison and blockers directly from resume-blockers.ts.
+export {
+  compareRowToPersona,
+  compareRowCwd, mcpUrlDiffers, type BotMcpUrlComparisonContext, type RowAgentKind,
+  ConfigDirUnresolvableError,
+  personaConfigDirLabelValue,
+  rowHasSessionId,
+  startValuesDifferingOf,
+  strictConfigDirLabel,
+  type RowPersonaComparison,
+} from './resume-blockers.ts'
+
 /**
  * Persona reference for log lines and startup-error messages:
  * the name JSON-quoted with the key beside it.
@@ -1145,303 +1168,6 @@ function personaRef(persona: Pick<Persona, 'name' | 'key'>): string {
 /** Log reference for a persona when only its key is in scope. */
 function keyRef(key: string): string {
   return `persona=${key}`
-}
-
-/**
- * Thrown by `personaConfigDirLabelValue` for a claude_config_dir that cannot
- * be resolved to a real path: there is no lexical fallback, so
- * such a directory has no `config_dir` label. Carries the configured
- * directory (tilde-expanded, absolute) and the errno code; never a token.
- */
-export class ConfigDirUnresolvableError extends Error {
-  constructor(
-    readonly path: string,
-    readonly code: string,
-  ) {
-    super(`claude_config_dir ${JSON.stringify(path)} cannot be resolved to a real path (${code})`)
-    this.name = 'ConfigDirUnresolvableError'
-  }
-}
-
-/**
- * A `config_dir` label for a selected, absolute Agent Folder, or why there
- * is none. Uses the spawn's strict-realpath and label-hash derivation.
- */
-function strictConfigDirLabel(
-  path: string,
-  home: string,
-  fs: Partial<StrictRealPathFs> | undefined,
-): { label: string } | { path: string; code: string } {
-  const resolution = resolveRealPathStrict(path, fs)
-  return resolution.resolved ? { label: configDirLabelValue(resolution.path, home) } : { path, code: resolution.code }
-}
-
-/**
- * Value of a persona's `config_dir` label: the 12-hex hash of the REAL path
- * of its effective claude_config_dir. An absent
- * directory means `<home>/.claude`. The directory is tilde-expanded and
- * resolved against `home`, then real-pathed with `resolveRealPathStrict`, so
- * a symlink and its target give the same label, and a directory not created
- * yet gives the label of the real path it will have (its nearest existing
- * ancestor's real path plus the rest). There is no lexical fallback: a directory that cannot be resolved (a symlink on its path pointing
- * to nothing, an unmounted drive, a dropped mount) throws
- * `ConfigDirUnresolvableError`. `configDirLabelValue` alone hashes
- * lexically; this uses the same strict-realpath and hash derivation as
- * spawns and later label comparisons (the launch checks the directory first, `checkLaunchConfigDir`, and
- * `compareRowToPersona` reports it as unresolved rather than throwing).
- *
- * @param configDir  The persona's effective claude_config_dir, as configured.
- * @param home       Home directory; defaults to the OS home, read at call time.
- * @param fs         Realpath and lstat overrides; default the real file system.
- */
-export function personaConfigDirLabelValue(
-  configDir?: string,
-  home: string = homedir(),
-  fs?: Partial<StrictRealPathFs>,
-): string {
-  const result = strictConfigDirLabel(resolveClaudeConfigDir(configDir, home), home, fs)
-  if ('label' in result) return result.label
-  throw new ConfigDirUnresolvableError(result.path, result.code)
-}
-
-/** Label-map key of the `config_dir=<hash>` label (`config_dir`). */
-const CONFIG_DIR_LABEL_KEY = CONFIG_DIR_LABEL_PREFIX.slice(0, -1)
-
-/** How an agent-director row compares with a persona. */
-export interface RowPersonaComparison {
-  /** the current tag prompt and launch contract. */
-  tagPrompt: boolean
-  /** The row's `cwd` and the persona's working_directory have the same real path. */
-  cwdMatches: boolean
-  /**
-   * The persona's working_directory resolved to a real path. When it did not
-   * (missing, not searchable, a dangling symlink), `cwdMatches` is only the
-   * lexical comparison.
-   */
-  workingDirectoryResolved: boolean
-  /**
-   * The `cwd` condition cannot be evaluated now: the persona's
-   * working_directory has no real path AND the row's `cwd` has none either
-   * (absent, missing, a dangling symlink's old target) or equals the
-   * configured working_directory lexically. The start sweep and the collision
-   * ladder never act on such a row on `cwd` grounds. A row whose `cwd`
-   * resolves to an existing directory elsewhere is not deferred: it is a
-   * `cwd` mismatch even while the working directory is missing, so a persona
-   * never adopts a directory another persona may now own.
-   */
-  cwdCheckDeferred: boolean
-  /**
-   * The row's own `agent` against the persona's Agent, through the
-   * profiles' comparison (`compareRowAgent`): `match`, `different` (an
-   * identifiable Row Agent, supported or not) or `unreadable` (absent, not a
-   * string, empty). The `config_dir`, Start Values and MCP URL comparisons
-   * below are made only on `match`; otherwise each is inapplicable (no
-   * verdict), never a match or a mismatch.
-   */
-  agentComparison: RowAgentComparison
-  /**
-   * The persona's Agent Folder resolved to a real path (or to
-   * the one it will have once created; `resolveRealPathStrict`). When it did
-   * not (false), there is no `config_dir` verdict: `configDirMatches` and
-   * `expectedConfigDirLabel` are undefined, and a caller keeps the row rather
-   * than treat it as a mismatch. Undefined when the comparison does not apply
-   * (the Agents do not match), which is not a folder that failed to resolve.
-   */
-  configDirResolved: boolean | undefined
-  /**
-   * The row carries a `config_dir` label equal to `expectedConfigDirLabel`;
-   * undefined (no verdict) when the directory is unresolvable or the
-   * comparison does not apply. Check `configDirResolved` before acting on it.
-   */
-  configDirMatches: boolean | undefined
-  /** The row's `config_dir` label value; undefined when the label is absent. */
-  configDirLabel: string | undefined
-  /**
-   * The `config_dir` label a spawn of the persona carries now
-   * (`personaConfigDirLabelValue`); undefined when the directory is
-   * unresolvable or the comparison does not apply, since no label is ever
-   * derived from its lexical path.
-   */
-  expectedConfigDirLabel: string | undefined
-  /**
-   * The Start Values whose row label differs from the persona's value,
-   * `model` before `effort`; empty when none do; undefined when the
-   * comparison does not apply (the Agents do not match). Read by the Resume
-   * Decisions only, never by the pending-row rule.
-   */
-  startValuesDiffering: readonly StartLabelKey[] | undefined
-  /**
-   * The Bot MCP URL comparison applies: the Agents match and the matched
-   * profile starts a new conversation on a Bot MCP URL change
-   * (`mcpUrlChangeStartsNewConversation`). False for every other row.
-   */
-  mcpUrlApplies: boolean
-  /**
-   * Where it applies, whether the row's `mcp_url` label equals the label of
-   * the Bot MCP URL the running server settings give
-   * (`botMcpUrlLabelValue(botMcpUrl(...))`, as the spawn writes it): false
-   * for a missing or different label. Undefined when it does not apply, and
-   * when it applies but the caller gave no running settings: no verdict,
-   * which never permits a resume (`mcpUrlDiffers`).
-   */
-  mcpUrlMatches: boolean | undefined
-}
-
-/**
- * The running server settings a Launch decision compares the Bot MCP URL
- * against: the bind address and port the server listens on now (the
- * configuration a launch at that site spawns with, start-time values kept
- * by `configInEffect`), never a confirmed edit not yet started.
- */
-export type BotMcpUrlComparisonContext = Pick<PersonaConfig, 'bind' | 'port'>
-
-/** What a reading showed of a row's Agent against the persona's (`RowAgentComparison`'s kind). */
-export type RowAgentKind = RowAgentComparison['kind']
-
-/**
- * Whether `comparison`'s Bot MCP URL keeps a resume from being made: the
- * comparison applies and the row's label was not shown to match (missing,
- * different, or not compared for want of running settings). Pure.
- */
-export function mcpUrlDiffers(comparison: Pick<RowPersonaComparison, 'mcpUrlApplies' | 'mcpUrlMatches'>): boolean {
-  return comparison.mcpUrlApplies && comparison.mcpUrlMatches !== true
-}
-
-/**
- * `compareRowToPersona`'s `cwd` facts alone (`cwdMatches`,
- * `workingDirectoryResolved`, `cwdCheckDeferred`, as described there), for a
- * guard that needs no other comparison. Side-effect free.
- */
-export function compareRowCwd(
-  row: { cwd?: string },
-  persona: Pick<Persona, 'working_directory'>,
-  realpath: (path: string) => string = realpathSync,
-): Pick<RowPersonaComparison, 'cwdMatches' | 'workingDirectoryResolved' | 'cwdCheckDeferred'> {
-  const workingDirectory = tryResolveRealPath(persona.working_directory, realpath)
-  const configuredLexical = resolvePath(persona.working_directory)
-  const rowCwdReal = row.cwd ? tryResolveRealPath(row.cwd, realpath) : undefined
-  const cwdMatches = !!row.cwd && (rowCwdReal ?? resolvePath(row.cwd)) === (workingDirectory ?? configuredLexical)
-  const cwdCheckDeferred =
-    workingDirectory === undefined &&
-    (rowCwdReal === undefined || resolvePath(row.cwd!) === configuredLexical)
-  return { cwdMatches, workingDirectoryResolved: workingDirectory !== undefined, cwdCheckDeferred }
-}
-
-/**
- * Compare an agent-director row with a persona. The
- * one place a row's `cwd` is compared with a persona's working directory,
- * a row's `config_dir` label with the persona's current Agent Folder
- * and its Start Labels with the persona's `model` and
- * `effort`; the collision ladder's `cwd` guard, its pre-resume
- * `config_dir` and Start Values guards and the start sweep's `cwd`
- * condition all use it. Side-effect free.
- *
- * - `cwdMatches`: `resolveRealPath` on both sides (a symlink to the working
- *   directory matches). A row with no `cwd` never matches.
- * - `workingDirectoryResolved`: the persona's working directory has a real
- *   path (`tryResolveRealPath`).
- * - `cwdCheckDeferred`: the working directory has no real path and the row's
- *   `cwd` has none either or equals the configured path lexically. Callers
- *   skip the `cwd` condition for such a row rather than act on the lexical
- * comparison; a row whose `cwd` resolves to an existing
- *   directory is compared as usual and so mismatches.
- * - `agentComparison`: the row's own `agent` field against the persona's
- *   Agent (`compareRowAgent`), never inferred from labels, template,
- *   environment, transcript or the configured Agent. The four comparisons
- *   below are made only when it is `match`; otherwise each answers no
- *   verdict (`configDirResolved`, `configDirMatches`,
- *   `expectedConfigDirLabel`, `startValuesDiffering` and `mcpUrlMatches`
- *   undefined, `mcpUrlApplies` false), and nothing is resolved or hashed.
- * - `configDirResolved`: the persona's Agent Folder has a real
- * path (`resolveRealPathStrict`, no lexical fallback).
- * - `configDirMatches`: the row's `config_dir` label is present and equals
- *   the hash of the strict real path of `resolvePersonaAgentFolder(persona, home)`,
- *   the value the spawn writes; undefined when the directory is unresolvable.
- * - `startValuesDiffering`: for `model` and `effort`, from `row.labels`
- *   only, the key differs when exactly one of the row's Start Label and the
- *   persona's value is present, or both are and the label is not the
- *   value's derivation (`modelLabelValue`, `effortLabelValue`; exact, so
- *   another spelling of the same model differs). A row with neither label
- *   (an earlier release's, or a persona's that set neither) differs on
- *   exactly the keys the persona sets.
- * - `mcpUrlApplies` / `mcpUrlMatches`: for a profile that starts a new
- *   conversation on a Bot MCP URL change, the row's `mcp_url` label against
- *   `botMcpUrlLabelValue(botMcpUrl(urlContext))`, the label the spawn
- *   writes; a missing label differs. With no `urlContext` there is no verdict.
- *   A profile that does not compare it ignores an absent or stray label.
- *
- * @param row          The row's `cwd`, `labels` and `agent`: `cwd` comes from
- *   Full Row `get` enrichment; `labels` and `agent` are also Light Row `list`
- *   facts. Pass the `agent` as read, even when absent.
- * @param persona      The resolved persona.
- * @param home         Home directory for the Agent Folder default; defaults
- *   to the OS home, read at call time.
- * @param realpath     Realpath function; defaults to `fs.realpathSync`.
- * @param configDirFs  Realpath and lstat for the Agent Folder; default
- *   `realpath` and the real `lstat`.
- * @param urlContext   The running server settings a Launch decision compares
- *   the Bot MCP URL against (`BotMcpUrlComparisonContext`); absent for a
- *   caller that compares no URL (the start sweep, the pending-row cover).
- */
-export function compareRowToPersona(
-  row: { cwd?: string; labels?: Record<string, string>; agent: unknown },
-  persona: Pick<Persona, 'working_directory'> & SupportedPersonaAgentFields,
-  home: string = homedir(),
-  realpath: (path: string) => string = realpathSync,
-  configDirFs: Partial<StrictRealPathFs> = { realpath },
-  urlContext?: BotMcpUrlComparisonContext,
-): RowPersonaComparison {
-  const { cwdMatches, workingDirectoryResolved, cwdCheckDeferred } = compareRowCwd(row, persona, realpath)
-  const configDirLabel = row.labels?.[CONFIG_DIR_LABEL_KEY]
-  const agentComparison = compareRowAgent(row.agent, persona.agent)
-  const independent = {
-    tagPrompt: row.labels?.tag_prompt === '1',
-    cwdMatches,
-    workingDirectoryResolved,
-    cwdCheckDeferred,
-    agentComparison,
-    configDirLabel,
-  }
-  if (agentComparison.kind !== ROW_AGENT_MATCH) {
-    return {
-      ...independent,
-      configDirResolved: undefined,
-      configDirMatches: undefined,
-      expectedConfigDirLabel: undefined,
-      startValuesDiffering: undefined,
-      mcpUrlApplies: false,
-      mcpUrlMatches: undefined,
-    }
-  }
-  const expected = strictConfigDirLabel(resolvePersonaAgentFolder(persona, home), home, configDirFs)
-  const expectedConfigDirLabel = 'label' in expected ? expected.label : undefined
-  const mcpUrlApplies = agentProfileFor(agentComparison.configuredAgent).mcpUrlChangeStartsNewConversation
-  return {
-    ...independent,
-    configDirResolved: expectedConfigDirLabel !== undefined,
-    configDirMatches:
-      expectedConfigDirLabel === undefined ? undefined : configDirLabel !== undefined && configDirLabel === expectedConfigDirLabel,
-    expectedConfigDirLabel,
-    startValuesDiffering: startValuesDifferingOf(row.labels, persona),
-    mcpUrlApplies,
-    mcpUrlMatches: mcpUrlApplies && urlContext !== undefined
-      ? row.labels?.[BOT_MCP_URL_LABEL_KEY] === botMcpUrlLabelValue(botMcpUrl(urlContext))
-      : undefined,
-  }
-}
-
-/** `compareRowToPersona`'s `startValuesDiffering`: the Start Label keys that differ, `model` before `effort`. Pure. */
-function startValuesDifferingOf(labels: Record<string, string> | undefined, persona: Pick<Persona, 'model' | 'effort'>): StartLabelKey[] {
-  const differing: StartLabelKey[] = []
-  if (startLabelDiffers(labels?.[MODEL_LABEL_KEY], persona.model, modelLabelValue)) differing.push(MODEL_LABEL_KEY)
-  if (startLabelDiffers(labels?.[EFFORT_LABEL_KEY], persona.effort, effortLabelValue)) differing.push(EFFORT_LABEL_KEY)
-  return differing
-}
-
-/** Whether a row's Start Label `label` differs from the persona's `value`: exactly one is present, or the label is not `derive(value)`. Pure. */
-function startLabelDiffers(label: string | undefined, value: string | undefined, derive: (value: string) => string): boolean {
-  if (label === undefined || value === undefined) return (label === undefined) !== (value === undefined)
-  return label !== derive(value)
 }
 
 // ---------------------------------------------------------------------------
@@ -2240,10 +1966,12 @@ function notConfiguredConflictOutcome(err: unknown, operation: RefusedOperation)
  * `recordGeneration`, read when a launch attempt starts and at a reuse
  * spawn's success, so that a key recorded during the attempt, a re-record
  * that wrote nothing included, gets no mark (`reuseSuccessAction`);
- * and `record`, the start sweep's one batch record of absent personas' keys
- * (`recordAbsentPersonaKeys`).
+ * `record`, the start sweep's batch record of absent personas' keys, and
+ * request-conditional Handoff Binding access. Retirement-only test doubles
+ * need no binding operations.
  */
-export type SessionRetiredKeys = Pick<RetiredKeyStore, 'isRecorded' | 'isMarked' | 'mark' | 'clear' | 'recordGeneration' | 'record'>
+export type SessionRetiredKeys = Pick<RetiredKeyStore, 'isRecorded' | 'isMarked' | 'mark' | 'clear' | 'recordGeneration' | 'record'> &
+  Partial<Pick<RetiredKeyStore, 'handoffBinding' | 'removeHandoffBinding'>>
 
 /**
  * The installed retired-key store. Production installs the one store
@@ -2256,15 +1984,58 @@ export type SessionRetiredKeys = Pick<RetiredKeyStore, 'isRecorded' | 'isMarked'
  * is not retired.
  */
 let retiredKeyStore: SessionRetiredKeys | undefined
+let launchOutcomeSink: HandoffOutcomeSink | undefined
 
 /** Install the server's retired-key store (production: `main()`), or remove it with undefined. */
 export function setRetiredKeyStore(store: SessionRetiredKeys | undefined): void {
   retiredKeyStore = store
 }
 
-/** Test-only seam: remove any installed retired-key store. */
+/** Share startup, acknowledgement and teardown's best-effort destinations. */
+export function setHandoffOutcomeSink(sink: HandoffOutcomeSink | undefined): void {
+  launchOutcomeSink = sink
+}
+
+/** Test-only seam: remove both halves of the server's installation. */
 export function _resetRetiredKeyStore(): void {
   retiredKeyStore = undefined
+  launchOutcomeSink = undefined
+}
+
+/** Scheduling provenance only. Even an absent request stays absent across awaits. */
+interface LaunchHandoff {
+  readonly requestId: string | undefined
+}
+
+function handoffAtStart(key: string): LaunchHandoff {
+  return { requestId: retiredKeyStore?.handoffBinding?.(key)?.requestId }
+}
+
+/** Remove only the request visible at entry. A failed write still removes it in memory. */
+function takeLaunchHandoff(
+  key: string, handoff: LaunchHandoff, discard?: 'unsupported-agent' | { action: SpawnPersonaResult['action'] },
+): HandoffBinding | undefined {
+  const store = retiredKeyStore
+  const { requestId } = handoff
+  if (!store || requestId === undefined || store.handoffBinding?.(key)?.requestId !== requestId) return
+  const at = _now()
+  const result = store.removeHandoffBinding?.(key, requestId)
+  if (!result || result.outcome === RETIRED_KEYS_UNCHANGED) return
+  if (result.outcome === RETIRED_KEYS_WRITE_FAILED) {
+    try { console.error(result.failureLine) } catch { /* the removal still stands */ }
+  }
+  const binding = result.removed
+  if (discard === undefined && isHandoffBindingInWindow(binding, at)) return binding
+  reportHandoffDiscards(launchOutcomeSink, [{ key, binding, at, reason: discard ?? 'past-window' }])
+}
+
+/** Only the owner finalizes its outer result, after any retry conversion. */
+function finishLaunch(handoff: LaunchHandoff, result: SpawnPersonaResult): SpawnPersonaResult {
+  const { key, action } = result
+  if (action !== 'resumed' && action !== SPAWN_ACTION_RETRYING && action !== 'sequence-waiting') {
+    takeLaunchHandoff(key, handoff, { action })
+  }
+  return result
 }
 
 /**
@@ -4011,7 +3782,7 @@ function remediationHint(error: AgentDirectorError): string {
 }
 
 // ---------------------------------------------------------------------------
-// reconnectMcp — send `/mcp reconnect <server-name>` via library sendKeys
+// reconnectMcp — Typed reconnect or covered conditional pause and resume
 // ---------------------------------------------------------------------------
 
 /**
@@ -4261,10 +4032,8 @@ export type ReconnectResult =
     }
 
 /**
- * Send `/mcp reconnect <MCP_SERVER_NAME>` to persona `key`'s row and answer
- * its outcome alone (`reconnectMcpWithCause`). `lastRead` is the row state
- * the caller last read, `waiting` when not given: every
- * reconnect is made only after a fresh row reads `waiting`.
+ * Answer just the outcome of `reconnectMcpWithCause`. A fresh row selects
+ * the Typed or covered path. A staged covered resume needs a finished row.
  *
  * @param key  Persona key: addresses `cscb_<key>` and keys outage flags and notices.
  * @param lastRead  The row state the caller last read, for a latch the reconnect sets.
@@ -4284,14 +4053,16 @@ function captureMcpReconnectOwnership(key: string): McpReconnectOwnership {
   return { life, request: life?.coveredReconnect(key), run: life?.coveredReconnectRun(key) }
 }
 
+/** Covered resume shares the handoff step but keeps its own lease, continuation and no-count policy. */
 export async function reconnectMcpWithCause(
   key: string,
   lastRead: LatchRowState,
   ref: string = keyRef(key),
-  options: { isStartup?: boolean; retryStoreBusy?: boolean; ownership?: McpReconnectOwnership } = {},
+  options: { isStartup?: boolean; retryStoreBusy?: boolean; ownership?: McpReconnectOwnership; handoff?: LaunchHandoff } = {},
 ): Promise<ReconnectResult> {
   // Select the whole capture, not its fields: undefined request/run/lifecycle
   // values are ownership facts too. A caller's earlier await cannot adopt work.
+  const handoff = options.handoff ?? handoffAtStart(key)
   const captured = options.ownership ?? captureMcpReconnectOwnership(key)
   const { life, request: routeRequest, run: pendingRun } = captured
   let ownedRun = pendingRun
@@ -4522,7 +4293,7 @@ export async function reconnectMcpWithCause(
           onCompleted()
           return answer
         }, { client }),
-        resume: async (finished): Promise<CoveredResumeDecision> => {
+        resume: async (finished, continuation, stillReady): Promise<CoveredResumeDecision> => {
           const profile = agentProfileForRow(finished.agent)
           if (!profile || profile.recoversOwnMcpSession) return 'profile-skipped'
           // The current covered run keeps its lease across its pause's end.
@@ -4535,7 +4306,13 @@ export async function reconnectMcpWithCause(
           if (step.kind === COVERED_RESUME_REPLACEMENT) replacement = step
           if (step.kind !== COVERED_RESUME_RESUMED) return step.kind
           resumedRowAgent = step.rowAgent
-          await launchCallWithWindow(persona, 'resume', client => resumeWithCurrentDelivery(client, key, supportedRowAgentOf(finished.agent)), supportedRowAgentOf(finished.agent), { intent: 'covered-recovery' })
+          const agent = supportedRowAgentOf(finished.agent)
+          await resumeWithHandoff(key, handoff, agent, (call, handledResumeRefusal) => {
+            if (continuation.ordinaryResumePending && (!stillReady() || !current() || (life && !life.ownsLease(key, release)))) {
+              throw new OwnRowSettleCancelled()
+            }
+            return launchCallWithWindow(appliedPersonaForResume(key), 'resume', call, agent, { intent: 'covered-recovery', handledResumeRefusal })
+          }, continuation)
           return COVERED_RESUME_RESUMED
         },
         log: reason => console.error(`[slack] reconnect persona=${key}: ${reason}`),
@@ -5004,7 +4781,7 @@ export function _resetWaitForWaitingTimeoutMs(): void {
 
 let _now: () => number = () => Date.now()
 
-/** Test-only seam: override the clock of the `working`-row wait and evidence, of the findMissing memo and of each launch call's window (a suite passes `createFakeClock().now`). */
+/** Test clock for the working-row wait, evidence, findMissing memo, launch calls and binding windows. */
 export function _setNow(now: () => number): void {
   _now = now
 }
@@ -5044,6 +4821,7 @@ function latchedAfterOwnRowRead(key: string, site: string, what: string, ref: st
 
 /** A running `waitForWaitingAndReconnect`, which the persona's teardown can cancel. */
 interface WorkingRowWait {
+  readonly handoff?: LaunchHandoff
   cancelled: boolean
   /** Original MCP work, retained through the wait's reads and caller handoff. */
   reconnectOwnership: McpReconnectOwnership
@@ -7134,8 +6912,9 @@ export async function waitForWaitingAndReconnectWithCause(
   ref: string = keyRef(key),
   compared?: HeldRowEvidence,
   ownership: McpReconnectOwnership = captureMcpReconnectOwnership(key),
+  handoff?: LaunchHandoff,
 ): Promise<WaitReconnectResult> {
-  const wait: WorkingRowWait = { cancelled: cancelledLaunchWaits.has(key), wake: () => {}, reconnectOwnership: ownership }
+  const wait: WorkingRowWait = { handoff, cancelled: cancelledLaunchWaits.has(key), wake: () => {}, reconnectOwnership: ownership }
   workingRowWaits.set(key, wait)
   try {
     const end = await waitForWorkingRow(key, config, ref, wait, compared)
@@ -7169,7 +6948,7 @@ async function reconnectInWait(
   lastRead: LatchRowState,
   deadEnd: WaitDeadEnd,
 ): Promise<WaitEnd> {
-  const result = await reconnectMcpWithCause(key, lastRead, ref, { ownership: wait.reconnectOwnership, retryStoreBusy: true })
+  const result = await reconnectMcpWithCause(key, lastRead, ref, { ownership: wait.reconnectOwnership, handoff: wait.handoff, retryStoreBusy: true })
   if (result.outcome === 'dead-session') {
     const end: WaitDeadSession = {
       outcome: 'dead-session',
@@ -7881,10 +7660,67 @@ async function callWithSelectedTiming<T>(persona: Persona, delivery: DeliverySet
   }
 }
 
-function resumeWithCurrentDelivery(client: Client, key: string, runningAgent: RunningAgent | 'row-free'): Promise<ResumeResult> {
-  const persona = currentLaunchPersona(key, runningAgent)
-  const { template: _template, ...selection } = agentProfileFor(persona.agent).deliveryLaunchParams(persona)
-  return callWithSelectedTiming(persona, selection.delivery, () => client.resume({ instance_id: personaInstanceId(key), ...selection }))
+type ResumeLaunch = (
+  call: (client: Client) => Promise<ResumeResult>,
+  handledRefusal?: (error: unknown) => boolean,
+) => Promise<ResumeResult>
+
+/** The site supplies its launch wrapper anew for each call. Only the client thunk can spend a binding. */
+function resumeWithHandoff(
+  key: string, handoff: LaunchHandoff, runningAgent: RunningAgent | 'row-free', launch: ResumeLaunch, continuation?: CoveredReconnectRun,
+): Promise<ResumeResult> {
+  let refusal: unknown
+  const handledRefusal = (error: unknown) => refusal !== undefined && error === refusal
+  const invoke = (ordinary: boolean) =>
+    launch(client => {
+      const persona = currentLaunchPersona(key, runningAgent)
+      const profile = agentProfileFor(persona.agent)
+      const { template: _template, ...selection } = profile.deliveryLaunchParams(persona)
+      const params: ResumeParams = { instance_id: personaInstanceId(key), ...selection }
+      return callWithSelectedTiming(persona, selection.delivery, () => {
+        if (continuation?.ordinaryResumePending) continuation.ordinaryResumePending = false
+        // The applied Agent may have changed since the server acknowledged the handoff.
+        const binding = ordinary ? undefined : takeLaunchHandoff(key, handoff,
+          profile.supportsHandoffRestart ? undefined : 'unsupported-agent')
+        if (!binding) return client.resume(params)
+        return resumeFrom(client, key, params, binding, error => { refusal = error })
+      })
+    }, ordinary ? undefined : handledRefusal)
+
+  if (continuation?.ordinaryResumePending || handoff.requestId === undefined) return invoke(true)
+  return invoke(false).catch(error => {
+    if (!handledRefusal(error)) throw error
+    // Keep only the pending operation across a covered budget wait, never the error or request.
+    if (continuation) continuation.ordinaryResumePending = true
+    return invoke(true)
+  })
+}
+
+/** No further admission or await between conditional removal and the native call. */
+async function resumeFrom(
+  client: Client, key: string, params: ResumeParams, binding: HandoffBinding, onRefusal: (error: unknown) => void,
+): Promise<ResumeResult> {
+  let result: ResumeResult
+  try {
+    result = await client.resume({ ...params, resume_from: binding.fromAgent })
+  } catch (error) {
+    const resumeFromFailure = classifyResumeFromError(error)
+    if (resumeFromFailure === 'adoption-refusal') onRefusal(error)
+    if (resumeFromFailure === 'unknown') {
+      const adDescription = isAdErrorInstance(error, AgentDirectorError) ? describeReportedAdFailure(error) : undefined
+      reportResumeOutcome(handoffUnknownLine(key, binding, adDescription))
+    } else {
+      reportResumeOutcome(handoffFailedLine(key, binding, describeReportedAdFailure(error), resumeFromFailure))
+    }
+    throw error
+  }
+  reportResumeOutcome(handoffAcceptedLine(key, binding))
+  return result
+}
+
+/** Report the actual answer before post-call eligibility checks, even if those checks suppress site effects. */
+function reportResumeOutcome(line: string): void {
+  try { launchOutcomeSink?.(line) } catch { /* diagnostics never decide recovery */ }
 }
 
 
@@ -8818,6 +8654,7 @@ export async function plainSpawnOutcomeAt<R>(site: PlainSpawnSite<R>): Promise<S
     launched = await launchCallWithWindow(persona, 'spawn', (client, preparation, folder, beforeNativeCall) =>
       spawnPreparedPersona(client, persona, config, preparation, folder, false, beforeNativeCall), undefined, { restorePromptsOnCollision: true })
   } catch (err) {
+    if (err instanceof DeliveryBudgetWait || err instanceof OwnRowSettleCancelled) throw err
     const promptFailure = promptFailureResult(key, err)
     if (promptFailure) return promptFailure
     if (isAdErrorInstance(err, ErrInstanceIdCollision)) {
@@ -9292,13 +9129,14 @@ async function replaceCoveredRow(
  * `retrying` when the attempt armed the retry timer. Never throws.
  */
 async function coveredReuseLaunch(key: string, persona: Persona, config: PersonaConfig, reuseOptions: ReuseSpawnOptions): Promise<SpawnPersonaResult> {
+  const handoff = handoffAtStart(key)
   const launch = runInAttempt(key, 'launch', async (attempt): Promise<SpawnPersonaResult> => {
     const reused = await reuseSpawnForPersona(persona, config, reuseOptions)
     if (isReuseSpawnCollided(reused)) {
       reportReuseCollisionAtSite(key)
       return { key, action: SPAWN_ACTION_RETRYING }
     }
-    return retryingWhenArmed(reused, attempt)
+    return finishLaunch(handoff, retryingWhenArmed(reused, attempt))
   })
   registerLaunch(key, launch)
   try { return await launch } finally {
@@ -9375,6 +9213,7 @@ async function failCoveredResumeLaunch(key: string, error: unknown, state: strin
   try { persona = configuredPersonaForDelivery(key) } catch { return }
   if (!persona || !isSupportedPersona(persona) || persona.key !== key || !personaEligibleNow(key)) return
   const ref = personaRef(persona)
+  // Account for the covered call that already ran. This starts no new launch.
   const launchFailureResult = await runInAttempt(key, 'launch', () => resumeFailedAt(persona, error, isStartup, ref, latchRowStateRead(state)))
   countLaunchOutsideRestartWork(key, ref, launchFailureResult, '[slack] covered reconnect:')
   if (sequenceLaunchCounted(launchFailureResult) && !launchFailureResult.pendingOnlyArmed && !isAtCap(key, RESTART_FAILURE_CAP) && ready()) {
@@ -9393,6 +9232,7 @@ async function failCoveredResumeLaunch(key: string, error: unknown, state: strin
  * does a later plain spawn's collision (`plainSpawnCollisionAtLadder`).
  */
 interface LadderRun {
+  readonly handoff: LaunchHandoff
   readonly persona: Persona
   readonly config: PersonaConfig
   /** Whether the launch is part of the start pass (startup-errors entries are written only then). */
@@ -9787,12 +9627,12 @@ function plainSpawnCollisionAtLadder(run: LadderRun, what: string): Promise<Spaw
 }
 
 /**
- * Recover a collided spawn whose live session cannot be reached: resume-first
- * (preserves session history) when resume_enabled. The `resume` and its
- * outcomes follow the contract table through the one `resume` outcome
- * handler shared with the live-row sequence, latch re-check and forced
- * integration seam (`resumeAtSite`), each
- * outcome decided by class (`src/ad-error-class.ts`), row by row:
+ * Recover a collided spawn whose live session cannot be reached. After
+ * the optional sweep, `findResumePointBlocker` in `resume-blockers.ts`
+ * gives an unresolved config directory priority even over retirement.
+ * The collision guard has a different order and has already checked cwd.
+ * The ladder's `resumeAtSite` rows below handle Target outcomes after
+ * any Adoption Refusal has selected a single ordinary resume:
  *   - success: `resumed`, then the after-launch step (`afterLaunchSucceeded`);
  *   - a structured preparation refusal: `holdRefusedResume` keeps the
  *     Conversation and queued work for the Operator, with no follow-up call;
@@ -9810,6 +9650,7 @@ function plainSpawnCollisionAtLadder(run: LadderRun, what: string): Promise<Spaw
  *     (`plainSpawnOutcomeAt`): its collision re-runs get-then-act once
  *     (`plainSpawnCollisionAtLadder`), its CONFLICT latches with the refused
  *     operation "plain spawn", its `ErrTmuxSessionCreate` is counted;
+ *   - validated ErrSessionInUse → retry without launching or counting;
  *   - every other outcome → `resumeFailedAt`: a CONFLICT latches (below),
  *     never a kill; UNAVAILABLE (the launch-timeout forms included) and
  *     ENVIRONMENT take the refusal rows, and nothing assumes the row was
@@ -9823,18 +9664,13 @@ function plainSpawnCollisionAtLadder(run: LadderRun, what: string): Promise<Spaw
  *     DIRECTORY errors give `cwd-unreachable` (raised by the wrapper),
  *     counted; ErrInvalidFlags takes the version re-check, then
  *     UNCLASSIFIED (below); UNUSABLE NAME, CONFIG and UNCLASSIFIED are
- * ; a collision arms the collision cause and answers
- *     `retrying`, never the spawn-failure notice (`resumeCollisionAt`,
- *).
- * Covered reconnect has its own callback and uses the same manual hold.
+ *     refusals. A collision arms the collision cause and answers
+ *     `retrying`, never the spawn-failure notice (`resumeCollisionAt`).
  *
- * no `resume` is made once the persona's last
- * `UNREPORTED_RESUME_FALLBACK_AFTER` resumes in a row ended before their row
- * reported in (`settleResumeOnRead`): one line
- * (`unreportedResumeFallbackLine`), then one reuse spawn of the same id
- * through the replace step's finished-row branch (`reuseFinishedRow`), with
- * nothing deleted, after the retired-key, `resume_enabled` and `config_dir`
- * steps.
+ * After the label checks, an ambiguity hold answers `latched`. If the last
+ * `UNREPORTED_RESUME_FALLBACK_AFTER` resumes ended before reporting in and
+ * the ambiguity count is zero, log `unreportedResumeFallbackLine` and reuse
+ * the same id through `reuseFinishedRow`, keeping the old history.
  *
  * `opts.lastRead` is the row state the caller last read, which the replace
  * step decides on: the `ended`/`missing` branch's collision
@@ -9910,13 +9746,12 @@ function plainSpawnCollisionAtLadder(run: LadderRun, what: string): Promise<Spaw
  * when the path holds dead evidence, and is otherwise read again first, the
  * fresh state deciding.
  *
- * `config_dir` guard, : before the
+ * `config_dir` guard: before the
  * `resume` call (after the reconcile-missing-first sweep), the row's
  * `config_dir` label — captured by the collision `get` when the ladder
  * started — is compared with the persona's current effective
  * claude_config_dir through `compareRowToPersona`. On a mismatch or a
- * missing label it does not resume, because agent-director's `ResumeParams`
- * carries only the instance ID and a resume keeps the old
+ * missing label it does not resume, because a resume keeps the old
  * `CLAUDE_CONFIG_DIR`: the row is replaced as for `resume_enabled: false`
  * (`replaceAtResumeSite`), by a reuse spawn of the same id (a fresh conversation
  * in the same AD life),
@@ -10161,7 +9996,8 @@ async function resumeOrFreshSpawn(
   // labels or session.
   const comparison = compareRowToPersona(compared, persona, spawnHomeDir(), undefined, _configDirFs, config)
   const rowAgent = comparison.agentComparison.kind
-  if (comparison.configDirResolved === false) return deferForUnresolvedConfigDir(persona, ref)
+  const rowFacts = { comparison, row: compared, resumeEnabled: config.resume_enabled !== false }
+  if (findResumePointBlocker(rowFacts)?.kind === 'config-dir-unresolved') return deferForUnresolvedConfigDir(persona, ref)
   // the guards in the ladder's order on the row that decides, whichever
   // reading supplied it: its tag step, then its `cwd` guard (a row in another
   // directory, or one whose directory cannot be shown, is never resumed),
@@ -10172,10 +10008,12 @@ async function resumeOrFreshSpawn(
   // no `resume` while the key is recorded, marked or not,
   // read after the sweep's await, so a key recorded during it is never resumed.
   const retired = retiredKeyReadingOf(key)
-  if (retired.recorded) return retiredKeyAtResumeSite(run, lastRead, retired, rowAgent)
+  const beforeHistory = { ...rowFacts, retiredKeyRecorded: retired.recorded }
+  const blockerBeforeHistory = findResumePointBlocker(beforeHistory)
+  if (blockerBeforeHistory?.kind === 'retired-key') return retiredKeyAtResumeSite(run, lastRead, retired, rowAgent)
   // A key read recorded above whose entry was cleared during the sweep
   // still takes the `resume_enabled` false step.
-  if (config.resume_enabled === false) return resumeDisabledAtResumeSite(run, lastRead, deadEvidence, rowAgent)
+  if (blockerBeforeHistory?.kind === 'resume-disabled') return resumeDisabledAtResumeSite(run, lastRead, deadEvidence, rowAgent)
   // the Agent step, before every comparison that applies only to a matching
   // Agent: a different Row Agent (supported or not) is replaced with one
   // Fresh-Start Line; one that cannot be read is neither resumed nor
@@ -10188,20 +10026,22 @@ async function resumeOrFreshSpawn(
     case 'match':
       break
   }
-  if (!comparison.configDirMatches) {
+  if (blockerBeforeHistory?.kind === 'config-dir-mismatch') {
     console.error(`[slack] spawnForPersona: ${configDirMismatchText(persona, ref, comparison)} — not resuming; replacing its row by a reuse spawn of the same id`)
     return replaceAtResumeSite(run, lastRead, CONFIG_DIR_MISMATCH_WHY, deadEvidence, rowAgent)
   }
 
-  // a transcript whose last resumes in a row all ended before their
-  // row reported in is not resumed again: one line, then the reuse spawn of
-  // the same id brings the persona up fresh, through the replace step's
-  // finished-row branch (a collision re-runs get-then-act once).
-  // Nothing is deleted. A reuse that does not succeed leaves the run as it
-  // is, so the next attempt makes the reuse again, not a resume.
+  // Only now consult resume history. A hold stops the read of the ambiguous
+  // count, as does a streak below the fallback threshold.
   const endedInARow = resumesEndedUnreported.get(key) ?? 0
-  if (manualResumeHeld(key)) return { key, action: 'latched' }
-  if (endedInARow >= UNREPORTED_RESUME_FALLBACK_AFTER && (resumesEndedAmbiguous.get(key) ?? 0) === 0) {
+  const ambiguityHold = manualResumeHeld(key)
+  const blocker = findResumePointBlocker({
+    ...beforeHistory,
+    ambiguityHold,
+    unreportedResumeFallback: !ambiguityHold && unreportedResumeFallbackAtCount(key, endedInARow),
+  })
+  if (blocker?.kind === 'ambiguity-hold') return { key, action: 'latched' }
+  if (blocker?.kind === 'unreported-resume-fallback') {
     console.error(unreportedResumeFallbackLine(ref, endedInARow))
     return reuseFinishedRow(run, UNREPORTED_RESUME_REUSE_WHAT, () =>
       reuseSpawnForPersona(persona, config, { isStartup, lastRead, retiredAtStart: run.retiredAtStart, rowAgent }),
@@ -10213,8 +10053,8 @@ async function resumeOrFreshSpawn(
   // Line, then the row is replaced as for a `config_dir` mismatch; the
   // replace step's own lines follow. A row with no session id holds no
   // conversation and skips this check only.
-  if (rowHasSessionId(compared) && comparison.startValuesDiffering !== undefined && comparison.startValuesDiffering.length > 0) {
-    console.error(freshStartLine(ref, comparison.startValuesDiffering))
+  if (blocker?.kind === 'start-values-differ') {
+    console.error(freshStartLine(ref, blocker.differing))
     return replaceAtResumeSite(run, lastRead, START_VALUES_DIFFER_WHY, deadEvidence, rowAgent)
   }
 
@@ -10222,7 +10062,7 @@ async function resumeOrFreshSpawn(
   // new conversation on a Bot MCP URL change, a missing or different label,
   // or none compared, is not resumed, whatever the session id. One
   // Fresh-Start Line, then the row is replaced as for differing Start Values.
-  if (mcpUrlDiffers(comparison)) {
+  if (blocker?.kind === 'mcp-url-mismatch') {
     console.error(mcpUrlFreshStartLine(ref))
     return replaceAtResumeSite(run, lastRead, MCP_URL_DIFFER_WHY, deadEvidence, rowAgent)
   }
@@ -10230,6 +10070,7 @@ async function resumeOrFreshSpawn(
   // resume_enabled: attempt resume
   console.error(`[slack] spawnForPersona: attempting resume for ${ref}`)
   return resumeAtSite<SpawnPersonaResult>({
+    handoff: run.handoff,
     persona,
     isStartup,
     ref,
@@ -10352,11 +10193,6 @@ function agentStepAt(ref: string, agentComparison: RowAgentComparison): 'match' 
   }
 }
 
-/** Whether a row read by `get` holds a conversation: its `session_id` is a non-empty string. Pure. */
-function rowHasSessionId(row: Pick<GetResult, 'session_id'>): boolean {
-  return typeof row.session_id === 'string' && row.session_id !== ''
-}
-
 /** The replace step's reason for a row whose `cwd` differs from the persona's working directory by real path. */
 const CWD_MISMATCH_WHY = "its cwd differs from the persona's working directory"
 
@@ -10391,11 +10227,12 @@ function deferForUnresolvedConfigDir(persona: Persona, ref: string): SpawnPerson
 }
 
 // ---------------------------------------------------------------------------
-// The one `resume` outcome handler
+// Resume outcomes for the ladder, sequence, latch re-check and forced seam
 // ---------------------------------------------------------------------------
 
-/** What a `resume` site gives the one `resume` outcome handler (`resumeAtSite`). */
+/** Launch ownership and Target recovery policy, shared by the original call and its ordinary fallback. */
 interface ResumeSite<R> {
+  readonly handoff: LaunchHandoff
   readonly persona: Persona
   /** The live-row sequence can be stopped while its final call is in flight. */
   readonly stop?: LiveRowSequenceStopSignal
@@ -10505,19 +10342,21 @@ function holdRefusedResume(
 async function resumeAtSite<R>(site: ResumeSite<R>): Promise<SpawnPersonaResult | R> {
   const { persona, isStartup, ref, lastRead, head } = site
   const { key } = persona
-  const connectionObservation: ResumeConnectionObservation = {}
+  let connectionObservation: ResumeConnectionObservation = {}
   const resumeOwner = beginOwnRowRead(key)
   let dispatchedWindow: LaunchCallWindowRecord | undefined
   try {
-    const launched: ResumeResult = await launchPrepared(persona, ref, 'resume', (client) => {
+    const launched = await resumeWithHandoff(key, site.handoff, site.rowFree ? 'row-free' : site.runningAgent, (call, handledRefusal) =>
+      launchPrepared(persona, ref, 'resume', client => {
+        connectionObservation = {}
       // Clearing another latch by hand resets connection history while this
       // resume can still be in flight. Its launch window survives that reset.
       dispatchedWindow = launchCallWindowOf(key)
       // An admitted connection may arrive before AD's resume reply. It only
       // requests a later read, associated with this actual call, never state.
       resumeConnectionObservations.set(key, connectionObservation)
-      return resumeWithCurrentDelivery(client, key, site.rowFree ? 'row-free' : site.runningAgent)
-    }, site.runningAgent)
+        return call(client)
+      }, site.runningAgent, handledRefusal))
     console.error(`${head} resumed ${ref}`)
     // a latch re-check's retry that was not refused clears the
     clearLatchBeforeOutcome(key)
@@ -10534,6 +10373,7 @@ async function resumeAtSite<R>(site: ResumeSite<R>): Promise<SpawnPersonaResult 
     return { key, action: 'resumed' }
   } catch (err) {
     if (resumeConnectionObservations.get(key) === connectionObservation) resumeConnectionObservations.delete(key)
+    if (err instanceof DeliveryBudgetWait || err instanceof OwnRowSettleCancelled) throw err
     const promptFailure = promptFailureResult(key, err)
     if (promptFailure) return promptFailure
     // This STATE refusal must replace a re-checked latch without first
@@ -10684,7 +10524,8 @@ const unreportedResumes = new Map<string, UnreportedResume>()
 /**
  * Per persona key, how many silent resumes ended in the unresolved
  * transcript streak. Ambiguous outcomes do not erase this count. The ladder compares it with
- * `UNREPORTED_RESUME_FALLBACK_AFTER` before a `resume`. Forgotten when a read
+ * `UNREPORTED_RESUME_FALLBACK_AFTER` before a `resume`, through the same
+ * memory-only predicate as handoff admission. Forgotten when a read
  * finds the row live out of `pending`, at a plain or reuse spawn's success (a
  * fresh life, on a new transcript), at the persona's teardown
  * (`forgetLaunchCalls`) and by `_resetInFlightLaunches`.
@@ -10704,6 +10545,21 @@ function manualResumeHeld(key: string): boolean {
   } catch {
     return true
   }
+}
+
+/** Keep the ladder's threshold check before its unresolved-ambiguity read. */
+function unreportedResumeFallbackAtCount(key: string, endedInARow: number): boolean {
+  return endedInARow >= UNREPORTED_RESUME_FALLBACK_AFTER && (resumesEndedAmbiguous.get(key) ?? 0) === 0
+}
+
+/**
+ * Memory-only handoff admission fact: silent history selects a fresh fallback.
+ * An ambiguity hold instead selects the ladder's held branch, never a handoff
+ * refusal. Reading this fact observes no row and changes no resume history.
+ */
+export function unreportedResumeFallbackFor(key: string): boolean {
+  const endedInARow = resumesEndedUnreported.get(key) ?? 0
+  return !resumeOutcomeHolds.has(key) && unreportedResumeFallbackAtCount(key, endedInARow)
 }
 
 /** Explicit operator reset, never a synthetic launch success. */
@@ -12828,11 +12684,12 @@ function launchPrepared<T>(
   verb: 'spawn' | 'resume',
   call: (client: Client) => Promise<T>,
   runningAgent: RunningAgent,
+  handledResumeRefusal?: (error: unknown) => boolean,
 ): Promise<T> {
   // An apply during earlier ladder reads must reach this resume's prompt and
   // reaction snapshot. The native boundary still rechecks the Running Agent.
   const launched = verb === 'resume' ? appliedPersonaForResume(persona.key) : persona
-  return launchCallWithWindow(launched, verb, call, runningAgent)
+  return launchCallWithWindow(launched, verb, call, runningAgent, { handledResumeRefusal })
 }
 
 // ---------------------------------------------------------------------------
@@ -13012,6 +12869,7 @@ function runningAgentRowFollows(row: RunningAgentRowObservation, before: Running
 }
 
 interface LaunchCallOptions {
+  readonly handledResumeRefusal?: (error: unknown) => boolean
   readonly intent?: 'launch' | 'covered-recovery'
   readonly restorePromptsOnCollision?: boolean
 }
@@ -13030,7 +12888,9 @@ interface LaunchCallOptions {
  * (`SystemPromptPreparationError`). The call goes through spawn detection (`withSpawnDetection`, with
  * `workingDirectory`). Its synchronous admission callback prepares the
  * prompt and updates launch records only after the scope hook succeeds;
- * budget waits and cancellation leave those effects untouched. A new window
+ * budget waits and cancellation leave those effects untouched. A Source
+ * refusal leaves its window open and bypasses Target error reporting.
+ * The ordinary fallback gets a new admission and window. A new window
  * starts just before the call, on the session manager's clock (`_now`),
  * replacing the persona's earlier one, and the call forgets the persona's
  * "this launch's row" record (`thisLaunchRows`) and its record of CSCB's own
@@ -13152,7 +13012,7 @@ async function launchCallWithWindow<T>(
     result = await withSpawnDetection(key, persona.working_directory, verb, client => {
       if (manualResumeHeld(key)) throw new ResumeOutcomeHeld()
       return call(client, promptWarnings, folder, () => { nativeCallInvoked = true })
-    }, { onAdmitted: admitted })
+    }, { onAdmitted: admitted, handledResumeRefusal: options.handledResumeRefusal })
   } catch (err) {
     if (!started || err instanceof DeliveryBudgetWait || err instanceof OwnRowSettleCancelled) throw err
     if (observedDuringCall || !isAdErrorInstance(err, ErrInstanceIdCollision)) publishRunningAgent(undefined)
@@ -13169,6 +13029,7 @@ async function launchCallWithWindow<T>(
         personaEligibleNow(key) && resumePreparationCauseOf(err) !== undefined) throw err
     if (err instanceof PersonaEligibilityChanged || !ownRowRetryReadGoes(key) || !personaEligibleNow(key)) throw new PersonaEligibilityChanged()
     tellForcedLaunchObserver(key, { threw: true, error: err })
+    if (options.handledResumeRefusal?.(err)) throw err
     if (isLaunchTimeoutError(err, verb)) endLaunchCallWindow(persona, started, LAUNCH_CALL_END_LAUNCH_TIMEOUT, promptWarnings)
     throw err
   } finally {
@@ -13459,20 +13320,21 @@ export async function spawnForPersona(
   deadEvidence?: CarriedDeadEvidence,
 ): Promise<SpawnPersonaResult> {
   const { key } = persona
-  if (!isSupportedPersona(persona) || !personaEligibleNow(key)) return { key, action: 'deferred' }
+  const handoff = handoffAtStart(key)
+  if (!isSupportedPersona(persona) || !personaEligibleNow(key)) return finishLaunch(handoff, { key, action: 'deferred' })
   const ref = personaRef(persona)
   // a persona held on ErrInvalidFlags is not launched, whoever
   // asks, and joins no launch in flight: no agent-director call, no trust
   // patch, no record. A latched persona still gets the
   // latched gate's answer.
   const held = heldResult(key, ref, 'spawnForPersona')
-  if (held !== undefined) return held
+  if (held !== undefined) return finishLaunch(handoff, held)
   // while P's live-row sequence runs (its own step-6 launch in
   // flight included), no other launch for P starts or joins one: no
   // agent-director call, no record.
   // A latched persona still gets the latched gate's answer.
   const sequenceWaiting = sequenceWaitingResult(key, ref, 'spawnForPersona')
-  if (sequenceWaiting !== undefined) return sequenceWaiting
+  if (sequenceWaiting !== undefined) return finishLaunch(handoff, sequenceWaiting)
   // while an old life may still run in P's working
   // directory, P is not brought up: no agent-director call, no trust patch,
   // no record. P is recorded as waiting, the hold's wait
@@ -13480,7 +13342,7 @@ export async function spawnForPersona(
   // gate's (retired-key rule). A latched persona still gets the
   // latched gate's answer.
   const oldLifeHeld = oldLifeHoldResult(persona, ref, 'spawnForPersona')
-  if (oldLifeHeld !== undefined) return oldLifeHeld
+  if (oldLifeHeld !== undefined) return finishLaunch(handoff, oldLifeHeld)
   // decided again from its cause or verdict, so a value cast
   // past the brand carries only what its source proves.
   const carriedIn = carriedDeadEvidenceOf(deadEvidence?.source)
@@ -13488,6 +13350,7 @@ export async function spawnForPersona(
   if (inFlight) {
     console.error(`[slack] spawnForPersona: launch already in flight for ${ref} — joining it`)
     if (carriedIn.source !== DEAD_EVIDENCE_NONE) console.error(joinedLaunchDropsDeadEvidenceLine(ref, carriedIn))
+    // The original owner alone can use or discard its request.
     return inFlight
   }
 
@@ -13498,25 +13361,26 @@ export async function spawnForPersona(
   const latched = latchGateReadingOf(key)
   if (latched !== undefined) {
     console.error(latchedLaunchSkipLine('[slack] spawnForPersona:', ref, latched.latchCase, latched.failure))
-    return { key, action: 'latched' }
+    return finishLaunch(handoff, { key, action: 'latched' })
   }
 
   const configDir = checkLaunchConfigDir(persona)
   if (!configDir.ok) {
     deferLaunchForConfigDir(persona, configDir)
-    return deferredResult(persona, configDir)
+    return finishLaunch(handoff, deferredResult(persona, configDir))
   }
 
   if (isDryRun()) {
     console.error(`[slack] dry-run: skipping spawn for ${ref} cwd=${persona.working_directory}`)
-    return { key, action: 'no-op' }
+    return finishLaunch(handoff, { key, action: 'no-op' })
   }
 
   endPromptRowDeferral(key)
-  // the ladder is a launch attempt; joiners get its result, `retrying` included.
-  const launch = runInAttempt(key, 'launch', async (attempt) =>
-    retryingWhenArmed(await runPersonaLadder(persona, config, isStartup, ref, hooks, carriedIn), attempt),
-  )
+  // A colliding plain spawn and every directly awaited step share this attempt.
+  const launch = runInAttempt(key, 'launch', async (attempt) => {
+    const result = await runPersonaLadder(persona, config, isStartup, ref, hooks, carriedIn, handoff)
+    return finishLaunch(handoff, retryingWhenArmed(result, attempt))
+  })
   registerLaunch(key, launch)
   try {
     return await launch
@@ -13625,6 +13489,7 @@ function runPersonaLadder(
   ref: string,
   hooks: LaunchHooks | undefined,
   carriedDeadEvidence: CarriedDeadEvidence,
+  handoff: LaunchHandoff,
 ): Promise<SpawnPersonaResult> {
   const { key } = persona
 
@@ -13635,6 +13500,7 @@ function runPersonaLadder(
   // the ladder makes compares against.
   const retired = retiredLaunchReadingOf(key)
   const run: LadderRun = {
+    handoff,
     persona,
     config,
     isStartup,
@@ -13776,9 +13642,10 @@ function retiredKeyAtCollision(
 }
 
 /**
- * The collision ladder's get-then-act: the
- * collision `get`, then the `cwd` guard and the state branches, as
- * `spawnForPersona`'s step 5 lists them. Entered once after the first
+ * The collision ladder's get-then-act. After the collision `get`,
+ * `findCollisionResumeBlocker` in `resume-blockers.ts` checks the tag
+ * prompt, cwd and retirement in that order. The state-specific actions
+ * stay here. Entered once after the first
  * spawn's collision, and once more when a reuse spawn of the replace step's
  * finished-row branch collides (`run.reuseCollisionRerun`, `reuseFinishedRow`).
  * A retired key's first launch is itself a reuse, so its collision enters it
@@ -13864,20 +13731,18 @@ async function ladderGetThenAct(run: LadderRun): Promise<SpawnPersonaResult> {
   const collisionVoidedBy = lastReadIsFinished(lastRead) ? deadEvidenceVoidingRead(DEAD_EVIDENCE_READ_BY_COLLISION_GET, lastRead) : undefined
   if (collisionVoidedBy !== undefined) run = voidDeadEvidence(run, CARRIED_DEAD_EVIDENCE_NONE, collisionVoidedBy).run
 
-  // a row in another directory (by
-  // real path) is never resumed, reconnected or waited on, whatever its state
-  // and resume_enabled: it is replaced with no row deleted, a live row
-  // through the live-row sequence, then a reuse spawn; a finished row by a
-  // reuse spawn (the replace step).
+  // Judge tag and cwd before reading retirement. Lexically equal unresolved
+  // paths match and pass the cwd guard, even with cwdCheckDeferred set.
   const comparison = compareRowToPersona(row, persona, spawnHomeDir())
   noteTagPromptReading(key, row)
-  if (!comparison.tagPrompt && (AGENT_DIRECTOR_DEAD_STATES.has(state) || ['waiting', 'pending', 'ask_user'].includes(state))) {
-    return replacePersonaRow(run, lastRead, TAG_UPGRADE_WHY, undefined, comparison.agentComparison.kind)
-  }
-  if (!comparison.tagPrompt) {
+  const blocker = findCollisionResumeBlocker({ comparison })
+  if (blocker?.kind === 'tag-prompt-missing') {
+    if (AGENT_DIRECTOR_DEAD_STATES.has(state) || ['waiting', 'pending', 'ask_user'].includes(state)) {
+      return replacePersonaRow(run, lastRead, TAG_UPGRADE_WHY, undefined, comparison.agentComparison.kind)
+    }
     // working/check_permission wait for a fresh eligible read.
     hooks?.onWorkingRowWait?.()
-    const waited = await waitForWaitingAndReconnectWithCause(key, config, ref, undefined, ownership)
+    const waited = await waitForWaitingAndReconnectWithCause(key, config, ref, undefined, ownership, run.handoff)
     if (waited.outcome === 'dead-session') return ladderGetThenAct(run)
     if (waited.outcome === 'profile-skipped') return { key, action: SPAWN_ACTION_PROFILE_SKIPPED }
     if (waited.outcome === WAIT_OUTCOME_LATCHED) return { key, action: 'latched' }
@@ -13893,8 +13758,10 @@ async function ladderGetThenAct(run: LadderRun): Promise<SpawnPersonaResult> {
   // old life the live-row sequence; a new life (mark set) that is live
   // goes on to the live branches below as any live row.
   const retired = retiredKeyReadingOf(key)
-  const retiredStep = retired.recorded ? retiredKeyAtCollision(run, retired, lastRead, comparison.agentComparison.kind) : undefined
-  if (retiredStep !== undefined) return retiredStep
+  if (findCollisionResumeBlocker({ comparison, retiredKeyRecorded: retired.recorded })?.kind === 'retired-key') {
+    const retiredStep = retiredKeyAtCollision(run, retired, lastRead, comparison.agentComparison.kind)
+    if (retiredStep !== undefined) return retiredStep
+  }
 
   if (state === 'ended' || state === 'missing') {
     // an escalate-dead verdict the restart path carried in is
@@ -13930,7 +13797,7 @@ async function ladderGetThenAct(run: LadderRun): Promise<SpawnPersonaResult> {
     // `row-not-interactive` and `row-absent` are never taken as proof that
     // the worker is gone. A 'transient' answer types
     // nothing and counts nothing.
-    const result = await reconnectMcpWithCause(key, lastRead, ref, { isStartup, ownership, retryStoreBusy: true })
+    const result = await reconnectMcpWithCause(key, lastRead, ref, { isStartup, ownership, handoff: run.handoff, retryStoreBusy: true })
     if (result.outcome === 'profile-skipped') return { key, action: SPAWN_ACTION_PROFILE_SKIPPED }
     // the reconnect's own Full Row, when it read one, replaces the collision row whole.
     if (result.outcome === 'dead-session') return deadSessionRoute(run, evidenceAfter(held, result), state, result.deadCause, result.finishedState, lastRead)
@@ -13959,7 +13826,7 @@ async function ladderGetThenAct(run: LadderRun): Promise<SpawnPersonaResult> {
     // caller (the start pass lets the launch go on in the background).
     hooks?.onWorkingRowWait?.()
     // the collision row and its span: the wait carries a later row only when proven newer.
-    const waited = await waitForWaitingAndReconnectWithCause(key, config, ref, held, ownership)
+    const waited = await waitForWaitingAndReconnectWithCause(key, config, ref, held, ownership, run.handoff)
     const { outcome } = waited
     if (outcome === 'profile-skipped') return { key, action: SPAWN_ACTION_PROFILE_SKIPPED }
     // the persona latched during the wait (a CONFLICT
@@ -15126,14 +14993,16 @@ async function sequenceLaunchAttempt(
   ref: string,
 ): Promise<LiveRowSequenceLaunchEntryResult> {
   const { key } = persona
+  // The sequence's final launch starts after the predecessor wait.
+  const handoff = handoffAtStart(key)
   const latched = latchGateReadingOf(key)
   if (latched !== undefined) {
     console.error(latchedLaunchSkipLine(LIVE_ROW_SEQUENCE_LOG_PREFIX, ref, latched.latchCase, latched.failure))
-    return { key, action: 'latched' }
+    return finishLaunch(handoff, { key, action: 'latched' })
   }
   // a persona held on ErrInvalidFlags gets no launch.
   const held = heldResult(key, ref, LIVE_ROW_SEQUENCE_LAUNCH_SITE)
-  if (held !== undefined) return held
+  if (held !== undefined) return finishLaunch(handoff, held)
   // nor does a persona that reached the restart cap while its
   // sequence ran. A read of P's row (the sequence's own `get` included) can
   // count P's resumed launch as failed, its row ended before reporting in,
@@ -15149,21 +15018,21 @@ async function sequenceLaunchAttempt(
   // waiting, starts the hold's wait and arms P's retry timer, and the
   // sequence ends without its launch.
   const oldLifeHeld = oldLifeHoldResult(persona, ref, LIVE_ROW_SEQUENCE_LAUNCH_SITE)
-  if (oldLifeHeld !== undefined) return oldLifeHeld
+  if (oldLifeHeld !== undefined) return finishLaunch(handoff, oldLifeHeld)
   const configDir = checkLaunchConfigDir(persona)
   if (!configDir.ok) {
     deferLaunchForConfigDir(persona, configDir)
-    return deferredResult(persona, configDir)
+    return finishLaunch(handoff, deferredResult(persona, configDir))
   }
   if (isDryRun()) {
     console.error(`[slack] dry-run: skipping the live-row sequence's ${request.kind} for ${ref}`)
-    return { key, action: 'no-op' }
+    return finishLaunch(handoff, { key, action: 'no-op' })
   }
   endPromptRowDeferral(key)
   // the launch is a launch attempt for the persona.
   const result = await runInAttempt(key, 'launch', async (attempt) => {
-    const called = await sequenceLaunchCall(persona, config, request, ref)
-    return called.action === LIVE_ROW_OUTCOME_NOT_LAUNCHED ? called : retryingWhenArmed(called, attempt)
+    const called = await sequenceLaunchCall(persona, config, request, ref, handoff)
+    return called.action === LIVE_ROW_OUTCOME_NOT_LAUNCHED ? called : finishLaunch(handoff, retryingWhenArmed(called, attempt))
   })
   if (result.action !== LIVE_ROW_OUTCOME_NOT_LAUNCHED) countLaunchOutsideRestartWork(key, ref, result, LIVE_ROW_SEQUENCE_LOG_PREFIX)
   return result
@@ -15210,6 +15079,7 @@ async function sequenceLaunchCall(
   config: PersonaConfig,
   request: LiveRowSequenceLaunchRequest,
   ref: string,
+  handoff: LaunchHandoff,
 ): Promise<LiveRowSequenceLaunchEntryResult> {
   const { key } = persona
   if (request.kind === LIVE_ROW_LAUNCH_REUSE) return sequenceReuse(persona, config, request.lastRead, request.retiredAtStart, request.rowAgent)
@@ -15220,6 +15090,7 @@ async function sequenceLaunchCall(
   // once in pending-only mode itself; a DIRECTORY failure is marked
   // `countedClass` here; any other failure is not counted.
   return resumeAtSite<LiveRowSequenceLaunchEntryResult>({
+    handoff,
     persona,
     stop: request.stop,
     runningAgent: request.runningAgent,
@@ -17882,7 +17753,7 @@ function startSweepSkippedRowOf(
 }
 
 
-function recordAbsentPersonaKeys(keys: readonly string[]): number {
+function recordAbsentPersonaKeys(keys: readonly string[], handoffOutcomeSink?: HandoffOutcomeSink): number {
   if (keys.length === 0) return 0
   const store = retiredKeyStore
   if (store === undefined) {
@@ -17893,7 +17764,8 @@ function recordAbsentPersonaKeys(keys: readonly string[]): number {
     return 0
   }
   try {
-    store.record(keys.map((key) => ({ key, cause: RETIRED_KEY_CAUSE_ABSENT_AT_START })))
+    const recorded = store.record(keys.map((key) => ({ key, cause: RETIRED_KEY_CAUSE_ABSENT_AT_START })))
+    reportHandoffDiscards(handoffOutcomeSink, recorded.removedHandoffs)
   } catch (err) {
     console.error(
       `${SWEEP_LOG_PREFIX}: recording the keys of absent personas' rows as retired failed: ${describeThrownValue(err)}; nothing is recorded`,
@@ -18038,6 +17910,7 @@ export async function reconcileOrphans(
   personaConfig: PersonaConfig,
   clock: KillRetryWait = KILL_RETRY_SYSTEM_CLOCK,
   isShuttingDown: () => boolean = () => false,
+  handoffOutcomeSink?: HandoffOutcomeSink,
 ): Promise<OrphanReconcileResult> {
   if (isDryRun()) {
     console.error('[slack] dry-run: skipping orphan reconciliation')
@@ -18129,7 +18002,7 @@ export async function reconcileOrphans(
     return key !== undefined && personasByKey.has(key) ? [[key, row] as const] : []
   }))
   const context: StartSweepRowContext = { latched, uncertain, ownedRows, personasByKey, home: spawnHomeDir(), deferredLogged: new Set<string>() }
-  const recordedAsRetired = recordAbsentPersonaKeys(absentKeys)
+  const recordedAsRetired = recordAbsentPersonaKeys(absentKeys, handoffOutcomeSink)
   // Begin known persona holds after recording. Strays' listing holds begin
   // beside their lazy Full Row read just before their own kill. Kept latched
   // strays with an eligible hold report the unknown directory without a get.
@@ -19739,7 +19612,8 @@ async function latchRecheckClearedProbeRetry(
  * handler for each, never copied: the plain-spawn outcome handler
  * (`plainSpawnOutcomeAt`), the reuse launch
  * (`reuseSpawnForPersona`) and the `resume` outcome handler
- * (`resumeAtSite`). `lastRead` is the state the re-check last read,
+ * (`resumeAtSite`). A Source refusal leaves the latch for the ordinary
+ * fallback to judge. `lastRead` is the state the re-check last read,
  * which a CONFLICT or UNUSABLE NAME answer records, so a relatch makes no
  * latch-time read. Inside the re-check's scope each answer is handled as
  * says: a launch that was not refused, or a definite failure,
@@ -19789,6 +19663,7 @@ async function latchRecheckLaunch(
 ): Promise<string> {
   const { persona } = found
   const { key } = persona
+  const handoff = handoffAtStart(key)
   if (latchRecheckAtCap(deps, key)) {
     console.error(latchRecheckAtCapLine(ref, call))
     return LATCH_RECHECK_AT_CAP
@@ -19798,7 +19673,7 @@ async function latchRecheckLaunch(
     return 'not-up'
   }
   const held = heldGateReadingOf(key)
-  if (held !== undefined) return heldAnswer(key, ref, LATCH_RECHECK_SITE, held).action
+  if (held !== undefined) return finishLaunch(handoff, heldAnswer(key, ref, LATCH_RECHECK_SITE, held)).action
   if (oldLifeHoldStep(persona, LATCH_RECHECK_SITE, ref, { latchRecheck: true })) return 'sequence-waiting'
   if (inFlightLaunches.has(key)) {
     console.error(latchRecheckLaunchInFlightLine(ref, call))
@@ -19814,10 +19689,11 @@ async function latchRecheckLaunch(
     return 'config-dir-unresolvable'
   }
   endPromptRowDeferral(key)
-  const launch = runInAttempt(key, 'launch', () => latchRecheckLaunchCall(call, found, ref, lastRead, deps.latch))
+  const launch = runInAttempt(key, 'launch', () => latchRecheckLaunchCall(call, found, ref, lastRead, deps.latch, handoff))
   registerLaunch(key, launch)
   try {
-    const result = await launch
+    // Only the actual launch result has a final action. Skip strings above do not.
+    const result = finishLaunch(handoff, await launch)
     // a definite answer is handled by its own class, counting
     // included, as any launch outside the restart path's is.
     countLaunchOutsideRestartWork(key, ref, result, `[slack] ${LATCH_RECHECK_SITE}:`)
@@ -19914,6 +19790,7 @@ async function latchRecheckLaunchCall(
   ref: string,
   lastRead: LatchRowState,
   latch: Pick<ConflictLatch, 'addSetObserver'>,
+  handoff: LaunchHandoff,
 ): Promise<SpawnPersonaResult> {
   const { persona, config } = found
   const { key } = persona
@@ -19985,6 +19862,7 @@ async function latchRecheckLaunchCall(
     return { key, action: SPAWN_ACTION_RETRYING }
   }
   return resumeAtSite<SpawnPersonaResult>({
+    handoff,
     persona,
     isStartup: false,
     ref,
@@ -20966,7 +20844,7 @@ function forcedLaunchCollided(key: string, ref: string, what: string): SpawnPers
 async function runForcedLaunch(
   persona: Persona,
   what: string,
-  call: (ref: string) => Promise<SpawnPersonaResult>,
+  call: (ref: string, handoff: LaunchHandoff) => Promise<SpawnPersonaResult>,
 ): Promise<ForcedLaunchOutcome> {
   const { key } = persona
   const ref = personaRef(persona)
@@ -20978,15 +20856,16 @@ async function runForcedLaunch(
     const joined = await inFlight
     return { called: false, result: joined, counted: false, latched: latchedAfter(joined) }
   }
+  const handoff = handoffAtStart(key)
   const configDir = checkLaunchConfigDir(persona)
   if (!configDir.ok) {
     deferLaunchForConfigDir(persona, configDir)
-    const deferred = deferredResult(persona, configDir)
+    const deferred = finishLaunch(handoff, deferredResult(persona, configDir))
     return { called: false, result: deferred, counted: false, latched: latchedAfter(deferred) }
   }
   if (isDryRun()) {
     console.error(`[slack] dry-run: skipping the ${what} of ${ref} cwd=${persona.working_directory}`)
-    const skipped: SpawnPersonaResult = { key, action: 'no-op' }
+    const skipped = finishLaunch(handoff, { key, action: 'no-op' })
     return { called: false, result: skipped, counted: false, latched: latchedAfter(skipped) }
   }
   endPromptRowDeferral(key)
@@ -20998,7 +20877,8 @@ async function runForcedLaunch(
   }
   forcedLaunchObservers.set(key, observer)
   console.error(`${FORCED_LAUNCH_LOG_PREFIX} ${what} of ${ref} — no row state decides it (a test seam for tests/integration/fixtures/fmk-driver.ts)`)
-  const launch = runInAttempt(key, 'launch', async (attempt) => retryingWhenArmed(await call(ref), attempt))
+  const launch = runInAttempt(key, 'launch', async (attempt) =>
+    finishLaunch(handoff, retryingWhenArmed(await call(ref, handoff), attempt)))
   registerLaunch(key, launch)
   let result: SpawnPersonaResult
   let counted: boolean
@@ -21015,21 +20895,19 @@ async function runForcedLaunch(
 
 /**
  * Test seam, for `tests/integration/fixtures/fmk-driver.ts` only (
- * scenarios 5 and 25): one `resume` of persona
+ * scenarios 5 and 25): one resume attempt for persona
  * `persona`'s own row (`cscb_<key>`) whatever its state, with no state check
  * deciding whether to resume and nothing read of the row first. No
  * production path calls it.
  *
- * It runs as `runForcedLaunch` runs a launch, through the production
- * `resume` path: the one `resume` outcome
- * handler (`resumeAtSite`) with the plain spawn's parameters
- * (`buildSpawnParams`), which makes the call through `launchPrepared`
- * (the launch-call window, spawn detection with its outage
- * reports by class) and handles every answer by class as at any `resume`
- * site, with nothing read before it (`NOTHING_READ`: a CONFLICT or UNUSABLE
- * NAME latches after the one latch-time `status` read). A preparation
- * refusal answers `latched` with the fixed cause, recording unreadable
- * without a latch-time read when a latch is installed. Its site's own rows:
+ * It uses the production `resumeAtSite`, including optional Resume From
+ * and its single ordinary fallback. The seam observes the first actual
+ * call and reports the final launch result. Each resume goes through
+ * `launchPrepared` with its own window and outage detection. The seam
+ * prepares a plain spawn for the Target not-found case. A preparation
+ * refusal latches the fixed cause without a latch-time read.
+ * With `NOTHING_READ`, a CONFLICT or UNUSABLE NAME latches after one
+ * latch-time `status` read. The site's other Target rows:
  *   - `ErrSpawnNotResumable`: as the latch re-check's `resume` site, no
  *     re-read, nothing killed or launched; the lost-race cause armed
  *     (`reportLostRaceAtSite`), one line, `retrying`: not counted, not
@@ -21046,15 +20924,16 @@ async function runForcedLaunch(
  *     outside the restart work.
  * Nothing here deletes, kills or sets `include_finished`, and it adds no
  * agent-director call to the ones that path makes. Answers the launch's
- * outcome (`ForcedLaunchOutcome`), with the `resume`'s own error when it
- * threw. Never throws.
+ * outcome (`ForcedLaunchOutcome`), including the first call's own error.
+ * Local scheduling exceptions still propagate.
  *
  * [slack] forced-launch: ErrSpawnNotResumable <description> on the forced resume of <ref> — nothing is read, killed or launched; answering retrying, no spawn-failure notice, nothing counted; the retry timer <is armed|could not be armed> (cause=spawn-not-resumable-lost-race)
  */
 export function _forceResumeForPersona(persona: Persona, config: PersonaConfig): Promise<ForcedLaunchOutcome> {
   const { key } = persona
-  return runForcedLaunch(persona, FORCED_RESUME_WHAT, (ref) => {
+  return runForcedLaunch(persona, FORCED_RESUME_WHAT, (ref, handoff) => {
     return resumeAtSite<SpawnPersonaResult>({
+      handoff,
       persona,
       isStartup: false,
       ref,

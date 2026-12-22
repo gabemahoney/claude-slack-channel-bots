@@ -12,6 +12,7 @@ import { beginReviewAttempt, createReviewObserver, rejectReviewAttempt, retainRe
 import { createSharedChannelAuthority, initialSharedChannelState, parseSharedChannelState, restartThreadHybridSince, serializeSharedChannelState, validThreadMemoryMarker, type SharedChannelAuthority, type SharedChannelState, type SharedMutationResult } from './shared-channels.ts'
 import { readSharedRecoveryRequest, recoveryBytes, recoveryHash, recoveryIdentity, type SharedRecoveryRequest } from './shared-recovery.ts'
 import { RETIRED_KEYS_WRITE_FAILED, RETIRED_KEY_CAUSE_DESTRUCTIVE_MODIFY, retiredReviewRecovery, restoreReviewedRetirement, type RetiredKeyStore } from './retired-keys.ts'
+import { reportHandoffDiscards, type HandoffOutcomeSink } from './handoff-outcome.ts'
 import { DurableWriteUnsyncedError } from './atomic-write.ts'
 import { RECOVERY_CURRENT_MEMBERSHIP, RECOVERY_LOSS, RECOVERY_PRESERVATION, RECOVERY_RESTORE, RECOVERY_THREADS_FORGOTTEN } from './reload-preview-clauses.ts'
 
@@ -28,6 +29,7 @@ export interface ReloadRecoveryDeps {
   write(path: string, bytes: Uint8Array): void
   remove(path: string): unknown
   retiredKeys: RetiredKeyStore
+  handoffOutcomeSink?: HandoffOutcomeSink
   log(line: string): void
 }
 export function sharedRecoveryLine(status: string, detail = ''): string {
@@ -121,7 +123,9 @@ function reviseReplacement(authority: SharedChannelAuthority, request: SharedRec
 function restoreInterruptedRetirement(authority: SharedChannelAuthority, deps: ReloadRecoveryDeps): boolean {
   const interrupted = reviewLedger(authority.reviewState())?.retirement
   if (!interrupted) return true
-  return restoreReviewedRetirement(deps.retiredKeys, interrupted.recovery) !== RETIRED_KEYS_WRITE_FAILED &&
+  const restored = restoreReviewedRetirement(deps.retiredKeys, interrupted.recovery)
+  reportHandoffDiscards(deps.handoffOutcomeSink, restored.removedHandoffs)
+  return restored.outcome !== RETIRED_KEYS_WRITE_FAILED &&
     rejectReviewAttempt(authority, interrupted.fingerprint).kind === 'applied'
 }
 function activate(authority: SharedChannelAuthority, deps: ReloadRecoveryDeps, binding: string, input: Buffer, request: Buffer): SharedMutationResult {
@@ -137,11 +141,19 @@ function activate(authority: SharedChannelAuthority, deps: ReloadRecoveryDeps, b
   const attempt = beginReviewAttempt(authority, review, retirement)
   if (attempt.kind !== 'applied') return attempt
   const fail = (kind: 'failed' | 'stale'): SharedMutationResult => {
-    if (retirement && restoreReviewedRetirement(deps.retiredKeys, retirement) === RETIRED_KEYS_WRITE_FAILED) return { kind: 'unresolved', revision: authority.revision }
+    if (retirement) {
+      const restored = restoreReviewedRetirement(deps.retiredKeys, retirement)
+      reportHandoffDiscards(deps.handoffOutcomeSink, restored.removedHandoffs)
+      if (restored.outcome === RETIRED_KEYS_WRITE_FAILED) return { kind: 'unresolved', revision: authority.revision }
+    }
     const rejected = rejectReviewAttempt(authority, review.fingerprint)
     return rejected.kind === 'applied' ? { kind, revision: authority.revision } : { kind: 'unresolved', revision: authority.revision }
   }
-  if (keys.length && deps.retiredKeys.record(keys.map(key => ({ key, cause: RETIRED_KEY_CAUSE_DESTRUCTIVE_MODIFY }))).outcome === RETIRED_KEYS_WRITE_FAILED) return fail('failed')
+  if (keys.length) {
+    const recorded = deps.retiredKeys.record(keys.map(key => ({ key, cause: RETIRED_KEY_CAUSE_DESTRUCTIVE_MODIFY })))
+    reportHandoffDiscards(deps.handoffOutcomeSink, recorded.removedHandoffs)
+    if (recorded.outcome === RETIRED_KEYS_WRITE_FAILED) return fail('failed')
+  }
   if (!unchanged()) return fail('stale')
   const result = authority.transactConfiguration(authority.revision, (next, order) => {
     if (!reviewMatches(next, review, true) || next.recovery?.phase !== 'review' || next.recovery.cancelled) throw new Error('Obsolete recovery confirmation.')

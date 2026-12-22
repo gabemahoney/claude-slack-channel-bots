@@ -2,11 +2,17 @@ import * as sessionInUseRetry from '../src/unavailable-retry.ts'
 import { errSessionInUse, markedSessionInUse, SESSION_IN_USE_DIAGNOSTIC_MARKERS } from './test-helpers/agent-director-stub.ts'
 import { LAUNCH_TIMEOUT_FORM_CALL_TIMEOUT, LAUNCH_TIMEOUT_FORM_TMUX_UNRESPONSIVE, type LaunchTimeoutForm } from '../src/ad-error-class.ts'
 import { _resetReactionsInForce, reactionsInForceOf, recordReactionsInForce, type ReactionsInForce } from '../src/persona-reactions.ts'
+import { errResumeFromMismatch } from './test-helpers/agent-director-stub.ts'
+import { bindHandoff, expectHandoffLines } from './test-helpers/recovery-harness.ts'
+import { handoffAcceptedLine, handoffFailedLine } from '../src/handoff-outcome.ts'
+import { describeReportedAdFailure } from '../src/ad-error-class.ts'
+import { LATCH_RECHECK_INTERVAL_MS } from '../src/conflict-latch.ts'
+import { createHash } from 'node:crypto'
+import { realpathSync } from 'node:fs'
 import { createBusySendTimingStore, openBusySendTimingStore, setBusySendTimingStore, launchedBusySendTiming } from '../src/busy-send-timing.ts'
 /** every actual launch prepares current bytes and fails closed, and every plain and reuse spawn passes its persona's own start arguments and Start Labels. */
 import { afterEach, describe, expect, test, beforeEach, spyOn } from 'bun:test'
-import { mkdtempSync, readFileSync, writeFileSync, existsSync, mkdirSync, realpathSync, symlinkSync, rmSync } from 'node:fs'
-import { createHash } from 'node:crypto'
+import { mkdtempSync, readFileSync, writeFileSync, existsSync, mkdirSync, symlinkSync, rmSync } from 'node:fs'
 import { parse } from 'smol-toml'
 import * as adSettings from '../src/ad-settings.ts'
 import { CLAUDE_PROFILE, CODEX_PROFILE, type SupportedAgent } from '../src/agent-profiles.ts'
@@ -1153,6 +1159,7 @@ describe('a failed write of either file fails the Launch Call closed (SR-4.7)', 
   const secondCalls = (['reuse', 'resume'] as const).flatMap(route => (['persona', 'shared'] as const).map(file => [route, file] as const))
   test.each(secondCalls)('the ladder\'s %s after a collision, its own %s file write failing: no use of the first call\'s preparation', async (route, file) => {
     const h = build(), p = h.keys[0]!
+    const binding = route === 'resume' ? bindHandoff(h, p) : undefined
     if (route === 'reuse') h.config.resume_enabled = false
     h.script({ spawnQueue: [cannedErr(errInstanceIdCollision())], getResult: personaRow(h, p, { state: 'ended', session_id: 'marked-conversation' }) })
     const failed = fileOf(h, file, p)
@@ -1168,6 +1175,8 @@ describe('a failed write of either file fails the Launch Call closed (SR-4.7)', 
     expect(h.stub.calls.resumeCalls).toEqual([])
     expect(h.triggers).toEqual([{ key: p, kind: 'system-prompt-unwritable' }])
     expect(h.controller.isArmed(p)).toBe(true)
+    expect(h.retiredKeys.handoffBinding(p)).toEqual(binding)
+    expectHandoffLines(h)
   })
 })
 
@@ -1308,6 +1317,7 @@ interface SpawnRoute {
   /** One representative per SR-3.1 boundary, without multiplying aliases. */
   readonly boundary?: string
   readonly deliveryOnly?: boolean
+  readonly resumeSite?: boolean
   readonly options?: RecoveryHarnessOptions
   readonly spawns: ReadonlyArray<'plain' | 'reuse'>
   readonly resumes: number
@@ -1330,23 +1340,57 @@ async function coveredResume(h: RecoveryHarness, key: string): Promise<void> {
 const SPAWN_ROUTES: ReadonlyArray<readonly [string, SpawnRoute]> = [
   ['the ladder\'s first plain spawn at the start bring-up (spawnForPersona)', { boundary: 'plain spawn', spawns: ['plain'], resumes: 0, drive: (h, p) => h.launch(p) }],
   ['the ladder\'s first plain spawn on the restart path (launchSession)', { boundary: 'clean_restart relaunch', spawns: ['plain'], resumes: 0, drive: (h, p) => launchSession(p, h.config) }],
-  ['the ladder\'s resume', { boundary: 'resume ladder', spawns: ['plain'], resumes: 1, drive: (h, p) => { h.script(collided(h, personaOf(h, p), finishedRow(h, p, WITH_SESSION))); return h.launch(p) } }],
+  ['the ladder\'s resume', { resumeSite: true, boundary: 'resume ladder', spawns: ['plain'], resumes: 1, drive: (h, p) => { h.script(collided(h, personaOf(h, p), finishedRow(h, p, WITH_SESSION))); return h.launch(p) } }],
   ['the ladder\'s plain spawn after the resume\'s ErrSpawnNotFound', { spawns: ['plain', 'plain'], resumes: 1, drive: (h, p) => { h.script({ ...collided(h, personaOf(h, p), finishedRow(h, p, WITH_SESSION)), resumeError: errSpawnNotFound() }); return h.launch(p) } }],
   ['the ladder\'s finished-row reuse (row in another directory)', { boundary: 'reuse spawn', spawns: ['plain', 'reuse'], resumes: 0, drive: (h, p) => { h.script(collided(h, personaOf(h, p), finishedRow(h, p, { cwd: h.home }))); return h.launch(p) } }],
   ['the ladder\'s no-transcript reuse', { spawns: ['plain', 'reuse'], resumes: 1, drive: (h, p) => { h.script({ ...collided(h, personaOf(h, p), finishedRow(h, p, WITH_SESSION)), resumeError: errNoSessionId() }); return h.launch(p) } }],
   ['the live-row sequence\'s reuse', { spawns: ['reuse'], resumes: 0, drive: (h, p) => { h.script({ getResult: personaRow(h, p, finishedRow(h, p)) }); return h.runSequence(p, { lastReadState: cannedStatusResult().state }) } }],
+  ['the live-row sequence\'s resume', {
+    resumeSite: true, spawns: [], resumes: 1,
+    drive(h, p) {
+      h.script({ getResult: personaRow(h, p, finishedRow(h, p, WITH_SESSION)) })
+      return h.runSequence(p, { lastReadState: cannedStatusResult().state, keepsConversation: true })
+    },
+  }],
   ['the live-row sequence\'s plain spawn after the resume\'s ErrSpawnNotFound', { spawns: ['plain'], resumes: 1, drive: (h, p) => { h.script({ getResult: personaRow(h, p, finishedRow(h, p, WITH_SESSION)), resumeError: errSpawnNotFound() }); return h.runSequence(p, { lastReadState: cannedStatusResult().state, keepsConversation: true }) } }],
   ['the latch re-check\'s plain spawn', { options: RECHECK, spawns: ['plain'], resumes: 0, drive: (h, p) => recheck(h, p, { latchCase: LATCH_CASE_LEFTOVER, refusedOperation: REFUSED_OPERATION_PLAIN_SPAWN, rowState: LATCH_ROW_STATE_NO_ROW }, { statusError: errSpawnNotFound() }) }],
   ['the latch re-check\'s reuse', { options: RECHECK, spawns: ['reuse'], resumes: 0, drive: (h, p) => recheck(h, p, { ...RESUME_LATCH, refusedOperation: REFUSED_OPERATION_REUSE_SPAWN }, ENDED_STATUS) }],
-  ['the latch re-check\'s resume', { options: RECHECK, spawns: [], resumes: 1, drive: (h, p) => recheck(h, p, RESUME_LATCH, { ...ENDED_STATUS, getResult: personaRow(h, p, finishedRow(h, p, WITH_SESSION)) }) }],
+  ['the latch re-check\'s resume', { resumeSite: true, options: RECHECK, spawns: [], resumes: 1, drive: (h, p) => recheck(h, p, RESUME_LATCH, { ...ENDED_STATUS, getResult: personaRow(h, p, finishedRow(h, p, WITH_SESSION)) }) }],
   ['the latch re-check\'s spawn after the resume\'s ErrSpawnNotFound', { options: RECHECK, spawns: ['plain'], resumes: 1, drive: (h, p) => recheck(h, p, RESUME_LATCH, { ...ENDED_STATUS, getResult: personaRow(h, p, finishedRow(h, p, WITH_SESSION)), resumeError: errSpawnNotFound() }) }],
-  ['the forced resume', { spawns: [], resumes: 1, drive: (h, p) => _forceResumeForPersona(personaOf(h, p), h.config) }],
+  ['the forced resume', { resumeSite: true, spawns: [], resumes: 1, drive: (h, p) => _forceResumeForPersona(personaOf(h, p), h.config) }],
   ['the forced reuse spawn', { spawns: ['reuse'], resumes: 0, drive: (h, p) => _forceReuseSpawnForPersona(personaOf(h, p), h.config) }],
   ['the forced resume\'s spawn after ErrSpawnNotFound', { spawns: ['plain'], resumes: 1, drive: (h, p) => { h.script({ resumeError: errSpawnNotFound() }); return _forceResumeForPersona(personaOf(h, p), h.config) } }],
-  ['the covered reconnect\'s resume', { boundary: 'covered reconnect resume', deliveryOnly: true, spawns: [], resumes: 1, drive: coveredResume }],
+  ['the covered reconnect\'s resume', { resumeSite: true, boundary: 'covered reconnect resume', deliveryOnly: true, spawns: [], resumes: 1, drive: coveredResume }],
+  ['the covered reconnect\'s no-transcript reuse fallback', { deliveryOnly: true, spawns: ['reuse'], resumes: 1, drive: (h, p) => { h.script({ resumeError: errNoSessionId() }); return coveredResume(h, p) } }],
 ]
 
 describe('spawn start arguments and Start Labels', () => {
+  // Use the same five drivers as the ordinary complete-parameter cases below.
+  const resumeSites = SPAWN_ROUTES.filter(([, route]) => route.resumeSite)
+  test.each(resumeSites.flatMap(([label, route]) => AGENT_DELIVERY_VALUES.map(agent_delivery => ({ label, route, agent_delivery }))))(
+    '$label with a binding adds only resume_from to $agent_delivery', async ({ route, agent_delivery }) => {
+      const h = buildWith([{ agent_delivery, busy_send_timing: 'after_turn' }], { ...route.options, harnessNow: true })
+      const key = h.keys[0]!
+      const binding = bindHandoff(h, key, 'source', LATCH_RECHECK_INTERVAL_MS + 1)
+      const timings: unknown[] = []
+      setBusySendTimingStore(openBusySendTimingStore(h.stateDir))
+      const resume = h.stub.client.resume.bind(h.stub.client)
+      h.stub.client.resume = params => {
+        timings.push([launchedBusySendTiming(key), openBusySendTimingStore(h.stateDir).timing(key)])
+        return resume(params)
+      }
+      await route.drive(h, key)
+      await h.settle()
+      expect(h.stub.calls.resumeCalls).toEqual([{
+        ...expectedResume(h, key), resume_from: binding.fromAgent,
+      }])
+      expect(h.stub.calls.spawnCalls).toHaveLength(route.spawns.length)
+      const timing = agent_delivery === 'busy_send' ? 'after_turn' : 'next_step'
+      expect(timings).toEqual([['next_step', timing]])
+      expect(launchedBusySendTiming(key)).toBe(timing)
+      expectHandoffLines(h, handoffAcceptedLine(key, binding))
+    },
+  )
   // Every distinct route covers both delivery values; the unrelated model/effort
   // matrix below remains separate from the required delivery declaration.
   const deliveryRoutes = SPAWN_ROUTES
@@ -1512,6 +1556,56 @@ describe('Agent Delivery is read from the live applied entry at the actual launc
   function replace(h: RecoveryHarness, key: string, delivery: AgentDelivery): void {
     h.config.personas = h.config.personas.map(persona => persona.key === key ? { ...requireClaudePersona(personaOf(h, key)), agent_delivery: delivery } : persona)
   }
+
+  test.each(['forced', 'latch'] as const)('%s ignores an ACK made during its own prompt preparation', async site => {
+    const h = buildWith([{}], { ...RECHECK, harnessNow: true })
+    const key = h.keys[0]!
+    if (site === 'latch') bindHandoff(h, key, 'previous', LATCH_RECHECK_INTERVAL_MS + 1)
+    let late: ReturnType<typeof bindHandoff> | undefined
+    setSystemPromptPreparer(() => { late = bindHandoff(h, key, 'late'); return [] })
+    if (site === 'forced') await _forceResumeForPersona(personaOf(h, key), h.config)
+    else await recheck(h, key, RESUME_LATCH, { ...ENDED_STATUS, getResult: personaRow(h, key, finishedRow(h, key, WITH_SESSION)) })
+    await h.settle()
+    expect(late).toBeDefined()
+    expect(h.stub.calls.resumeCalls).toEqual([expectedResume(h, key)])
+    expect(h.retiredKeys.handoffBinding(key)).toEqual(late)
+    expectHandoffLines(h)
+  })
+
+  test.each(['forced', 'covered'] as const)('%s fallback prepares again with a fresh window and current delivery', async site => {
+    const h = buildWith([{ agent_delivery: 'busy_send', busy_send_timing: 'after_turn' }], { harnessNow: true })
+    const key = h.keys[0]!, instance_id = personaInstanceId(key)
+    const first = bindHandoff(h, key)
+    const refusal = errResumeFromMismatch(first.fromAgent, sentinelInMessage('mismatch'))
+    const prepared: AgentDelivery[] = [], windows: (number | undefined)[] = []
+    setSystemPromptPreparer(p => { prepared.push(requireClaudePersona(p).agent_delivery); return [] })
+    let replacement: typeof first | undefined
+    h.script({ resumeFn: async () => {
+      windows.push(launchCallWindowOf(key)?.startMs)
+      if (windows.length === 1) {
+        await h.clock.advance(17)
+        replace(h, key, 'typed')
+        replacement = bindHandoff(h, key, 'second')
+        throw refusal
+      }
+      await h.clock.advance(5)
+      expect(h.retiredKeys.handoffBinding(key)).toEqual(replacement)
+      replacement = bindHandoff(h, key, 'during-fallback')
+      return { instance_id }
+    } })
+    const start = h.clock.now()
+    if (site === 'forced') expect((await _forceResumeForPersona(personaOf(h, key), h.config)).result.action).toBe('resumed')
+    else await coveredResume(h, key)
+    // Covered recovery keeps the running conversation’s prompt files.
+    expect(prepared).toEqual(site === 'covered' ? [] : ['busy_send', 'typed'])
+    expect(windows).toEqual([start, start + 17])
+    expect(launchCallWindowOf(key)).toMatchObject({ startMs: start + 17, endMs: start + 22 })
+    expect(h.stub.calls.resumeCalls).toEqual([
+      { instance_id, delivery: 'busy_send', send_mode: 'wait_turn', resume_from: first.fromAgent }, { instance_id, delivery: 'typed' },
+    ])
+    expect(h.retiredKeys.handoffBinding(key)).toEqual(replacement)
+    expectHandoffLines(h, handoffFailedLine(key, first, describeReportedAdFailure(refusal), 'adoption-refusal'))
+  })
 
   test('interleaved Bots, entry replacement and change-back keep their own complete spawn contracts', async () => {
     const h = buildWith([{ agent_delivery: 'typed' }, { agent_delivery: 'busy_send' }])
@@ -1914,7 +2008,7 @@ describe('Test 19 session-in-use proof', () => {
   describe('native jq predicate', () => {
     const sid = 'target-conversation', holder = 'live-holder'
     const valid = {
-      calls: 1, baseEnvelope: true,
+      calls: 1, nativeDecode: true, baseEnvelope: false,
       details: { session_id: sid, holder_instance_id: holder, holder_state: 'waiting' },
       outcome: { called: true, counted: false, latched: false,
         result: { action: 'retrying' }, error: { name: 'ErrSessionInUse', errorClass: 'STATE' } },
@@ -1938,7 +2032,7 @@ describe('Test 19 session-in-use proof', () => {
       expect(result.error).toBeUndefined(); expect(result.signal).toBeNull(); expect(result.stderr).toBe('')
       expect(result.status).toBe(passes ? 0 : 1); expect(result.stdout.trim()).toBe(String(passes))
     }
-    test('accepts a valid base-envelope refusal proof', () => { run(valid, true) })
+    test('accepts a valid native pinned-client refusal proof', () => { run(valid, true) })
     test.each([
       ['wrong session', { ...valid, details: { ...valid.details, session_id: 'other-session' } }],
       ['missing session', { ...valid, details: { holder_instance_id: holder, holder_state: 'waiting' } }],
@@ -1947,7 +2041,9 @@ describe('Test 19 session-in-use proof', () => {
       ['wrong holder state', { ...valid, details: { ...valid.details, holder_state: 'ended' } }],
       ['missing holder state', { ...valid, details: { session_id: sid, holder_instance_id: holder } }],
       ['missing details', { ...valid, details: null }],
-      ['non-base envelope', { ...valid, baseEnvelope: false }],
+      ['base envelope fallback', { ...valid, nativeDecode: false, baseEnvelope: true }],
+      ['missing native decode', { ...valid, nativeDecode: undefined }],
+      ['impostor native decode', { ...valid, nativeDecode: false }],
       ['counted refusal', { ...valid, outcome: { ...valid.outcome, counted: true } }],
       ['latched refusal', { ...valid, outcome: { ...valid.outcome, latched: true } }],
       ['uncalled resume', { ...valid, outcome: { ...valid.outcome, called: false } }],

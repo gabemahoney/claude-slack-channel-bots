@@ -1,10 +1,11 @@
 import * as sessionRefusalClassifier from '../src/ad-error-class.ts'
+import { classifyResumeFromError } from '../src/ad-error-class.ts'
 import * as installedAgentDirector from 'agent-director'
-import { errSessionInUse } from './test-helpers/agent-director-stub.ts'
 import { resumePreparationCauseOf } from '../src/ad-error-class.ts'
 import { RESUME_PREPARATION_CAUSES, resumeRefusal } from './test-helpers/agent-director-stub.ts'
 import { ErrRowChanged, ErrTemplateUnreadable } from '../src/agent-director-errors.ts'
 import { ErrDeliveryMissing, ErrDeliveryUnsupported, AgentDirectorError, ERR_SCHEMA_MIGRATION_REQUIRED_NAME, ERR_SCHEMA_MISMATCH_NAME, ERR_SPAWN_NOT_FOUND_NAME, ERR_STORE_OPEN_NAME, ERR_TMUX_KILL_FAILED_NAME, ERR_TMUX_SESSION_CONFLICT_NAME, ERR_TMUX_UNRESPONSIVE_NAME, ErrCallTimeout, ErrCwdNotADirectory, ErrCwdNotFound, ErrInstanceIdCollision, ErrInvalidFlags, ErrJsonlMissing, ErrJsonlNeverWritten, ErrNoSessionId, ErrSpawnNotFound, ErrSpawnNotInteractive, ErrSpawnNotPausable, ErrSpawnNotResumable, ErrTmuxCaptureFailed, ErrTmuxKillFailed, ErrTmuxNotAvailable, ErrTmuxSendKeys, ErrTmuxSessionConflict, ErrTmuxSessionCreate, ErrTmuxUnresponsive, ErrUnknownErrorName, PHASE1_ONLY_ERR_NAMES, STORE_OPEN_ERR_NAMES, ErrCantSend, ErrSessionInUse } from '../src/agent-director-errors.ts'
+import { errSessionInUse as nativeSessionInUse } from './test-helpers/agent-director-stub.ts'
 import { ErrInternal, ErrConfigMalformed, ErrSchemaMismatch } from 'agent-director'
 /**
  * ad-error-class.test.ts — the one classifier of agent-director errors
@@ -145,6 +146,13 @@ import { MAX_LOGGED_MESSAGE_LENGTH } from '../src/persona-connection-errors.ts'
 import { REDACTED_TOKEN_PLACEHOLDER } from '../src/slack-log-redaction.ts'
 import { errRelayFallenBack, CONFLICT_CASES, KILL_FAILED_DESCRIPTIONS, STUB_RESOLVE_DEFAULT_PATH, STUB_SURVIVOR_PIDS, STUB_WORKER_PID, STUB_TMUX_SESSION_ID, STUB_TMUX_SESSION_NAME, STUB_TMUX_SOCKET_PATH, UNUSABLE_NAME_FAULTS, errCallTimeout, errConfigMalformed, errCwdNotADirectory, errCwdNotFound, errGeneric, errInstanceIdCollision, errInternal, errInvalidFlags, errJsonlMissing, errJsonlNeverWritten, errNoSessionId, errSchemaMismatch, errSendKeysWhileRelayed, errSpawnNotFound, errSpawnNotInteractive, errSpawnNotInteractiveLeftover, errSpawnNotInteractiveNoLaunchStart, errSpawnNotPausable, errSpawnNotResumable, errSystemInstallDisappeared, errTmuxCaptureFailed, errTmuxKillFailed, NEW_ROW_ENDED_RETRY, errTmuxNotAvailable, errTmuxNotAvailableDifferentServer, errTmuxNotAvailableNewRowEnded, errTmuxSendKeys, errTmuxSessionConflict, errTmuxSessionCreate, errDeliveryMissing, errDeliveryUnsupported, errTmuxUnresponsive, errTmuxUnresponsiveAfterDuplicateSession, errTmuxUnresponsiveLaunchTimeout, errTmuxUnresponsiveNewRowEnded, errTmuxUnresponsiveStillStarting, errTmuxUnresponsiveStillStopping, errUnknownErrorName, errUnusableName, makeStubCallLog, makeStubClient, makeStubResolveSystemBinary, stubCallCount, type ConflictCase, type ConflictOptions, type StubResolveSystemBinaryOutcome, errCantSend } from './test-helpers/agent-director-stub.ts'
 import { AGENT_DELIVERY_VERSION, OLD_AD_VERSION, CODEX_BOTS_VERSION } from './test-helpers/agent-director-versions.ts'
+import {
+  errResumeFromMismatch,
+  errResumeNotResumable,
+  errResumeLookup,
+  errSourceSessionInUse,
+  RESUME_LOOKUP_ERRORS,
+} from './test-helpers/agent-director-stub.ts'
 import {
   BOT_TOKEN_PREFIX,
   LEAK_SENTINEL,
@@ -301,6 +309,62 @@ const ROWS: readonly Row[] = [
     AD_ERROR_CLASS_UNCLASSIFIED,
   ],
 ]
+
+describe('Resume From classifies the answer independently of ordinary recovery', () => {
+  const source = 'source-id'
+  const legacy = (details: unknown, name = 'ErrFutureRefusal') =>
+    new ErrUnknownErrorName(name, { err_name: name, err_description: 'legacy', err_details: details })
+  const native = (details: unknown) =>
+    new AgentDirectorError('resume', 'ErrFutureRefusal', 'native', details as Record<string, unknown>)
+
+  test('only a genuine AD error with its own nonempty Source marker is an Adoption Refusal', () => {
+    for (const wrap of [native, legacy]) {
+      expect(classifyResumeFromError(wrap({ resume_from: source }))).toBe('adoption-refusal')
+      for (const details of [undefined, null, 'bad', {}, Object.create({ resume_from: source }),
+        { resume_from: '' }, { resume_from: 7 }, { resume_from: null }, Object.assign([], { resume_from: source }),
+        { get resume_from() { throw new Error('unreadable') } }]) {
+        expect(classifyResumeFromError(wrap(details))).toBe('failed')
+      }
+    }
+    for (const value of [null, undefined, new AgentDirectorError('resume', CSCB_UNKNOWN_ERROR_NAME, 'bad reply'), 'lost reply', new Error('malformed response'),
+      { errName: 'ErrResumeFromMismatch', errDetails: { resume_from: source } },
+      { envelope: { err_details: { resume_from: source } } }]) {
+      expect(classifyResumeFromError(value)).toBe('unknown')
+    }
+  })
+
+  test('Source and Target can have the same name, including native session and transcript refusals', () => {
+    for (const [name] of RESUME_LOOKUP_ERRORS) {
+      expect(classifyResumeFromError(errResumeLookup(name, source))).toBe('adoption-refusal')
+      expect(classifyResumeFromError(errResumeLookup(name))).toBe('failed')
+    }
+    const marker = { resume_from: source }
+    for (const error of [
+      errResumeFromMismatch(source), errSourceSessionInUse(source), nativeSessionInUse(marker, 'unknown'),
+      errResumeNotResumable({ cause: 'covering_version_lacks_resume_from', provider: 'claude', ...marker }),
+      errResumeNotResumable({ cause: 'resume_from_changed', ...marker }),
+      errResumeNotResumable({ cause: 'resume_from_launch_not_gone', ...marker }),
+      new ErrInternal('resume', 'ErrInternal', 'source lookup failed', marker),
+    ]) expect(classifyResumeFromError(error)).toBe('adoption-refusal')
+    expect(classifyAdError(errSourceSessionInUse(source)).errorClass).toBe(AD_ERROR_CLASS_STATE)
+    for (const error of [
+      new installedAgentDirector.ErrResumeFromMismatch('resume', 'ErrResumeFromMismatch', 'unmarked'),
+      nativeSessionInUse(), errSpawnNotResumable(),
+      errResumeNotResumable({ cause: 'covering_version_unavailable', provider: 'claude' }),
+      errConfigMalformed(), errInvalidFlags('resume'), errTmuxSessionCreate(), errUnusableName(),
+      new ErrInternal('resume', 'ErrInternal', 'adapter unavailable', { cause: 'launch_adapter_unavailable' }),
+      legacy({}, 'ErrInternal'),
+    ]) expect(classifyResumeFromError(error)).toBe('failed')
+  })
+
+  test('a lost answer is unknown, including a detail-free internal error unless the name is unusable', () => {
+    for (const error of [errTmuxUnresponsive(), errInternal(), legacy(undefined, 'ErrInternal'),
+      errCallTimeout('resume'), new installedAgentDirector.ErrConsumerSignal('resume', 'SIGTERM')]) {
+      expect(classifyResumeFromError(error)).toBe('unknown')
+    }
+    expect(classifyAdError(errUnusableName()).errorClass).toBe(AD_ERROR_CLASS_UNUSABLE_NAME)
+  })
+})
 
 describe('classifyAdError: every row of the contract', () => {
   test.each(ROWS.map(([label, build, expected]) => [label, expected, build] as const))('%s is %s', (_label, expected, build) => {
@@ -2373,7 +2437,15 @@ describe('new native client errors adopt no policy', () => {
 })
 
 describe('b.rdy session-in-use compatibility decoder', () => {
-  /** Pin-upgrade canary: native and legacy forms retain the same policy. */
+  // Deliberately construct old base errors only in the compatibility test;
+  // ordinary client stubs must use the installed client's native constructor.
+  function errSessionInUse(details?: unknown, form: 'native' | 'base' | 'unknown' = 'native'): AgentDirectorError {
+    if (form !== 'base') return nativeSessionInUse(details, form)
+    const native = nativeSessionInUse(details)
+    return new AgentDirectorError('resume', 'ErrSessionInUse', native.errDescription, native.errDetails)
+  }
+
+  /** Pure canary also rejects local lookalikes when the native export exists. */
   function nativeSessionInUseCanary(namespace: object): boolean {
     const NativeError = Reflect.get(namespace, 'ErrSessionInUse')
     if (NativeError === undefined) return true
@@ -2398,7 +2470,19 @@ describe('b.rdy session-in-use compatibility decoder', () => {
     expect(nativeSessionInUseCanary({ ErrSessionInUse })).toBe(false)
   })
 
-  test.each(['base', 'unknown', 'native'] as const)('%s envelope recognises each live holder state without reading descriptions', form => {
+  test('native class identity survives renaming and reveals no holder or description in its classification', () => {
+    const error = errSessionInUse({ session_id: 'private-session', holder_instance_id: 'private-holder', holder_state: 'waiting' })
+    Object.assign(error, { errName: 'RenamedError', errDescription: 'private-provider-description' })
+    expect(sessionRefusalClassifier.sessionInUseDetailsOf(error)).toEqual({
+      session_id: 'private-session', holder_instance_id: 'private-holder', holder_state: 'waiting',
+    })
+    expect(classifyAdError(error)).toEqual({ errorClass: AD_ERROR_CLASS_STATE })
+    Object.defineProperty(error, 'errDetails', { get() { throw new Error('hostile native details') } })
+    expect(sessionRefusalClassifier.sessionInUseDetailsOf(error)).toBeUndefined()
+    expect(classifyAdError(error)).toEqual({ errorClass: AD_ERROR_CLASS_STATE })
+  })
+
+  test.each(['native', 'base', 'unknown'] as const)('%s envelope recognises each live holder state without reading descriptions', form => {
     for (const holder_state of ['pending', 'waiting', 'working', 'ask_user', 'check_permission']) {
       const details = { session_id: 'shared-conversation', holder_instance_id: 'cscb_holder', holder_state }
       const error = form === 'native' ? Object.assign(new ErrSessionInUse('resume', 'ErrSessionInUse', 'refused'), { errDetails: details }) : errSessionInUse(details, form)
@@ -2407,11 +2491,16 @@ describe('b.rdy session-in-use compatibility decoder', () => {
         expect(error).not.toBeInstanceOf(ErrSessionInUse)
       }
       const descriptionOwner = error instanceof ErrUnknownErrorName ? error.envelope as object : error
+      let descriptionReads = 0
       Object.defineProperty(descriptionOwner, form === 'unknown' ? 'err_description' : 'errDescription', {
-        get() { throw new Error('description is not a discriminator') },
+        get() {
+          descriptionReads++
+          throw new Error('description is not a discriminator')
+        },
       })
       expect(classifyAdError(error).errorClass).toBe(AD_ERROR_CLASS_STATE)
       expect(sessionRefusalClassifier.sessionInUseDetailsOf(error)).toEqual(details)
+      expect(descriptionReads).toBe(0)
     }
   })
 
@@ -2426,18 +2515,18 @@ describe('b.rdy session-in-use compatibility decoder', () => {
     { session_id: 's', holder_instance_id: false, holder_state: 'waiting' },
     ...['ended', 'missing', 'idle_screen', 'future-state'].map(holder_state => ({ session_id: 's', holder_instance_id: 'holder', holder_state })),
   ].map(details => ({ details })))('malformed details $details retain conservative fallback', ({ details }) => {
-    for (const form of ['base', 'unknown', 'native'] as const) {
-      const error = form === 'native' ? Object.assign(new ErrSessionInUse('resume', 'ErrSessionInUse', 'refused'), { errDetails: details }) : errSessionInUse(details, form)
+    for (const form of ['native', 'base', 'unknown'] as const) {
+      const error = errSessionInUse(details, form)
       expect(sessionRefusalClassifier.sessionInUseDetailsOf(error)).toBeUndefined()
-      expect(classifyAdError(error).errorClass).toBe(form === 'unknown' ? AD_ERROR_CLASS_UNAVAILABLE : AD_ERROR_CLASS_UNCLASSIFIED)
+      expect(classifyAdError(error).errorClass).toBe(form === 'native' ? AD_ERROR_CLASS_STATE : form === 'base' ? AD_ERROR_CLASS_UNCLASSIFIED : AD_ERROR_CLASS_UNAVAILABLE)
     }
   })
 
-  test('native session refusal requires the resume verb', () => {
+  test('only a resume refusal exposes the native session holder for retry', () => {
     const details = { session_id: 's', holder_instance_id: 'holder', holder_state: 'waiting' }
     const error = new ErrSessionInUse('spawn', 'ErrSessionInUse', 'refused', details)
     expect(sessionRefusalClassifier.sessionInUseDetailsOf(error)).toBeUndefined()
-    expect(classifyAdError(error).errorClass).toBe(AD_ERROR_CLASS_UNCLASSIFIED)
+    expect(classifyAdError(error).errorClass).toBe(AD_ERROR_CLASS_STATE)
   })
 
   test.each(['base', 'unknown'] as const)('%s envelope requires details even when the name matches', form => {
@@ -2456,7 +2545,7 @@ describe('b.rdy session-in-use compatibility decoder', () => {
   })
 
   test('forged objects, wrong verbs and renamed declared errors are not session refusals', () => {
-    const genuine = errSessionInUse()
+    const genuine = errSessionInUse(undefined, 'base')
     const renamed = errSpawnNotResumable(), unavailable = errCallTimeout('resume')
     for (const error of [renamed, unavailable]) {
       Object.assign(error, { errName: 'ErrSessionInUse', errDetails: genuine.errDetails })

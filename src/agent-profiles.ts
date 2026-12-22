@@ -63,6 +63,7 @@ export interface AgentProfile {
   userSkillsSubdir: string
   templateName: string
   deliverySettings: boolean
+  supportsHandoffRestart: boolean
   templates: readonly { name: string; delivery?: AgentDelivery }[]
   deliveryLaunchParams: (selection: AgentDeliverySelection) => AgentDeliveryLaunchParams
   templatePermissions: { allowReply: boolean; deny: readonly string[] }
@@ -118,6 +119,7 @@ export const CLAUDE_PROFILE = {
   userSkillsSubdir: '.claude/skills',
   templateName: 'slack-channel-bot',
   deliverySettings: true,
+  supportsHandoffRestart: true,
   templates: [
     { name: AGENT_DELIVERY_TEMPLATE_NAMES.busy_send, delivery: 'busy_send' },
     { name: AGENT_DELIVERY_TEMPLATE_NAMES.typed, delivery: 'typed' },
@@ -173,6 +175,7 @@ export const CODEX_PROFILE = {
   userSkillsSubdir: '.agents/skills',
   templateName: 'slack-channel-bot-codex',
   deliverySettings: false,
+  supportsHandoffRestart: false,
   templates: [{ name: 'slack-channel-bot-codex' }],
   deliveryLaunchParams(_selection: AgentDeliverySelection): AgentDeliveryLaunchParams {
     return { template: this.templateName }

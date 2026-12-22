@@ -1466,19 +1466,13 @@ t19_refusal_row_snapshot() {
     ' <<<"${row}" || fail "refusal snapshot: could not project $1"
 }
 
-# b.rdy: real candidate AD refusal through the unchanged published client.
-# This supplements the ordinary installed-provider gates. The runtime overlay
-# normally also overlays the client; the isolated package copy below deliberately
-# resolves the published client, so a new native constructor cannot hide a
-# compatibility decoder defect. No source bytes are changed in that copy.
+# Exercise the published client's native refusal in both ordinary and candidate
+# runtime modes. The isolated package excludes any private candidate dependency
+# and resolves the normally installed published client from the repo instead.
 t19_session_in_use() {
     local step='session-in-use pinned-client pairing' sid holder_sid before after holder_before pinned out proof old_life
     require_ci_image "${step}"
     require_scenario_home "${step}"
-    if ! jq -e '.candidate_overlay == true' "${SCENARIO_INSTALLED_AD_RECORD}" >/dev/null; then
-        echo "${TEST_NAME}: ${step}: NOT RUN (requires candidate AD; ordinary installed-provider cases unchanged)"
-        return
-    fi
     t19_config_for_next_start true R S
     t19_start_and_wait 2
     wait_until "${ROW_WAIT_S}" "${step}: target never reported" t19_row_is "${R_ID}" waiting
@@ -1523,7 +1517,7 @@ t19_session_in_use() {
     cat "${out}"
     proof="$(sed -n 's/^DRIVER: SESSION_IN_USE_PROOF //p' "${out}")"
     jq -e --arg sid "${sid}" --arg holder "${S_ID}" '
-      .calls == 1 and .baseEnvelope == true and
+      .calls == 1 and .nativeDecode == true and .baseEnvelope == false and
       .details == {session_id:$sid, holder_instance_id:$holder, holder_state:"waiting"} and
       .outcome.called == true and .outcome.counted == false and .outcome.latched == false and
       .outcome.result.action == "retrying" and .outcome.error.name == "ErrSessionInUse" and .outcome.error.errorClass == "STATE"
@@ -1551,7 +1545,7 @@ t19_session_in_use() {
     [[ "$(t19_cscb_count_since "${MARK_TIME}" spawn)" == 0 ]] || fail "${step}: retry spawned a replacement"
     t19_end_life R "${step}: resumed target cleanup"
     t19_end_life S "${step}: holder cleanup"
-    echo "${TEST_NAME}: ${step}: PASS (SELECTIVE/non-gate)"
+    echo "${TEST_NAME}: ${step}: PASS (native pinned-client refusal)"
 }
 
 t19_harness_check

@@ -2554,7 +2554,7 @@ describe('image preparation: the run\'s images and tags', () => {
     const recipe = "docker/Dockerfile.test.base"
     if (realpathSync.native(recipe) !== resolve(recipe)) process.exit(1)
     const pins = readCheckedText(recipe, 1024 * 1024).split("\n").filter(line => /^\s*ARG\s+AD_VERSION(?:=|\s|$)/i.test(line))
-    if (pins.length !== 1 || !/^ARG AD_VERSION=\d+\.\d+\.\d+$/.test(pins[0])) process.exit(1)
+    if (pins.length !== 1 || !/^ARG AD_VERSION=(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$/.test(pins[0])) process.exit(1)
     process.stdout.write(pins[0].split("=")[1])
   ' 2>/dev/null)" || AD_VERSION=""`
         const current = moved.flatMap(line => line === historicalPin ? checkedPin.split('\n')

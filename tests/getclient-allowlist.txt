@@ -43,6 +43,7 @@ src/outage-state.ts | OutageStateDeps | /** Return the singleton AD Client. Same
 src/outage-state.ts | OutageStateDeps | getClient(): Client  # OutageStateDeps interface property declaration — type-surface, not a call
 src/outage-state.ts | outageClientFor | return options?.client ?? deps.deliveryScope?.current(key)?.client ?? deps.getClient()  # wrapper's shared effective-client selector — same sanctioned single entry point
 src/server.ts | _buildIsSessionAliveAdapter | const client = getClient()  # isSessionAliveAdapter tick-path bare getClient() — sanctioned tick-path exception
+src/server.ts | fetch | getBinaryVersion: () => getClient().binaryVersion,  # handoff feature-floor check reads the cached client version with no AD call (t2.urd.4y.3k)
 src/agent-director-template.ts | prodDeps | getClient: () => getClient(),  # production-deps factory wiring: getClient hook returns the singleton getClient()
 src/agent-director-template.ts | installSlackChannelBotTemplate | const client = d.getClient() as {  # startup-fatal makeTemplate install: const client = d.getClient()
 src/session-manager.ts | reconcileOrphans | const client = getClient()  # reconcileOrphans start sweep (its rows have no single-persona attribution)

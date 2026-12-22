@@ -2,8 +2,10 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { AGENT_DELIVERY_VERSION, PRE_AGENT_DELIVERY_AD_VERSION } from './test-helpers/agent-director-versions.ts'
-import { CI_AD_CLIENT_VERSION } from './test-helpers/ci-agent-director-versions.ts'
+import {
+  AGENT_DELIVERY_RC_VERSION, AGENT_DELIVERY_VERSION, BUSY_SEND_AD_CANDIDATE_VERSION, PRE_AGENT_DELIVERY_AD_VERSION,
+} from './test-helpers/agent-director-versions.ts'
+import { CI_AD_CLIENT_VERSION, CI_AD_RUNTIME_VERSION } from './test-helpers/ci-agent-director-versions.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
 
@@ -216,6 +218,10 @@ describe('AD gate filter setup adapter', () => {
     [`${FLOOR_PARTS[0]}.${FLOOR_PARTS[1] - 10}.999`, false],
     [`${FLOOR_PARTS[0]}.${FLOOR_PARTS[1]}.1`, true],
     [`${Number.MAX_SAFE_INTEGER}.0.0`, true],
+    // A published X.Y.Z-rc.N counts as its release X.Y.Z, as CSCB's feature gates do.
+    [CI_AD_RUNTIME_VERSION, true], [AGENT_DELIVERY_RC_VERSION, true],
+    [`${AGENT_DELIVERY_VERSION}-rc.0`, true], [`${LATER_MINOR}-rc.12`, true],
+    [`${PRE_AGENT_DELIVERY_AD_VERSION}-rc.1`, false],
   ] as const)('delivery capability compares %s numerically: %s', async (version, expected) => {
     const { filterRequiresDelivery } = await import(join(TEMPLATE, 'filter-setup.ts'))
     expect(filterRequiresDelivery(version)).toBe(expected)
@@ -223,17 +229,34 @@ describe('AD gate filter setup adapter', () => {
 
   test.each([
     '', 'private-version-detail', ` ${AGENT_DELIVERY_VERSION}`, `${AGENT_DELIVERY_VERSION}\n`,
-    `v${AGENT_DELIVERY_VERSION}`, `${AGENT_DELIVERY_VERSION}-rc.1`, `${AGENT_DELIVERY_VERSION}+build`,
+    `v${AGENT_DELIVERY_VERSION}`, `${AGENT_DELIVERY_VERSION}+build`,
     `0${AGENT_DELIVERY_VERSION}`, `${FLOOR_PARTS[0]}.0${FLOOR_PARTS[1]}.0`,
     `${FLOOR_PARTS[0]}.${FLOOR_PARTS[1]}.00`, `${FLOOR_PARTS[0]}.${FLOOR_PARTS[1]}`,
     `${Number.MAX_SAFE_INTEGER + 1}.0.0`, `0.${Number.MAX_SAFE_INTEGER + 1}.0`,
     `0.0.${Number.MAX_SAFE_INTEGER + 1}`,
+    // Unapproved prereleases and build suffixes: only a published -rc.N passes.
+    `${AGENT_DELIVERY_VERSION}-beta.1`, BUSY_SEND_AD_CANDIDATE_VERSION, `${AGENT_DELIVERY_VERSION}-rc`,
+    `${AGENT_DELIVERY_VERSION}-RC.1`, `${AGENT_DELIVERY_VERSION}-rc.01`, `${AGENT_DELIVERY_RC_VERSION}.1`,
+    `${CI_AD_RUNTIME_VERSION}+build.5`, `${CI_AD_RUNTIME_VERSION}\n`,
   ])('invalid version %j is refused before either launch path', async version => {
     const { filterRequiresDelivery } = await import(join(TEMPLATE, 'filter-setup.ts'))
-    expect(() => filterRequiresDelivery(version)).toThrow('filter setup: candidate binary version must be plain X.Y.Z')
+    expect(() => filterRequiresDelivery(version)).toThrow('filter setup: candidate binary version must be X.Y.Z or X.Y.Z-rc.N')
     const f = fixture({ version })
-    expect(spawnThroughAdapter(f)).toEqual({ok:false, message:'filter setup: candidate binary version must be plain X.Y.Z'})
+    expect(spawnThroughAdapter(f)).toEqual({ok:false, message:'filter setup: candidate binary version must be X.Y.Z or X.Y.Z-rc.N'})
     expect(events(f)).toEqual([{kind:'create'}, {kind:'close'}])
+  })
+
+  test("the filter's version pattern is ad-client-check.sh's VERSION_RE, with no pinned rc named", async () => {
+    const { AD_RELEASE_VERSION_SOURCE } = await import(join(TEMPLATE, 'filter-setup.ts'))
+    const check = readFileSync(resolve(import.meta.dir, '../docker/ad-client-check.sh'), 'utf8')
+    expect(/^VERSION_RE='([^']+)'$/m.exec(check)?.[1]).toBe(AD_RELEASE_VERSION_SOURCE)
+    expect(readFileSync(join(TEMPLATE, 'filter-setup.ts'), 'utf8')).not.toContain(CI_AD_RUNTIME_VERSION)
+  })
+
+  test('modern spawn takes the pinned rc candidate with delivery', () => {
+    const f = fixture({ version: CI_AD_RUNTIME_VERSION })
+    expect(spawnThroughAdapter(f)).toEqual({ok:true, result:{instance_id:'filter-row'}})
+    expect(events(f)).toEqual([{kind:'create'}, {kind:'binary', argv:expectedArgv(f)}, {kind:'close'}])
   })
 
   test.each([false, true])('modern spawn uses the resolved absolute binary once (old serializer: %s)', oldClient => {

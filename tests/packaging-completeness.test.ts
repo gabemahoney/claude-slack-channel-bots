@@ -85,7 +85,8 @@
  * The texts the debugging skill quotes from `src/` builders (the
  * `set_channel_delivery` refusals and failed-write texts, the store's lines,
  * the stored-choice `reload-record-write-failed` line, and the switch's and
- * the recorded change's preview lines) are rendered by their builders with
+ * the recorded change's preview lines, handoff outcomes, binding writes
+ * and retirement recovery) are rendered by their builders with
  * the skill's placeholders and must appear in the section that quotes them.
  * Importing those builders makes this suite touch config, credentials and
  * reload surfaces (tests/secrecy-audit.test.ts), so each rendered text goes
@@ -168,7 +169,29 @@ import {
   NO_STORED_CHOICE,
   type PersonaDiagnosticClass,
 } from '../src/persona-diagnostics.ts'
-import { RELOAD_DIAGNOSTIC_CLASSES, RELOAD_RECORD_WRITE_FAILED } from '../src/reload.ts'
+import {
+  RELOAD_DIAGNOSTIC_CLASSES,
+  RELOAD_RECORD_WRITE_FAILED,
+  reloadRetiredKeysPutBackClause,
+  reloadRetiredKeysPutBackFailedClause,
+} from '../src/reload.ts'
+import type { HandoffNotAppliedReason } from '../src/handoff-binding.ts'
+import { handoffNotAppliedLine } from '../src/handoff-outcome.ts'
+import {
+  HANDOFF_REMOVALS_HELD,
+  RETIRED_KEYS_LOG_PREFIX,
+  retiredKeysCannotDiscardHandoffsAtStartLine,
+  retiredKeysCannotPutHandoffLine,
+  retiredKeysCannotRecordLine,
+  retiredKeysCannotRemoveHandoffLine,
+  retiredKeysCannotRestoreEmptyLine,
+  retiredKeysCannotRestoreLine,
+  retiredKeysCarriedSuffix,
+  retiredKeysHandoffsCarriedLine,
+  retiredKeysRestoredEmptyRemovedLine,
+  retiredKeysRestoredEmptyWrittenLine,
+  retiredKeysRestoredLine,
+} from '../src/retired-keys.ts'
 import { REACTION_DROPPED, REACTION_LOGGED_DROP_REASONS, REACTION_RECEIVED } from '../src/reaction-intake-diagnostics.ts'
 import { REACTION_MESSAGE_UNKNOWN, REACTION_WITHDRAWN } from '../src/reaction-preparation-diagnostics.ts'
 import { REACTION_HANDOFF_FAILED } from '../src/react-handoff.ts'
@@ -201,6 +224,7 @@ import { HostSafetyError, hostSafeChildEnv, resolveToolDir } from './test-helper
 import { AD_FIXTURE_NEWER_VERSION, AD_FIXTURE_OTHER_VERSION, OLD_AD_VERSION, PHASE1_RC_VERSION } from './test-helpers/agent-director-versions.ts'
 import { CI_AD_CLIENT_VERSION } from './test-helpers/ci-agent-director-versions.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
+import { handoffBindingFor } from './test-helpers/retired-keys.ts'
 import { deliveryResultSamples, sharedChannelPath, SHARED_CHANNEL_IDS } from './test-helpers/shared-channels.ts'
 import { THREAD_PERSONAS, THREAD_CHANNELS, THREAD_ROOTS, threadPath } from './test-helpers/thread-memory.ts'
 import { renderPersonaRef } from '../src/persona-identity.ts'
@@ -418,6 +442,13 @@ function packProbe(): PackProbe {
   return sharedProbe
 }
 
+/** Check captured diagnostics before a failure can print them. */
+function packedFiles(probe: PackProbe): string[] {
+  assertNoLeak(probe, 'npm pack')
+  if (probe.kind === 'error') throw new Error(probe.message)
+  return probe.kind === 'ok' ? probe.files : []
+}
+
 /** Every runtime src/*.ts file the repo would need to ship (tests excluded). */
 function runtimeSrcFiles(): string[] {
   return readdirSync(resolve(REPO_ROOT, 'src'))
@@ -428,6 +459,20 @@ function runtimeSrcFiles(): string[] {
 
 describe('npm pack ships every runtime src file', () => {
   const probe = packProbe()
+  // These modules must ship even if a file disappears from the source inventory.
+  const required = [
+    'src/channel-delivery-attempt.ts',
+    'src/file-upload-observation.ts',
+    'src/handoff-binding.ts',
+    'src/handoff-outcome.ts',
+    'src/thread-memory.ts',
+    'src/own-post.ts',
+    'src/own-post-joins.ts',
+    'src/own-post-lookup.ts',
+    'src/resume-blockers.ts',
+    'src/running-agent.ts',
+    'src/mcp-delivery-state.ts',
+  ]
 
   // Skip ONLY when the npm toolchain is absent. With npm present, a pack or
   // parse failure is surfaced as a hard failure below — a skip must never hide
@@ -438,23 +483,13 @@ describe('npm pack ships every runtime src file', () => {
     // are covered as a special case, along with any future new src file.
     'the packed file set is a superset of the repo runtime src/*.ts files',
     () => {
-      if (probe.kind === 'error') throw new Error(probe.message)
-      const packedSet = new Set(probe.kind === 'ok' ? probe.files : [])
-      const missing = runtimeSrcFiles().filter((rel) => !packedSet.has(rel))
-      expect(missing).toEqual([])
+      const packedSet = new Set(packedFiles(probe))
+      expect(required.filter((rel) => !packedSet.has(rel))).toEqual([])
+      expect(runtimeSrcFiles().filter((rel) => !packedSet.has(rel))).toEqual([])
     },
   )
 
-  test.each([
-    'src/channel-delivery-attempt.ts',
-    'src/file-upload-observation.ts',
-    'src/thread-memory.ts',
-    'src/own-post.ts',
-    'src/own-post-joins.ts',
-    'src/own-post-lookup.ts',
-    'src/running-agent.ts',
-    'src/mcp-delivery-state.ts',
-  ])('%s is inventoried, included, and an explicit exclusion fails coverage', path => {
+  test.each(required)('%s is inventoried, included, and an explicit exclusion fails coverage', path => {
     const files = readPkg().files ?? []
     expect(runtimeSrcFiles()).toContain(path)
     expect(filesCover(files, path)).toBe(true)
@@ -532,8 +567,7 @@ describe('the debugging skill ships in the package', () => {
   test.skipIf(probe.kind === 'skip')(
     `the npm pack file list includes ${SKILL_REL}`,
     () => {
-      if (probe.kind === 'error') throw new Error(probe.message)
-      expect(probe.kind === 'ok' ? probe.files : []).toContain(SKILL_REL)
+      expect(packedFiles(probe)).toContain(SKILL_REL)
     },
   )
 
@@ -557,8 +591,7 @@ describe('the debugging skill ships in the package', () => {
 describe('scheduler lanes stay development-only', () => {
   const probe = packProbe()
   test.skipIf(probe.kind === 'skip')('npm pack excludes the scheduler kit', () => {
-    if (probe.kind === 'error') throw new Error(probe.message)
-    expect(probe.kind === 'ok' ? probe.files.filter(path => path.startsWith('scripts/sched-lanes/')) : []).toEqual([])
+    expect(packedFiles(probe).filter(path => path.startsWith('scripts/sched-lanes/'))).toEqual([])
   })
   test('the package files allow-list excludes the driver and entries', () => {
     for (const path of ['sched-lanes.ts', 'template/entry-lane.sh', 'template/entry-heavy.sh', 'collab1-part.ts', 'collab1-remote.ts']) {
@@ -582,8 +615,7 @@ describe('the credentials script ships in the package', () => {
   test.skipIf(probe.kind === 'skip')(
     `the npm pack file list includes ${CREDENTIALS_SCRIPT_REL}`,
     () => {
-      if (probe.kind === 'error') throw new Error(probe.message)
-      expect(probe.kind === 'ok' ? probe.files : []).toContain(CREDENTIALS_SCRIPT_REL)
+      expect(packedFiles(probe)).toContain(CREDENTIALS_SCRIPT_REL)
     },
   )
 
@@ -1180,6 +1212,30 @@ const SAMPLE_KEY = 'ops_bot'
 const SAMPLE_CHANNEL = 'C0123456789'
 const SAMPLE_VALUE = 'often'
 
+const HANDOFF_HEADING = '## Handoff Binding'
+const HANDOFF_WRITES = '### Handoff writes in `server.log`'
+const RETIREMENT_RECOVERY = '### Retirement recovery'
+const QUOTED_PATH = JSON.stringify(PATH)
+
+/** The skill shows one outcome template and quotes its possible endings in a table. */
+function handoffQuote(reason: HandoffNotAppliedReason): { template: string; ending: string } {
+  const binding = handoffBindingFor('docs', 0)
+  const line = handoffNotAppliedLine(SAMPLE_KEY, binding, reason, reason === 'past-window' ? binding.windowMs : 0)
+  assertNoLeak(line)
+  const [lead, ending, extra] = line.split(' — ')
+  if (!lead || !ending || extra !== undefined) throw new Error('Expected one handoff outcome and one reason')
+  return {
+    template: lead.replace(SAMPLE_KEY, KEY).replace(binding.requestId, '<id>').replace(binding.fromAgent, '<agent id>') + ' — <reason>',
+    ending: ending.replace(String(binding.windowMs), '<N>'),
+  }
+}
+
+/** The table quotes the common prefix and the held-removal suffix separately. */
+function storeQuote(line: string): string {
+  assertNoLeak(line)
+  return line.replace(`${RETIRED_KEYS_LOG_PREFIX} `, '').replace(HANDOFF_REMOVALS_HELD, '').replace(SAMPLE_KEY, KEY)
+}
+
 /** The text after the persona reference (`"<name>" (key=<key>): `) of a rendered tool error. */
 function afterRef(rendered: string): string {
   const ref = `(key=${KEY}): `
@@ -1247,6 +1303,29 @@ function modeSwitchTemplate(mode: ChannelMode): string {
  * never at collection.
  */
 const QUOTED_TEXTS: [label: string, where: HeadingMatch, render: () => string][] = [
+  ['the handoff outcome template', HANDOFF_HEADING, () => handoffQuote('persona-state-torn-down').template],
+  ...(['key-not-configured-at-start', 'persona-state-torn-down', 'past-window'] as const).map(
+    (reason): [string, HeadingMatch, () => string] => [`the ${reason} outcome`, HANDOFF_HEADING, () => handoffQuote(reason).ending],
+  ),
+  ['the binding write prefix', HANDOFF_WRITES, () => RETIRED_KEYS_LOG_PREFIX],
+  ['the held removal suffix', HANDOFF_WRITES, () => HANDOFF_REMOVALS_HELD],
+  ['a refused handoff', HANDOFF_WRITES, () => storeQuote(retiredKeysCannotPutHandoffLine(SAMPLE_KEY, QUOTED_PATH, '<detail>'))],
+  ['a failed removal', HANDOFF_WRITES, () => storeQuote(retiredKeysCannotRemoveHandoffLine(SAMPLE_KEY, QUOTED_PATH, '<detail>'))],
+  ['a failed startup discard', HANDOFF_WRITES, () => storeQuote(retiredKeysCannotDiscardHandoffsAtStartLine(QUOTED_PATH, '<detail>'))],
+  ['a failed retirement with a discard', HANDOFF_WRITES, () => storeQuote(retiredKeysCannotRecordLine(
+    '<keys>', QUOTED_PATH, '<detail>', [], [{ key: SAMPLE_KEY, binding: handoffBindingFor('docs', 0), at: 0, reason: 'persona-state-torn-down' }],
+  ))],
+  ['a binding write carrying held changes', HANDOFF_WRITES, () =>
+    storeQuote(retiredKeysHandoffsCarriedLine(QUOTED_PATH, retiredKeysCarriedSuffix([SAMPLE_KEY])))],
+  ['a retirement restore', RETIREMENT_RECOVERY, () => storeQuote(retiredKeysRestoredLine(QUOTED_PATH))],
+  ['a failed retirement restore', RETIREMENT_RECOVERY, () => storeQuote(retiredKeysCannotRestoreLine(QUOTED_PATH, '<detail>'))],
+  ['the reload restore clause', RETIREMENT_RECOVERY, () => reloadRetiredKeysPutBackClause(PATH).replace(/^; /, '')],
+  ['the failed reload restore clause', RETIREMENT_RECOVERY, () => reloadRetiredKeysPutBackFailedClause(PATH).replace(/^; /, '')],
+  ['an empty record removed', RETIREMENT_RECOVERY, () => storeQuote(retiredKeysRestoredEmptyRemovedLine(QUOTED_PATH))],
+  ['the directory sync warning after removal', RETIREMENT_RECOVERY, () =>
+    storeQuote(retiredKeysRestoredEmptyRemovedLine(QUOTED_PATH, '<errno>')).replace(storeQuote(retiredKeysRestoredEmptyRemovedLine(QUOTED_PATH)) + ', ', '')],
+  ['an empty record rewritten', RETIREMENT_RECOVERY, () => storeQuote(retiredKeysRestoredEmptyWrittenLine(QUOTED_PATH, '<errno>')).replace(/^.*?: /, '')],
+  ['a failed empty restore', RETIREMENT_RECOVERY, () => storeQuote(retiredKeysCannotRestoreEmptyLine(QUOTED_PATH, '<errno>', '<detail>'))],
 [
     `the ${PERSONA_OPEN_CHANNEL} line`,
     classHeading(PERSONA_OPEN_CHANNEL),
@@ -1446,8 +1525,9 @@ describe("the debugging skill's quoted texts are their builders' renderings", ()
     expect(quotes(requiredSection(debugSkill(), where, SKILL_REL), rendered)).toBe(true)
   })
 
-  test.each(QUOTED_TEXTS)('self-check: %s with one word changed where its section quotes it is no longer found', (_label, where, render) => {
+  test.each(QUOTED_TEXTS)('self-check: %s with one word changed where its section quotes it is no longer found', (label, where, render) => {
     const rendered = render()
+    assertNoLeak(rendered, label)
     expect(rendered.trim()).not.toBe('')
     const word = rendered.match(/[A-Za-z]{3,}/)?.[0]
     if (word === undefined) throw new Error(`the rendering "${rendered}" has no word to change`)
@@ -1633,7 +1713,7 @@ const AD_PACKAGE = 'agent-director'
  *     file, link, tarball, git or URL source);
  *   - `no-range`: it is the bare version text — no range operator (`^`, `~`,
  *     `>=`, `=`), `v` prefix, wildcard, x-range, space or `||` alternation;
- *   - `no-pre-release`: no `-<pre-release>` suffix;
+ *   - `no-pre-release`: no unapproved `-<pre-release>` suffix;
  *   - `no-build-metadata`: no `+<build>` suffix;
  *   - `equals-client-pin`: the version is the approved client pin.
  */
@@ -1643,7 +1723,7 @@ type PinVerdict = { ok: true } | { ok: false; broken: PinRule }
 
 /**
  * pin check: whether `spec` is one exact version equal to the approved client pin,
- * with no range operator, pre-release suffix or build metadata; otherwise the
+ * with no range operator, unapproved prerelease suffix or build metadata; otherwise the
  * first {@link PinRule} it breaks.
  */
 function clientPinVerdict(spec: string): PinVerdict {
@@ -1653,7 +1733,7 @@ function clientPinVerdict(spec: string): PinVerdict {
   }
   const bare = parsed.build.length > 0 ? `${parsed.version}+${parsed.build.join('.')}` : parsed.version
   if (spec !== bare) return { ok: false, broken: 'no-range' }
-  if (parsed.prerelease.length > 0) return { ok: false, broken: 'no-pre-release' }
+  if (parsed.prerelease.length > 0 && parsed.version !== CI_AD_CLIENT_VERSION) return { ok: false, broken: 'no-pre-release' }
   if (parsed.build.length > 0) return { ok: false, broken: 'no-build-metadata' }
   if (parsed.version !== CI_AD_CLIENT_VERSION) return { ok: false, broken: 'equals-client-pin' }
   return { ok: true }

@@ -70,9 +70,9 @@ build is a one-time per-host cost per version tag. `/ci` builds no
 not build the base: it stops (exit 2) and asks for one `/ci` run when the base
 is missing.
 
-The images run agent-director `0.21.2` (identity in the base release pin block), pinned in
+The images run agent-director `0.22.0-rc.3` (identity in the base release pin block), pinned in
 `docker/Dockerfile.test.base` by `AD_VERSION` and `AD_COMMIT`. The npm client
-is independently pinned by `AD_CLIENT_VERSION` to `0.21.2`, matching CSCB's
+is independently pinned by `AD_CLIENT_VERSION` to `0.22.0-rc.3`, matching CSCB's
 exact package and lockfile dependency.
 
 These pins are independent of the [host CLI checks](../docs/agent-director.md#checking-your-agent-director-install).
@@ -442,13 +442,13 @@ Every path is readable by every user, `testuser` included, except the global cli
 
 | Path | What it is |
 |---|---|
-| `/opt/agent-director/bin/agent-director` | The current release's binary (agent-director `0.21.2`, commit `AD_COMMIT`), the image's default agent-director. Its directory holds nothing else and is first on the default `PATH` (`/opt/agent-director/bin:/usr/local/sbin:/usr/local/bin:…`). An fmk script (test-0, and every script whose name carries `-fmk-`) drops this directory from its `PATH` and installs its selected runtime into its own HOME; bun stays available. `/usr/local/bin` holds no agent-director. In the live image the runner's staged binary takes this path (see [The live image's agent-director](#the-live-images-agent-director)), and `docker/live/`'s scripts put this directory first on their `PATH` |
+| `/opt/agent-director/bin/agent-director` | The current release's binary (agent-director `0.22.0-rc.3`, commit `AD_COMMIT`), the image's default agent-director. Its directory holds nothing else and is first on the default `PATH` (`/opt/agent-director/bin:/usr/local/sbin:/usr/local/bin:…`). An fmk script (test-0, and every script whose name carries `-fmk-`) drops this directory from its `PATH` and installs its selected runtime into its own HOME; bun stays available. `/usr/local/bin` holds no agent-director. In the live image the runner's staged binary takes this path (see [The live image's agent-director](#the-live-images-agent-director)), and `docker/live/`'s scripts put this directory first on their `PATH` |
 | `/opt/agent-director/admin/agent-director-admin` | The release's operator tool (`delete`, `kill-finished`), from the same install. It and its directory are mode 0755, so a scenario harness running as `testuser` can run it by this path; `install.sh --binary` takes it as `--admin-binary`, as the fmk harness's install does (`install_ad_release` in `tests/integration/lib/scenario.sh`). Never on `PATH`: the build fails if `command -v agent-director-admin` finds one |
-| `/opt/agent-director/install/install.sh` | The runtime release's install script (mode 0755), from agent-director's source tree at `v0.21.2`, checked against `AD_INSTALL_SH_SHA256`. Off `PATH`; its directory holds nothing else |
-| `/opt/agent-director/client/agent-director-0.21.2.tgz` | The independently pinned TypeScript client tarball (`AD_CLIENT_VERSION`), from npm, checked against `AD_CLIENT_TGZ_SHA256` |
+| `/opt/agent-director/install/install.sh` | The runtime release's install script (mode 0755), from agent-director's source tree at `v0.22.0-rc.3`, checked against `AD_INSTALL_SH_SHA256`. Off `PATH`; its directory holds nothing else |
+| `/opt/agent-director/client/agent-director-0.22.0-rc.3.tgz` | The independently pinned TypeScript client tarball (`AD_CLIENT_VERSION`), from npm, checked against `AD_CLIENT_TGZ_SHA256` |
 | `/opt/agent-director/client/release.json` | Runtime provenance: `version`, `commit`, `binary_sha256`, `admin_sha256`, `installer_sha256`; independent client provenance: `client_version`, `client_tarball` (the path above), `client_tarball_sha256` |
 | `/opt/agent-director/check/ad-client-check.sh` | The client-under-test check (`docker/ad-client-check.sh`, mode 0755; `ci-live/lib/ad-client-check.ts` exports the path as `AD_CLIENT_CHECK`). Off `PATH`, outside the binary's directory. See [The client under test](#the-client-under-test) |
-| `/root/.bun/install/global/node_modules/agent-director` | The global agent-director client: installed with `bun add -g --ignore-scripts agent-director@0.21.2` from npm at `AD_CLIENT_VERSION` (it has no dependencies), then checked against the current runtime with `ad-client-check.sh --client`. Root-only (`/root` is 0700): this base build and `docker/Dockerfile.live` read it, both as root; `testuser` cannot |
+| `/root/.bun/install/global/node_modules/agent-director` | The global agent-director client: installed with `bun add -g --ignore-scripts agent-director@0.22.0-rc.3` from npm at `AD_CLIENT_VERSION` (it has no dependencies), then checked against the current runtime with `ad-client-check.sh --client`. Root-only (`/root` is 0700): this base build and `docker/Dockerfile.live` read it, both as root; `testuser` cannot |
 | `/opt/agent-director-0.17.0/` | Separate legacy displayed-state fixture: `bin/agent-director`, `admin/agent-director-admin`, `install/install.sh` and `release.json`. All off `PATH`. Its record holds `version`, `commit`, `binary_sha256`, `admin_sha256` and `installer_sha256`; no separate npm client. Test 43 installs it only into a fresh scenario HOME/store/socket |
 | `/opt/agent-director-0.10.0/bin/agent-director` | agent-director 0.10.0's binary, off `PATH` |
 | `/opt/agent-director-0.10.0/agent-director-0.10.0.tgz` | The published agent-director 0.10.0 client, from npm |
@@ -529,9 +529,12 @@ release record in [What the base holds](#what-the-base-holds)):
 
 1. **tarball**: the npm client tarball has `release.json`'s pinned SHA-256;
 2. **version**: the client's package version is `release.json`'s
-   `client_version`; both it and the runtime `version` must be plain
-   `major.minor.patch` releases (no pre-release). With `--package`, the
-   package's `agent-director` dependency is exactly that version. Its three runtime-floor exports from `src/ad-version-gate.ts` are read
+   `client_version`; both it and the runtime `version` must be exact
+   `X.Y.Z` or strict `X.Y.Z-rc.N` releases. Only a record with boolean
+   `candidate_overlay: true` may carry another prerelease or build suffix and
+   skips the `--package` pin; a string `"true"` is no overlay. With
+   `--package`, the package's `agent-director` dependency is exactly that
+   version. Its three runtime-floor exports from `src/ad-version-gate.ts` are read
    in ordinary and candidate modes: `PHASE1_FLOOR_VERSION` (0.12.0),
    `AGENT_DELIVERY_FLOOR_VERSION` (0.19.0) and `CODEX_BOTS_FLOOR_VERSION` (0.20.0);
    a missing or malformed export fails;
@@ -618,7 +621,10 @@ Each fmk release install verifies the image binary's version, commit and
 SHA-256, checks the admin and installer hashes, and verifies the installed
 binary and admin again. `check_ad_runtime` prints passing observations and
 retains them in `SCENARIO_ROOT/ad-runtime.jsonl`; a missing or malformed input
-fails setup, and an identity mismatch is a rejection. Tests 42 and 43 also
+fails setup, and an identity mismatch is a rejection. The release record's
+`version` must be an exact `X.Y.Z` or strict `X.Y.Z-rc.N` release, the same
+form `ad-client-check.sh` accepts at build time; only a record with boolean
+`candidate_overlay: true` may carry another prerelease or build suffix. Tests 42 and 43 also
 verify that the default image runtime remains current; see
 [version-specific displayed-state coverage](../tests/README.md#version-specific-displayed-state-coverage-biy3).
 
@@ -722,7 +728,7 @@ even with a cached base, for full, selective, injected and candidate runs. It ve
 the GitHub release by tag `v<AD_VERSION>` and npm's
 `agent-director/<AD_CLIENT_VERSION>` version metadata. The GitHub release must
 be non-draft and have the exact tag; its `prerelease` flag may be either `true`
-or `false`. Release `v0.21.2` is published as a GitHub prerelease.
+or `false`. Release `v0.22.0-rc.3` is published as a GitHub prerelease.
 The npm dist-tag does not matter, and a newer
 AD release does not invalidate a published pin. The check
 peels the release tag to `AD_COMMIT`, compares the binary/admin asset digests,
@@ -835,8 +841,8 @@ relays the diagnostic verbatim and leaves recovery to the operator.
 ## When to bump the base image version
 
 Use `cscb-ci-base:v21` for the combined base with the verified native
-release. We skipped v19 without building or publishing it. Never reuse a
-tag for different bytes.
+release. The Codex branch skipped v19 without building or publishing it.
+Never reuse a tag for different bytes.
 
 The v16 base used Codex 0.159.2. Two different v17 images added either
 Codex 0.166.0 or pinned Bun 1.4.4. One v18 build included the full Codex
@@ -1353,7 +1359,7 @@ Neither body nor root is saved in that ledger. Retention scans original admitted
 raw bytes first, then projects private Agent Folder roots out of staged files. Missing, duplicate,
 failed, substituted or additional notices still fail the population.
 
-The Test 78 policy selector handles AD 0.21.2’s read-only resume goal query
+The Test 78 policy selector handles AD 0.22.0-rc.3’s read-only resume goal query
 separately from interactive launches. Its helper grammar is exactly:
 
 ```text
@@ -2659,8 +2665,9 @@ kit is development-only; none of it is in the npm package.
 | `scripts/ad-gate/template/entry.sh` | The job's entry point: the filter regression, then the tag's `tests/runner.sh` on the shard's scripts, then the lines the driver reads |
 | `scripts/ad-gate/template/filter-regression.ts`, `perm-stub-claude.sh` | The permission filter regression and its stub `claude`: a real candidate row held in a fallen-back permission request past the default 30 s must still be listed by the shipped CSCB's prompt query |
 | `scripts/ad-gate/template/filter-setup.ts` | Sets up the filter row through the pinned client's resolved binary with `--delivery busy_send` at AD 0.19.0 or later, or through that client below 0.19.0; staged and hashed with the other template files |
-| `scripts/ad-gate/template/patch-client-check.py` | Adapts the tag's `ad-client-check.sh` to the candidate binary beside CSCB's own pinned client |
+| `scripts/ad-gate/template/patch-client-check.py` | Adapts the tag's `ad-client-check.sh` to the candidate binary beside CSCB's own pinned client, with its version tests taking X.Y.Z or a published X.Y.Z-rc.N and no candidate overlay |
 | `scripts/ad-gate/template/patch-gate-fixtures.py` | Applies the reviewed fixture diffs to copied tests by content and requires the pause-key postcheck |
+| `scripts/ad-gate/template/patch-runtime-check.py` | Moves the copied tests' `check_ad_runtime` ordinary-record version test to X.Y.Z or a published X.Y.Z-rc.N, by content, leaving its overlay branch as shipped |
 | `scripts/ad-gate/template/cscb-tests-by9b.diff`, `cscb-tests-bqzj.diff` | Reviewed stub pause-key and get-many fixture fixes, restricted to the three files named under [The job image](#the-job-image) |
 
 - **The scripts.** Every `tests/integration/test-*.sh` at the release's tag
@@ -2808,7 +2815,9 @@ The regression uses CSCB's shipped, pinned client for binary discovery,
 observations and cleanup. For AD 0.19.0 or later, `filter-setup.ts` spawns
 through that client's absolute `binaryPath` with `--delivery busy_send`,
 so setup also works with older clients that omit delivery when serializing.
-Below 0.19.0 it uses the client's `spawn` without delivery.
+Below 0.19.0 it uses the client's `spawn` without delivery. The binary's
+version must be X.Y.Z or a published X.Y.Z-rc.N, which counts as its
+release X.Y.Z here.
 
 The binary call inherits only `entry.sh`'s isolated filter environment. It
 has a 30-second timeout and a 1 MiB output bound, requires exit 0 and a JSON
@@ -2821,7 +2830,7 @@ Without a returned ID, teardown of the isolated job cleans up any launch.
 
 | Condition | Message |
 |---|---|
-| Invalid binary version | `filter setup: candidate binary version must be plain X.Y.Z` |
+| Invalid binary version | `filter setup: candidate binary version must be X.Y.Z or X.Y.Z-rc.N` |
 | Invalid timeout override | `filter setup: spawn timeout must be a positive safe integer` |
 | Missing or relative resolved binary path | `filter setup: resolved binary path must be absolute` |
 | Timeout | `filter setup: binary spawn timed out` |
@@ -2842,9 +2851,10 @@ The template's `Dockerfile` mirrors the `/ci` image at the tag
   the tagged tests to `/tests`, `patch-gate-fixtures.py` applies only the
   checked-in b.y9b/b.qzj diffs to `tests/integration/fixtures/stub-claude.sh`,
   `tests/integration/fixtures/displayed-states.ts` and
-  `tests/integration/test-14-fmk-kill-fails.sh`. This is the only reviewed
-  exception to the archived-test patch ban; the input archive, package,
-  client pin and timing runner remain unchanged.
+  `tests/integration/test-14-fmk-kill-fails.sh`. This and the runtime check
+  adaptation below are the only reviewed exceptions to the archived-test
+  patch ban; the input archive, package, client pin and timing runner remain
+  unchanged.
 
   Both complete diffs are preflighted before either is written. Forward-only
   applicability means apply; reverse-only means already present; neither or
@@ -2857,6 +2867,18 @@ The template's `Dockerfile` mirrors the `/ci` image at the tag
   were already present. Missing or ambiguous handlers fail the build;
   comments cannot satisfy the check. Never patch the timing runner or split
   ACK into another job.
+- **Runtime check version form.** Right after those adaptations,
+  `patch-runtime-check.py` adapts `check_ad_runtime` in the copied
+  `tests/integration/lib/scenario.sh`. The gate's `release.json` names the
+  candidate's own version with no `candidate_overlay`, and the tag's check
+  takes only a plain version for such a record, so every scenario that
+  installs AD would refuse an rc candidate. The adaptation moves that one
+  test to X.Y.Z or a published X.Y.Z-rc.N: v0.18.2 to v0.18.7's inline test
+  gets a `version_re` on that pattern, and v0.19.0 to v0.19.5's plain
+  `version_re` moves to it. The overlay branch, the commit, digest and
+  version-probe checks are unchanged. A tag with no `check_ad_runtime`
+  (v0.18.0, v0.18.1) or one already on the pattern is left as it is; any
+  other form fails the image build before the file is written.
 - The candidate's binary, admin tool and `install.sh` take
   `/opt/agent-director`'s paths, and its `release.json` names them beside
   CSCB's own pinned client. The build fails unless the binary reports the
@@ -3094,7 +3116,9 @@ incomplete reference run never becomes a pass.
 - **`prepare.sh`** packs the CSCB release from npm at its exact version and
   checks the package's version; takes `tests`, `testplans`,
   `docker/entrypoint.sh` and `docker/ad-client-check.sh` from the CSCB
-  checkout's tag; and requires an exact AD client pin. A candidate's files
+  checkout's tag; and requires an exact AD client pin (`X.Y.Z` or strict
+  `X.Y.Z-rc.N`) and an `--ad-tag` of the same form with its `v`, both
+  on one pattern equal to `docker/ad-client-check.sh`'s `VERSION_RE`. A candidate's files
   must match its `SHA256SUMS` when it has one. A reference release's assets
   come from its public GitHub download and must match the release's
   `SHA256SUMS`, with `install.sh` from the AD checkout at the tag. The
@@ -3118,12 +3142,16 @@ incomplete reference run never becomes a pass.
   [The job image](#the-job-image)).
 - **Fixture evidence.** The job's `build.log` records
   `patch-gate-fixtures: CSCB <version>: <b.y9b|b.qzj>: applied` or
-  `already present`, then `patch-gate-fixtures: CSCB <version>: pause postcheck passed`.
+  `already present`, then `patch-gate-fixtures: CSCB <version>: pause postcheck passed`,
+  then `patch-runtime-check: CSCB <version>: check_ad_runtime <form>; ordinary
+  records take X.Y.Z or a published X.Y.Z-rc.N`.
   The manifest's `tests_commit` still identifies the original archive;
-  `verdict.json`'s kit hashes identify the patcher and both exact diff assets.
+  `verdict.json`'s kit hashes identify both patchers and both exact diff assets.
 
   A failure prints `ERROR: patch-gate-fixtures: CSCB <version>: <patch/stage>: <cause>`
-  in `build.log` (preflight, apply, verification or pause postcheck).
+  in `build.log` (preflight, apply, verification or pause postcheck), and
+  an unknown `check_ad_runtime` form prints
+  `ERROR: patch-runtime-check: CSCB <version>: <cause>`.
   Review unsupported fixture content; do not skip the adaptation or weaken
   its checks. This is an image-build failure, never an excusable script failure.
 - **After the run,** each job's `ad-gate: manifest:` line must equal its
@@ -3462,8 +3490,8 @@ sampled. `results.json` has them under
 
 ### The live image's agent-director
 
-The live image pairs the base's independently pinned npm client (`0.21.2`)
-with the current runtime (`0.21.2`): the build checks the staged binary
+The live image pairs the base's independently pinned npm client (`0.22.0-rc.3`)
+with the current runtime (`0.22.0-rc.3`): the build checks the staged binary
 against the runtime record and proves the client accepts it.
 
 - **The client.** The live image installs no agent-director client and reads
@@ -4619,7 +4647,7 @@ The 15 heavy trials remain a separate requirement for a combined PASS.
 
 ### Candidate agent-director dist
 
-The committed 0.21.2 client/runtime meets the serving floor without an overlay. Use the retained overlay mechanism for future candidates. A candidate record relaxes exact package-pin equality and version syntax only. Package checks still enforce native minimum → Phase 1 → Agent Delivery → Codex Bots, plus content, hash and runtime identity checks. A published dist used through this overlay still yields SELECTIVE/non-gate evidence; it does not replace final published gating or authorize a candidate on the native collab1 Codex route.
+The committed 0.22.0-rc.3 client/runtime meets the serving floor without an overlay. Use the retained overlay mechanism for future candidates. A candidate record relaxes exact package-pin equality and version syntax only. Package checks still enforce native minimum → Phase 1 → Agent Delivery → Codex Bots, plus content, hash and runtime identity checks. A published dist used through this overlay still yields SELECTIVE/non-gate evidence; it does not replace final published gating or authorize a candidate on the native collab1 Codex route.
 
 For an AD release candidate, add `--ad-candidate-dist ABSOLUTE_DIR` to the
 run command. As with `/ci`, supply the option once, with a separate absolute

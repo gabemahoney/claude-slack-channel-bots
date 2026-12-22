@@ -101,10 +101,24 @@ function gate() {
   const pending = new Promise<void>(r => { release = r }), entered = new Promise<void>(r => { enter = r })
   return { release, entered, async wait() { enter(); await pending } }
 }
+const backlogCases: Array<{ active: boolean; release: () => void; work: Promise<void> }> = []
+function backlogTest(body: (run: typeof backlogCases[number]) => Promise<void>) {
+  return async () => {
+    const run = { active: true, release() {}, work: Promise.resolve() }
+    backlogCases.push(run)
+    run.work = body(run).catch(error => { if (run.active) throw error })
+    await run.work
+  }
+}
 afterEach(async () => {
+  const retired = backlogCases.splice(0)
+  // Bun may abandon a timed-out body before close settles its pending saves.
+  for (const run of retired) { run.active = false; run.release() }
   for (const h of ownPostRuns.splice(0)) await h.close()
-  for (const h of threadRuns.splice(0)) {
-    await h.close()
+  const threads = threadRuns.splice(0)
+  for (const h of threads) await h.close()
+  await Promise.allSettled(retired.map(run => run.work))
+  for (const h of threads) {
     if ('membership' in h) assertNoLeak(h.membership.captured())
     expect(h.clock.pendingCount()).toBe(0)
     assertNoLeak({ events: h.events, sealEvents: h.sealEvents, retryEvents: h.retryEvents, posts: h.posts, logs: h.logs, state: readSharedState(h.stateDir),
@@ -4716,31 +4730,41 @@ describe('Thread Memory backlog preserves unsaved joins across changes', () => {
     expect(await wideHistory()).toEqual(wideTrace)
   })
 
-  test('a held append backlog across many channels saves every join and settles its outage once', async () => {
+  // 401 serial native fsyncs take ~0.5 s normally; a recorded host-I/O stall
+  // exhausted 5 s. Keep real durability with a finite host-load backstop.
+  const BACKLOG_SAVE_TIMEOUT_MS = 30_000
+  test('a held append backlog across many channels saves every join and settles its outage once', backlogTest(async run => {
     const many = channelPopulation(200).map(channel => channel.id)
     const h = fixture()
     expect(h.apply(threadConfig(h.stateDir, 'thread_hybrid', ['alpha'], many)).kind).toBe('applied')
     await h.start()
+    if (!run.active) return
     const sync = holdJournalSync(h)
+    run.release = sync.release
     const saves = [h.memory.saveJoins('alpha', [h.fact({ channel: many[0]! })])]
     await sync.reached
+    if (!run.active) return
     saves.push(...Array.from({ length: 400 }, (_, i) =>
       h.memory.saveJoins('alpha', [h.fact({ channel: many[i % many.length]!, root: `1700000006.${String(i).padStart(6, '0')}` })])))
     sync.release()
     const results = await Promise.all(saves)
+    if (!run.active) return
     expect(results.at(-1)).toEqual({ kind: 'saved' })
     expect(h.memory.keptFacts('alpha')).toEqual([])
     expect(h.events.filter(e => e.type === 'outage-settled')).toHaveLength(1)
     expect(savedJoins(h)).toHaveLength(saves.length)
-  })
-  test('a backlog retains held stale joins while saving every queued fact', async () => {
+  }), BACKLOG_SAVE_TIMEOUT_MS)
+  test('a backlog retains held stale joins while saving every queued fact', backlogTest(async run => {
     let held: ThreadJoin[] = []
     const h = fixture({ heldStamps: key => key === 'alpha' ? held : [] })
     expect(h.apply(threadConfig(h.stateDir, 'thread_hybrid', ['alpha'], channels)).kind).toBe('applied')
     await h.start()
+    if (!run.active) return
     const sync = holdJournalSync(h)
+    run.release = sync.release
     const saves = [h.memory.saveJoins('alpha', [h.fact({ channel: channels[0]! })])]
     await sync.reached
+    if (!run.active) return
     const backlog = Array.from({ length: 400 }, (_, i) => h.fact({ channel: channels[i % 4]!, root: `1700000004.${String(i).padStart(6, '0')}` }))
     saves.push(...backlog.map(fact => h.memory.saveJoins('alpha', [fact])))
     // The last channel's unsaved joins are stale but named by a hold.
@@ -4748,10 +4772,11 @@ describe('Thread Memory backlog preserves unsaved joins across changes', () => {
     expect(h.choose('mentions', 'alpha', channels[3]!).kind).toBe('applied')
     sync.release()
     const results = await Promise.all(saves)
+    if (!run.active) return
     expect(results.at(-1)).toEqual({ kind: 'saved' })
     expect(h.memory.keptFacts('alpha')).toEqual([])
     expect(savedJoins(h)).toHaveLength(saves.length)
-  })
+  }), BACKLOG_SAVE_TIMEOUT_MS)
 })
 
 describe('Thread Memory seal judgments and closed metadata', () => {

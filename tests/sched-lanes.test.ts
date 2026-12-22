@@ -1210,7 +1210,8 @@ describe('contained entries and clean image recipe', () => {
   test('tracked Ubuntu and Temurin apt installers use the helper except TLA deferred to b.4ix', () => {
     // Production build roots; opt-in probe fixtures under tests/ have their
     // own executable acceptance checks and are not production installers.
-    const tracked = fixtureGit(repo, scratch(), 'ls-files', '-z', '--', 'docker', 'scripts', 'spec/tla/jobs').split('\0').filter(Boolean)
+    // During a merge Git can list one working-tree recipe for several index stages.
+    const tracked = fixtureGit(repo, scratch(), 'ls-files', '--deduplicate', '-z', '--', 'docker', 'scripts', 'spec/tla/jobs').split('\0').filter(Boolean)
     const isRecipe = (file: string) => /(?:^|\/)Dockerfile(?:\.|$)/.test(file) && !file.endsWith('.dockerignore')
     const recipes = tracked.filter(isRecipe)
     for (const name of ['test', 'test.base', 'test.candidate', 'real-agent']) {

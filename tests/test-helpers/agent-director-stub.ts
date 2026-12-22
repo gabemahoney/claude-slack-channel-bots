@@ -5,8 +5,8 @@ import type { ResumePreparationCause } from '../../src/ad-error-class.ts'
 
 import { mkdirSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
-import { AgentDirectorError, ErrAlreadyDecided, ErrBunVersionTooOld, ErrCallTimeout, ErrCwdNotADirectory, ErrCwdNotFound, ErrInstanceIdCollision, ErrInvalidFlags, ErrInternal, ErrConfigMalformed, ErrSchemaMismatch, ErrJsonlMissing, ErrJsonlNeverWritten, ErrNoOpenPermissionRequest, ErrNoSessionId, ErrPauseTimeout, ErrRelayFallenBack, ErrRelayModeOff, ErrSendKeysWhileRelayed, ErrSpawnNotFound, ErrSpawnDeniedFlag, ErrSpawnNotInteractive, ErrSpawnNotPausable, ErrSpawnNotResumable, ErrSystemInstallDisappeared, ErrSystemInstallNotFound, ErrSystemInstallTooOld, ErrSystemInstallUnreachable, ErrTmuxCaptureFailed, ErrTmuxNotAvailable, ErrTmuxSendKeys, ErrTmuxSessionCreate, ErrTemplateExists, ErrTemplateMalformed, ErrTemplateNameUnsafe, ErrUnknownErrorName, ErrSubmissionUnconfirmed, type UnreachableReason, type ClientOptions, type Confirmation, type Confirmations, type ContextReading, type DecideParams, type DecideResult, type FindMissingParams, type FindMissingResult, type GetParams, type GetResult, type KillParams, type KillResult, type ListParams, type ListRow, type ListResult, type MakeTemplateParams, type MakeTemplateResult, type PauseParams, type PauseResult, type ReadPaneParams, type ReadPaneResult, type ResumeParams, type ResumeResult, type SendKeysParams, type SendKeysResult, type SpawnParams, type SpawnResult, type StatusParams, type StatusResult, type VersionParams, type VersionResult } from 'agent-director'
-import { ErrCantSend, ErrSessionInUse, ErrDeliveryMissing, ErrDeliveryUnsupported, ErrStoreBusy, ERR_SCHEMA_MISMATCH_NAME, ERR_TMUX_KILL_FAILED_NAME, ERR_TMUX_SESSION_CONFLICT_NAME, ERR_TMUX_UNRESPONSIVE_NAME, ErrTmuxKillFailed, ErrTmuxSessionConflict, ErrTmuxUnresponsive, ErrDialogMaybeOpen, ErrPaneChanged } from '../../src/agent-director-errors.ts'
+import { AgentDirectorError, ErrAlreadyDecided, ErrBunVersionTooOld, ErrCallTimeout, ErrCwdNotADirectory, ErrCwdNotFound, ErrInstanceIdCollision, ErrInvalidFlags, ErrInternal, ErrConfigMalformed, ErrSchemaMismatch, ErrJsonlMissing, ErrJsonlNeverWritten, ErrNoOpenPermissionRequest, ErrNoSessionId, ErrPauseTimeout, ErrRelayFallenBack, ErrRelayModeOff, ErrSendKeysWhileRelayed, ErrSpawnNotFound, ErrSpawnDeniedFlag, ErrSpawnNotInteractive, ErrSpawnNotPausable, ErrSpawnNotResumable, ErrSystemInstallDisappeared, ErrSystemInstallNotFound, ErrSystemInstallTooOld, ErrSystemInstallUnreachable, ErrTmuxCaptureFailed, ErrTmuxNotAvailable, ErrTmuxSendKeys, ErrTmuxSessionCreate, ErrTemplateExists, ErrTemplateMalformed, ErrTemplateNameUnsafe, ErrUnknownErrorName, ErrSubmissionUnconfirmed, type NotResumableDetails, type ResumeFromDetails, type ResumeFromMismatchDetails, type SessionInUseDetails, type UnreachableReason, type ClientOptions, type Confirmation, type Confirmations, type ContextReading, type DecideParams, type DecideResult, type FindMissingParams, type FindMissingResult, type GetParams, type GetResult, type KillParams, type KillResult, type ListParams, type ListRow, type ListResult, type MakeTemplateParams, type MakeTemplateResult, type PauseParams, type PauseResult, type ReadPaneParams, type ReadPaneResult, type ResumeParams, type ResumeResult, type SendKeysParams, type SendKeysResult, type SpawnParams, type SpawnResult, type StatusParams, type StatusResult, type VersionParams, type VersionResult } from 'agent-director'
+import { ErrCantSend, ErrResumeFromMismatch, ErrSessionInUse, ErrDeliveryMissing, ErrDeliveryUnsupported, ErrStoreBusy, ERR_SCHEMA_MISMATCH_NAME, ERR_TMUX_KILL_FAILED_NAME, ERR_TMUX_SESSION_CONFLICT_NAME, ERR_TMUX_UNRESPONSIVE_NAME, ErrTmuxKillFailed, ErrTmuxSessionConflict, ErrTmuxUnresponsive, ErrDialogMaybeOpen, ErrPaneChanged } from '../../src/agent-director-errors.ts'
 import type { PermissionRequestRow } from '../../src/permission-poller.ts'
 import { type GetPermissionParams, type GetPermissionResult, resetClientForTests, setClientForTests } from '../../src/agent-director-client.ts'
 import type { Persona } from '../../src/config.ts'
@@ -289,7 +289,7 @@ export const STATUS_RESULT_FIELDS = {
   launch_started_at: true, agent_defaults: true, delivery: true, readiness_unavailable: true,
 } satisfies Record<keyof StatusResult, true>
 
-/** AD 0.19.1 dist/types.d.ts:656-727: status has no raw-change timestamp.
+/** AD 0.22.0-rc.3 dist/types.d.ts:659-776: status has no raw-change timestamp.
  * Check runtime objects too: structural typing permits a get row as an override. */
 export function assertStatusResultFields(row: Partial<StatusResult>): void {
   if (Object.hasOwn(row, 'state_changed_at')) throw new Error('status fixture carries get-only state_changed_at')
@@ -587,19 +587,16 @@ export function errJsonlNeverWritten(): ErrJsonlNeverWritten {
   )
 }
 
-/** Retained base/unknown wire forms from clients predating the native class. */
+/** Native resume refusal by default; the unknown envelope retains legacy coverage. */
 export function errSessionInUse(
   details: unknown = { session_id: 'shared-conversation', holder_instance_id: 'cscb_holder', holder_state: 'waiting' },
-  form: 'base' | 'unknown' = 'base',
+  form: 'native' | 'unknown' = 'native',
 ): AgentDirectorError {
   const description = 'another live row records this session; no launch was made'
   if (form === 'unknown') return new ErrUnknownErrorName('ErrSessionInUse', {
     err_name: 'ErrSessionInUse', err_description: description, err_details: details,
   })
-  // Rewind the native error to the exact older base prototype, preserving its
-  // fields while ensuring regression cases exercise the legacy decoder.
-  return Object.setPrototypeOf(new ErrSessionInUse('resume', 'ErrSessionInUse', description,
-    details as Readonly<Record<string, unknown>> | null), AgentDirectorError.prototype) as AgentDirectorError
+  return new ErrSessionInUse('resume', 'ErrSessionInUse', description, details as Readonly<Record<string, unknown>> | null)
 }
 
 /** Ordinary text, deliberately not token-shaped: redaction must not satisfy exclusion checks. */
@@ -615,6 +612,35 @@ export function markedSessionInUse(): AgentDirectorError {
     holder_instance_id: SESSION_IN_USE_DIAGNOSTIC_MARKERS.holder_instance_id,
     holder_state: 'waiting',
   }), { errDescription: SESSION_IN_USE_DIAGNOSTIC_MARKERS.description })
+}
+
+/** Native refusals for the selected Source. Omitting the marker gives the ordinary Target error. */
+export function errResumeFromMismatch(resume_from: string, description = 'source differs'): ErrResumeFromMismatch {
+  const details = { resume_from, differs: ['cwd'] } satisfies ResumeFromMismatchDetails
+  return new ErrResumeFromMismatch('resume', 'ErrResumeFromMismatch', description, details)
+}
+
+export function errResumeNotResumable(details: NotResumableDetails): ErrSpawnNotResumable {
+  return new ErrSpawnNotResumable('resume', 'ErrSpawnNotResumable', 'resume refused', { ...details })
+}
+
+export function errSourceSessionInUse(resume_from: string): AgentDirectorError {
+  const { session_id, holder_instance_id } = SESSION_IN_USE_DIAGNOSTIC_MARKERS
+  return errSessionInUse({
+    session_id, holder_instance_id, holder_state: 'waiting', resume_from,
+  } satisfies SessionInUseDetails)
+}
+
+export const RESUME_LOOKUP_ERRORS = [
+  ['ErrSpawnNotFound', ErrSpawnNotFound],
+  ['ErrJsonlMissing', ErrJsonlMissing],
+  ['ErrJsonlNeverWritten', ErrJsonlNeverWritten],
+] as const
+
+export function errResumeLookup(name: typeof RESUME_LOOKUP_ERRORS[number][0], source?: string): AgentDirectorError {
+  const [, ErrorClass] = RESUME_LOOKUP_ERRORS.find(([kind]) => kind === name)!
+  const details = source === undefined ? undefined : { resume_from: source } satisfies ResumeFromDetails
+  return new ErrorClass('resume', name, 'lookup failed', details)
 }
 
 /** Build an ErrSpawnNotResumable (resume / collision-recovery). */
@@ -1189,8 +1215,9 @@ export function errUnknownErrorName(
 }
 
 /**
- * Build the native client's `ErrSchemaMismatch` for `get`, with the supplied
- * description. Use `errUnknownErrorName` for legacy unknown-name envelopes.
+ * Build a native `ErrSchemaMismatch` for `get`. The default description
+ * says the store could not be opened. The classifier tests use
+ * `errUnknownErrorName` for `ErrSchemaMigrationRequired` and `ErrStoreOpen`.
  */
 export function errSchemaMismatch(
   description: string = 'the store could not be opened: its schema does not match this binary; nothing was done',
@@ -1199,7 +1226,7 @@ export function errSchemaMismatch(
 }
 
 /**
- * Build the native client's `ErrInternal` for `get`, with the supplied description.
+ * Build a native `ErrInternal` for `get` with `description` as its `errDescription`.
  */
 export function errInternal(description: string = 'the store could not be read'): ErrInternal {
   return new ErrInternal('get', 'ErrInternal', description)
@@ -1278,8 +1305,8 @@ export type UnusableNameFault = 'empty' | 'control-character' | 'stored-differen
 export const UNUSABLE_NAME_FAULTS: readonly UnusableNameFault[] = ['empty', 'control-character', 'stored-differently']
 
 /**
- * Build a native `ErrInternal` for the recorded-name `fault`; each description
- * carries "the recorded tmux session name".
+ * Build a native `ErrInternal` for the recorded-name fault. Each description
+ * includes "the recorded tmux session name".
  */
 export function errUnusableName(fault: UnusableNameFault = 'empty'): ErrInternal {
   const text: Record<UnusableNameFault, string> = {
@@ -1291,13 +1318,10 @@ export function errUnusableName(fault: UnusableNameFault = 'empty'): ErrInternal
 }
 
 /**
- * Build the native client's `ErrConfigMalformed` for `get`. Its description
- * names a `[tmux]` key, its value and its safe minimum
- * in agent-director's form: `config <path>: refused [tmux] values: [tmux]
- * <key> = <value>, below its safe minimum <minimum> <unit>. A missing key, or
- * 0, gives the default.` The default is `starting_session_seconds` = 30 below
- * its safe minimum 60 s; `unit` is agent-director's symbol, `s` (seconds) or
- * `ms` (milliseconds).
+ * Build a native `ErrConfigMalformed` for `get`. Its description names the
+ * refused `[tmux]` key, value and safe minimum. The default fixture sets
+ * `starting_session_seconds` to 30, below its minimum of 60 seconds.
+ * The unit is `s` (seconds) or `ms` (milliseconds).
  */
 export function errConfigMalformed(
   key: string = 'starting_session_seconds',
@@ -1424,7 +1448,7 @@ export function cannedListRow(overrides: Partial<CannedListRow>, persona?: Canne
 
 export interface CannedListResult { spawns: CannedListRow[] }
 
-/** The sole legacy type accommodation: 0.19.1 declares list rows full; actual wire rows stay light. */
+/** Keep list answers light even when a caller supplies a structural Full Row. */
 export function cannedListResult(result: CannedListResult): ListResult {
   // Preserve deliberately malformed wire containers for the production rejection tests.
   if (!Array.isArray(result.spawns)) return result as ListResult

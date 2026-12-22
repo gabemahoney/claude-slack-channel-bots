@@ -71,7 +71,7 @@ check_base_inputs || exit 1
     const recipe = "docker/Dockerfile.test.base"
     if (realpathSync.native(recipe) !== resolve(recipe)) process.exit(1)
     const pins = readCheckedText(recipe, 1024 * 1024).split("\n").filter(line => /^\s*ARG\s+AD_VERSION(?:=|\s|$)/i.test(line))
-    if (pins.length !== 1 || !/^ARG AD_VERSION=\d+\.\d+\.\d+$/.test(pins[0])) process.exit(1)
+    if (pins.length !== 1 || !/^ARG AD_VERSION=(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$/.test(pins[0])) process.exit(1)
     process.stdout.write(pins[0].split("=")[1])
   ' 2>/dev/null)" || AD_VERSION=""
   if [ -z "${AD_VERSION}" ]; then
@@ -91,7 +91,7 @@ check_base_inputs || exit 1
       exit 1
     fi
     AD_CLIENT_VERSION="$(sed -n 's/^ARG AD_CLIENT_VERSION=//p' docker/Dockerfile.test.base)"
-    if ! [[ "$AD_CLIENT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    if ! [[ "$AD_CLIENT_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]]; then
       echo "non-runnable: invalid local AD kit client version" >&2
       exit 1
     fi

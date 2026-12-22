@@ -7,6 +7,15 @@ import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import type { LiveSample } from './fixtures/apt-failover/live-progress.ts'
 
 const helper = resolve(import.meta.dir, '../docker/ubuntu-apt-install.sh')
+// One shipped helper function, from its `name() {` line through the first
+// later line that is exactly `}`, so fixtures use the real definition.
+function helperFunction(name: string) {
+  const lines = readFileSync(helper, 'utf8').split('\n')
+  const start = lines.indexOf(`${name}() {`)
+  const end = start < 0 ? -1 : lines.indexOf('}', start + 1)
+  if (end < 0) throw new Error(`missing helper function: ${name}`)
+  return { line: start + 1, text: lines.slice(start, end + 1).join('\n') }
+}
 const mirrors = ['http://first.invalid:8080/ubuntu', 'https://second.invalid/ubuntu', 'http://third.invalid/ubuntu']
 const bounds = {
   CSCB_APT_UPDATE_SECONDS: '17', CSCB_APT_INSTALL_SECONDS: '29',
@@ -100,6 +109,11 @@ const RESERVE_CASE_BACKSTOP_MS = RESERVE_CHILD_BACKSTOP_MS + 2_000
 const CLOCK_CHILD_BACKSTOP_MS = Number(bounds.CSCB_APT_TOTAL_SECONDS) * 1_000 + TIMED_TERM_GRACE_MS + TIMED_EXIT_VERIFICATION_MS
 const CLOCK_CASE_BACKSTOP_MS = CLOCK_CHILD_BACKSTOP_MS + 2_000
 const CLOCK_TWO_RUN_CASE_BACKSTOP_MS = CLOCK_CHILD_BACKSTOP_MS * 2 + 2_000
+
+// Each stale-read row is one bash launch whose scan reads at most five fixture
+// entries: about 8 ms on a development host. This limit only ends a hung
+// child, well inside Bun's default 5 s case timeout.
+const STALE_READ_CHILD_MS = 3_000
 
 function childBackstopMs(total: string | number, floorMs: number, explicitMs?: number) {
   const valid = /^[1-9]\d*$/.test(String(total)) && Number(total) <= 2147483647
@@ -1169,12 +1183,7 @@ read() {
   }
 
   function observeExitOwnership(env: Record<string, string> = {}, child: '' | 'tick' | 'update' | 'configure' = '') {
-    const source = readFileSync(helper, 'utf8').split('\n')
-    const definitionLine = (name: string) => {
-      const line = source.findIndex(text => text === `${name}() {`) + 1
-      if (!line) throw new Error(`missing helper function for EXIT observation: ${name}`)
-      return String(line)
-    }
+    const definitionLine = (name: string) => String(helperFunction(name).line)
     const hook = join(scratch, 'exit-ownership.sh')
     writeFileSync(hook, (env.BASH_ENV ? readFileSync(env.BASH_ENV, 'utf8') : '') + '\n'
       + readFileSync(resolve(import.meta.dir, 'fixtures/apt-failover/exit-ownership.sh'), 'utf8'))
@@ -3037,6 +3046,149 @@ kill() {
     // D1 preserves that path; it cannot add a cleanup() call to it.
     expectOwnedExit(2, 0)
   }, GROUP_CASE_BACKSTOP_MS)
+
+  // Bash's read builtin buffers a seekable file and afterwards seeks back over
+  // the bytes it did not use. That seek fails on the status file of a process
+  // reaped meanwhile, so those bytes stay in Bash's one read buffer, which no
+  // descriptor owns, and the next buffered read of any file returns them: the
+  // clock's own stat read then sees an NSsid: line and fails.
+  //
+  // The rows below run the shipped group_running over fixture /proc entries
+  // with this hook, which emulates that failure for every read inside it. The
+  // first read of a file takes the whole file and returns one line; the failed
+  // rewind keeps the rest, and every later read, in a subshell too, takes
+  // those lines first. A subshell takes a copy that ends with it, as it does
+  // with Bash's buffer. A fixture line `<read error>` marks where reading that
+  // file fails: the lines before it arrive, and the next read that finds no
+  // bytes left fails. Fixture files are never empty, so only the same file's
+  // next read finds no bytes. The log names each file read, by its first line,
+  // and each end of file or injected error, so every row proves its path.
+  const staleReadHook = `
+stale_unread= stale_failing=
+read() {
+  if [[ -n $stale_unread ]]; then
+    local stale_line=\${stale_unread%%$'\\n'*}
+    if [[ $stale_line == "$stale_unread" ]]; then stale_unread=; else stale_unread=\${stale_unread#*$'\\n'}; fi
+    builtin read "$@" <<< "$stale_line"
+    return
+  fi
+  local stale_frame stale_chunk stale_first
+  for stale_frame in "\${FUNCNAME[@]:1}"; do
+    [[ $stale_frame != group_running ]] || break
+  done
+  if [[ $stale_frame != group_running ]]; then
+    builtin read "$@"
+    return
+  fi
+  IFS= builtin read -r -d '' stale_chunk || :
+  if [[ -z $stale_chunk ]]; then
+    if [[ -n $stale_failing ]]; then
+      stale_failing=
+      builtin printf 'error\\n' >> "$stale_log"
+    else
+      builtin printf 'eof\\n' >> "$stale_log"
+    fi
+    builtin read "$@" < /dev/null
+    return 1
+  fi
+  stale_failing=
+  if [[ $stale_chunk == *$'\\n<read error>\\n'* ]]; then
+    stale_chunk=\${stale_chunk%%$'\\n<read error>\\n'*}$'\\n'
+    stale_failing=1
+  fi
+  stale_first=\${stale_chunk%%$'\\n'*}
+  stale_unread=\${stale_chunk#"$stale_first"$'\\n'}
+  builtin printf 'read %s\\n' "$stale_first" >> "$stale_log"
+  builtin read "$@" <<< "$stale_first"
+}
+`
+  // After the shipped scan for group 300, read one probe line in a subshell,
+  // as the clock does, and then in this shell, and print what each returned.
+  const staleReadDriver = `
+stale_log=$2 phase_pid=300
+if group_running; then scan=0; else scan=$?; fi
+subshell=$(IFS= read -r line < "$1" || exit 11; builtin printf '%s' "$line") || subshell="exit $?"
+IFS= read -r main < "$1" || main="exit $?"
+builtin printf '%s=%s\\n' scan "$scan" subshell "$subshell" main "$main"
+`
+  // One fixture /proc entry: its namespace link, a stat line with its state,
+  // and status lines that continue past NSpgid, unless the status file is gone.
+  type StaleEntry = { pid: number; pgid: string; ns?: 'other'; state?: 'Z' | 'X'; error?: 'before' | 'after'; gone?: true }
+  function writeStaleEntries(root: string, entries: StaleEntry[]) {
+    mkdirSync(join(root, 'self/ns'), { recursive: true })
+    writeFileSync(join(root, 'self/ns/pid'), 'fixture namespace\n')
+    for (const entry of entries) {
+      const dir = join(root, String(entry.pid))
+      mkdirSync(join(dir, 'ns'), { recursive: true })
+      if (entry.ns === 'other') writeFileSync(join(dir, 'ns/pid'), 'other namespace\n')
+      else symlinkSync(join(root, 'self/ns/pid'), join(dir, 'ns/pid'))
+      writeFileSync(join(dir, 'stat'), `${entry.pid} (fixture ${entry.pid}) ${entry.state ?? 'S'} 1 ${entry.pid} ${entry.pid}\n`)
+      if (entry.gone) continue
+      const lines = [`Name:\tfixture ${entry.pid}`, 'State:\tS (sleeping)', `NSpgid:\t${entry.pgid}`, `NSsid:\t${entry.pgid}`, 'VmRSS:\t4 kB']
+      if (entry.error) lines.splice(entry.error === 'before' ? 2 : 4, 0, '<read error>')
+      writeFileSync(join(dir, 'status'), `${lines.join('\n')}\n`)
+    }
+  }
+  // Each row: its fixture entries, the scan's return value and the reads the
+  // scan must make. `300\t201` puts the wanted group in an outer field only.
+  const staleRows: [string, StaleEntry[], number, string[]][] = [
+    ['match on a non-last entry', [
+      { pid: 100, pgid: '300', ns: 'other' }, { pid: 101, pgid: '300', state: 'Z' }, { pid: 102, pgid: '300\t201' },
+      { pid: 103, pgid: '9300\t300' }, { pid: 104, pgid: '300' },
+    ], 0, ['stat 101', 'stat 102', 'status 102', 'eof', 'stat 103', 'status 103', 'eof']],
+    ['no match through the last entry', [
+      { pid: 101, pgid: '200' }, { pid: 102, pgid: '300', state: 'X' }, { pid: 103, pgid: '9300\t202' },
+    ], 1, ['stat 101', 'status 101', 'eof', 'stat 102', 'stat 103', 'status 103', 'eof']],
+    ['read error partway through a status file, before and after NSpgid', [
+      { pid: 101, pgid: '300', error: 'before' }, { pid: 102, pgid: '300', error: 'after' }, { pid: 103, pgid: '300' },
+    ], 0, ['stat 101', 'status 101', 'error', 'stat 102', 'status 102', 'error']],
+    ['status file gone after the namespace and stat checks', [
+      { pid: 101, pgid: '300', gone: true }, { pid: 102, pgid: '200' }, { pid: 103, pgid: '300' },
+    ], 0, ['stat 101', 'stat 102', 'status 102', 'eof', 'stat 103', 'status 103', 'eof']],
+  ]
+
+  test.each(staleRows)('group_running leaves no status bytes for a later read: %s', (_name, entries, scan, expected) => {
+    const root = join(scratch, 'proc')
+    // The rewritten loop globs this path unquoted, so it must be plain.
+    expect(root).toMatch(/^[\w./-]+$/)
+    const shipped = helperFunction('group_running').text
+    // Exactly the scan's two /proc paths move to the fixture, so a helper
+    // change that adds or moves a /proc read fails here first.
+    expect(shipped.match(/\/proc\/[^\s;]*/g)).toEqual(['/proc/[0-9]*', '/proc/self/ns/pid'])
+    writeStaleEntries(root, entries)
+    const script = join(scratch, 'stale-read.sh'), probe = join(scratch, 'probe'), log = join(scratch, 'scan-reads')
+    writeFileSync(script, [staleReadHook, shipped.replaceAll('/proc/', `${root}/`), staleReadDriver].join('\n'))
+    writeFileSync(probe, 'own line\n')
+    writeFileSync(log, '')
+    const child = Bun.spawnSync([join(bin, 'bash'), script, probe, log], {
+      cwd: scratch,
+      stdin: 'ignore',
+      stdout: 'pipe',
+      stderr: 'pipe',
+      timeout: STALE_READ_CHILD_MS,
+      killSignal: 'SIGKILL',
+      env: hostSafeChildEnv(join(scratch, 'home'), {
+        tools: [],
+        pathDirs: [bin],
+        extras: { SLACK_STATE_DIR: join(scratch, 'home/state') },
+      }),
+    })
+    const stdout = child.stdout.toString()
+    // A gone status file fails to open before the shipped loop's 2>/dev/null
+    // applies, so its own diagnostic is the only stderr allowed.
+    const gone = entries.filter(entry => entry.gone).map(entry => `${join(root, String(entry.pid), 'status')}: `)
+    const stderr = child.stderr.toString().split('\n').filter(line => line && !gone.some(prefix => line.includes(prefix)))
+    const reads = Object.fromEntries(stdout.split('\n').filter(Boolean).map(line => {
+      const split = line.indexOf('=')
+      return [line.slice(0, split), line.slice(split + 1)]
+    }))
+    const scanReads = readFileSync(log, 'utf8').split('\n').filter(Boolean).map(line => line
+      .replace(/^read (\d+) \(fixture \d+\) .*$/, 'stat $1')
+      .replace(/^read Name:\tfixture (\d+)$/, 'status $1'))
+    expect({ code: child.exitCode, signal: child.signalCode ?? null, stderr, reads, scanReads }, stdout).toEqual({
+      code: 0, signal: null, stderr: [], reads: { scan: String(scan), subshell: 'own line', main: 'own line' }, scanReads: expected,
+    })
+  })
 
   test.each([
     ['', 'empty mirror list'], ['  \t ', 'whitespace-only mirror list'],

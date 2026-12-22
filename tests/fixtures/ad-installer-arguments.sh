@@ -1,4 +1,4 @@
-# Verbatim agent-director 0.21.2 installer argument parsing/validation only.
+# Verbatim agent-director 0.22.0-rc.3 installer argument parsing/validation only.
 # Source: skills/install-agent-director/install.sh; no installation actions.
 BINARY_SRC=""
 ADMIN_SRC=""
