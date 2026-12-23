@@ -23,7 +23,7 @@ function rig() {
   recorders.push(recorder)
   recorder.answer(GH_AUTH_TOKEN_ARGV, { exitCode: 1 })
   const reads: string[] = [], baseReads: string[] = [], stdout: string[] = [], stderr: string[] = []
-  const image = 'cscb-ci-base:v19'
+  const image = 'cscb-ci-base:v20'
   const files = new Map([
     [join(root, 'docker/Dockerfile.test.base'), f.sources.dockerfile],
     [join(root, 'package.json'), f.sources.packageJson], [join(root, 'bun.lock'), f.sources.lockfile],

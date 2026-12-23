@@ -14,10 +14,10 @@ to run each kind safely and how the integration suite is laid out.
 
 ## Pinned AD release and uncertain-input coverage
 
-The base `cscb-ci-base:v19` pins Bun `1.4.4` and AD runtime and client `0.22.0-rc.3` independently
+The base `cscb-ci-base:v20` pins Bun `1.4.4` and AD runtime and client `0.22.0-rc.6` independently
 of the retained Phase 1 floor `0.12.0` and additional Agent Delivery serving
 floor (see [the floor reference](../docs/agent-director.md#delivery-and-reconnect-compatibility)). Runtime provenance is release commit
-`e420dd8ecb0ec605f7347c6febb22245048a4345`, verified binary/admin/installer
+`fa63abacab4a0d7b3c09e594be8af35154b22d0a`, verified binary/admin/installer
 hashes and the npm client's separate tarball hash/integrity. The legacy
 `0.17.0` fixture fetches and verifies its own installer.
 
@@ -2170,7 +2170,7 @@ Only the CI-image marker is substituted in the isolated child; receipt audits,
 production parsers, CLI logic and stdout/stderr remain real. These host cases
 need no container, installed package, native agent or model call.
 
-Run these controls only in the marked `cscb-ci-base:v19` image or a CI test
+Run these controls only in the marked `cscb-ci-base:v20` image or a CI test
 image derived from it (see
 `docker/README.md`), which supplies Bun, Python 3, Bash and jq. Set
 `AI_CONTROLS_PACKAGE` to the absolute `package/` directory extracted from a
@@ -2187,7 +2187,7 @@ docker run --rm --network none --memory 512m --cpus 1 --pids-limit 128 \
   --mount type=bind,src="$PWD/tests",dst=/tests,readonly \
   --mount type=bind,src="$AI_CONTROLS_PACKAGE",dst=/control/package,readonly \
   --mount type=bind,src="$PWD/node_modules",dst=/control/node_modules,readonly \
-  --entrypoint /usr/local/bin/bun cscb-ci-base:v19 \
+  --entrypoint /usr/local/bin/bun cscb-ci-base:v20 \
   /tests/real-agent/ai-readback-controls.ts
 ```
 
@@ -3284,7 +3284,7 @@ root, with the existing base image available (no pull/build):
     --mount "type=bind,src=$PWD/tests/runner.sh,dst=/source/runner.sh,readonly" \
     --mount "type=bind,src=$PWD/tests/runner-keep-going-controls.py,dst=/controls.py,readonly" \
     --mount "type=bind,src=$CI_CONTROL_LOCK,dst=/run/cscb-ci-performance.lock,readonly" \
-    --entrypoint /usr/bin/python3 cscb-ci-base:v19 /controls.py
+    --entrypoint /usr/bin/python3 cscb-ci-base:v20 /controls.py
 )
 ```
 
@@ -3569,7 +3569,7 @@ continues to mean every integration script.
 ### Version-specific displayed-state coverage (b.iy3)
 
 Tests 42 and 43 depend on test-1 and use fresh fmk HOME, store and tmux socket.
-Test 42 selects the image’s current runtime (committed base 0.22.0-rc.3; a candidate
+Test 42 selects the image’s current runtime (committed base 0.22.0-rc.6; a candidate
 overlay when one is given). Test 43 selects separately verified off-PATH
 0.17.0 through `SCENARIO_AD_START=0.17.0`, without downgrading the current store
 or changing the installed candidate client.
@@ -4035,10 +4035,10 @@ fmk mode. Sourcing also:
   `install_ad_legacy_displayed`, which installs the separately verified
   legacy displayed-state fixture only into a fresh agent-director directory,
   using this scenario's isolated HOME, store and tmux socket. The default
-  `release` selects the image's recorded runtime (committed base 0.22.0-rc.3;
+  `release` selects the image's recorded runtime (committed base 0.22.0-rc.6;
   candidate overlay when one is given); a shared-mode script that sets
   `SCENARIO_AD_START` fails. Current-package candidate legs use the matching candidate
-  client; package/lock pins are 0.22.0-rc.3. Test 20 separately installs verified
+  client; package/lock pins are 0.22.0-rc.6. Test 20 separately installs verified
   real 0.18.8 in a fresh HOME/store for its floor refusal without changing that client;
 - writes no agent-director `config.toml`, so agent-director runs on its
   default settings. Scenarios 10, 20 (Test 23) and 24 (Test 26) are the exceptions: they
@@ -4143,7 +4143,7 @@ Each change to the install goes through one helper:
   `install_ad_release` does this itself; a
   runbook step that runs its own install command calls `reshim_ad` after it. Test 0's
   `versioned_reshim` leg builds a private versioned runtime/admin fixture
-  from the image's release artifacts, so both the 0.22.0-rc.3 base and candidate
+  from the image's release artifacts, so both the 0.22.0-rc.6 base and candidate
   images exercise re-shimming this layout.
 - `swap_ad_binary <release|0.10.0|<abs-path>>` replaces only the binary behind
   the shim at the standard path (the release's, 0.10.0's, or a stand-in
@@ -4722,7 +4722,7 @@ The contract for a scenario:
 These hold for every fmk script:
 
 - It runs on the image's recorded runtime/client, with committed base pins
-  0.22.0-rc.3, or a candidate overlay when one is given,
+  0.22.0-rc.6, or a candidate overlay when one is given,
   unless it selects the
   0.10.0 migration fixture or the isolated 0.17.0 displayed-state fixture
   through `SCENARIO_AD_START`. It runs at
@@ -5060,7 +5060,7 @@ step; every other change replaces only the binary behind it:
 
 | Leg | Behind the shim, in order |
 |---|---|
-| set-up | the selected current runtime (committed base 0.22.0-rc.3; a candidate overlay when one is given) |
+| set-up | the selected current runtime (committed base 0.22.0-rc.6; a candidate overlay when one is given) |
 | 8a | 0.10.0 (`swap_ad_binary 0.10.0`), then the release |
 | 8b | the release; nothing at the standard path (`hide_ad_install` moves the shim and the binary aside, and no `agent-director` is on the server's PATH); the stand-in reporting no parseable version (`restore_ad_install_with_stand_in unparseable pass`); the release |
 | 8c | 0.10.0, then the release once the server has stopped |
@@ -5230,7 +5230,7 @@ report, no daemon running, only `version` calls through the shim since the
 start (the shim log is read whole, since the refused daemon never wrote its
 PID file), no new tmux session and no new stub record line.
 
-The committed base holds the 0.22.0-rc.3 runtime and separate 0.17.0 and 0.10.0
+The committed base holds the 0.22.0-rc.6 runtime and separate 0.17.0 and 0.10.0
 fixtures. Candidate qualification overlays the selected current runtime/client, while
 23a still uses the stand-in reporting `<next-patch-above-floor>-rc.1`, the form
 8d's passing wrapper reports, to test prerelease comparison. That stand-in is

@@ -1,4 +1,4 @@
-# docker/Dockerfile.test.base — the /ci base image, cscb-ci-base:v19.
+# docker/Dockerfile.test.base — the /ci base image, cscb-ci-base:v20.
 #
 # Source-independent layers shared by the /ci image (docker/Dockerfile.test)
 # and the /ci-live image (docker/Dockerfile.live). From the repo build context
@@ -8,7 +8,7 @@
 #
 #   docker build --network=host --secret id=gh_token,env=GH_TOKEN \
 #     --build-context agent-director-install=<directory holding install.sh> \
-#     -f docker/Dockerfile.test.base -t cscb-ci-base:v19 .
+#     -f docker/Dockerfile.test.base -t cscb-ci-base:v20 .
 #
 # agent-director is the release pinned below (AD_VERSION, AD_COMMIT): its
 # binaries come from agent-director's GitHub release, installed by that
@@ -206,10 +206,10 @@ RUN --mount=type=secret,id=gh_token set -eu; \
 # AD_VERSION and AD_COMMIT. The build then checks that the first
 # agent-director on PATH is the release's, that no other PATH directory holds
 # one, and that no agent-director-admin is on PATH.
-ARG AD_VERSION=0.22.0-rc.3
-ARG AD_COMMIT=e420dd8ecb0ec605f7347c6febb22245048a4345
-ARG AD_SHA256=bc837ded62f093cfcf21a9f70e047def43760004a478af876d1bf177df782cac
-ARG AD_ADMIN_SHA256=9ca81342698d51253977682b6d8fda124025f37a3307d3c0129eace6cd4d84db
+ARG AD_VERSION=0.22.0-rc.6
+ARG AD_COMMIT=fa63abacab4a0d7b3c09e594be8af35154b22d0a
+ARG AD_SHA256=81bb2246c81a871d018e71e40b7c1ad18acd6142d7765cfae585dd8f14677ed7
+ARG AD_ADMIN_SHA256=fec9b59f391c72ba31a9a47f9b9edda2b0673384dc9f8fc63b064de3859ef5eb
 ARG AD_INSTALL_SH_SHA256=1c07ff25ffaaf78c5196cc7e79dfe8543ed382e51d4b1d4d5db915f19bcf2423
 RUN --mount=type=bind,from=agent-director-install,target=/mnt/agent-director-install \
     set -eu; \
@@ -318,8 +318,8 @@ COPY --chmod=0755 docker/ad-client-check.sh /opt/agent-director/check/ad-client-
 # equal the tarball's, it exports the Phase 1 classes, and it pairs with the
 # release's binary first on PATH. The check's summary line is the last line
 # this layer prints.
-ARG AD_CLIENT_VERSION=0.22.0-rc.3
-ARG AD_CLIENT_TGZ_SHA256=9e56a35a6f610697899e53d697616510ce32e36ddaaa74d743a2ad5345d36b3b
+ARG AD_CLIENT_VERSION=0.22.0-rc.6
+ARG AD_CLIENT_TGZ_SHA256=cabb6c759d997bfbfec5a6a6a3f137a64371aa28e33869a0a49bdab8d8ebc04d
 RUN set -eu; \
     AD_CHECK=/opt/agent-director/check/ad-client-check.sh; \
     CLIENT_DIR=/opt/agent-director/client; \

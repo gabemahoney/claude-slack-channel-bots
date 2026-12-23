@@ -2859,7 +2859,7 @@ describe('the /ci images (source audit)', () => {
     return [...files].flatMap(([name, text]) => [
       ...(!FROM_CONSUMERS.includes(name) ? [`unlisted base consumer: ${name}`] : []),
       ...[...text.matchAll(/^\s*FROM\s+(?:--\S+\s+)*(cscb-ci-base:[\w.-]+)/gim)]
-        .filter(match => match[1] !== 'cscb-ci-base:v19').map(match => `${name}: ${match[1]}`),
+        .filter(match => match[1] !== 'cscb-ci-base:v20').map(match => `${name}: ${match[1]}`),
     ])
   }
 
@@ -2867,24 +2867,24 @@ describe('the /ci images (source audit)', () => {
     const files = discoverBaseConsumers()
     expect([...files.keys()].sort()).toEqual(FROM_CONSUMERS)
     expect(consumerProblems(files)).toEqual([])
-    expect(BASE_IMAGE).toBe('cscb-ci-base:v19')
+    expect(BASE_IMAGE).toBe('cscb-ci-base:v20')
   })
 
   test('b.jjf: current base builders and live diagnostics agree on v19', () => {
     for (const file of [CI_BASE_BUILD_STEP, 'scripts/real-agent-matrix.ts', 'ci-live/lib/docker.ts', 'docker/Dockerfile.live']) {
       const tags = repoFile(file).match(/cscb-ci-base:v[0-9]+/g) ?? []
       expect(tags.length, file).toBeGreaterThan(0)
-      expect([...new Set(tags)], file).toEqual(['cscb-ci-base:v19'])
+      expect([...new Set(tags)], file).toEqual(['cscb-ci-base:v20'])
     }
   })
 
-  test('b.bvq: discovery rejects a new unlisted consumer even on v19', () => {
+  test('b.bvq: discovery rejects a new unlisted consumer even on v20', () => {
     const files = discoverBaseConsumers()
-    files.set('docker/Dockerfile.unlisted', 'FROM cscb-ci-base:v19\n')
+    files.set('docker/Dockerfile.unlisted', 'FROM cscb-ci-base:v20\n')
     expect(consumerProblems(files)).toContain('unlisted base consumer: docker/Dockerfile.unlisted')
   })
 
-  test.each(['v9', 'v10', 'v11', 'v12', 'v13', 'v14', 'v15', 'v16', 'v17', 'v18'])('b.bvq: an obsolete %s FROM is refused', tag => {
+  test.each(['v9', 'v10', 'v11', 'v12', 'v13', 'v14', 'v15', 'v16', 'v17', 'v18', 'v19'])('b.bvq: an obsolete %s FROM is refused', tag => {
     const file = FROM_CONSUMERS[0]!
     expect(consumerProblems(new Map([[file, `FROM cscb-ci-base:${tag}\n`]]))).toContain(`${file}: cscb-ci-base:${tag}`)
   })

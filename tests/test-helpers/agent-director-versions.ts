@@ -91,14 +91,14 @@ export const HISTORICAL_AGENT_DELIVERY_AD_RELEASE = Object.freeze({
 export const PRE_AGENT_DELIVERY_AD_CLIENT_INTEGRITY = 'sha512-2oby1UXq3EXPIGVnjhBESFXuHFM4gLpiKbLQR/Q2k+vg3Wd7b60gh7MZaQQId6JLasrpR2l9+oFHKEt3tybs4A=='
 
 /** The approved published Resume From Release runtime, independent of CSCB's client/floor. */
-export const CI_AD_RUNTIME_VERSION = '0.22.0-rc.3'
+export const CI_AD_RUNTIME_VERSION = '0.22.0-rc.6'
 /** Conditional covered pause and busy-send client fixture. */
 export const COVERED_AD_VERSION = '0.19.0'
 export const COVERED_AD_RC_VERSION = `${COVERED_AD_VERSION}-rc.1`
 /** Peeled release tag; a checkout's HEAD is not runtime provenance. */
-export const CI_AD_RUNTIME_COMMIT = 'e420dd8ecb0ec605f7347c6febb22245048a4345'
+export const CI_AD_RUNTIME_COMMIT = 'fa63abacab4a0d7b3c09e594be8af35154b22d0a'
 /** Published client identity, independent of the host compatibility floor. */
-export const CI_AD_CLIENT_VERSION = '0.22.0-rc.3'
+export const CI_AD_CLIENT_VERSION = '0.22.0-rc.6'
 /** The agent-director release the install guides install with this CSCB release:
  * the bundled client's own published release. The guides keep the Agent
  * Delivery floor (`AGENT_DELIVERY_FLOOR_VERSION`) as the minimum, and the
@@ -116,11 +116,11 @@ export const BUSY_SEND_AD_CANDIDATE_VERSION = '0.19.0-rc.kii.e2'
 export const SYNTHETIC_AD_RC_VERSION = '10.20.30-rc.11'
 /** The plain release of SYNTHETIC_AD_RC_VERSION. */
 export const SYNTHETIC_AD_VERSION = SYNTHETIC_AD_RC_VERSION.replace(/-.*$/, '')
-export const CI_AD_BINARY_SHA256 = 'bc837ded62f093cfcf21a9f70e047def43760004a478af876d1bf177df782cac'
-export const CI_AD_ADMIN_SHA256 = '9ca81342698d51253977682b6d8fda124025f37a3307d3c0129eace6cd4d84db'
+export const CI_AD_BINARY_SHA256 = '81bb2246c81a871d018e71e40b7c1ad18acd6142d7765cfae585dd8f14677ed7'
+export const CI_AD_ADMIN_SHA256 = 'fec9b59f391c72ba31a9a47f9b9edda2b0673384dc9f8fc63b064de3859ef5eb'
 export const CI_AD_INSTALLER_SHA256 = '1c07ff25ffaaf78c5196cc7e79dfe8543ed382e51d4b1d4d5db915f19bcf2423'
-export const CI_AD_CLIENT_SHA256 = '9e56a35a6f610697899e53d697616510ce32e36ddaaa74d743a2ad5345d36b3b'
-export const CI_AD_CLIENT_INTEGRITY = 'sha512-H+C3k91mhGca15VyFOUlobZKGFp90GbCLAO7uzNTUzF04/AY72ewzRW/t81EbYispR6YDnFG6/2FIMh981Oivg=='
+export const CI_AD_CLIENT_SHA256 = 'cabb6c759d997bfbfec5a6a6a3f137a64371aa28e33869a0a49bdab8d8ebc04d'
+export const CI_AD_CLIENT_INTEGRITY = 'sha512-7w00SGvMSuPxetFzrkfuF6ngyujaZpqxuZOh8uPCRxA/9g10K9HZCltTs+5Bzw0F6prWXFJGKRTdu4D8U+guHQ=='
 
 /** Last release with displayed values in state and aged permission prompts. */
 export const LEGACY_DISPLAYED_STATE_AD_VERSION = '0.17.0'

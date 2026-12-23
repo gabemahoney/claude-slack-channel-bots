@@ -11,7 +11,7 @@ import {
   ErrSystemInstallUnreachable, ErrCallerCwdUnreachable, ErrSystemInstallDisappeared, ErrCwdMissing,
   ErrCwdNotAPath, ErrCwdNotFound, ErrCwdNotADirectory, ErrRelayModeInvalid,
   ErrSpawnDeniedFlag, ErrReservedEnvKey, ErrExperimentalAgentDisabled, ErrAgentCapabilityUnsupported,
-  ErrModelMissing, ErrHostCredentialMissing, ErrPermissionRulesRefused, ErrLaunchGuardRefused,
+  ErrModelMissing, ErrAgentSettingRefused, ErrHostCredentialMissing, ErrPermissionRulesRefused, ErrLaunchGuardRefused,
   ErrAgentMissing, ErrAgentInvalid, ErrAgentArgsMismatch, ErrPermissionsUnsupported,
   ErrInstanceIdCollision, ErrTmuxSessionNameEmpty, ErrTmuxSessionNameInvalid, ErrTmuxSessionNameTooLong,
   ErrSpawnNotFound, ErrTmuxNotAvailable, ErrTmuxSessionCreate, ErrTmuxSendKeys,
@@ -45,7 +45,7 @@ const transport = {
   ErrSystemInstallUnreachable, ErrCallerCwdUnreachable, ErrSystemInstallDisappeared, ErrCwdMissing,
   ErrCwdNotAPath, ErrCwdNotFound, ErrCwdNotADirectory, ErrRelayModeInvalid,
   ErrSpawnDeniedFlag, ErrReservedEnvKey, ErrExperimentalAgentDisabled, ErrAgentCapabilityUnsupported,
-  ErrModelMissing, ErrHostCredentialMissing, ErrPermissionRulesRefused, ErrLaunchGuardRefused,
+  ErrModelMissing, ErrAgentSettingRefused, ErrHostCredentialMissing, ErrPermissionRulesRefused, ErrLaunchGuardRefused,
   ErrAgentMissing, ErrAgentInvalid, ErrAgentArgsMismatch, ErrPermissionsUnsupported,
   ErrInstanceIdCollision, ErrTmuxSessionNameEmpty, ErrTmuxSessionNameInvalid, ErrTmuxSessionNameTooLong,
   ErrSpawnNotFound, ErrTmuxNotAvailable, ErrTmuxSessionCreate, ErrTmuxSendKeys,
@@ -954,7 +954,7 @@ const boundaryErrors = ['ErrDialogMaybeOpen', 'ErrInvalidFlags', 'ErrSendKeysWhi
 const declaredClasses = `ErrClientClosed ErrBunVersionTooOld ErrConsumerSignal ErrCallTimeout ErrUnknownErrorName
 ErrSystemInstallNotFound ErrSystemInstallTooOld ErrSystemInstallUnreachable ErrCallerCwdUnreachable ErrSystemInstallDisappeared
 ErrCwdMissing ErrCwdNotAPath ErrCwdNotFound ErrCwdNotADirectory ErrRelayModeInvalid ErrSpawnDeniedFlag ErrReservedEnvKey
-ErrExperimentalAgentDisabled ErrAgentCapabilityUnsupported ErrModelMissing ErrHostCredentialMissing ErrPermissionRulesRefused
+ErrExperimentalAgentDisabled ErrAgentCapabilityUnsupported ErrModelMissing ErrAgentSettingRefused ErrHostCredentialMissing ErrPermissionRulesRefused
 ErrLaunchGuardRefused ErrAgentMissing ErrAgentInvalid ErrAgentArgsMismatch ErrPermissionsUnsupported ErrInstanceIdCollision
 ErrTmuxSessionNameEmpty ErrTmuxSessionNameInvalid ErrTmuxSessionNameTooLong ErrSpawnNotFound ErrTmuxNotAvailable ErrTmuxSessionCreate
 ErrTmuxSendKeys ErrTmuxCaptureFailed ErrTmuxUnresponsive ErrTmuxSessionConflict ErrTmuxKillFailed ErrSpawnNotInteractive
