@@ -101,15 +101,15 @@ export function codexAICases(ac: number) {
     expected: tagReadback(row.typed, `case_${String(i + 1).padStart(2, '0')}`) }))
 }
 
-/** Exactly  generator: fixed seed, vocabulary, punctuation
- * and natural spaces at 1700/3400/5000. No expected body in model files. */
+/** Fixed seed, vocabulary and punctuation, with natural spaces at 680/1360/1900
+ * for the AC15-only small tag cap. No expected body in model files. */
 export function codexAC15Body() {
   let state = 20261017
   const words = 'amber birch cedar dawn elm fern grove harbor iris jade kelp lake maple nest oak pine quartz reed shore thyme umber vale willow yarrow zephyr acorn brook coral dune ember field garden hazel island juniper kite linen meadow nutmeg olive pebble robin sage tulip violet walnut azure blossom clover drift feather ginger honey ivory jasmine lilac moss orchard petal ripple sorrel'.split(' ')
   const separators = [' ', ' ', ' ', ', ', '. ', '; ', ': ', ' - ', '! ', '? ']
   const pick = (values: string[]) => { state = (Math.imul(1664525, state) + 1013904223) >>> 0; return values[(state >>> 16) % values.length]! }
   let body = ''
-  for (const width of [1700, 1700, 1600]) {
+  for (const width of [680, 680, 540]) {
     let span = ''
     while (span.length < width) {
       let token = pick(words) + pick(separators)
@@ -119,7 +119,7 @@ export function codexAC15Body() {
     }
     body += span
   }
-  requireEvidence(Buffer.byteLength(body) === 5000, 'body recipe drift', 'ai-body-recipe-invalid')
+  requireEvidence(Buffer.byteLength(body) === 1900, 'body recipe drift', 'ai-body-recipe-invalid')
   return body
 }
 
@@ -163,7 +163,7 @@ export function assertCodexAnswer(rollout: CodexRollout, window: CodexWindow, ex
 export function assertCodexMultipart(parts: string[], body: string, completions: { answer: string; receipt: { offset: number }; completion: { offset: number } }[]) {
   requireEvidence(parts.length === 3 && completions.length === 3, 'requires exactly three parts and completed acknowledgements', 'multipart-acknowledgement-count-mismatch')
   const bodies = parts.map((part, i) => {
-    requireEvidence(Buffer.byteLength(part) <= 1900, 'part exceeds byte limit', 'multipart-part-byte-bound-exceeded')
+    requireEvidence(Buffer.byteLength(part) <= 880, 'part exceeds byte limit', 'multipart-part-byte-bound-exceeded')
     const tag = tagReadback(part, "AC15")
     requireEvidence(tag.attributes.part === `${i + 1}/3`, 'part identity/order differs', 'multipart-part-identity-mismatch')
     if (i < 2) {
@@ -174,8 +174,8 @@ export function assertCodexMultipart(parts: string[], body: string, completions:
     }
     return tag.body
   })
-  requireEvidence(JSON.stringify(bodies.map(s => Buffer.byteLength(s))) === '[1700,1700,1600]', 'reviewed part boundaries differ', 'multipart-boundaries-mismatch')
-  requireEvidence(bodies.join('') === body && Buffer.byteLength(body) === 5000, 'reassembly differs', 'multipart-reassembly-mismatch')
+  requireEvidence(JSON.stringify(bodies.map(s => Buffer.byteLength(s))) === '[680,680,540]', 'reviewed part boundaries differ', 'multipart-boundaries-mismatch')
+  requireEvidence(bodies.join('') === body && Buffer.byteLength(body) === 1900, 'reassembly differs', 'multipart-reassembly-mismatch')
 }
 
 export function assertCodexDuplicateTakeins(rollout: CodexRollout, first: CodexWindow, second: CodexWindow) {

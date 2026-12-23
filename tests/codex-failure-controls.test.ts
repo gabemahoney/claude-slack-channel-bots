@@ -31,6 +31,7 @@ import {
 } from 'agent-director'
 import * as evidence from './real-agent/codex-evidence.ts'
 import * as oracle from './real-agent/codex-ai.ts'
+import { buildTagParts, TAG_MAX_BYTES_MACOS } from '../src/tag-wrapper.ts'
 import * as gate from './real-agent/codex-gate.ts'
 import * as crashProtocol from './real-agent/codex-crash-barrier.ts'
 import { under, codexRetirementCheckpoint } from './real-agent/codex-guards.ts'
@@ -862,13 +863,13 @@ describe('every gate audit assertion', () => {
 
 describe('codex-ai helper assertion sites', () => {
   function multipart() {
-    const body = oracle.codexAC15Body(), parts = [1700, 1700, 1600].map((width, i) => `<channel part="${i + 1}/3">${body.slice(i * 1700, i * 1700 + width)}</channel>`)
+    const body = oracle.codexAC15Body(), parts = buildTagParts(oracle.codexAC15Message(), TAG_MAX_BYTES_MACOS)
     const completions = [0, 1, 2].map(i => ({ answer: JSON.stringify({ status: 'received' }), receipt: { offset: i * 10 }, completion: { offset: i * 10 + 1 } }))
     return { body, parts, completions }
   }
   const cases: [string, (m: ReturnType<typeof multipart>) => void][] = [
     ['multipart-acknowledgement-count-mismatch', m => { m.completions.pop() }],
-    ['multipart-part-byte-bound-exceeded', m => { m.parts[0] = `<channel part="1/3">${wrongValue.repeat(200)}</channel>` }],
+    ['multipart-part-byte-bound-exceeded', m => { m.parts[0] = m.parts[0]!.replace('</channel>', 'a'.repeat(TAG_MAX_BYTES_MACOS) + '</channel>') }],
     ['multipart-part-identity-mismatch', m => { m.parts[0] = m.parts[0]!.replace('1/3', '2/3') }],
     ['multipart-acknowledgement-not-json', m => { m.completions[0]!.answer = '{' + wrongValue }],
     ['multipart-acknowledgement-mismatch', m => { m.completions[0]!.answer = JSON.stringify({ status: wrongValue }) }],
@@ -899,7 +900,7 @@ describe('codex-ai helper assertion sites', () => {
     // its byte-count dependency; run the generator and the actual assertion.
     const requireBody = aiTree.statements.filter(ts.isFunctionDeclaration).find(n => n.name?.text === 'requireEvidence')!.getText(aiTree).replace(/^export /, '')
     try {
-      mapped(await capture(f, `${requireBody}\n${body}\ncodexAC15Body()`, { deps: { Buffer: { byteLength: () => 4999 } } }), 'ai-body-recipe-invalid')
+      mapped(await capture(f, `${requireBody}\n${body}\ncodexAC15Body()`, { deps: { Buffer: { byteLength: () => 1899 } } }), 'ai-body-recipe-invalid')
     } finally { f.cleanup() }
   })
   test.each(['pending', 'completing'])('multipart sender %s rejects successors', async kind => {

@@ -77,6 +77,7 @@ import { personaKey, personaTmuxSessionName } from '../src/persona-identity.ts'
 import { renderPersonaRef } from '../src/persona-identity.ts'
 import { buildChangePlan, DESTRUCTIVE_SETTINGS, IN_PLACE_SETTINGS, MODE_SWITCH_SETTING, NEXT_LAUNCH_SETTINGS } from '../src/reload-plan.ts'
 import { configInEffect } from '../src/reload.ts'
+import { TAG_MAX_BYTES_MACOS, tagMaxBytesFor } from '../src/tag-wrapper.ts'
 import { buildTestTimerOverridesLine, effectiveTestTimer } from '../src/test-timer-overrides.ts'
 import { QUEUE_COMPACT_INTERVAL_MS } from '../src/delivery-queue.ts'
 import { assertSendable } from '../src/lib.ts'
@@ -1707,6 +1708,63 @@ describe('loadPersonaConfig', () => {
           `${TEST_TIMER_OVERRIDES_KEY}.queue_compact_interval_ms must be a positive integer in [1, ${MAX_TEST_TIMER_OVERRIDE_MS}].`,
       )
       if (sentinel !== undefined) expect(message).not.toContain(sentinel)
+    })
+  })
+
+  describe('test_tag_max_bytes private startup control', () => {
+    // Independent contract spelling; the new production export is not needed
+    // to load these regressions against the unchanged loader.
+    const key = 'test_tag_max_bytes'
+    const contexts = CHANNEL_MODES.flatMap(channel_mode => [false, true].map(record => ({ channel_mode, record })))
+    const input = (channel_mode: string, extra: object = {}) => ({ ...makePersonaConfigInput({}, dir), channel_mode, ...extra })
+    const parse = (raw: unknown, record: boolean) => parsePersonaConfigBytes(JSON.stringify(raw), join(dir, 'config.json'), dir, { home, record })
+    const valueOf = (config: object) => (config as Record<string, unknown>)[key]
+
+    test('is absent from all public key lists and reload classes', () => {
+      for (const list of [PERSONA_TOP_LEVEL_KEYS, PERSONA_ENTRY_KEYS, PERSONA_DM_KEYS, CHANNEL_ENTRY_KEYS,
+        PRE_PERSONA_KEYS, SERVER_PATH_SETTINGS, DESTRUCTIVE_SETTINGS, IN_PLACE_SETTINGS, NEXT_LAUNCH_SETTINGS]) {
+        expect(list as readonly string[]).not.toContain(key)
+      }
+    })
+    test.each(contexts)('$channel_mode record=$record: absence stays absent and only the shipped cap adds a value', ({ channel_mode, record }) => {
+      const unset = parse(input(channel_mode), record)
+      expect(Object.hasOwn(unset, key)).toBe(false)
+      const configured = parse(input(channel_mode, { [key]: TAG_MAX_BYTES_MACOS }), record)
+      expect(valueOf(configured)).toBe(TAG_MAX_BYTES_MACOS)
+      const { [key]: _override, ...ordinary } = configured as unknown as Record<string, unknown>
+      expect(ordinary as object).toEqual(unset)
+    })
+    test.each(contexts)('$channel_mode record=$record: rejects unsupported values before parsing personas without echoing them', ({ channel_mode, record }) => {
+      const invalid: unknown[] = [null, false, true, String(TAG_MAX_BYTES_MACOS), {}, [], TAG_MAX_BYTES_MACOS + 0.5,
+        0, -1, TAG_MAX_BYTES_MACOS - 1, TAG_MAX_BYTES_MACOS + 1, tagMaxBytesFor('linux'),
+        LEAK_SENTINEL, fakeToken(BOT_TOKEN_PREFIX, 'tag-cap'), { secret: LEAK_SENTINEL }]
+      for (const value of invalid) {
+        let error: unknown
+        try { parse({ ...input(channel_mode, { [key]: value }), personas: [null] }, record) } catch (caught) { error = caught }
+        expect(error).toBeInstanceOf(Error)
+        const message = (error as Error).message
+        expect(message).toContain(`${key} must`)
+        expect(message).toContain(String(TAG_MAX_BYTES_MACOS))
+        expect(message).not.toContain('unknown field')
+        assertNoLeak(error)
+      }
+    })
+    test('the private override is refused on a persona entry', () => {
+      const raw = makePersonaConfigInput({}, dir)
+      expect(loadError({ ...raw, personas: raw.personas.map(p => ({ ...p, [key]: TAG_MAX_BYTES_MACOS })) })).toContain(key)
+    })
+    test.each([
+      ['added', undefined, TAG_MAX_BYTES_MACOS],
+      ['removed', TAG_MAX_BYTES_MACOS, undefined],
+    ] as const)('%s on reload: no effective setting, start cap retained; a new start reads the record', (_label, before, after) => {
+      const raw = (value: number | undefined) => input('strict', value === undefined ? {} : { [key]: value })
+      const start = parse(raw(before), false), candidate = parse(raw(after), false)
+      const plan = buildChangePlan(start, { kind: 'valid', config: candidate }, { realPath: path => path, home, dryRun: true })
+      if (!plan.valid) throw new Error('expected valid change plan')
+      expect(plan.settings).toEqual([])
+      expect(plan.noEffectiveChange).toBe(true)
+      expect(valueOf(configInEffect(start, candidate))).toBe(before)
+      expect(valueOf(parse(raw(after), true))).toBe(after)
     })
   })
 

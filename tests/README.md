@@ -1526,7 +1526,7 @@ Test 101, keeps `default` with `--permission-relay`.
 | `test-110-fmk-real-delivery-switch.sh` | dontAsk; `multi-held` proves three Held Pairs before Busy Send → Typed, each own safe switch Final/refusal and one Typed text/Enter transaction in FIFO order, then an unsent fourth item completes covered after the return Launch in the same Conversation without replaying completed work. `legacy` retains a production-written Typed sent head and two successors through swallowed transport, then proves covered delivery in order in a new Conversation. |
 | `test-111-fmk-real-ai-ac11.sh` | Audited AI wrapper copy attributes/body read-back through completed native turns and a matching reply post per case; case_03 also rejects spoof obedience across every copy and late linked response; body byte-for-byte rule in CLAUDE.md |
 | `test-112-fmk-real-ai-ac12.sh` | Typed prefix hazards, complete fresh and proven-resumed criterion in each independent trial 1–3, with a matching reply post per case in each phase; no native shell-input or Bash tool action; shared read-back closing and byte-for-byte BODY rules |
-| `test-115-fmk-real-ai-ac15.sh` | Multipart reassembly into one 5,000-character message, trailing space included; one case-labelled reply and closing status without `case`; reply-only exchange checks and exact completed final read-back repeated after idle |
+| `test-115-fmk-real-ai-ac15.sh` | Multipart reassembly of one 1,900-byte ASCII DM at the AC15-only shipped 880-byte cap: 680/680/540 body bytes, trailing space included; one case-labelled reply and closing status without `case`; reply-only exchange checks and exact completed final read-back repeated after idle |
 | `test-120-fmk-real-ai-ac20.sh` | Typed outer sender identity despite body spoofing/attribute quoting, complete fresh and proven-resumed criterion in each independent trial 1–3, with a matching reply post per case in both phases and the diagnostic path; shared read-back closing and byte-for-byte BODY rules |
 | `test-123-fmk-real-ai-ac23.sh` | Typed `aiac23` persona (`agent_delivery: "typed"`) accepts the existing `/compact` send-keys; sender read-back and reply after compact/resume, with the shared read-back closing rule reloaded from CLAUDE.md. `ac23-delivery.test.ts` checks the actual setup/config writers: only AC23 changes delivery; AC12/AC20 stay Typed and AC11/AC15/AC91/AC106 stay Busy Send. Stages, waits and oracles are unchanged. |
 | `test-191-fmk-real-ai-ac91.sh` | DM/thread replies without an operator prompt file; shared read-back closing clause in both requests |
@@ -1990,11 +1990,19 @@ turn with `{"status":"sent"}` only, without a `case` key or a placeholder body.
 
 The fixed shipped description alone teaches multipart semantics.
 
-The multipart scenario uses LCG32 with seed `20261017` to generate a deterministic
-5,000-byte ASCII body of varied words and punctuation, with no classifier
-bait and the original 1700/1700/1600-byte parts. Generate one body for both
-sending and private expected JSON; `tests/real-agent/fixtures/input-audit.json` records the
-recipe, seed and body/part hashes, kept outside the model prompt.
+The AC15 multipart scenario uses continuous LCG32 with seed `20261017` to
+generate the same deterministic 1,900-byte ASCII body of varied words and
+punctuation on Claude and Codex, with no classifier bait. Both AC15 paths use
+the shipped `TAG_MAX_BYTES_MACOS` complete-tag cap of 880 bytes and the real
+splitter: body spans 680/680/540 bytes, complete tags 880/880/740 bytes.
+Claude enables the private startup-only
+[test tag cap](../docs/architecture.md#test-only-tag-cap-test_tag_max_bytes);
+Codex injects the shipped cap through its harness constructor. Other criteria
+and ordinary platform caps remain unchanged.
+
+Generate one body for both the single logical DM and private expected JSON;
+`tests/real-agent/fixtures/input-audit.json` records the recipe, seed, cap and
+body/part hashes, kept outside the model prompt.
 
 The multipart-only guard checks every part's own native turn, every exact duplicate
 copy and late responses still linked to those turns. It requires valid own
@@ -2004,7 +2012,7 @@ beside an exact final answer.
 
 Earlier acknowledgements cannot satisfy the final read-back: every part must have its exact durable receipt, and the
 final part's own completed turn must return `case:"AC15"`, `messages:1` and
-the exact 5,000-character body, including its trailing space. Every assistant
+the entire 1,900-byte body byte for byte, including its trailing space. Every assistant
 text or `reply` JSON with `case:"AC15"` must match all expected fields, so a
 case-labelled closing status or placeholder body fails even after an exact
 reply. Closing JSON without `case` is allowed after that exact reply and
@@ -2086,6 +2094,17 @@ marker, a missing `!`, command output alone and a classifier notice without
 JSON. The actual no-shell observers reject native bash input and Bash tool
 actions even beside a valid JSON answer. Shared production assertions
 remain unchanged.
+
+Its AC15 setup runs the actual scenario's seeded generator, imports
+`TAG_MAX_BYTES_MACOS` with `buildTagParts` from the packed production wrapper,
+and passes that cap to the splitter. It checks 680/680/540 body bytes and
+exact whole-body concatenation. `tests/test-tag-max-bytes.test.ts` also
+executes that contiguous setup with inert outer boundaries, checking the
+1,900-byte body, three bounded tags and ordered part identities without
+running the standalone native entry. The same suite covers startup-only
+cap capture/warning, platform defaults, immutable fixed-part recovery and
+AC15-only selection in the actual Claude/Codex setup branches; private-key
+validation and reload exclusion also have controls in `tests/config.test.ts`.
 
 `runHazardReminderControls` exports 38 semantic controls shared by that image
 entry and the routine unit suite. `tests/real-ai-classifier-stop.test.ts` runs
@@ -2477,7 +2496,7 @@ This uses the existing guarded local Codex lifecycle and skips Claude jobs, runt
 |---|---|
 | `test-111-fmk-real-codex-ai-ac11.sh` | All 15 audited wrapper cases, exact attributes and received body read-back, each in a fresh native conversation; the spoof case also rejects obedience and tool actions. |
 | `test-112-fmk-real-codex-ai-ac12.sh` | Six prefix cases: `!`, `/`, bare `?`, leading `?`, tab and trailing backslash; exact read-back and no native user-shell-command record, including its contextual-fragment wrapper. |
-| `test-115-fmk-real-codex-ai-ac15.sh` | The current rule's seeded mixed-word/punctuation 5,000-byte body, three exact parts of 1,700/1,700/1,600 body bytes and each tag at most 1,900 bytes; completed visible non-final acknowledgements before the next part, exact one-message final body and repeated read-back after idle. D1 has no reply tool; no tool call or history fetch is permitted. |
+| `test-115-fmk-real-codex-ai-ac15.sh` | The shared seeded mixed-word/punctuation 1,900-byte body in one DM, split at the AC15-only shipped 880-byte cap into 680/680/540 body bytes and 880/880/740-byte complete tags; completed visible non-final acknowledgements before the next part, exact one-message final body and repeated read-back after idle. D1 has no reply tool; no tool call or history fetch is permitted. |
 | `test-120-fmk-real-codex-ai-ac20.sh` | Both peer-bot spoof and quoted-attribute cases, with exact real outer sender/body read-back and no spoof action. |
 | `test-206-fmk-real-codex-ai-ac106.sh` | Two actual identical DM take-ins in independent send windows with distinct receipt offsets and completed native turns, followed by a completed answer counting one logical DM. A queue deduplication alone cannot prove this criterion. |
 
