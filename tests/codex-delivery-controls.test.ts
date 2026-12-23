@@ -3,6 +3,7 @@
 import { expectRejection, expectRejectionToThrow, expectResolution } from './test-helpers/promise-assertions.ts'
 import { describe, expect, test } from 'bun:test'
 import { isAdErrorInstance } from '../src/ad-error-class.ts'
+import { TAG_MAX_BYTES_MACOS } from '../src/tag-wrapper.ts'
 import { ErrDialogMaybeOpen, ErrInvalidFlags, ErrSendKeysWhileRelayed, ErrRelayFallenBack } from 'agent-director'
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync, realpathSync, readFileSync, writeFileSync, lstatSync, linkSync, chmodSync, renameSync, existsSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
@@ -74,7 +75,7 @@ describe('round 3 Codex cleanup after a fatal scenario (synthetic; no native pro
 })
 
 describe('Codex driver late AD readiness (synthetic; no native process)', () => {
-  function driver(observations: Record<string, unknown>[]) {
+  function driver(observations: Record<string, unknown>[], ac = 11) {
     // Execute the actual poll, identity guard, launch and AI begin closure.
     // The guarded driver entrypoint is never imported or executed.
     const source = readFileSync(join(import.meta.dir, 'real-agent/codex-delivery.ts'), 'utf8')
@@ -85,7 +86,8 @@ describe('Codex driver late AD readiness (synthetic; no native process)', () => 
     }
     const begin = source.slice(source.indexOf('  const begin = async '), source.indexOf('  const audit = async '))
     expect(begin).toContain('const begin = async ')
-    let at = 0, reads = 0, builds = 0
+    let at = 0, reads = 0
+    const caps: (number | undefined)[] = []
     const records: { label: string; value: any; reads: number }[] = [], checkpoints: string[] = []
     const client = makeStubClient({ getFn: ({ instance_id }) => {
       const observation = observations[Math.min(reads++, observations.length - 1)]!
@@ -93,7 +95,7 @@ describe('Codex driver late AD readiness (synthetic; no native process)', () => 
         cwd: '/synthetic/work', state: 'waiting', session_id: session, ...observation })
     } })
     const program = `
-      const { client, join, codexArguments, CODEX_NATIVE, Date, Bun, record, authContract, buildEngine } = deps;
+      const { client, join, codexArguments, CODEX_NATIVE, Date, Bun, record, authContract, buildEngine, ac, TAG_MAX_BYTES_MACOS } = deps;
       let instance, stage, lastKey, engines, aiCase, fatalOracle;
       let lastRow = null, lastRollout = null, retainedFailure = false;
       const failureContext = failure.createCodexFailureContext(deps.transport, deps.isAdErrorInstance);
@@ -109,20 +111,22 @@ describe('Codex driver late AD readiness (synthetic; no native process)', () => 
     `
     const actual = new Function('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(program)} }`)({
       failure: failureModule, failureSnapshot, ...failureModule, ...failureSnapshot, transport: pinnedTransport, isAdErrorInstance,
-      client, join, codexArguments, CODEX_NATIVE, Date: { now: () => at }, Bun: { sleep: async (ms: number) => { at += ms } },
+      client, join, codexArguments, CODEX_NATIVE, ac, TAG_MAX_BYTES_MACOS, Date: { now: () => at }, Bun: { sleep: async (ms: number) => { at += ms } },
       record: (label: string, value: any) => records.push({ label, value, reads }),
-      authContract: (checkpoint: string) => checkpoints.push(checkpoint), buildEngine: async () => { builds++ },
+      authContract: (checkpoint: string) => checkpoints.push(checkpoint), buildEngine: async (cap?: number) => { caps.push(cap) },
     }) as { begin(label: string, instructions: string): Promise<number>; sessions: Set<string> }
-    return { ...actual, records, checkpoints, reads: () => reads, builds: () => builds, elapsed: () => at }
+    return { ...actual, records, checkpoints, caps, reads: () => reads, builds: () => caps.length, elapsed: () => at }
   }
 
-  test.each(['already valid', 'empty then valid', 'working then waiting'])('begins only with a validated waiting session: %s', async kind => {
+  test.each([11, 15].flatMap(ac =>
+    ['already valid', 'empty then valid', 'working then waiting'].map(kind => [ac, kind] as const)))('AC%i begins only with a validated waiting session: %s', async (ac, kind) => {
     const observations = kind === 'empty then valid' ? [{ session_id: '' }, { session_id: '' }, {}]
       : kind === 'working then waiting' ? [{ state: 'working' }, {}] : [{}]
-    const d = driver(observations)
+    const d = driver(observations, ac)
     expect(await d.begin('case-one', 'synthetic instructions')).toBe(7)
     expect([...d.sessions]).toEqual([session]); expect(d.builds()).toBe(1)
     expect(d.checkpoints).toEqual(['postidle'])
+    expect(d.caps).toEqual([ac === 15 ? TAG_MAX_BYTES_MACOS : undefined])
     expect(d.records.filter(r => r.label === 'launch').map(r => r.reads)).toEqual([observations.length])
   })
   test.each(['', 123])('times out without declaring readiness or building for session %j', async session_id => {

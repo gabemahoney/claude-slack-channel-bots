@@ -442,7 +442,14 @@ test('removing diagnostic additions preserves the approved AD-state-only scenari
   // on AC11's shared line b.jwm's reply_in clause and b.cpb's substitution
   // touch disjoint clauses. Reversing b.78g/b.cpb's changes restores b.jwm's
   // f9166252e345a707ef8144f1e4fa5dd70e55f3ba6a5da461f3e59e0947db3a42.
-  expect(createHash('sha256').update(scenario.replace(caseGate, '').replace(waitGate, '')).digest('hex')).toBe('6ba793ff7de9bdbcbd35f9d400d354fa58321790fb34a87539997e3c3cf9ff34')
+  // b.w3o: reviewed e0728ff6..b21e3308: AC15 alone adds
+  // test_tag_max_bytes:880 beside resume_enabled:false, changes the seeded
+  // recipe widths from (1700,1700,1600) to (680,680,540), and calls those
+  // boundaries "small-cap" in its comment. Reversing only those three edits
+  // restores 6ba793ff7de9bdbcbd35f9d400d354fa58321790fb34a87539997e3c3cf9ff34.
+  // Both diagnostic gates above are still the only stripped bytes; prompts,
+  // inputs outside AC15, oracles, waits and bounds remain pinned unchanged.
+  expect(createHash('sha256').update(scenario.replace(caseGate, '').replace(waitGate, '')).digest('hex')).toBe('9a17ba59c0ea30ea20a3583e893eddcf910d4a7c8c2917c7a7f1885de7fa49d5')
 })
 
 function procStat(pid: number, state = 'S', started = '111', comm = 'native ) spaced') {
