@@ -1,6 +1,6 @@
 # agent-director
 
-The exact client pin is `agent-director@0.22.0-rc.3`, the published Resume From Release candidate from npm `next`. This CSCB release and agent-director 0.22.0-rc.3 install together: [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery). Resume From requires feature version `0.22.0`; its version check reads this candidate as `0.22.0`.
+The agent-director version in [README Prerequisites](../README.md#prerequisites) matches the bundled client and installs together with this CSCB release: [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery). Resume From requires feature version `0.22.0`; its version check reads a release candidate as its feature version.
 
 CSCB requires agent-director CLI 0.19.0 or later for server start and Bot Launches, and workers require Claude Code 2.1.280 or later. Covered busy-send instances have additional compatibility limits below.
 
@@ -95,7 +95,7 @@ The skill is not auto-installed by `bun install`; fetch it from CSCB's GitHub re
    /install-cscb
    ```
 
-The skill names the current joint installation, [downgrade procedure](migration.md#downgrading-to-an-earlier-release) and bundled `agent-director@0.22.0-rc.3` client. It repeats `bun run install-check` and relays its notes exactly; it installs or upgrades nothing. Read the [Handoff Binding precautions](migration.md#rolling-back-with-a-handoff-binding) before downgrading.
+The skill names the current joint installation, [downgrade procedure](migration.md#downgrading-to-an-earlier-release) and bundled client matching [README Prerequisites](../README.md#prerequisites). It repeats `bun run install-check` and relays its notes exactly; it installs or upgrades nothing. Read the [Handoff Binding precautions](migration.md#rolling-back-with-a-handoff-binding) before downgrading.
 
 The Phase 1 and Agent Delivery notes retain the distinct meanings above, and neither admits server start. Unknown note text stays visible for diagnosis.
 
