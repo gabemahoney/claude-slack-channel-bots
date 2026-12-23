@@ -3,6 +3,7 @@ import { describe, expect, test } from 'bun:test'
 import { existsSync, readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import * as failure from './real-agent/codex-failure.ts'
 import * as failureSnapshot from './real-agent/codex-failure-snapshot.ts'
 import { createCodexFailureContext } from './real-agent/codex-failure.ts'
 import { cannedGetResult, makeStubClient } from './test-helpers/agent-director-stub.ts'
@@ -323,7 +324,7 @@ describe('Test 41 receipt export reasons and primary verdict', () => {
       return process.exitCode;`
     const primary = new Error('synthetic primary'), secondary = diagnostics.receiptExportRefusal('unmatched-input')
     const code = diagnosticDriverFunction('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(program)} }`)({
-      primary, secondary, stateDir: 'synthetic', process: { exitCode: 0 },
+      failure, primary, secondary, stateDir: 'synthetic', process: { argv: ['bun', 'driver', 'gate'], exitCode: 0 },
       failureContext: { matchingLatch: () => undefined, map: (error: unknown) => ({ reason: error === primary ? 'observation-bound-exceeded' : 'unclassified-harness-error' }) },
       currentFailureSnapshot: (diagnostic: unknown) => ({ failure: diagnostic }),
       failureSnapshot: { publishCodexFailureSnapshot: (_root: string, value: unknown) => saved.push(value) },

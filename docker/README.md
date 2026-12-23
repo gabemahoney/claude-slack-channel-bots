@@ -1642,6 +1642,26 @@ Container output cannot supply the label.
 | `approve-refused` | The host rejected a complete frame during its per-trial checks. |
 | `timeout` | The Codex attachment reached the matrix time limit. |
 | `fail` | Another trial-stage operation failed, such as a bridge or final collection check. |
+| `turn-failed` | The driver observed `native-turn-failed` or `native-turn-invalid`. |
+| `bound` | A driver observation, rollout-size or crash-barrier bound was exceeded. |
+| `oracle` | A native answer, usage, tool, model, duplicate or multipart oracle rejected evidence. |
+| `cscb` | A queue, wrapper, submission or delivery-audit assertion failed. |
+| `ad` | An AD call, client contract or row identity check failed. |
+| `lifecycle` | Another recognized driver preparation, input, rollout or lifecycle check failed. |
+| `cleanup` | The first failure occurred during engine stop, native retirement, transport close or auth cleanup. |
+
+The seven driver words come from one closed `recorded: codex-stop` marker.
+The job emits only a fixed stop/end fence for that trial and exits nonzero;
+it exports no failed-trial output or successful result. Missing, malformed,
+unknown or multiple markers keep the generic refusal. The host never approves
+or acknowledges a stop frame, and applies the usual mask-collision checks.
+A forged marker can mislabel a failure, but cannot establish success.
+
+These words identify rejected evidence or a stage, not root cause.
+`turn-failed` proves neither `invalid_prompt` nor multipart part 3: both native
+failure reasons share that word, and `trial=ac15:3` means trial 3, not part 3.
+A `bound` can reflect the harness, product, AD or service; an `oracle` mismatch
+alone does not prove a product defect. Diagnosing either needs separate evidence.
 
 `trial=none` means the host could not assign the failure to a trial.
 Examples include a bridge abort before the first frame and a close failure

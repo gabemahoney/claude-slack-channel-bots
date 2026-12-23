@@ -50,9 +50,20 @@ text=data.decode('utf-8')
 lines=text.split('\n')
 # Refuse a forged boundary and require the same ordered proof as the host.
 if any(line.startswith('real-agent-result') for line in lines): sys.exit(2)
+# A marker can only refuse a trial, even beside a forged successful summary.
+# No captured bytes leave this process on the diagnostic path.
+stops=[line for line in lines if line.startswith('recorded: codex-stop')]
+stop_words=('turn-failed','bound','oracle','cscb','ad','lifecycle','cleanup')
+stop_status=None
+if stops:
+    if len(stops)!=1: sys.exit(2)
+    for index,word in enumerate(stop_words):
+        if stops[0]=='recorded: codex-stop '+word: stop_status=80+index
+    if stop_status is None: sys.exit(2)
 auth=[line for line in lines if line.startswith('recorded: codex-auth')]
 proof=subprocess.run(['gosu','testuser','bun','/opt/cscb-ci/codex-auth-evidence.ts',script,trial],
     input='\n'.join(auth).encode(),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
+if stop_status is not None: sys.exit(stop_status)
 if proof.returncode!=0: sys.exit(2)
 def unique(prefix):
     values=[line[len(prefix):].strip() for line in lines if line.startswith(prefix)]
@@ -86,6 +97,16 @@ print('real-agent-result: '+json.dumps(result,separators=(',',':')))
 
 if rc!=0 or not valid: sys.exit(1)
 PY
+    # The Python status selects literals only; never interpolate driver text.
+    stop=
+    case "$status" in
+        80) stop=turn-failed ;; 81) stop=bound ;; 82) stop=oracle ;;
+        83) stop=cscb ;; 84) stop=ad ;; 85) stop=lifecycle ;; 86) stop=cleanup ;;
+    esac
+    if [[ -n "$stop" ]]; then
+        printf 'cscb-trial-stop %s %s\ncscb-trial-end %s\n' "$spec" "$stop" "$spec" >&2
+        exit 1
+    fi
     # No next consumer until the host scanned this trial with every secret
     # observed so far and verified its finished writer. Never pass stdin on.
     if (( status > 1 )); then exit 2; fi

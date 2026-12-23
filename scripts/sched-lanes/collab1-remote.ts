@@ -85,6 +85,7 @@ export const MATRIX_WITHHOLD_PATHS = Object.freeze([
 ] as const)
 export const MATRIX_TRIAL_OUTCOMES = Object.freeze([
   'frame-refused', 'approve-refused', 'timeout', 'fail',
+  'turn-failed', 'bound', 'oracle', 'cscb', 'ad', 'lifecycle', 'cleanup',
 ] as const)
 // The standalone verifier cannot import the archived runner's plan.
 export const MATRIX_TRIAL_LABELS = Object.freeze([

@@ -69,6 +69,30 @@ const errnoReasons: readonly string[] = ['rollout-path-resolution-failed', 'roll
 const adReasons: readonly string[] = ['ad-get-failed', 'ad-send-keys-failed', 'ad-kill-failed', 'ad-find-missing-failed', 'ad-spawn-failed', 'ad-close-failed', 'ad-client-create-failed']
 export const MAX_ROLLOUT_BYTES = 33554432
 
+/** Stage evidence only: neither a timeout nor an oracle rejection proves its cause. */
+export function codexTrialStop(reason: CodexFailureReason, stage: 'scenario' | 'prepare' | 'cleanup' = 'scenario') {
+  if (stage === 'cleanup') return 'cleanup'
+  if (reason === 'native-turn-failed' || reason === 'native-turn-invalid') return 'turn-failed'
+  if (['observation-bound-exceeded', 'rollout-observation-bound-exceeded', 'crash-boundary-observation-bound-exceeded'].includes(reason)) return 'bound'
+  if (ORACLE_REASONS.includes(reason as any) || reason === ORACLE_FALLBACK_REASON
+    || ['multipart-acknowledgement-count-mismatch', 'multipart-part-byte-bound-exceeded',
+      'multipart-part-identity-mismatch', 'multipart-acknowledgement-not-json', 'multipart-acknowledgement-mismatch',
+      'multipart-acknowledgement-order-mismatch', 'multipart-boundaries-mismatch', 'multipart-reassembly-mismatch'].includes(reason)) return 'oracle'
+  if (adReasons.includes(reason) || reason === 'ad-row-identity-mismatch' || reason === 'ad-client-contract-invalid') return 'ad'
+  if (['queue-acceptance-missing', 'durable-send-missing', 'gate-items-still-open', 'ai-items-still-open',
+    'production-wrapper-mismatch', 'multipart-durable-part-missing', 'multipart-submission-order-mismatch',
+    'multipart-part-count-mismatch', 'second-dm-submission-missing',
+    'multipart-successor-before-acknowledgement', 'multipart-unacknowledged-part-replaced',
+    'gate-delivery-audit-empty', 'gate-fixed-item-ambiguous', 'gate-send-or-delivery-missing',
+    'gate-receipt-path-mismatch', 'gate-receipt-takein-mismatch', 'gate-receipt-send-window-missing',
+    'gate-first-receipts-out-of-order', 'gate-send-window-invalid', 'gate-send-before-predecessor-delivery',
+    'gate-durable-text-shim-send-missing', 'gate-actual-text-before-predecessor-delivery', 'gate-delivered-event-missing',
+    'gate-delivered-diagnostic-ambiguous', 'gate-diagnostic-time-invalid', 'recovery-item-missing', 'recovery-delivery-missing',
+    'recovery-lost-text-not-retyped', 'recovery-enter-missing', 'recovery-exact-body-retyped'].includes(reason)) return 'cscb'
+  if (reason === 'unclassified-harness-error') return stage === 'prepare' ? 'lifecycle' : undefined
+  return CODEX_FAILURE_REASONS.includes(reason as any) ? 'lifecycle' : undefined
+}
+
 /** Reject accessors/extra keys and copy primitives before any serialization. */
 export function fixedObject(value: unknown, keys: readonly string[]): Record<string, any> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('invalid diagnostic schema')

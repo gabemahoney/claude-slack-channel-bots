@@ -178,7 +178,7 @@ async function capture(f: Fixture, action: string, options: { functions?: string
   safeOutput(output)
   expect(JSON.stringify(output)).not.toContain(f.path)
   expect(redacted).toHaveLength(stdout.filter(s => s.startsWith('recorded:')).length)
-  return { ...result, ...output, reads, elapsed: clock - 1100 }
+  return { ...result, ...output, mode: deps.process.argv[2], reads, elapsed: clock - 1100 }
 }
 function mapped(result: Awaited<ReturnType<typeof capture>>, reason: string, detail: unknown = {}, errorClass = 'other') {
   expect(result.caught).toBeDefined()
@@ -186,8 +186,38 @@ function mapped(result: Awaited<ReturnType<typeof capture>>, reason: string, det
   expect(result.records.filter(r => r.label === 'failure')).toEqual([{ label: 'failure', value: {
     stage: result.stage, key: null, errorClass, reason, detail,
   } }])
-  expect(result.stderr).toEqual(['FAIL: codex-delivery: native evidence incomplete; inspect retained safe observations'])
+  const stop = result.mode === 'ai' ? failure.codexTrialStop(reason) : undefined
+  expect(result.stderr).toEqual([...(stop ? [`recorded: codex-stop ${stop}`] : []), 'FAIL: codex-delivery: native evidence incomplete; inspect retained safe observations'])
 }
+
+describe('closed trial stop stages', () => {
+  test.each([
+    ['native-turn-invalid', 'turn-failed'], ['native-turn-failed', 'turn-failed'],
+    ['observation-bound-exceeded', 'bound'], ['rollout-observation-bound-exceeded', 'bound'],
+    ['crash-boundary-observation-bound-exceeded', 'bound'], ['read-back-differs', 'oracle'],
+    ['oracle-rejected', 'oracle'], ['multipart-acknowledgement-mismatch', 'oracle'],
+    ['queue-acceptance-missing', 'cscb'], ['production-wrapper-mismatch', 'cscb'],
+    ['multipart-part-count-mismatch', 'cscb'], ['ad-get-failed', 'ad'],
+    ['ad-row-identity-mismatch', 'ad'], ['scratch-lifecycle-unprepared', 'lifecycle'],
+    ['unclassified-harness-error', undefined], [wrongValue, undefined],
+  ])('%s maps only to %s', (reason, expected) => {
+    expect(failure.codexTrialStop(reason)).toBe(expected)
+  })
+
+  test.each(['scenario', 'cleanup'] as const)('actual first failure remains latched through later cleanup (%s)', async phase => {
+    const f = fixture()
+    try {
+      const r = await capture(f, `
+        retainCaughtFailure(primary, phase === 'cleanup' ? 'cleanup: engine stop' : undefined);
+        retainCaughtFailure(secondary, 'cleanup: auth contract');
+        throw primary`, { deps: { phase, primary: failure.harnessError('native-turn-invalid'), secondary: new Error(wrongValue) } })
+      expect(r.stderr.filter(line => line.startsWith('recorded: codex-stop'))).toEqual([
+        `recorded: codex-stop ${phase === 'cleanup' ? 'cleanup' : 'turn-failed'}`,
+      ])
+      expect(r.exit).toBe(1)
+    } finally { f.cleanup() }
+  })
+})
 
 describe('actual poll, row and rollout throw sites', () => {
   describe('transient AD reads inside the existing poll bound (round 2)', () => {
@@ -1104,7 +1134,7 @@ describe('actual startup reporting (inert native boundaries)', () => {
   function refused(r: Awaited<ReturnType<typeof startup>>, reason: string, detail: unknown = {}) {
     const payload = { errorClass: 'other', reason, detail }
     expect(r.stdout).toEqual([`recorded: codex-startup-failure ${JSON.stringify(payload)}`])
-    expect(r.stderr).toEqual(['FAIL: codex-delivery: guarded native preparation failed'])
+    expect(r.stderr).toEqual([`recorded: codex-stop ${failure.codexTrialStop(reason, 'prepare')}`, 'FAIL: codex-delivery: guarded native preparation failed'])
     expect(r.exits).toEqual([1])
     safeOutput(payload)
   }
@@ -1256,6 +1286,7 @@ describe('fatal oracle reason reaches the actual catch', () => {
       fs.writeFileSync(f.path, f.bytes())
       const r = await capture(f, 'await completedItem(1, 1, { status: "received" })', { functions: ['row', 'rollout', 'poll', 'completedItem'] })
       mapped(r, reason)
+      expect(r.stderr[0]).toBe(`recorded: codex-stop ${reason === 'native-turn-invalid' || reason === 'native-turn-failed' ? 'turn-failed' : 'oracle'}`)
       const oracles = r.records.filter(r => r.label === 'oracle')
       expect(oracles).toHaveLength(1); expect(oracles[0]!.value.reason).toBe(reason)
       expect(r.stage).toBe('native completion and answer oracle'); expect(r.reads).toBe(1); expect(r.elapsed).toBe(0)
@@ -1275,6 +1306,7 @@ describe('fatal oracle reason reaches the actual catch', () => {
         functions: ['poll', 'sendWaiting'], deps: { first, second: new Error(wrongValue), waiting: async () => {}, client: { get: async () => { gets++ }, sendKeys: async () => { throw new Error('unexpected later send') } } },
       })
       mapped(r, 'native-turn-invalid'); expect(r.caught).toBe(first); expect(r.stage).toBe('AI-AC15-part-1-native completion and answer oracle')
+      expect(r.stderr.filter(line => line.startsWith('recorded: codex-stop'))).toEqual(['recorded: codex-stop turn-failed'])
       expect(r.records.filter(r => r.label === 'oracle')).toHaveLength(1); expect(gets).toBe(1); expect(r.elapsed).toBe(0)
     } finally { f.cleanup() }
   })

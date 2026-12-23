@@ -670,6 +670,14 @@ async function executeMatrix(options: MatrixOptions, io: MatrixLoginIO, failure:
       if (bufferedBytes > MATRIX_BUFFER_BYTES) throw new Error('Matrix output exceeded private buffer limit')
     }
     const readers: ReadableStreamDefaultReader<Uint8Array>[] = []
+    let drainTimer: ReturnType<typeof setTimeout> | undefined
+    let finishDrain!: () => void
+    const drain = new Promise<void>(resolve => { finishDrain = resolve })
+    function startDrain() {
+      // Share the existing post-exit bound with a half-closed attachment.
+      // A later EOF/exit or a split fence must never restart its deadline.
+      drainTimer ??= setTimeout(finishDrain, 1000)
+    }
     function refuseFrame(): never {
       // Both pipes can deliver a bad frame before the bridge connects.
       failure.recordTrial('frame-refused', trials?.current())
@@ -681,11 +689,18 @@ async function executeMatrix(options: MatrixOptions, io: MatrixLoginIO, failure:
       try {
         while (consuming) {
           const { done, value } = await reader.read()
-          if (done && trials && !trials.frames.complete()) refuseFrame()
+          if (!consuming) break
+          if (done && trials) {
+            if (!trials.frames.endStream(stdout ? 'stdout' : 'stderr')) refuseFrame()
+            startDrain()
+          }
           if (done || !consuming) break
           if (trials) {
             const read = trials.frames.push(stdout ? 'stdout' : 'stderr', value)
-            if (!read.ok) refuseFrame()
+            if (!read.ok) {
+              if (read.stop) failure.recordTrial(read.stop, trials.current())
+              refuseFrame()
+            }
             if (read.frame) {
               await connected
               if (!consuming || forced || stopped || !child.stdin || typeof child.stdin === 'number') throw new Error(CODEX_LOGIN_RECOVERY)
@@ -722,7 +737,6 @@ async function executeMatrix(options: MatrixOptions, io: MatrixLoginIO, failure:
         throw error
       } finally { reader.releaseLock() }
     }
-    let drainTimer: ReturnType<typeof setTimeout> | undefined
     const connected = trials?.connect()
     void connected?.catch(() => failure.record('container-start'))
     const streams = Promise.all([consume(child.stdout, true), consume(child.stderr), connected])
@@ -736,11 +750,13 @@ async function executeMatrix(options: MatrixOptions, io: MatrixLoginIO, failure:
       throw error
     })
     try {
-      const code = await Promise.race([child.exited, termination, streamFailure])
+      const code = await Promise.race([child.exited, termination, streamFailure,
+        ...(trials ? [drain.then(() => refuseFrame())] : [])])
       let drained = false
+      startDrain()
       await Promise.race([
         streams.then(() => { drained = true }),
-        new Promise<void>(resolve => { drainTimer = setTimeout(resolve, 1000) }),
+        drain,
       ])
       if (forced || !drained) {
         killGroup(child, 'SIGKILL')

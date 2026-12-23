@@ -6522,6 +6522,13 @@ describe('collab1 heavy failure diagnostics', () => {
     }
   })
 
+  test.each(['turn-failed', 'bound', 'oracle', 'cscb', 'ad', 'lifecycle', 'cleanup'] as const)(
+    'stop outcome %s colliding with a credential is suppressed before publication', outcome => {
+      const failure = { ...trialFailure, outcome }
+      expect(safeMatrixFailure(failure, [outcome])).toBeNull()
+      expect(safeMatrixFailure(failure, [`outcome=${outcome}`])).toBeUndefined()
+    })
+
   test('login suppression preserves safe trial fields and rechecks each part of the label', () => {
     const failure = { ...trialFailure, login: 'config' } as const
     expect(safeMatrixFailure(failure, ['config'])).toEqual(trialFailure)
@@ -6542,8 +6549,10 @@ describe('collab1 heavy failure diagnostics', () => {
       assertNoLeak(result)
     })
 
-  test.each([...expectedLoginSites])('preserves login=%s through manifest, collection and failed merge', async login => {
-    const heavySite = { ...pair, login }
+  test.each([
+    ...expectedLoginSites.map(login => ({ ...pair, login })),
+    ...(['turn-failed', 'bound', 'oracle', 'cscb', 'ad', 'lifecycle', 'cleanup'] as const).map(outcome => ({ ...trialFailure, outcome })),
+  ])('preserves %j through manifest, collection and failed merge', async heavySite => {
     for (const heavyExit of [1, null]) expect(checkedManifest(JSON.stringify({ ...failedHeavy(), heavySite, heavyExit })).heavySite).toEqual(heavySite)
     const output = scratch(), p = plan(), calls: string[][] = []
     const manifest = await collectCollab({ async call(argv) {
@@ -6553,7 +6562,8 @@ describe('collab1 heavy failure diagnostics', () => {
     expect(calls.map(argv => argv[0])).toEqual(['ssh'])
     expect(readdirSync(join(output, 'collab1'))).toEqual(['manifest.json'])
     const collab = await readCollabEvidence(output, p, modules, repo)
-    const problem = `collab1 runner/report failed or not run heavySite=${pair.site} withhold=${pair.withhold} login=${login}`
+    const detail = 'trial' in heavySite ? ` trial=ac15:2 outcome=${heavySite.outcome}` : ` login=${heavySite.login}`
+    const problem = `collab1 runner/report failed or not run heavySite=${heavySite.site} withhold=${heavySite.withhold}${detail}`
     expect(collab.manifest!.heavySite).toEqual(heavySite)
     expect(collab.problems).toContain(problem)
     const verdict = mergeVerdict(output, p, evidence(p, output), modules, collab, identity(p))

@@ -23,7 +23,8 @@ import * as ciRunner from '../scripts/ci-run.ts'
 import { assertNoLeak, fakeToken, formEncodedJsonToken, writtenFile } from './test-helpers/credentials.ts'
 import { makeFakeCodexHome, probeFlock, fakeAuthLines, fakeLoginDriver, fakeCodexGrant, replacePrivateLogin } from './test-helpers/ci-run.ts'
 import { codexConsumers } from '../scripts/codex-auth-evidence.ts'
-import { codexTrialFrames } from '../scripts/codex-trial-frame.ts'
+import { codexTrialStop } from './real-agent/codex-failure.ts'
+import { codexTrialFrames, CODEX_TRIAL_STOP_WORDS } from '../scripts/codex-trial-frame.ts'
 import { CODEX_VERSION, CODEX_LOGIN_TARGET, CODEX_EXTRA_MEMORY_BYTES, codexLoginContainerListArgs, isCodexScript } from '../scripts/codex-login.ts'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
 import { LIVE_CLAUDE_CODE_VERSION, MIN_CLAUDE_CODE_VERSION } from './test-helpers/agent-director-versions.ts'
@@ -460,16 +461,11 @@ test.each([false, true].flatMap(keepGoing => ['exit', 'missing report'].map(fail
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
-describe('Codex entrypoint trial reporting', () => {
-  let root: string
-  beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'codex-trial-report-')) })
-  afterEach(() => { rmSync(root, { recursive: true, force: true }) })
-
   const entrypoint = readFileSync(join(import.meta.dir, '../docker/real-agent-codex-job.sh'), 'utf8')
   // Run admission through the first report with the job's own shell options,
   // argument shifts and Python invocation. Skip the image guard and package setup.
-  function runTrial(count: string, records: readonly string[], proof: string,
-    { verifierStatus = 0, wrongSelection = false, staleProbe, auth }: { verifierStatus?: number; wrongSelection?: boolean; staleProbe?: string; auth?: string[] } = {}) {
+  function runTrial(root: string, count: string, records: readonly string[], proof: string,
+    { verifierStatus = 0, wrongSelection = false, staleProbe, auth, invocation }: { verifierStatus?: number; wrongSelection?: boolean; staleProbe?: string; auth?: string[]; invocation?: { script: string; trial: number } } = {}) {
     const header = entrypoint.match(/^([\s\S]*?)^\[\[ -e \/etc\/cscb-ci-image .*?\n([\s\S]*?)^gosu testuser bun install /m)
     const loop = entrypoint.match(/^declare -A seen\n[\s\S]*?^done$/m)?.[0]
     expect(header).not.toBeNull()
@@ -496,11 +492,12 @@ ${header![2]}
 ${loop!.replace(/^done$/m, '    exit "$status"\ndone')}`
     const args = codexMatrixDockerArgs('fixture', codexNative.imageId, codexExtension(), '/fixture/auth.json')
     const job = args.slice(args.indexOf('/opt/cscb-ci/real-agent-codex-job.sh'))
+    if (invocation) job[3] = `${invocation.script}:${invocation.trial}`
     // Only the stale-host negative control changes the coordinator's expected proof.
     if (staleProbe !== undefined) job[2] = staleProbe
     const fixture = [
       `duplicates: ${count}`, `tokens: ${JSON.stringify(codexResults()[0]!.tokens)}`, ...records,
-      `recorded: codex-model ${codexModel}`, 'recorded: codex-completed true', ...(auth ?? fakeAuthLines(codexResults()[0]!.script, 1)),
+      `recorded: codex-model ${codexModel}`, 'recorded: codex-completed true', ...(auth ?? fakeAuthLines(invocation?.script ?? codexResults()[0]!.script, invocation?.trial ?? 1)),
     ].join('\n')
     const child = spawnSync('bash', ['-c', program, ...job], {
       env: hostSafeChildEnv(root, { pathDirs: [root], tools: ['bash', 'cat', 'python3'], extras: {
@@ -514,16 +511,22 @@ ${loop!.replace(/^done$/m, '    exit "$status"\ndone')}`
     assertNoLeak({ log: started ? writtenFile(log) : undefined, stdout: child.stdout, stderr: child.stderr })
     expect(child.error).toBeUndefined()
     expect(child.signal).toBeNull()
-    expect(child.stderr).toBe(started && child.status !== 2 ? `cscb-trial-end ${job[3]}\n` : '')
+    if (!child.stderr.startsWith('cscb-trial-stop ')) expect(child.stderr).toBe(started && child.status !== 2 ? `cscb-trial-end ${job[3]}\n` : '')
     const lines = child.stdout.split('\n')
-    return { status: child.status, started, first: lines[0], results: lines.filter(line => line.startsWith('real-agent-result: ')) }
+    return { stdout: child.stdout, stderr: child.stderr, status: child.status, started, first: lines[0], results: lines.filter(line => line.startsWith('real-agent-result: ')) }
   }
+
+
+describe('Codex entrypoint trial reporting', () => {
+  let root: string
+  beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'codex-trial-report-')) })
+  afterEach(() => { rmSync(root, { recursive: true, force: true }) })
 
   test.each(['verified', 'failed', 'missing', 'old', 'banner', 'duplicate', 'wrong selection'] as const)(
     'the entrypoint checks the selected install before starting any trial (%s)', kind => {
       const actual = kind === 'missing' ? '' : kind === 'old' ? JSON.stringify({ ...CODEX_RELEASE, version: '0.0.1' })
         : kind === 'banner' ? `codex-cli ${CODEX_VERSION}` : kind === 'duplicate' ? `${releaseLine}\n${releaseLine}` : releaseLine
-      const job = runTrial('0', [trialNative], actual, {
+      const job = runTrial(root, '0', [trialNative], actual, {
         verifierStatus: kind === 'failed' ? 1 : 0, wrongSelection: kind === 'wrong selection',
       })
       expect(job.started).toBe(kind === 'verified')
@@ -544,10 +547,60 @@ ${loop!.replace(/^done$/m, '    exit "$status"\ndone')}`
         contradiction: valid.map(line => line.replace('"persistenceVerified":true', '"persistenceVerified":false')),
         'forged-boundary': [...valid, resultLine(first)],
       }[damage]
-      const job = runTrial('0', [trialNative], releaseLine, { auth })
+      const job = runTrial(root, '0', [trialNative], releaseLine, { auth })
       expect(job.started).toBe(true)
       expect(job.status).toBe(2)
       expect(job.results).toEqual([])
+    })
+
+  test.each(['turn-failed', 'bound', 'oracle', 'cscb', 'ad', 'lifecycle', 'cleanup'] as const)(
+    'the actual job converts %s into a failure-only frame with or without auth proof', word => {
+      for (const auth of [undefined, []]) {
+        const reason = word === 'turn-failed' ? 'native-turn-invalid' : word === 'bound' ? 'observation-bound-exceeded'
+          : word === 'oracle' ? 'read-back-differs' : word === 'cscb' ? 'queue-acceptance-missing'
+          : word === 'ad' ? 'ad-get-failed' : 'scratch-lifecycle-unprepared'
+        const selected = codexTrialStop(reason, word === 'cleanup' ? 'cleanup' : 'scenario')
+        expect(selected).toBe(word)
+        const job = runTrial(root, '0', [trialNative, `recorded: codex-stop ${selected}`], releaseLine, { auth })
+        expect(job.status).toBe(1) // The inert driver claimed exit 0 and successful completion.
+        expect(job.results).toEqual([])
+        expect(job.stdout).toBe(`${jobNative}\nrecorded: codex-model ${codexModel}\n`)
+        const row = codexResults()[0]!
+        expect(job.stderr).toBe(`cscb-trial-stop ${row.script}:${row.trial} ${word}\ncscb-trial-end ${row.script}:${row.trial}\n`)
+        const reader = codexTrialFrames([row])
+        expect(reader.push('stdout', Buffer.from(job.stdout))).toEqual({ ok: true })
+        for (const byte of Buffer.from(job.stderr.slice(0, -1))) expect(reader.push('stderr', Buffer.from([byte]))).toEqual({ ok: true })
+        expect(reader.push('stderr', Buffer.from('\n'))).toEqual({ ok: false, reason: 'Incomplete or unsafe Codex trial output', stop: word })
+        expect(reader.complete()).toBe(false)
+      }
+    })
+
+  test.each(['unknown', 'spacing', 'suffix', 'multiple', 'forged-success'] as const)(
+    'the actual job keeps %s stop markers generic and withholds all trial bytes', damage => {
+      const stops = damage === 'unknown' ? ['recorded: codex-stop private-unknown']
+        : damage === 'spacing' ? ['recorded: codex-stop  bound']
+        : damage === 'suffix' ? ['recorded: codex-stop bound private-suffix']
+        : damage === 'multiple' ? ['recorded: codex-stop bound', 'recorded: codex-stop oracle']
+        : ['recorded: codex-stop bound', resultLine(codexResults()[0]!)]
+      const job = runTrial(root, '0', [trialNative, ...stops], releaseLine)
+      expect(job.status).toBe(2)
+      expect(job.results).toEqual([])
+      expect(job.stderr).toBe('')
+      expect(job.stdout).toBe(`${jobNative}\nrecorded: codex-model ${codexModel}\n`)
+    })
+
+  test.each(['unknown', 'wrong-trial', 'multiple', 'unfinished', 'result', 'extra-byte'] as const)(
+    'host stop framing rejects %s and never completes a trial', damage => {
+      const row = codexResults()[0]!, reader = codexTrialFrames([row])
+      const stop = `cscb-trial-stop ${row.script}:${row.trial} bound\ncscb-trial-end ${row.script}:${row.trial}\n`
+      const input = damage === 'unknown' ? stop.replace(' bound', ' unknown')
+        : damage === 'wrong-trial' ? stop.replaceAll(':1', ':2')
+        : damage === 'multiple' ? stop + stop : damage === 'unfinished' ? stop.slice(0, -1)
+        : damage === 'extra-byte' ? stop + 'x' : stop
+      if (damage === 'result') expect(reader.push('stdout', Buffer.from(resultLine(row) + '\n'))).toEqual({ ok: true })
+      const read = reader.push('stderr', Buffer.from(input))
+      expect(read).toEqual(damage === 'unfinished' ? { ok: true } : { ok: false, reason: 'Incomplete or unsafe Codex trial output' })
+      expect(reader.complete()).toBe(false)
     })
 
   test.each(['clean', 'collect', 'cancelled', 'private', 'incomplete', 'stale', 'replayed', 'wrong-model', 'wrong-image'] as const)(
@@ -628,7 +681,7 @@ ${loop!.replace(/^done$/m, '    exit "$status"\ndone')}`
   })
 
   function runReporter(count: string, records = [trialNative], staleProbe?: string) {
-    const { status, results } = runTrial(count, records, staleProbe ?? releaseLine, { staleProbe })
+    const { status, results } = runTrial(root, count, records, staleProbe ?? releaseLine, { staleProbe })
     expect(results).toHaveLength(1)
     const line = results[0]!
     return { status, line, report: JSON.parse(line.slice('real-agent-result: '.length)) }
@@ -681,7 +734,10 @@ describe('heavy execution with fake children', () => {
     result(bytes?: Buffer): void
     eof(): void
     failStdout(): void
+    failStderr(): void
+    closeStdout(): void
     closeStderr(): void
+    exit(): void
     stderr(bytes?: Buffer): void
     reads: { stdout: number; stderr: number }
   }
@@ -708,24 +764,25 @@ describe('heavy execution with fake children', () => {
     const specs = codexExtension().invocations
     const frames = (attachment.text ?? codexLog()).match(/[\s\S]*?^real-agent-result: .*\n/gm) ?? []
     let out!: ReadableStreamDefaultController<Uint8Array>, err!: ReadableStreamDefaultController<Uint8Array>
-    let finish!: (code: number) => void, ended = false, stdoutFailed = false, stderrClosed = false
+    let finish!: (code: number) => void, ended = false, stdoutFailed = false, stdoutClosed = false, stderrFailed = false, stderrClosed = false
     const exited = new Promise<number>(resolve => { finish = resolve })
     const reads = { stdout: 0, stderr: 0 }
     function end(code: number) {
       if (ended) return
       ended = true
-      if (!stdoutFailed) out.close()
-      if (!stderrClosed) err.close()
+      if (!stdoutFailed && !stdoutClosed) out.close()
+      if (!stderrFailed && !stderrClosed) err.close()
       finish(code)
     }
     emitTrial = owner => {
-      if (ended || stdoutFailed || stderrClosed) return
+      if (ended || stdoutFailed) return
       const index = acks.length, spec = specs[index]
       if (!spec || !frames[index]) {
         owner.session.seal()
         end(attachment.code ?? 0)
         return
       }
+      if (stdoutClosed || stderrClosed) return
       const { script, trial } = spec
       for (const instance of codexConsumers(script, trial)) {
         const empty = !existsSync(owner.auth)
@@ -741,7 +798,10 @@ describe('heavy execution with fake children', () => {
       if (index === heldTrial?.index) {
         heldTrial.hold({ reads, result: (bytes = Buffer.from(frames[index]!)) => out.enqueue(bytes),
           failStdout() { stdoutFailed = true; out.error(new Error('synthetic read failure')) },
+          closeStdout() { stdoutClosed = true; out.close() },
+          failStderr() { stderrFailed = true; err.error(new Error('synthetic read failure')) },
           closeStderr() { stderrClosed = true; err.close() },
+          exit() { finish(1) },
           stderr: (bytes = fence) => err.enqueue(bytes), eof: () => end(0) })
         return
       }
@@ -917,7 +977,9 @@ describe('heavy execution with fake children', () => {
   test('failure vocabulary is closed and every site has an execution case', () => {
     expect(MATRIX_FAILURE_SITES).toEqual(failureSites)
     expect(MATRIX_WITHHOLD_PATHS).toEqual(['discard-after-lease-close', 'final-scan-match', 'log-ownership', 'none'])
-    expect(MATRIX_TRIAL_OUTCOMES).toEqual(['frame-refused', 'approve-refused', 'timeout', 'fail'])
+    expect(MATRIX_TRIAL_OUTCOMES).toEqual(['frame-refused', 'approve-refused', 'timeout', 'fail',
+      'turn-failed', 'bound', 'oracle', 'cscb', 'ad', 'lifecycle', 'cleanup'])
+    expect(CODEX_TRIAL_STOP_WORDS).toEqual(['turn-failed', 'bound', 'oracle', 'cscb', 'ad', 'lifecycle', 'cleanup'])
     const labels = CODEX_AI_CRITERIA.flatMap(ac => [1, 2, 3].map(n => `ac${ac}:${n}`))
     expect(['none', ...labels]).toEqual([...MATRIX_TRIAL_LABELS])
   })
@@ -1141,6 +1203,144 @@ describe('heavy execution with fake children', () => {
         : { site: 'trials', withhold: 'discard-after-lease-close', trial: 'ac11:1',
             outcome: damage === 'read error' ? 'fail' : 'frame-refused' }])
       expect(acks).toEqual([])
+      expectWithheld()
+    })
+
+  test.each([
+    ...(['turn-failed', 'bound', 'oracle', 'cscb', 'ad', 'lifecycle', 'cleanup'] as const).map(word => ({ word, split: false })),
+    { word: 'turn-failed', split: true } as const,
+  ].flatMap(row => (['stdout-first', 'fence-first'] as const).map(order => ({ ...row, order }))))(
+    'R1 actual reporter/parser preserves $word with $order EOF and split=$split', async ({ word, split, order }) => {
+      let pipes!: HeldTrial
+      heldTrial = { index: 7, hold(held) { pipes = held } }
+      const pending = run(false, true, false, undefined, { async serve(control) {
+        driver = fakeLoginDriver(control, codex.auth, root)
+        emitTrial(driver)
+        return { async close() { throw new Error('secondary cleanup failure') } }
+      } })
+      for (let i = 0; i < 100 && !pipes; i++) await clock.flush()
+      expect(pipes).toBeDefined()
+      const job = runTrial(root, '0', [trialNative, `recorded: codex-stop ${word}`], releaseLine, { auth: [], invocation: codexResults()[7]! })
+      if (order === 'stdout-first') {
+        pipes.closeStdout()
+        await clock.flush()
+        expect(kills).toEqual([])
+      }
+      const fence = Buffer.from(job.stderr)
+      if (split) {
+        pipes.stderr(fence.subarray(0, -1))
+        await clock.flush()
+        expect(kills).toEqual([])
+        expect(acks).toHaveLength(7)
+        pipes.stderr(fence.subarray(-1))
+      } else pipes.stderr(fence)
+      if (order === 'fence-first') pipes.closeStdout()
+      expect(await pending).toBe(false)
+      expect(acks).toHaveLength(7)
+      expect(failures).toEqual([{ site: 'trials', withhold: 'discard-after-lease-close', trial: 'ac15:2', outcome: word }])
+      expect(matrixFailureLine(failures[0]!)).toBe(`FAIL: real-agent-matrix: site=trials withhold=discard-after-lease-close trial=ac15:2 outcome=${word}`)
+      expectWithheld()
+    })
+
+  test.each(['stdout-first', 'stderr-first'] as const)(
+    'R1 last successful frame still needs both pipes with %s EOF', async order => {
+      let pipes!: HeldTrial
+      heldTrial = { index: 14, hold(held) { pipes = held } }
+      const pending = run(false, true)
+      for (let i = 0; i < 100 && !pipes; i++) await clock.flush()
+      expect(pipes).toBeDefined()
+      if (order === 'stdout-first') { pipes.result(); pipes.closeStdout() }
+      else { pipes.stderr(); pipes.closeStderr() }
+      await clock.flush()
+      expect(acks).toHaveLength(14)
+      expect(kills).toEqual([])
+      if (order === 'stdout-first') pipes.stderr()
+      else pipes.result()
+      expect(await pending).toBe(true)
+      expect(acks).toHaveLength(15)
+      expect(failures).toEqual([])
+    })
+
+  test.each(['missing', 'incomplete', 'unknown', 'wrong trial', 'multiple', 'extra byte', 'unterminated stdout', 'stderr error'] as const)(
+    'R1 stdout EOF then %s stays generic, withheld and unacknowledged', async damage => {
+      let pipes!: HeldTrial
+      heldTrial = { index: 7, hold(held) { pipes = held } }
+      const pending = run(false, true)
+      for (let i = 0; i < 100 && !pipes; i++) await clock.flush()
+      const row = codexResults()[7]!
+      const fence = `cscb-trial-stop ${row.script}:${row.trial} turn-failed\ncscb-trial-end ${row.script}:${row.trial}\n`
+      if (damage === 'unterminated stdout') pipes.result(Buffer.from('unfinished'))
+      pipes.closeStdout()
+      if (damage === 'stderr error') pipes.failStderr()
+      else {
+        const text = damage === 'incomplete' ? fence.slice(0, -1) : damage === 'unknown' ? fence.replace('turn-failed', 'unknown')
+          : damage === 'wrong trial' ? fence.replaceAll(':2', ':3') : damage === 'multiple' ? fence + fence
+          : damage === 'extra byte' ? fence + 'x' : ''
+        if (text) pipes.stderr(Buffer.from(text))
+        pipes.closeStderr()
+      }
+      expect(await pending).toBe(false)
+      expect(acks).toHaveLength(7)
+      expect(failures).toEqual([{ site: 'trials', withhold: 'discard-after-lease-close', trial: 'ac15:2',
+        outcome: damage === 'stderr error' ? 'fail' : 'frame-refused' }])
+      expectWithheld()
+    })
+
+  test.each(['EOF before exit', 'exit before EOF', 'split fence after exit'] as const)(
+    'R1 missing control %s exhausts the original drain bound without extending it', async order => {
+      let pipes!: HeldTrial
+      heldTrial = { index: 7, hold(held) { pipes = held } }
+      const pending = run(false, true)
+      for (let i = 0; i < 100 && !pipes; i++) await clock.flush()
+      if (order === 'EOF before exit') pipes.closeStdout()
+      else pipes.exit()
+      await clock.flush()
+      expect(kills).toEqual([])
+      await clock.advance(500)
+      if (order === 'EOF before exit') pipes.exit()
+      else pipes.closeStdout()
+      await clock.advance(499)
+      expect(kills).toEqual([])
+      if (order === 'split fence after exit') pipes.stderr(Buffer.from('cscb-trial-stop '))
+      await clock.advance(1)
+      expect(await pending).toBe(false)
+      expect(kills).toContain('SIGKILL')
+      expect(acks).toHaveLength(7)
+      expect(failures).toEqual([{ site: 'trials', withhold: 'discard-after-lease-close', trial: 'ac15:2', outcome: 'frame-refused' }])
+      expectWithheld()
+    })
+
+  test.each(['EOF first', 'exit first'] as const)(
+    'R1 complete stop after 999 ms of drain still carries the word (%s)', async order => {
+      let pipes!: HeldTrial
+      heldTrial = { index: 7, hold(held) { pipes = held } }
+      const pending = run(false, true)
+      for (let i = 0; i < 100 && !pipes; i++) await clock.flush()
+      if (order === 'exit first') pipes.exit()
+      else pipes.closeStdout()
+      await clock.advance(999)
+      expect(kills).toEqual([])
+      const row = codexResults()[7]!
+      pipes.stderr(Buffer.from(`cscb-trial-stop ${row.script}:${row.trial} turn-failed\ncscb-trial-end ${row.script}:${row.trial}\n`))
+      expect(await pending).toBe(false)
+      expect(acks).toHaveLength(7)
+      expect(failures).toEqual([{ site: 'trials', withhold: 'discard-after-lease-close', trial: 'ac15:2', outcome: 'turn-failed' }])
+      expectWithheld()
+    })
+
+  test.each(['fence', 'stdout error', 'timeout'] as const)(
+    'R1 a pending EOF does not override the earlier %s', async event => {
+      let pipes!: HeldTrial
+      heldTrial = { index: 7, hold(held) { pipes = held } }
+      const pending = run(false, true)
+      for (let i = 0; i < 100 && !pipes; i++) await clock.flush()
+      if (event === 'timeout') await clock.advance(MATRIX_TIMEOUT_MS)
+      else if (event === 'stdout error') { pipes.failStdout(); pipes.closeStderr() }
+      else { pipes.stderr(Buffer.from('bad-fence\n')); pipes.closeStdout() }
+      expect(await pending).toBe(false)
+      expect(acks).toHaveLength(7)
+      expect(failures).toEqual([{ site: 'trials', withhold: 'discard-after-lease-close', trial: 'ac15:2',
+        outcome: event === 'timeout' ? 'timeout' : event === 'stdout error' ? 'fail' : 'frame-refused' }])
       expectWithheld()
     })
 

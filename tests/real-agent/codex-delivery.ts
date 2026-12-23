@@ -1,5 +1,5 @@
 /** D1 production-module driver. Executable only inside a disposable CI shard.
- * Only certified observations leave the private tmpfs. */
+ * Only certified observations and closed stop words leave the private tmpfs. */
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { randomBytes } from 'node:crypto'
@@ -84,6 +84,9 @@ function retainCaughtFailure(error: unknown, cleanupStage?: 'cleanup: engine sto
   retainedFailure = true
   const latched = failureContext.matchingLatch(fatalOracle, error)
   const diagnostic = latched ? latched.diagnostic : failureContext.map(error)
+  const stop = failure.codexTrialStop(diagnostic.reason, cleanupStage === undefined ? 'scenario' : 'cleanup')
+  // Only this closed word bypasses publication; all scenario output stays guarded.
+  if (stop && process.argv[2] === 'ai') console.error(`recorded: codex-stop ${stop}`)
   try {
     failureSnapshot.publishCodexFailureSnapshot(stateDir, latched ? latched.snapshot : currentFailureSnapshot(diagnostic))
   } catch { console.error('recorded: codex failure snapshot unavailable') }
@@ -216,6 +219,8 @@ async function prepare() {
 }
 
 function startupFailure(error?: unknown): never {
+  const stop = failure.codexTrialStop(failureContext.map(error).reason, 'prepare')
+  if (stop && process.argv[2] === 'ai') console.error(`recorded: codex-stop ${stop}`)
   reportEarlyFailure(error)
   try { crashCheckpoint(crashProgress.stage, { failed: true, error: 'preparation', errors: 1 }) } catch { /* no private checkpoint available yet */ }
   // Preparation has no native agent/snapshot. This projection contains literals only.

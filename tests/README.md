@@ -2523,8 +2523,12 @@ For example, `trial=ac15:2` identifies the second trial of criterion 15.
 When no trial is current, such as during bridge close after all approvals,
 the host reports `trial=none`.
 
-The outcomes are `frame-refused`, `approve-refused`, `timeout` and `fail`.
-An early stream end after a timeout cannot replace the timeout label.
+The host outcomes are `frame-refused`, `approve-refused`, `timeout` and `fail`.
+The driver's fixed stop outcomes are `turn-failed`, `bound`, `oracle`, `cscb`,
+`ad`, `lifecycle` and `cleanup`; their meanings and diagnostic limits are in
+[the outcome table](../docker/README.md#matrix-failure-diagnostics).
+They always fail and withhold the trial; no stop marker grants approval.
+An early stream end or cleanup failure cannot replace an earlier label.
 An unsafe trial or outcome suppresses the whole diagnostic record.
 
 The [publication checks](../docker/README.md#matrix-failure-diagnostics)

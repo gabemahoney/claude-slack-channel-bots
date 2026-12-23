@@ -104,7 +104,7 @@ describe('Codex driver completion diagnostics (synthetic; no native process)', (
     let at = secondWindow?.sentAt ?? 1000, reads = 0
     const started = at
     const records: { label: string; value: any }[] = []
-    const order: string[] = [], calls = makeStubCallLog()
+    const order: string[] = [], stderr: string[] = [], calls = makeStubCallLog()
     const submitted: { instanceId: string; text: string | undefined; at: number; words: string[] }[] = [], duplicateProofs: number[][] = []
     const client = makeStubClient({ ...calls, sendKeysFn: async params => {
       order.push('send')
@@ -145,13 +145,13 @@ describe('Codex driver completion diagnostics (synthetic; no native process)', (
         return result
       } }, evidence, data, first, expected: expectation, client, waiting: async () => { order.push('waiting') }, failure, failureSnapshot, ...failure, ...failureSnapshot, transport, isAdErrorInstance, stateDir: privateFailureState(),
       receipts: { readShimLog: () => [], shimSends: () => submitted },
-      lastKey: null, process: { argv: ['bun', 'driver', 'ai'], env: {}, exitCode: 0 }, console: { error: () => {} },
+      lastKey: null, process: { argv: ['bun', 'driver', 'ai'], env: {}, exitCode: 0 }, console: { error: (line: string) => { assertNoLeak(line); stderr.push(line) } },
       second: secondWindow ?? { session, model, offset: 0, sentAt: 1000, text: first.text },
       record: (label: string, value: any) => { assertNoLeak(value); order.push(`record:${label}`); records.push({ label, value }) },
       Date: { now: () => at }, Bun: { sleep: async (ms: number) => { at += ms } },
       rollout: async () => { order.push('proof'); return { data: Array.isArray(data) ? data[Math.min(reads++, data.length - 1)] : (reads++, data) } },
     }) as { run(): Promise<unknown>; surface(): Promise<unknown>; stage(): string }
-    return { ...actual, records, order, calls, duplicateProofs, elapsed: () => at - started, reads: () => reads }
+    return { ...actual, records, order, stderr, calls, duplicateProofs, elapsed: () => at - started, reads: () => reads }
   }
 
   describe('AC106 combined send outcome', () => {
@@ -286,15 +286,18 @@ describe('Codex driver completion diagnostics (synthetic; no native process)', (
     expect(d.records).toEqual([{ label: 'oracle', value: { case: label, reason: 'read-back-differs', fields: ['status'] } }])
     expect(d.elapsed()).toBe(0)
   })
-  test('AC15 invalid_prompt without an answer remains a terminal invalid completion', async () => {
+  test('AC15 part-3 invalid_prompt carries only turn-failed through the real catch', async () => {
     const rows = turn()
     rows.splice(3, 1)
     rows.at(-1)!.payload.error = { codex_error_info: 'invalid_prompt', message: 'PRIVATE ERROR' }
     const data = project(rows)
     expect(JSON.stringify(data)).not.toMatch(/PRIVATE ERROR|invalid_prompt/)
-    const d = driver('answer', data, window, { status: 'received' }, 'AI-AC15')
+    const d = driver('answer', data, window, { status: 'received' }, 'AI-AC15-part-3')
     await expectRejectionToThrow(d.run(), 'native terminal turn rejected')
     expect(d.records).toEqual([{ label: 'oracle', value: { case: 'AC15', reason: 'native-turn-invalid', fields: ['completion'] } }])
+    await d.surface()
+    expect(d.stderr).toEqual(['recorded: codex-stop turn-failed', 'FAIL: codex-delivery: native evidence incomplete; inspect retained safe observations'])
+    expect(JSON.stringify(d.stderr)).not.toMatch(/invalid_prompt|part-3|PRIVATE ERROR/)
     expect(d.reads()).toBe(1)
     expect(d.elapsed()).toBe(0)
   })
