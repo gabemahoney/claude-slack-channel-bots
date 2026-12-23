@@ -322,6 +322,10 @@ describe('real caught scenario failures freeze evidence before cleanup (baseline
     const d = await driver(mode)
     await d.run(() => d.rollout())
     expect(d.status()).toBe(1)
+    expect(d.errors).toEqual([
+      ...(mode === 'ai' ? ['recorded: codex-stop lifecycle'] : []),
+      'FAIL: codex-delivery: native evidence incomplete; inspect retained safe observations',
+    ])
     expect(d.atCleanup.map(s => s.step)).toEqual(['stop', 'kill'])
     expect(d.gets()).toBe(mode === 'unknown' ? 1 : 2) // scenario read plus existing final-state read only
     expect(d.reads()).toBe(mode === 'unknown' ? 0 : 1)
@@ -505,7 +509,7 @@ describe('real caught scenario failures freeze evidence before cleanup (baseline
     const snapshot = d.snapshot()
     expect(snapshot).toEqual(safeSnapshot('ai'))
     expect(d.atCleanup.find(s => s.step === 'kill')?.text).toBe(readFileSync(d.file, 'utf8'))
-    expect(d.errors).toEqual(['FAIL: codex-delivery: engine cleanup failed'])
+    expect(d.errors).toEqual(['recorded: codex-stop cleanup', 'FAIL: codex-delivery: engine cleanup failed'])
     noPrivate({ snapshot, out: d.out, errors: d.errors }, [d.rolloutPath, d.goodRow.cwd])
     assertNoLeak(writtenFile(d.file))
     const records = d.out.filter(line => line.startsWith('recorded: codex-failure ')).map(line => JSON.parse(line.slice('recorded: codex-failure '.length)))
@@ -536,7 +540,7 @@ describe('real caught scenario failures freeze evidence before cleanup (baseline
   test.each(cleanupCases)('CR1b cleanup-only %s publishes once before its %s record and finishes cleanup', async (step, stage, reason, detail, line) => {
     const d = await driver('ai', { cleanupFailures: [step] })
     expect(await expectResolution(d.run(async () => {}))).toBeUndefined()
-    checkSingleFailure(d, failure(reason, detail), stage, [line])
+    checkSingleFailure(d, failure(reason, detail), stage, ['recorded: codex-stop cleanup', line])
     expect(d.snapshot()).toEqual({ ...safeSnapshot(), failure: failure(reason, detail) })
     expect(d.gets()).toBe(1); expect(d.reads()).toBe(0); expect(d.elapsed()).toBe(0)
   })
@@ -546,6 +550,7 @@ describe('real caught scenario failures freeze evidence before cleanup (baseline
     await d.run(() => d.rollout())
     const diagnostic = failure('rollout-record-damaged', { offset: d.prefix.length })
     checkSingleFailure(d, diagnostic, 'prepare', [
+      'recorded: codex-stop lifecycle',
       'FAIL: codex-delivery: native evidence incomplete; inspect retained safe observations',
       'FAIL: codex-delivery: engine cleanup failed',
     ])
@@ -556,13 +561,14 @@ describe('real caught scenario failures freeze evidence before cleanup (baseline
     // separate driver must still publish its first cleanup-only failure.
     const fresh = await driver('ai', { cleanupFailures: ['stop'] })
     await fresh.run(async () => {})
-    checkSingleFailure(fresh, failure(), 'cleanup: engine stop', ['FAIL: codex-delivery: engine cleanup failed'])
+    checkSingleFailure(fresh, failure(), 'cleanup: engine stop', ['recorded: codex-stop cleanup', 'FAIL: codex-delivery: engine cleanup failed'])
   })
 
   test('CR1b two cleanup failures retain only the first record and snapshot', async () => {
     const d = await driver('ai', { cleanupFailures: ['kill', 'close'] })
     await d.run(async () => {})
     checkSingleFailure(d, failure('ad-kill-failed', { adErrorClass: 'unknown-ad-error' }), 'cleanup: native row kill', [
+      'recorded: codex-stop cleanup',
       'FAIL: codex-delivery: native row cleanup failed',
       'FAIL: codex-delivery: transport cleanup failed',
     ])
