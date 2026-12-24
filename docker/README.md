@@ -6,14 +6,14 @@ cache as a separate image and don't get invalidated on every CSCB source edit.
 
 ## Images
 
-- **`cscb-ci-base:v21`** (`docker/Dockerfile.test.base`) caches the slow
+- **`cscb-ci-base:v23`** (`docker/Dockerfile.test.base`) caches the slow
   layers once per host, including tmux, pinned Bun 1.4.4, Node.js, cozempic,
   agent-director and native Claude and Codex. Its only checkout inputs are
   `docker/ubuntu-apt-install.sh`, `docker/ad-client-check.sh`,
   `docker/install-real-agents.sh` and `docker/install-real-codex.sh`.
   Published CSCB tarballs are fixtures (see [What the base holds](#what-the-base-holds)).
 
-- **The run's test image** (`docker/Dockerfile.test`, `FROM cscb-ci-base:v21`)
+- **The run's test image** (`docker/Dockerfile.test`, `FROM cscb-ci-base:v23`)
   adds `docker/entrypoint.sh`, `tests/`, `testplans/`, the `testuser` account
   and the `ENTRYPOINT`. Even on a cached base, the build refreshes
   `/opt/agent-director/check/ad-client-check.sh` from
@@ -24,7 +24,7 @@ cache as a separate image and don't get invalidated on every CSCB source edit.
   [end of the run](#the-runs-images-and-tags). A warm build should take
   under 10 s.
 
-- **`cscb-ci-live:v2`** (`docker/Dockerfile.live`, `FROM cscb-ci-base:v21`)
+- **`cscb-ci-live:v2`** (`docker/Dockerfile.live`, `FROM cscb-ci-base:v23`)
   builds on every [/ci-live run](#ci-live-the-live-slack-acceptance-run).
   It adds pinned Claude Code with auto-update off and checks the
   [staged agent-director binary](#the-live-images-agent-director) against
@@ -37,12 +37,12 @@ cache as a separate image and don't get invalidated on every CSCB source edit.
   mounts the package tarball at run time.
 
 - **The candidate test image** (`docker/Dockerfile.test.candidate`,
-  `FROM cscb-ci-base:v21`) — the explicit `/ci --ad-candidate-dist` overlay.
+  `FROM cscb-ci-base:v23`) — the explicit `/ci --ad-candidate-dist` overlay.
   Its base passes the same pinned-release/provenance gate before the candidate
   is installed; its verdict remains selective and cannot satisfy a release gate.
 
 - **The heavy run's image** (`docker/Dockerfile.real-agent`,
-  `FROM cscb-ci-base:v21`) includes `package.tgz`, tests,
+  `FROM cscb-ci-base:v23`) includes `package.tgz`, tests,
   `docker/real-agent-job.sh` and `docker/real-agent-codex-job.sh`.
   `scripts/real-agent-matrix.ts` tags it `cscb-real-agent:<run-id>` and
   removes it after the sequential jobs. Credentials enter only at run time.
@@ -70,9 +70,9 @@ build is a one-time per-host cost per version tag. `/ci` builds no
 not build the base: it stops (exit 2) and asks for one `/ci` run when the base
 is missing.
 
-The images run agent-director `0.22.0-rc.3` (identity in the base release pin block), pinned in
+The images run agent-director `0.22.0` (identity in the base release pin block), pinned in
 `docker/Dockerfile.test.base` by `AD_VERSION` and `AD_COMMIT`. The npm client
-is independently pinned by `AD_CLIENT_VERSION` to `0.22.0-rc.3`, matching CSCB's
+is independently pinned by `AD_CLIENT_VERSION` to `0.22.0`, matching CSCB's
 exact package and lockfile dependency.
 
 These pins are independent of the [host CLI checks](../docs/agent-director.md#checking-your-agent-director-install).
@@ -442,13 +442,13 @@ Every path is readable by every user, `testuser` included, except the global cli
 
 | Path | What it is |
 |---|---|
-| `/opt/agent-director/bin/agent-director` | The current release's binary (agent-director `0.22.0-rc.3`, commit `AD_COMMIT`), the image's default agent-director. Its directory holds nothing else and is first on the default `PATH` (`/opt/agent-director/bin:/usr/local/sbin:/usr/local/bin:…`). An fmk script (test-0, and every script whose name carries `-fmk-`) drops this directory from its `PATH` and installs its selected runtime into its own HOME; bun stays available. `/usr/local/bin` holds no agent-director. In the live image the runner's staged binary takes this path (see [The live image's agent-director](#the-live-images-agent-director)), and `docker/live/`'s scripts put this directory first on their `PATH` |
+| `/opt/agent-director/bin/agent-director` | The current release's binary (agent-director `0.22.0`, commit `AD_COMMIT`), the image's default agent-director. Its directory holds nothing else and is first on the default `PATH` (`/opt/agent-director/bin:/usr/local/sbin:/usr/local/bin:…`). An fmk script (test-0, and every script whose name carries `-fmk-`) drops this directory from its `PATH` and installs its selected runtime into its own HOME; bun stays available. `/usr/local/bin` holds no agent-director. In the live image the runner's staged binary takes this path (see [The live image's agent-director](#the-live-images-agent-director)), and `docker/live/`'s scripts put this directory first on their `PATH` |
 | `/opt/agent-director/admin/agent-director-admin` | The release's operator tool (`delete`, `kill-finished`), from the same install. It and its directory are mode 0755, so a scenario harness running as `testuser` can run it by this path; `install.sh --binary` takes it as `--admin-binary`, as the fmk harness's install does (`install_ad_release` in `tests/integration/lib/scenario.sh`). Never on `PATH`: the build fails if `command -v agent-director-admin` finds one |
-| `/opt/agent-director/install/install.sh` | The runtime release's install script (mode 0755), from agent-director's source tree at `v0.22.0-rc.3`, checked against `AD_INSTALL_SH_SHA256`. Off `PATH`; its directory holds nothing else |
-| `/opt/agent-director/client/agent-director-0.22.0-rc.3.tgz` | The independently pinned TypeScript client tarball (`AD_CLIENT_VERSION`), from npm, checked against `AD_CLIENT_TGZ_SHA256` |
+| `/opt/agent-director/install/install.sh` | The runtime release's install script (mode 0755), from agent-director's source tree at `v0.22.0`, checked against `AD_INSTALL_SH_SHA256`. Off `PATH`; its directory holds nothing else |
+| `/opt/agent-director/client/agent-director-0.22.0.tgz` | The independently pinned TypeScript client tarball (`AD_CLIENT_VERSION`), from npm, checked against `AD_CLIENT_TGZ_SHA256` |
 | `/opt/agent-director/client/release.json` | Runtime provenance: `version`, `commit`, `binary_sha256`, `admin_sha256`, `installer_sha256`; independent client provenance: `client_version`, `client_tarball` (the path above), `client_tarball_sha256` |
 | `/opt/agent-director/check/ad-client-check.sh` | The client-under-test check (`docker/ad-client-check.sh`, mode 0755; `ci-live/lib/ad-client-check.ts` exports the path as `AD_CLIENT_CHECK`). Off `PATH`, outside the binary's directory. See [The client under test](#the-client-under-test) |
-| `/root/.bun/install/global/node_modules/agent-director` | The global agent-director client: installed with `bun add -g --ignore-scripts agent-director@0.22.0-rc.3` from npm at `AD_CLIENT_VERSION` (it has no dependencies), then checked against the current runtime with `ad-client-check.sh --client`. Root-only (`/root` is 0700): this base build and `docker/Dockerfile.live` read it, both as root; `testuser` cannot |
+| `/root/.bun/install/global/node_modules/agent-director` | The global agent-director client: installed with `bun add -g --ignore-scripts agent-director@0.22.0` from npm at `AD_CLIENT_VERSION` (it has no dependencies), then checked against the current runtime with `ad-client-check.sh --client`. Root-only (`/root` is 0700): this base build and `docker/Dockerfile.live` read it, both as root; `testuser` cannot |
 | `/opt/agent-director-0.17.0/` | Separate legacy displayed-state fixture: `bin/agent-director`, `admin/agent-director-admin`, `install/install.sh` and `release.json`. All off `PATH`. Its record holds `version`, `commit`, `binary_sha256`, `admin_sha256` and `installer_sha256`; no separate npm client. Test 43 installs it only into a fresh scenario HOME/store/socket |
 | `/opt/agent-director-0.10.0/bin/agent-director` | agent-director 0.10.0's binary, off `PATH` |
 | `/opt/agent-director-0.10.0/agent-director-0.10.0.tgz` | The published agent-director 0.10.0 client, from npm |
@@ -662,7 +662,7 @@ failure stops extraction of `install.sh` into the private build context.
   `--progress=plain`.
 - **Check for build secrets by count only.** The inspection wrapper does
   not support `docker history`, so agents must skip this operator-only check.
-  For `cscb-ci-base:v21`, require a successful read of the full history and
+  For `cscb-ci-base:v23`, require a successful read of the full history and
   zero matches for `GH_TOKEN=` without displaying or logging the history.
 - **Earlier tags are retired.** Nothing names `v4` or an earlier tag. Tags
   before `v4` took the token as a build-arg, so their image history held its
@@ -728,7 +728,7 @@ even with a cached base, for full, selective, injected and candidate runs. It ve
 the GitHub release by tag `v<AD_VERSION>` and npm's
 `agent-director/<AD_CLIENT_VERSION>` version metadata. The GitHub release must
 be non-draft and have the exact tag; its `prerelease` flag may be either `true`
-or `false`. Release `v0.22.0-rc.3` is published as a GitHub prerelease.
+or `false`. The committed final release must be verified against its public tag and asset metadata.
 The npm dist-tag does not matter, and a newer
 AD release does not invalidate a published pin. The check
 peels the release tag to `AD_COMMIT`, compares the binary/admin asset digests,
@@ -840,7 +840,7 @@ relays the diagnostic verbatim and leaves recovery to the operator.
 
 ## When to bump the base image version
 
-Use `cscb-ci-base:v21` for the combined base with the verified native
+Use `cscb-ci-base:v23` for the combined base with the verified native
 release. The Codex branch skipped v19 without building or publishing it.
 Never reuse a tag for different bytes.
 
@@ -848,7 +848,7 @@ The v16 base used Codex 0.159.2. Two different v17 images added either
 Codex 0.166.0 or pinned Bun 1.4.4. One v18 build included the full Codex
 vendor tree and host check, while another updated the apt helper.
 
-Bump `cscb-ci-base`'s version tag (next, `v21` → `v22`) whenever you change
+Bump `cscb-ci-base`'s version tag (next, `v23` → `v24`) whenever you change
 `docker/Dockerfile.test.base`, its pins included: the release's
 `AD_VERSION`, `AD_COMMIT`, `AD_SHA256`, `AD_ADMIN_SHA256`,
 `AD_INSTALL_SH_SHA256`, independent `AD_CLIENT_VERSION` and
@@ -910,16 +910,25 @@ The [base builder](../scripts/ci-base-build.sh) selects the installer tag from
 [checks](../scripts/lib/ad-latest.ts) the base recipe, package manifest
 and lockfile for the release and binary digest.
 
-Update the runtime pins, base tag and expected release identity together in
-`tests/test-helpers/agent-director-versions.ts`. Client and compatibility
-fixture pins remain independent.
+Update the canonical release `ARG` block in `docker/Dockerfile.test.base`;
+`tests/test-helpers/ci-agent-director-versions.ts` derives the eight `CI_AD_*`
+exports from it. Coordinate the package/lock and install-skill client pins,
+image recipes and base-tag consumers listed above with that release.
+`tests/test-helpers/agent-director-versions.ts` keeps fixed/floor and legacy
+identities independent, as do the rc.3 public fixture, measured covered-version
+fixtures and historical AC15 assets; a moving CI pin does not update them.
 
 The source audit fails when the base-build step reads the release other than
 from `ARG AD_VERSION`, extracts `install.sh` other than at the release tag,
 passes a context other than `agent-director-install`, fetches into
 agent-director's tree or types a commit. It fails too when the `/ci-live`
 skill types a commit, and when an image file, the base-build step, a
-`ci-live/lib` module or a skill pins a release candidate.
+`ci-live/lib` module or a skill pins a release candidate or uses
+an obsolete candidate layout. The committed runtime and client use the
+verified final release.
+The client-pin check also rejects build metadata. This exact-pin policy is
+independent of numeric-core feature floors; candidate overlays remain
+SELECTIVE/non-gate and cannot replace ordinary release qualification.
 
 Common reasons to bump: a new agent-director release, a change of the 0.10.0
 or downgrade pins, native agent versions/installers, a change to
@@ -944,7 +953,7 @@ the pin revision. A live-only pin change leaves `cscb-ci-base`'s tag alone.
 To simulate a fresh host, remove the base tag by its name, and nothing else:
 
 ```sh
-docker rmi cscb-ci-base:v21
+docker rmi cscb-ci-base:v23
 /ci   # with CSCB_AD_SRC_DIR set; or run the hand build above
 ```
 
@@ -962,7 +971,7 @@ stop the check and follow [Safe Docker inspection](../docs/testing-guide.md#safe
 without a raw fallback.
 
 ```sh
-bun scripts/safe-docker-inspect.ts docker image inspect --format '{{.Id}}' cscb-ci-base:v21
+bun scripts/safe-docker-inspect.ts docker image inspect --format '{{.Id}}' cscb-ci-base:v23
 ```
 
 Then edit a comment in (e.g.) `tests/integration/test-1-install-startup.sh`
@@ -1359,7 +1368,7 @@ Neither body nor root is saved in that ledger. Retention scans original admitted
 raw bytes first, then projects private Agent Folder roots out of staged files. Missing, duplicate,
 failed, substituted or additional notices still fail the population.
 
-The Test 78 policy selector handles AD 0.22.0-rc.3’s read-only resume goal query
+The Test 78 policy selector handles AD 0.22.0’s read-only resume goal query
 separately from interactive launches. Its helper grammar is exactly:
 
 ```text
@@ -2122,7 +2131,7 @@ The sweep never touches:
 
 - anything whose owner is alive;
 - any `cscb-live=1` container, or any container without `cscb-ci=1`;
-- any other tag shape, such as `cscb-ci:latest`, `cscb-ci-base:v21`,
+- any other tag shape, such as `cscb-ci:latest`, `cscb-ci-base:v23`,
   `cscb-ci-live:v2` or a lane tag like `cscb-ci-l5:m5`;
 - an image that still has a tag, or an image with no owner label;
 - any file beside the lock but a dead owner's reservation;
@@ -3311,7 +3320,7 @@ run command) is in `ci-live/README.md`. The skill is `.claude/skills/ci-live/SKI
 runner lives in `ci-live/` and is not part of the npm package.
 
 A full run includes two native Guided Setup conversations and needs this
-host's existing Codex login, `cscb-ci-base:v21`, matching runner/testuser
+host's existing Codex login, `cscb-ci-base:v23`, matching runner/testuser
 UIDs and app D available in `d-home` and `coordination`. Follow the
 [pair prerequisites and commands](../ci-live/README.md#guided-setup-prerequisites).
 
@@ -3609,8 +3618,8 @@ sampled. `results.json` has them under
 
 ### The live image's agent-director
 
-The live image pairs the base's independently pinned npm client (`0.22.0-rc.3`)
-with the current runtime (`0.22.0-rc.3`): the build checks the staged binary
+The live image pairs the base's independently pinned npm client (`0.22.0`)
+with the current runtime (`0.22.0`): the build checks the staged binary
 against the runtime record and proves the client accepts it.
 
 - **The client.** The live image installs no agent-director client and reads
@@ -3654,7 +3663,7 @@ against the runtime record and proves the client accepts it.
   - Anything else (a missing or malformed release record, steps 1
     (tarball) to 4 (exports), a missing check script, the check's refusal or
     usage error):
-    `ERROR: the base image's global agent-director client or its ad-client check failed (the line above names what failed): the base image cscb-ci-base:v21 predates this tree's docker/Dockerfile.test.base or docker/ad-client-check.sh; bump the base image version as the When to bump the base image version section of docker/README.md describes`.
+    `ERROR: the base image's global agent-director client or its ad-client check failed (the line above names what failed): the base image cscb-ci-base:v23 predates this tree's docker/Dockerfile.test.base or docker/ad-client-check.sh; bump the base image version as the When to bump the base image version section of docker/README.md describes`.
 
   Whichever line it is, the run reports a `container` FAIL row for the failed
   build, `docker build of the live image failed (exit N)`, followed by what
@@ -4845,7 +4854,7 @@ The 15 heavy trials remain a separate requirement for a combined PASS.
 
 ### Candidate agent-director dist
 
-The committed 0.22.0-rc.3 client/runtime meets the serving floor without an overlay. Use the retained overlay mechanism for future candidates. A candidate record relaxes exact package-pin equality and version syntax only. Package checks still enforce native minimum → Phase 1 → Agent Delivery → Codex Bots, plus content, hash and runtime identity checks. A published dist used through this overlay still yields SELECTIVE/non-gate evidence; it does not replace final published gating or authorize a candidate on the native collab1 Codex route.
+The committed 0.22.0 client/runtime meets the serving floor without an overlay. Use the retained overlay mechanism for future candidates. A candidate record relaxes exact package-pin equality and version syntax only. Package checks still enforce native minimum → Phase 1 → Agent Delivery → Codex Bots, plus content, hash and runtime identity checks. A published dist used through this overlay still yields SELECTIVE/non-gate evidence; it does not replace final published gating or authorize a candidate on the native collab1 Codex route.
 
 For an AD release candidate, add `--ad-candidate-dist ABSOLUTE_DIR` to the
 run command. As with `/ci`, supply the option once, with a separate absolute

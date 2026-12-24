@@ -313,7 +313,7 @@ check_windows() {
 # unless it answers.
 # Deliberate pre-0.12 argv: the first runbook steps drive the old client/store.
 row_get() {
-    ad_capture get "${SCENARIO_AD_ID_FLAG}" "$2"
+    ad_capture_retry get "${SCENARIO_AD_ID_FLAG}" "$2"
     (( AD_RC == 0 )) || fail "$1: harness get of ${2} exited ${AD_RC}: $(head -c 300 "${AD_ERR}")"
 }
 
@@ -346,7 +346,7 @@ row_state_is() {
 list_rows() {
     local step="$1" out="$2"
     shift 2
-    ad_capture list "$@"
+    ad_capture_retry list "$@"
     (( AD_RC == 0 )) || fail "${step}: harness list $* exited ${AD_RC}: $(head -c 300 "${AD_ERR}")"
     jq -e '.spawns | type == "array"' "${AD_OUT}" > /dev/null 2>&1 \
         || fail "${step}: harness list $* printed no spawns array: $(head -c 300 "${AD_OUT}")"
@@ -1253,7 +1253,7 @@ record "call-timeout need: ${NEED_MS} ms; config.json's agent_director_call_time
 LEG_A_WAIT_S=$(( (SETTINGS[launch_bound_ms] + 999) / 1000 ))
 (( HEALTH_CHECK_INTERVAL_S < LEG_A_WAIT_S )) \
     || fail "step 8: health_check_interval ${HEALTH_CHECK_INTERVAL_S} s is not shorter than leg A's wait ${LEG_A_WAIT_S} s"
-ad_capture list
+ad_capture_retry list
 if (( AD_RC != 0 )) || grep -qF ErrConfigMalformed "${AD_OUT}" "${AD_ERR}"; then
     fail "step 8: agent-director list exited ${AD_RC} or answered ErrConfigMalformed: $(head -c 300 "${AD_ERR}")"
 fi
@@ -1612,7 +1612,8 @@ echo "${TEST_NAME}: leg B: clean_restart --server started"
 # every read that starts after that line must read pending with a launch
 # start, until one reads waiting. Once clean_restart says it is starting the
 # server (clean_restart.log), the rows are read with no pause between reads.
-# Every read is kept in LEG_B_READS for the trail checks after the restart.
+# Every successful final read is kept in LEG_B_READS for the trail checks;
+# each physical retry also keeps its own captures and shim call record.
 declare -A REF_OF=() RESUMED_US=() WAITING_B_US=()
 for i in "${!PERSONA_IDS[@]}"; do
     REF_OF["${PERSONA_IDS[i]}"]="$(persona_ref "${PERSONA_OF[${CHANNELS[i]}]}")"
@@ -1641,10 +1642,27 @@ while :; do
                 RESUMED_US["${id}"]=$(( 10#${us} + 1000 ))
             fi
         fi
-        read_from_us="$(now_us)"
-        ad_capture status --instance-id "${id}"
-        read_us="$(now_us)"
+        if [[ -z "${restart_done_us}" ]] && ! pid_alive "${restart_pid}"; then
+            restart_done_us="$(now_us)"
+        fi
+        # Use the current phase's existing end, never a fresh retry window.
+        # Keep epoch timestamps for the resume/trail checks, but admit retry
+        # attempts against a monotonic deadline with the same remaining time.
+        if [[ -n "${restart_done_us}" ]]; then
+            read_bound_us=$(( restart_done_us + LEG_B_WAIT_S * 1000000 ))
+        else
+            read_bound_us=$(( restart_from_us + LEG_B_RESTART_BOUND_S * 1000000 ))
+        fi
+        read_deadline="$(_scenario_monotonic_ms)" || fail 'leg B: cannot read the observation clock'
+        read_remaining_us=$(( read_bound_us - $(now_us) ))
+        (( read_remaining_us > 0 )) || fail "leg B: status observation exceeded its existing window"
+        read_deadline=$(( read_deadline + read_remaining_us / 1000 ))
+        ad_capture_retry --deadline-ms "${read_deadline}" -- status --instance-id "${id}" \
+            || fail 'leg B: status read could not start inside its observation window'
+        read_from_us="${AD_STARTED_US}"
+        read_us="${AD_FINISHED_US}"
         (( AD_RC == 0 )) || fail "leg B: a harness status read of row ${id} exited ${AD_RC}: $(head -c 300 "${AD_ERR}")"
+        (( read_us <= read_bound_us )) || fail 'leg B: status read finished after its observation window'
         if ! read -r state launch < <(jq -r '[.state // "-", .launch_started_at // "-"] | join(" ")' "${AD_OUT}"); then
             fail "leg B: a harness status read of row ${id} printed no status: $(head -c 300 "${AD_OUT}")"
         fi

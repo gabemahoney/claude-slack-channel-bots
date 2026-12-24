@@ -18,7 +18,7 @@ import {
   AD_FIXTURE_NEWER_VERSION, AD_FIXTURE_OTHER_COMMIT, AD_FIXTURE_OTHER_DIGEST,
   AD_FIXTURE_OTHER_VERSION, adBytes, adIntegrity, adJson, makeAdLatestFixture, treeAdSources,
 } from './test-helpers/ad-latest.ts'
-import { HISTORICAL_AD_LATEST_RELEASE } from './test-helpers/agent-director-versions.ts'
+import { HISTORICAL_AD_LATEST_RELEASE, AD_LATEST_RC6_RELEASE } from './test-helpers/agent-director-versions.ts'
 import { CI_AD_CLIENT_SHA256, CI_AD_CLIENT_INTEGRITY, CI_AD_INSTALLER_SHA256, CI_AD_RUNTIME_VERSION } from './test-helpers/ci-agent-director-versions.ts'
 import * as baseDiagnostics from '../scripts/lib/ad-latest.ts'
 import type { AdCheckError } from '../scripts/lib/ad-latest.ts'
@@ -104,19 +104,21 @@ describe('AD literal pin parser', () => {
     expect(parseAdPins(f.sources)).toEqual({ ok: true, value: f.pins })
   })
 
-  test('accepts the published rc pin and still accepts plain release pins', () => {
+  test('accepts the stable pin and other plain and published rc pins independently', () => {
     const f = makeAdLatestFixture()
     expect(f.pins.version).toBe(CI_AD_RUNTIME_VERSION)
-    expect(f.pins.version).toMatch(/-rc\.(0|[1-9]\d*)$/)
+    expect(f.pins.version).toMatch(/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/)
     expect(parseAdPins(f.sources)).toEqual({ ok: true, value: f.pins })
-    const sources = {
-      dockerfile: f.sources.dockerfile.replaceAll(CI_AD_RUNTIME_VERSION, AD_FIXTURE_NEWER_VERSION),
-      packageJson: f.sources.packageJson.replaceAll(CI_AD_RUNTIME_VERSION, AD_FIXTURE_NEWER_VERSION),
-      lockfile: f.sources.lockfile.replaceAll(CI_AD_RUNTIME_VERSION, AD_FIXTURE_NEWER_VERSION),
+    for (const version of [AD_FIXTURE_NEWER_VERSION, AD_LATEST_RC6_RELEASE.version]) {
+      const sources = {
+        dockerfile: f.sources.dockerfile.replaceAll(CI_AD_RUNTIME_VERSION, version),
+        packageJson: f.sources.packageJson.replaceAll(CI_AD_RUNTIME_VERSION, version),
+        lockfile: f.sources.lockfile.replaceAll(CI_AD_RUNTIME_VERSION, version),
+      }
+      expect(parseAdPins(sources)).toEqual({ ok: true, value: {
+        ...f.pins, version, clientVersion: version,
+      } })
     }
-    expect(parseAdPins(sources)).toEqual({ ok: true, value: {
-      ...f.pins, version: AD_FIXTURE_NEWER_VERSION, clientVersion: AD_FIXTURE_NEWER_VERSION,
-    } })
   })
 
   test.each(['AD_VERSION', 'AD_CLIENT_VERSION'])('%s refuses malformed rc versions and other prerelease forms', field => {
@@ -138,7 +140,7 @@ describe('AD literal pin parser', () => {
   })
 
   test.each([
-    ['AD_VERSION', `v${CI_AD_RUNTIME_VERSION}`], ['AD_VERSION', `0${CI_AD_RUNTIME_VERSION}`], ['AD_VERSION', `${CI_AD_RUNTIME_VERSION}-rc.1`],
+    ['AD_VERSION', `v${CI_AD_RUNTIME_VERSION}`], ['AD_VERSION', `0${CI_AD_RUNTIME_VERSION}`], ['AD_VERSION', `${CI_AD_RUNTIME_VERSION}-rc.1.extra`],
     ['AD_CLIENT_VERSION', `^${CI_AD_RUNTIME_VERSION}`], ['AD_COMMIT', 'abc123'], ['AD_COMMIT', 'A'.repeat(40)],
     ...['AD_SHA256', 'AD_ADMIN_SHA256', 'AD_INSTALL_SH_SHA256', 'AD_CLIENT_TGZ_SHA256'].flatMap(arg => [[arg, 'a'.repeat(63)], [arg, 'G'.repeat(64)]]),
   ])('rejects malformed %s=%s', (arg, value) => {
@@ -398,12 +400,12 @@ describe('pinned published AD check', () => {
       expect(clock.pendingCount()).toBe(0)
     })
 
-    test('the frozen public release bytes match their historical pins', async () => {
-      const dir = join(import.meta.dir, 'fixtures/ad-latest')
-      const { version, commit, binarySha256, adminSha256, clientVersion } = HISTORICAL_AD_LATEST_RELEASE
+    test.each([['historical rc.3', '', HISTORICAL_AD_LATEST_RELEASE], ['published rc.6', 'rc6', AD_LATEST_RC6_RELEASE]] as const)('the frozen %s public release bytes match their pins', async (_label, suffix, release) => {
+      const dir = join(import.meta.dir, 'fixtures/ad-latest', suffix)
+      const { version, commit, binarySha256, adminSha256, clientVersion } = release
       const f = makeAdLatestFixture({ identity: { version, commit, binarySha256, adminSha256, clientVersion },
-        installer: gunzipSync(readFileSync(join(dir, 'install.sh.gz'))), tarball: readFileSync(join(dir, 'agent-director.tgz.bin')) })
-      expect(f.pins).toEqual(HISTORICAL_AD_LATEST_RELEASE)
+        installer: gunzipSync(readFileSync(join(import.meta.dir, 'fixtures/ad-latest/install.sh.gz'))), tarball: readFileSync(join(dir, 'agent-director.tgz.bin')) })
+      expect(f.pins).toEqual(release)
       expect(await check(f.pins, { fetchAd: f.fetchAd, clock: createFakeClock() })).toEqual({ ok: true, value: {
         runtimeVersion: f.pins.version, runtimeCommit: f.pins.commit, clientVersion: f.pins.clientVersion,
         binarySha256: f.pins.binarySha256, adminSha256: f.pins.adminSha256,
@@ -643,7 +645,7 @@ describe('pinned published AD access transitions', () => {
 })
 
 describe('b.htp bounded base-read diagnostics', () => {
-  const image = 'cscb-ci-base:v21'
+  const image = 'cscb-ci-base:v23'
   const immutable = `sha256:${'a'.repeat(64)}`
   const labels = [
     ['dockerfile-read', 'read docker/Dockerfile.test'],
@@ -681,7 +683,7 @@ describe('b.htp bounded base-read diagnostics', () => {
     })
   })
 
-  test.each(['FROM unrelated\nunchecked', 'cscb-ci-base:v21; echo unchecked', `sha256:${'A'.repeat(64)}`, ''])('does not echo invalid image input %j', invalidImage => {
+  test.each(['FROM unrelated\nunchecked', 'cscb-ci-base:v23; echo unchecked', `sha256:${'A'.repeat(64)}`, ''])('does not echo invalid image input %j', invalidImage => {
     expect(baseDiagnostics.AD_BASE_READ_UNRESOLVED_IMAGE).toBe('cscb-ci-base:vN (unresolved)')
     const error = baseDiagnostics.createAdBaseReadError({ image: invalidImage, operation: 'record-read', cause: 'failed' })
     expect(error.baseRead?.image).toBe('cscb-ci-base:vN (unresolved)')
@@ -930,8 +932,8 @@ describe('base record identity', () => {
     expect(compareBaseAdRecord(f.pins, f.recordBytes)).toEqual({ ok: true, value: f.record })
   })
 
-  test('base tarball paths accept the pinned rc grammar but retain strict shape and exact identity', () => {
-    const f = makeAdLatestFixture(), core = CI_AD_RUNTIME_VERSION.split('-')[0]!
+  test.each([undefined, AD_LATEST_RC6_RELEASE])('base tarball paths accept stable and rc identities but retain strict shape and exact identity (%j)', identity => {
+    const f = makeAdLatestFixture({ identity }), core = f.pins.version.split('-')[0]!
     expect(compareBaseAdRecord(f.pins, f.recordBytes)).toEqual({ ok: true, value: f.record })
     for (const version of [`${core}-rc.`, `${core}-rc.01`, `${core}-rc.-1`, `${core}-rc.2.extra`, `${core}-rc.2+build.1`, `${core}-beta.2`]) {
       failure(compareBaseAdRecord(f.pins, adJson({ ...f.record,
@@ -941,7 +943,8 @@ describe('base record identity', () => {
     for (const client_tarball of [f.record.client_tarball.replace('/opt/', '/tmp/'), `${f.record.client_tarball}?download=1`, f.record.client_tarball.replace('.tgz', '.tar.gz')]) {
       failure(compareBaseAdRecord(f.pins, adJson({ ...f.record, client_tarball })), 'BASE_RECORD_INVALID', 'base', 'client_tarball')
     }
-    const other = f.record.client_tarball.replace(f.pins.clientVersion, `${f.pins.clientVersion}0`)
+    const other = f.record.client_tarball.replace(f.pins.clientVersion, AD_FIXTURE_NEWER_VERSION)
+    expect(other).not.toBe(f.record.client_tarball)
     const error = failure(compareBaseAdRecord(f.pins, adJson({ ...f.record, client_tarball: other })), 'BASE_RECORD_MISMATCH', 'base', 'client_tarball')
     expect(error.expected).toBe(f.record.client_tarball)
     expect(error.actual).toBe(other)

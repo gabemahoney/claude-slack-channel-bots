@@ -476,11 +476,12 @@ describe('install-cscb skill: the pinned agent-director client (hatch notes , )'
     expect(clientPins(skillContent).filter((spec) => spec !== CI_AD_CLIENT_VERSION)).toEqual([])
   })
 
-  test('the approved client pin is an exact published release or rc at or above the host floor', () => {
+  test('the approved client pin is an exact stable release at or above the host floor', () => {
     const parsed = semver.parse(CI_AD_CLIENT_VERSION)
     expect(parsed).not.toBeNull()
     expect(parsed!.version).toBe(CI_AD_CLIENT_VERSION)
-    expect(CI_AD_CLIENT_VERSION).toMatch(/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-rc\.(0|[1-9]\d*))?$/)
+    expect(CI_AD_CLIENT_VERSION).toMatch(/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/)
+    expect(parsed!.prerelease).toEqual([])
     expect(parsed!.build).toEqual([])
     expect(semver.gte(CI_AD_CLIENT_VERSION, PHASE1_FLOOR_VERSION)).toBe(true)
     expect(semver.gte(CI_AD_CLIENT_VERSION, AGENT_DELIVERY_FLOOR_VERSION)).toBe(true)

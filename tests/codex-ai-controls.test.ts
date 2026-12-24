@@ -11,7 +11,8 @@ import { isAdErrorInstance } from '../src/ad-error-class.ts'
 import { codexAC15Body, codexAC15Message, codexAICases, codexSlackInput, tagReadback, assertCodexAnswer, assertCodexNoShell, assertCodexMultipart, assertCodexDuplicateTakeins, codexMultipartSender } from './real-agent/codex-ai.ts'
 import { projectCodexRollout, type CodexWindow } from './real-agent/codex-evidence.ts'
 import { assertNoLeak, writtenFile } from './test-helpers/credentials.ts'
-import { buildTagParts } from '../src/tag-wrapper.ts'
+import { historicalCodexAC15Body } from './test-helpers/historical-codex-ac15.ts'
+import { buildTagParts, TAG_MAX_BYTES_MACOS } from '../src/tag-wrapper.ts'
 import * as oracle from './real-agent/codex-ai.ts'
 import * as evidence from './real-agent/codex-evidence.ts'
 import { under, verifyCodexInstall } from './real-agent/codex-guards.ts'
@@ -599,13 +600,17 @@ describe('Codex private AI inputs', () => {
   })
   test(' body is exactly the reviewed deterministic recipe', () => {
     const body = codexAC15Body()
-    expect(Buffer.byteLength(body)).toBe(5000)
+    expect(Buffer.byteLength(body)).toBe(1900)
     expect(body).toBe(codexAC15Body())
     const audit = JSON.parse(readFileSync(new URL('./real-agent/fixtures/input-audit.json', import.meta.url), 'utf8'))
     const recipe = audit.criteria.find((c: any) => c.ac === 15).body_fixture
     // The audit owns the expected digest; do not invent a parallel recipe.
     expect(createHash('sha256').update(body).digest('hex')).toBe(recipe.body_sha256)
-    const message = codexAC15Message(), parts = buildTagParts(message)
+    expect(recipe.body_bytes).toBe(1900)
+    expect(recipe.part_bytes).toEqual([680, 680, 540])
+    const message = codexAC15Message(), parts = buildTagParts(message, TAG_MAX_BYTES_MACOS)
+    expect(parts).toHaveLength(3)
+    expect(parts.every(part => Buffer.byteLength(part) <= TAG_MAX_BYTES_MACOS)).toBe(true)
     expect(parts.map(part => Buffer.byteLength(tagReadback(part, "AC15").body!))).toEqual(recipe.part_bytes)
     expect(parts.map(part => createHash('sha256').update(tagReadback(part, "AC15").body!).digest('hex'))).toEqual(recipe.part_sha256)
   })
@@ -732,7 +737,9 @@ describe('recorded Codex receipt fixture integrity', () => {
   })
 
   test('retains the observed AI corpus and all three actual multipart parts in each trial', () => {
-    const parts = buildTagParts(codexAC15Message())
+    const historicalBody = historicalCodexAC15Body()
+    expect(sha256(historicalBody)).toBe('27c20020bc8a5b46614f607acf391e6d372a60cc76b984be64f1406f427d7512')
+    const parts = buildTagParts({ ...codexAC15Message(), text: historicalBody })
     for (const trial of [1, 2, 3]) {
       const captures = provenance.captures.filter((capture: any) => capture.trial === trial)
       expect(captures).toHaveLength(25)
@@ -821,7 +828,7 @@ describe('Codex completed native answer oracle', () => {
 
 describe('Codex multipart acknowledgements and reassembly', () => {
   const body = codexAC15Body()
-  const parts = [body.slice(0, 1700), body.slice(1700, 3400), body.slice(3400)].map((text, i) => `<channel part="${i + 1}/3">${text}</channel>`)
+  const parts = buildTagParts(codexAC15Message(), TAG_MAX_BYTES_MACOS)
   const completions = () => [0, 1, 2].map(i => ({ answer: JSON.stringify(i < 2 ? { status: 'received' } : { case: "AC15", messages: 1, body }), receipt: { offset: i * 100 }, completion: { offset: i * 100 + 50 } }))
   test('three exact parts with visible completed nonfinal acknowledgements pass', () => {
     expect(() => assertCodexMultipart(parts, body, completions())).not.toThrow()
@@ -830,11 +837,16 @@ describe('Codex multipart acknowledgements and reassembly', () => {
     const p = [...parts], c = completions()
     if (kind === 'missing-part') p.pop()
     if (kind === 'reordered') p.reverse()
-    if (kind === 'changed-body') p[1] = p[1]!.replace(body.slice(1700, 1710), 'wrong text')
+    if (kind === 'changed-body') p[1] = p[1]!.replace(tagReadback(p[1]!, 'AC15').body!.slice(0, 10), 'wrong text')
     if (kind === 'no-ack') c[0]!.answer = ''
     if (kind === 'wrong-ack') c[1]!.answer = '{}'
     if (kind === 'late-ack') c[0]!.completion.offset = c[1]!.receipt.offset + 1
     expect(() => assertCodexMultipart(p, body, c)).toThrow()
+  })
+  test('a complete tag above the shipped macOS cap fails even below the ordinary cap', () => {
+    const p = [...parts]
+    p[0] = p[0]!.replace('</channel>', 'a'.repeat(TAG_MAX_BYTES_MACOS) + '</channel>')
+    expect(() => assertCodexMultipart(p, body, completions())).toThrow('part exceeds byte limit')
   })
 })
 

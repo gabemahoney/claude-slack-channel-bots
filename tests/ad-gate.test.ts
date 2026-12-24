@@ -147,7 +147,7 @@ import {
 import { AD_RELEASE_VERSION_PATTERN, AD_RELEASE_VERSION_SOURCE } from '../scripts/ad-gate/template/filter-setup.ts'
 import { BURST_DRIVER_SCRIPTS, CPUS_PER_SHARD, DRIVER_CPUS, DURATION_TABLE_HEADER, DURATION_TABLE_PATH, durationLineIgnoredNote, durationTableMissingNote, sortCanonical } from '../scripts/ci-run.ts'
 import {
-  AD_FIXTURE_NEWER_VERSION, BUSY_SEND_AD_CANDIDATE_VERSION,
+  AD_FIXTURE_NEWER_VERSION, AD_LATEST_RC6_RELEASE, BUSY_SEND_AD_CANDIDATE_VERSION,
   LEGACY_DISPLAYED_STATE_AD_VERSION, OLD_AD_VERSION, SYNTHETIC_AD_RC_VERSION, SYNTHETIC_AD_VERSION,
 } from './test-helpers/agent-director-versions.ts'
 import { CI_AD_CLIENT_VERSION, CI_AD_RUNTIME_COMMIT, CI_AD_RUNTIME_VERSION } from './test-helpers/ci-agent-director-versions.ts'
@@ -1860,7 +1860,7 @@ describe('patch-client-check.py', () => {
     ['an unapproved prerelease', `${PLAIN_CORE}-beta.1`],
     ['a branch candidate', BUSY_SEND_AD_CANDIDATE_VERSION],
     ['a build suffix', `${PLAIN_CORE}+build.5`],
-    ['an rc with a build suffix', `${CI_AD_RUNTIME_VERSION}+build.5`],
+    ['an rc with a build suffix', `${AD_LATEST_RC6_RELEASE.version}+build.5`],
     ['a leading zero', `0${PLAIN_CORE}`],
   ] as const
   const FORMS = [['the current', () => current], ['the v0.19.x', () => previous], ['the v0.18.7', () => native], ['the v0.18.1', () => legacy]] as const
@@ -1871,15 +1871,15 @@ describe('patch-client-check.py', () => {
   }
 
   describe.each(FORMS)('%s check, patched', (_form, original) => {
-    test('accepts the pinned rc runtime and client', () => {
+    test('accepts the pinned stable runtime and client', () => {
       const result = runChecks(patchedForm(original), { version: CI_AD_RUNTIME_VERSION })
       expect(result.stderr).toBe('')
       expect(result.code).toBe(0)
       expect(result.stdout).toBe(`checked ${CI_AD_RUNTIME_VERSION} ${CI_AD_RUNTIME_VERSION}\n`)
     })
 
-    test('accepts a plain release', () => {
-      const result = runChecks(patchedForm(original), { version: AD_FIXTURE_NEWER_VERSION, clientVersion: AD_FIXTURE_NEWER_VERSION })
+    test('accepts the historical published rc runtime and client', () => {
+      const result = runChecks(patchedForm(original), { version: AD_LATEST_RC6_RELEASE.version, clientVersion: AD_LATEST_RC6_RELEASE.clientVersion })
       expect(result.stderr).toBe('')
       expect(result.code).toBe(0)
     })
@@ -1935,10 +1935,10 @@ describe('patch-client-check.py', () => {
   })
 
   // Controls: the same runs over the unpatched checks.
-  test.each([['the v0.19.x', () => previous], ['the v0.18.7', () => native]] as const)('%s check, unpatched, refuses the pinned rc runtime', (_form, original) => {
-    const result = runChecks(original(), { version: CI_AD_RUNTIME_VERSION })
+  test.each([['the v0.19.x', () => previous], ['the v0.18.7', () => native]] as const)('%s check, unpatched, refuses the historical rc runtime', (_form, original) => {
+    const result = runChecks(original(), { version: AD_LATEST_RC6_RELEASE.version })
     expect(result.code).toBe(1)
-    expect(result.stderr).toContain(`ERROR: ad-client check 2 (version): the release record's version ${CI_AD_RUNTIME_VERSION} is not`)
+    expect(result.stderr).toContain(`ERROR: ad-client check 2 (version): the release record's version ${AD_LATEST_RC6_RELEASE.version} is not`)
   })
 
   test('the current check, unpatched, widens to any prerelease under candidate_overlay true', () => {
@@ -1969,12 +1969,12 @@ describe("the AD gate's version policy", () => {
   const UNAPPROVED = [
     ['an unapproved prerelease', `${PLAIN_CORE}-beta.1`],
     ['a branch candidate', BUSY_SEND_AD_CANDIDATE_VERSION],
-    ['a dotted rc', `${CI_AD_RUNTIME_VERSION}.1`],
+    ['a dotted rc', `${AD_LATEST_RC6_RELEASE.version}.1`],
     ['a bare rc', `${PLAIN_CORE}-rc`],
     ['an upper-case rc', `${PLAIN_CORE}-RC.1`],
     ['an rc leading zero', `${PLAIN_CORE}-rc.01`],
     ['a build suffix', `${PLAIN_CORE}+build.5`],
-    ['an rc with a build suffix', `${CI_AD_RUNTIME_VERSION}+build.5`],
+    ['an rc with a build suffix', `${AD_LATEST_RC6_RELEASE.version}+build.5`],
     ['a leading zero', `0${PLAIN_CORE}`],
     ['two parts', PLAIN_CORE.split('.').slice(0, 2).join('.')],
     ['a v prefix', `v${PLAIN_CORE}`],
@@ -1993,7 +1993,7 @@ describe("the AD gate's version policy", () => {
     expect(AD_RELEASE_VERSION_PATTERN.source).toBe(new RegExp(AD_RELEASE_VERSION_SOURCE).source)
   })
 
-  test('no gate check names the pinned rc itself', () => {
+  test('no gate check names the moving pin itself', () => {
     for (const file of ['ad-gate.ts', 'prepare.sh', 'template/filter-setup.ts', 'template/patch-client-check.py', 'template/patch-runtime-check.py']) {
       expect(readFileSync(join(REPO_ROOT, 'scripts', 'ad-gate', file), 'utf8')).not.toContain(CI_AD_RUNTIME_VERSION)
     }
@@ -2211,7 +2211,7 @@ describe("the AD gate's version policy", () => {
     test.each(FORMS)('%s check, patched, refuses a binary reporting another version or commit, or with another digest', (_form, fn) => {
       const text = patched(fn())
       const mismatch = { code: 1, stderr: expect.stringContaining('ad-runtime rejected: version/commit mismatch') }
-      expect(runRuntime(text, CI_AD_RUNTIME_VERSION, { reports: { version: PLAIN_CORE, commit: COMMIT } })).toEqual(mismatch)
+      expect(runRuntime(text, CI_AD_RUNTIME_VERSION, { reports: { version: AD_FIXTURE_NEWER_VERSION, commit: COMMIT } })).toEqual(mismatch)
       expect(runRuntime(text, CI_AD_RUNTIME_VERSION, { reports: { version: CI_AD_RUNTIME_VERSION, commit: 'b'.repeat(40) } })).toEqual(mismatch)
       expect(runRuntime(text, CI_AD_RUNTIME_VERSION, { digest: '0'.repeat(64) })).toEqual({ code: 1, stderr: expect.stringContaining('ad-runtime rejected: binary digest mismatch') })
     })
@@ -2222,9 +2222,9 @@ describe("the AD gate's version policy", () => {
       expect(runRuntime(patched(plain), version, { overlay: 'true' }).code).toBe(91)
     })
 
-    // Controls: the unpatched tag forms refuse the pinned rc, so the gate needs the patch.
-    test.each([['v0.18.7 inline', inline], ['v0.19.5 plain version_re', plain]] as const)('the %s check, unpatched, refuses the pinned rc', (_form, fn) => {
-      expect(runRuntime(fn, CI_AD_RUNTIME_VERSION)).toEqual({ code: 91, stderr: 'gate: runtime record has malformed identity fields\n' })
+    // Controls: the unpatched tag forms refuse the historical rc, so the gate needs the patch.
+    test.each([['v0.18.7 inline', inline], ['v0.19.5 plain version_re', plain]] as const)('the %s check, unpatched, refuses the historical rc', (_form, fn) => {
+      expect(runRuntime(fn, AD_LATEST_RC6_RELEASE.version)).toEqual({ code: 91, stderr: 'gate: runtime record has malformed identity fields\n' })
       expect(runRuntime(fn, PLAIN_CORE)).toEqual({ code: 0, stderr: '' })
     })
 

@@ -17,7 +17,7 @@ joint_ad_stopped() {
     # stop --stop-bots precedes this call. Also close any finished session's
     # remaining owned processes before moving the shared directory away.
     _scenario_stop_tmux || fail 'joint rollback: owned tmux callers remain'
-    ad_capture list
+    ad_capture_retry list
     [[ "${AD_RC}" == 0 ]] && jq -e '.spawns | type == "array" and all(.[]; .state == "ended" or .state == "missing")' "${AD_OUT}" > /dev/null \
         || fail 'joint rollback: AD still has a live or unverified caller'
 }

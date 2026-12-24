@@ -99,6 +99,7 @@ import {
   type ChannelMode,
   type ServerSettings,
   MCP_SERVER_NAME,
+  TEST_TAG_MAX_BYTES_WARNING,
 } from './config.ts'
 import { cscbServerLabelValue, personaInstanceId, renderPersonaRef, resolvePersonaTarget } from './persona-identity.ts'
 import { setCscbServerLabelValue } from './session-manager.ts'
@@ -3360,17 +3361,6 @@ export async function main(): Promise<void> {
   // Events may fire within intake's view read; check only queues a microtask.
   // Include awaiting-thread: it supplies no verdict until its thread is learnt.
   unsubscribePostHolds = ownPostJoins.subscribe(event => postHolds?.check(event.key))
-  deliveryPreparation = createDeliveryPreparation({
-    queue: deliveryQueue,
-    onReceived: (key, item) => deliveryReporting?.received(key, item),
-    resolveUserName: resolvePersonaUserName,
-    clientFor,
-    wake: key => deliveryQueueWake.wake(key),
-    onPending: key => deliveryEngines?.wake(key),
-    tagMaxBytes: tagMaxBytesFor(process.platform),
-    log: (line) => console.error(line),
-    persona: getAppliedPersona,
-  })
   // Before MCP admission, so every winning react reaches it. A's intake is the
   // one routing's, named only inside the closure.
   reactHandoff = createReactHandoff({
@@ -3551,6 +3541,21 @@ export async function main(): Promise<void> {
   // Effective values, before queue replay, any callback or any Launch Call;
   // a confirmed apply records none itself.
   for (const persona of start.config.personas) recordReactionsInForce(persona)
+  // Capture the private cap only after startup validation, before queue replay.
+  // Preparation retains this number across reloads; fixed parts stay immutable.
+  const testTagMaxBytes = personaConfig.test_tag_max_bytes
+  if (testTagMaxBytes !== undefined) console.error(TEST_TAG_MAX_BYTES_WARNING)
+  deliveryPreparation = createDeliveryPreparation({
+    queue: deliveryQueue,
+    onReceived: (key, item) => deliveryReporting?.received(key, item),
+    resolveUserName: resolvePersonaUserName,
+    clientFor,
+    wake: key => deliveryQueueWake.wake(key),
+    onPending: key => deliveryEngines?.wake(key),
+    tagMaxBytes: testTagMaxBytes ?? tagMaxBytesFor(process.platform),
+    log: (line) => console.error(line),
+    persona: getAppliedPersona,
+  })
   // Include configured personas refused service. The whole batch uses one
   // wall-clock reading and reports removals even if they are held in memory.
   if (shuttingDown) return

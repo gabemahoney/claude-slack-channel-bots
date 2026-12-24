@@ -268,15 +268,108 @@ const router = 'slack-channel-router'
 const routerNamespace = 'mcp__slack_channel_router'
 type ToolRecord = { at: number; value: any }
 type NativeTool = { name: string; output: any; arguments: string; at: number; resultAt: number }
+type IndexedToolRecord = ToolRecord & { index: number }
+type ToolStart = { tool: NativeTool; lower: number; upper: number; times: number[]; indices: number[] }
+
+function nativeInvocation(row: IndexedToolRecord) {
+  const p = row.value.payload
+  if (row.value.type !== 'event_msg') return
+  if (p?.type === 'mcp_tool_call_begin' || p?.type === 'mcp_tool_call_end')
+    return { id: p.call_id, call: p.invocation, begin: p.type === 'mcp_tool_call_begin' }
+  if (['item_started', 'item_completed'].includes(p?.type) && p.item?.type === 'McpToolCall')
+    return { id: p.item.id, call: p.item, begin: p.type === 'item_started' }
+}
+
+/** The caller supplies the own receipt/completion offset slice. Do not time-
+ * filter an observed lifecycle event out of that population in exact mode. */
+function verifyNativeLifecycleRows(rows: readonly IndexedToolRecord[], since: number, until: number,
+  owner: { session: string; turn: string }) {
+  const starts = new Map<string, IndexedToolRecord>()
+  for (const row of rows) {
+    const p = row.value.payload, invocation = nativeInvocation(row)
+    const response = row.value.type === 'response_item'
+      && ['function_call', 'custom_tool_call', 'function_call_output', 'custom_tool_call_output'].includes(p?.type)
+    const mcpEvent = typeof p?.type === 'string' && p.type.startsWith('mcp_tool_call_')
+    // Recognize the class before admitting its event grammar or envelope.
+    const mcpItem = p?.item?.type === 'McpToolCall'
+    if (!response && !invocation && !mcpEvent && !mcpItem) continue
+    requireEvidence((!(mcpEvent || mcpItem) || invocation) && Number.isFinite(row.at) && row.at >= since && row.at <= until,
+      'native-tool-result-invalid')
+    for (const fields of [row.value, p]) {
+      requireEvidence((fields.turn_id === undefined || fields.turn_id === owner.turn)
+        && (fields.thread_id === undefined || fields.thread_id === owner.session)
+        && (fields.session_id === undefined || fields.session_id === owner.session), 'native-tool-result-invalid')
+    }
+    if (!invocation) continue
+    const { id, call, begin } = invocation
+    // Only legacy begin and completed-item timing are established by the
+    // supported captures. An observed item-start variant is not discarded.
+    requireEvidence(p.type !== 'item_started' && p.turn_id === owner.turn && (!p.type.startsWith('item_') || p.thread_id === owner.session)
+      && typeof id === 'string' && id && call?.server === router && typeof call.tool === 'string'
+      && call.arguments && typeof call.arguments === 'object' && !Array.isArray(call.arguments), 'native-tool-result-invalid')
+    if (begin) {
+      requireEvidence(!starts.has(id), 'native-tool-result-invalid')
+      starts.set(id, row)
+    }
+  }
+  return starts
+}
+
+function nativeStart(row: IndexedToolRecord, request: IndexedToolRecord, paired: IndexedToolRecord,
+  begin: IndexedToolRecord | undefined, nested: boolean): Omit<ToolStart, 'tool'> {
+  const p = row.value.payload, q = request.value.payload
+  const timing = p.type === 'item_completed' && (p.started_at_ms !== undefined || p.completed_at_ms !== undefined)
+  if (timing) requireEvidence(Number.isFinite(p.started_at_ms) && Number.isFinite(p.completed_at_ms)
+    && Math.min(request.at, begin?.at ?? request.at) <= p.started_at_ms
+    && p.started_at_ms <= p.completed_at_ms && p.completed_at_ms <= row.at,
+    'native-tool-result-invalid')
+  if (begin) {
+    const invocation = nativeInvocation(begin)!.call, call = nativeInvocation(row)!.call
+    requireEvidence(begin.index < row.index && begin.at <= row.at && begin.at <= paired.at
+      && (!nested || (request.index < begin.index && request.at <= begin.at))
+      && invocation.server === call.server && invocation.tool === call.tool
+      && isDeepStrictEqual(invocation.arguments, call.arguments), 'native-tool-result-invalid')
+    if (timing) requireEvidence(p.started_at_ms <= begin.at && begin.at <= p.completed_at_ms, 'native-tool-result-invalid')
+  }
+  // A direct request proves invocation even when no begin was persisted.
+  // Nested calls need their own begin or native item timing. A sole legacy
+  // child can still be ordered against disjoint cells by its enclosing bounds.
+  const indices = [...(!nested ? [request.index] : []), ...(begin ? [begin.index] : [])]
+  const times = timing ? [p.started_at_ms] : begin ? [Math.min(begin.at, nested ? begin.at : request.at)] : nested ? [] : [request.at]
+  requireEvidence(!nested || (!q.namespace && q.name === 'exec'), 'native-tool-result-invalid')
+  return { lower: indices.length ? Math.min(...indices) : request.index,
+    upper: indices.length ? Math.max(...indices) : row.index, indices, times }
+}
+
+/** Every pair must have unambiguous, consistent start evidence. End order
+ * and a shared enclosing-cell timestamp never decide nested start order. */
+function orderNativeInvocations(calls: readonly ToolStart[]) {
+  const before = (a: ToolStart, b: ToolStart) => {
+    const directions = new Set<number>()
+    if (a.upper < b.lower) directions.add(-1)
+    if (b.upper < a.lower) directions.add(1)
+    for (const left of a.indices) for (const right of b.indices) directions.add(Math.sign(left - right))
+    for (const left of a.times) for (const right of b.times) if (left !== right) directions.add(Math.sign(left - right))
+    requireEvidence(directions.size === 1 && !directions.has(0), 'native-tool-result-invalid')
+    return [...directions][0]
+  }
+  const ordered = [...calls].sort(before)
+  for (let i = 0; i < ordered.length; i++) for (let j = i + 1; j < ordered.length; j++)
+    requireEvidence(before(ordered[i], ordered[j]) === -1, 'native-tool-result-invalid')
+  return ordered.map(call => call.tool)
+}
 
 /** Codex 0.166.0 persists either a legacy end or a completed MCP item.
  * Only these carry the actual MCP result. A Code Mode cell has its own
  * independent id, so bind its exec-UUID children by turn and enclosing
- * request/output pair. Never interpret the model's code or printed output. */
+ * request/output pair. Exact mode closes observed starts and returns proven
+ * invocation order; non-strict consumers retain completion order. Never
+ * interpret the model's code or printed output. */
 export function verifyNativeTools(raw: readonly ToolRecord[], since: number, until: number,
-  names: readonly string[], owner: { session: string; turn: string }) {
+  names: readonly string[], owner: { session: string; turn: string; exact?: boolean }) {
   requireEvidence(Number.isFinite(since) && Number.isFinite(until) && until >= since && owner.turn && owner.session, 'tool-window-invalid')
-  const rows = raw.filter(r => r.at >= since && r.at <= until).map((r, index) => ({ ...r, index }))
+  const rows = raw.filter(r => owner.exact || (r.at >= since && r.at <= until)).map((r, index) => ({ ...r, index }))
+  const starts = owner.exact ? verifyNativeLifecycleRows(rows, since, until, owner) : new Map<string, IndexedToolRecord>()
   const requests = new Map<string, typeof rows[number]>(), results = new Map<string, typeof rows[number]>()
   for (const row of rows) {
     if (row.value.type !== 'response_item') continue
@@ -291,13 +384,14 @@ export function verifyNativeTools(raw: readonly ToolRecord[], since: number, unt
     const q = r.value.payload
     return q.type === 'custom_tool_call' && q.name === 'exec' && !q.namespace
   })
-  const outputs: NativeTool[] = [], seen = new Set<string>()
+  const outputs: NativeTool[] = [], invocations: ToolStart[] = [], seen = new Set<string>(), usedCells = new Set<string>()
   for (const row of rows) {
     const p = row.value.payload
     if (row.value.type !== 'event_msg') continue
     const legacy = p?.type === 'mcp_tool_call_end'
     const call = legacy ? p.invocation : p?.type === 'item_completed' && p.item?.type === 'McpToolCall' ? p.item : undefined
-    if (!call || !names.includes(call.tool)) continue
+    if (!call || (!owner.exact && !names.includes(call.tool))) continue
+    requireEvidence(!owner.exact || names.includes(call.tool), 'native-tool-result-invalid')
     const id = legacy ? p.call_id : call.id
     requireEvidence(p.turn_id === owner.turn && (legacy || p.thread_id === owner.session)
       && call.server === router && typeof id === 'string' && id.length > 0 && !seen.has(id), 'native-tool-result-invalid')
@@ -320,21 +414,39 @@ export function verifyNativeTools(raw: readonly ToolRecord[], since: number, unt
       && request.at <= row.at && row.at <= paired.at, 'native-tool-result-missing')
     if (nested) {
       requireEvidence(!requests.has(id) && !results.has(id), 'native-tool-result-invalid')
+      usedCells.add(q.call_id)
     } else {
       let args: unknown
       try { args = JSON.parse(q.arguments) } catch { throw new Error('native-tool-result-invalid') }
       requireEvidence(q.type === 'function_call' && q.namespace === routerNamespace && q.name === call.tool
         && isDeepStrictEqual(args, call.arguments), 'native-tool-result-invalid')
     }
-    outputs.push({ name: call.tool, output, arguments: JSON.stringify(call.arguments), at: request.at, resultAt: row.at })
+    const tool = { name: call.tool, output, arguments: JSON.stringify(call.arguments), at: request.at, resultAt: row.at }
+    outputs.push(tool)
+    if (owner.exact) invocations.push({ tool, ...nativeStart(row, request, paired, starts.get(id), nested) })
   }
   requireEvidence(names.every(name => outputs.some(o => o.name === name)), 'native-tool-result-missing')
+  if (owner.exact) for (const id of results.keys())
+    requireEvidence(requests.has(id), 'native-tool-result-invalid')
+  if (owner.exact) for (const id of starts.keys())
+    requireEvidence(seen.has(id), 'native-tool-result-missing')
   for (const request of requests.values()) {
     const q = request.value.payload
-    if (q.type === 'function_call' && q.namespace === routerNamespace && names.includes(q.name))
+    if (owner.exact) {
+      requireEvidence(q.type === 'custom_tool_call' ? q.name === 'exec' && !q.namespace
+        : q.namespace === routerNamespace && names.includes(q.name), 'native-tool-result-invalid')
+      const paired = results.get(q.call_id)
+      requireEvidence(paired && paired.value.payload.type === (q.type === 'custom_tool_call' ? 'custom_tool_call_output' : 'function_call_output')
+        && paired.value.payload.output != null && paired.value.payload.success !== false
+        && request.index < paired.index && request.at <= paired.at, 'native-tool-result-missing')
+      if (q.type === 'custom_tool_call') requireEvidence(usedCells.has(q.call_id), 'native-tool-result-missing')
+    }
+    if (q.type === 'function_call' && q.namespace === routerNamespace && (owner.exact || names.includes(q.name))) {
+      requireEvidence(!owner.exact || names.includes(q.name), 'native-tool-result-invalid')
       requireEvidence(seen.has(q.call_id), 'native-tool-result-missing')
+    }
   }
-  return outputs
+  return owner.exact ? orderNativeInvocations(invocations) : outputs
 }
 
 export function verifyReplyEffects(calls: readonly NativeTool[], records: readonly any[], input: {
@@ -1319,9 +1431,10 @@ export function verifyMcpRecovery(input: {
 }
 
 type ParseAction = (id: string) => { instanceId: string; requestToken: string; decision: string } | null
-type ToolTurn = { phase: string; attachmentTs?: string; item: { channel: string; ts: string; received_at: number }; records: readonly any[]; parseAction: ParseAction }
+type ToolTurn = { phase: string; attachmentTs?: string; item: { channel: string; ts: string; received_at: number }; records: readonly any[] }
 
 export const BOT_SLACK_TOOLS = ['reply', 'react', 'edit_message', 'fetch_messages', 'download_attachment', 'set_channel_delivery']
+/** Native operations requested by each turn, independent of permission evidence. */
 export function requestedTools(phase: string) {
   if (phase === 'upload') return []
   if (phase === 'download') return ['download_attachment']
@@ -1329,79 +1442,13 @@ export function requestedTools(phase: string) {
   return phase === 'exercise' ? ['edit_message', 'react', 'fetch_messages', 'set_channel_delivery'] : ['set_channel_delivery']
 }
 
-/** Only names from the router's closed catalogue can enter an error. Extra
- * file-turn requests are answered before we fail, even if a reply never arrives. */
-export function unexpectedFilePrompt(phase: string, requests: readonly any[], attachmentTs?: string) {
-  if (phase !== 'upload' && phase !== 'download') return
-  for (const [i, request] of requests.entries()) {
-    const name = BOT_SLACK_TOOLS.find(t => request.tool_name === `${routerNamespace}__${t}`)
-    requireEvidence(name, 'tool-permission-invalid')
-    if (phase !== 'download' || i !== 0 || name !== 'download_attachment' || !attachmentTs
-      || !isDeepStrictEqual(JSON.parse(request.tool_input), { chat_id: 'C0CODEX78', message_id: attachmentTs }))
-      return botReasonLiteral(`unexpected-tool-prompt:${name}`)
-  }
-}
-
 function sameRequest(a: any, b: any) {
   return a.request_token === b?.request_token && a.request_id === b.request_id && a.requested_at === b.requested_at
     && a.tool_name === b.tool_name && a.tool_input === b.tool_input
 }
 
-/** Bind a live AD request to its own Slack permission post and buttons.
- * The tools leg also requires the exact operation before clicking. */
-function toolPermissionPrompt(turn: ToolTurn, request: any, previous: readonly any[], stage: 'click' | 'verify') {
-  const { phase, item, records, parseAction } = turn
-  const anyRouterTool = phase === 'upload' || phase === 'download' || phase === 'stale'
-  const name = (anyRouterTool ? BOT_SLACK_TOOLS : requestedTools(phase)).find(t => request?.tool_name === `${routerNamespace}__${t}`)
-  // AD publishes requested_at to the second. Slack's post time below must
-  // also be within the input window at millisecond precision.
-  const requestedAt = Date.parse(request?.requested_at)
-  // Unknown router operations may only enter the stale Deny path. Normal
-  // Allow clicks still require a name from the reviewed tool catalogue.
-  requireEvidence((name || (phase === 'stale' && isRouterToolRequest(request)))
-    && request.request_token && Number.isSafeInteger(request.request_id) && request.request_id > 0
-    && requestedAt >= Math.floor(item.received_at / 1000) * 1000 && request.decision == null && request.hook_alive === true
-    && item.channel === 'C0CODEX78' && !previous.some(r => r.request_token === request.request_token
-      || r.request_id === request.request_id || (!anyRouterTool && r.tool_name === request.tool_name)), 'tool-permission-invalid')
-  let args: any
-  try { args = JSON.parse(request.tool_input) } catch { throw new Error('tool-permission-invalid') }
-  const posts = records.filter(r => r.event === 'api' && r.method === 'chat.postMessage' && Date.parse(r.ts) >= item.received_at)
-  // A file-turn operation can target a different channel and Slack can
-  // truncate its preview. Classify the full AD input in unexpectedFilePrompt.
-  if (!anyRouterTool) {
-    const own = posts.filter(r => r.label === 'codex78' && r.channel === item.channel && r.thread_ts === undefined
-      && r.answer === 'ok' && r.text === 'TOOLS78-FIRST')
-    const valid = name === 'edit_message' ? own.length === 1 && !!own[0].response_ts
-        && isDeepStrictEqual(args, { chat_id: item.channel, message_id: own[0].response_ts, text: 'TOOLS78-EDITED' })
-      : name === 'react' ? isDeepStrictEqual(args, { chat_id: item.channel, message_id: item.ts, emoji: 'white_check_mark' })
-      : name === 'fetch_messages' ? args?.channel === item.channel && Object.keys(args).every(k => ['channel', 'limit'].includes(k))
-      : args?.channel === item.channel && args.intent === 'assignment' && args.delivery === (phase === 'restore' ? 'all' : 'mentions')
-        && typeof args.attempt_id === 'string' && args.attempt_id.trim() && Object.keys(args).length === 4
-    requireEvidence(valid, 'tool-permission-invalid')
-  }
-  const prompts = posts.filter(p => p.blocks?.some((b: any) => b.elements?.some((e: any) =>
-    parseAction(e.action_id ?? '')?.requestToken === request.request_token)))
-  const prompt = prompts[0]
-  // File clicks and stale denials can use a truncated preview. Every passing turn
-  // still needs the full expected input in the displayed prompt.
-  const allowPreview = anyRouterTool && stage === 'click'
-  requireEvidence(prompts.length === 1 && prompt.label === 'codex78' && prompt.channel === item.channel
-    && prompt.thread_ts === undefined && prompt.answer === 'ok' && prompt.response_ts && Date.parse(prompt.ts) >= requestedAt
-    && prompt.blocks.some((b: any) => b.text?.text?.includes(request.tool_name)
-      && (allowPreview || b.text.text.includes(JSON.stringify(args)))), 'permission-destination-invalid')
-  const buttons = prompt.blocks.flatMap((b: any) => b.elements ?? [])
-  const buttonFor = (decision: 'allow' | 'deny') => buttons.find((b: any) => {
-    const action = parseAction(b.action_id ?? '')
-    return b.type === 'button' && action?.decision === decision && action.instanceId === 'cscb_codex78'
-      && action.requestToken === request.request_token
-  })
-  const allow = buttonFor('allow'), deny = buttonFor('deny')
-  requireEvidence(buttons.length === 2 && allow && deny, 'permission-action-missing')
-  return { name, prompt, action: { type: 'button', action_id: phase === 'stale' ? deny.action_id : allow.action_id }, args }
-}
-
-/** A late request has no current input window. Its live AD identity and own
- * top-level permission post still have to match, including both one-shot actions. */
+/** Failure cleanup only: deny an unexpected router request once. A denial
+ * preserves the sticky failed leg; it never qualifies a prompt-free turn. */
 export function staleToolName(request: any) {
   return BOT_SLACK_TOOLS.find(t => request.tool_name === `${routerNamespace}__${t}`)
 }
@@ -1410,52 +1457,65 @@ export function isRouterToolRequest(request: any) {
     && request.tool_name.length > `${routerNamespace}__`.length
 }
 export function staleToolDenial(row: any, request: any, records: readonly any[], parseAction: ParseAction) {
-  const item = { channel: 'C0CODEX78', ts: '', received_at: Date.parse(request.requested_at) }
-  const click = toolPermissionClick({ item, phase: 'stale', records, parseAction }, row, request, [])
-  return { click, reason: botReasonLiteral('stale-tool-prompt:' + (staleToolName(request) ?? 'unknown')) }
-}
-
-export function toolPermissionClick(turn: ToolTurn, row: any, request: any, previous: readonly any[]) {
   requireEvidence(row.instance_id === 'cscb_codex78' && row.agent === 'codex' && row.state === 'check_permission'
     && row.permission_requests.filter((r: any) => sameRequest(r, request) && r.decision == null && r.hook_alive).length === 1,
     'permission-request-missing')
-  const { prompt, action } = toolPermissionPrompt(turn, request, previous, 'click')
-  return { label: prompt.label, interactive: { type: 'block_actions', user: { id: 'U0HUMAN78' }, channel: { id: prompt.channel },
-    message: { ts: prompt.response_ts }, actions: [action] } }
+  const requestedAt = Date.parse(request.requested_at)
+  requireEvidence(isRouterToolRequest(request) && request.request_token && Number.isSafeInteger(request.request_id)
+    && request.request_id > 0 && Number.isFinite(requestedAt) && request.decision == null && request.hook_alive === true,
+    'tool-permission-invalid')
+  try { JSON.parse(request.tool_input) } catch { throw new Error('tool-permission-invalid') }
+  const prompts = records.filter(r => r.event === 'api' && r.method === 'chat.postMessage' && Date.parse(r.ts) >= requestedAt
+    && r.blocks?.some((b: any) => b.elements?.some((e: any) => parseAction(e.action_id ?? '')?.requestToken === request.request_token)))
+  const prompt = prompts[0]
+  requireEvidence(prompts.length === 1 && prompt.label === 'codex78' && prompt.channel === 'C0CODEX78'
+    && prompt.thread_ts === undefined && prompt.answer === 'ok' && prompt.response_ts
+    && prompt.blocks.some((b: any) => b.text?.text?.includes(request.tool_name)), 'permission-destination-invalid')
+  const buttons = prompt.blocks.flatMap((b: any) => b.elements ?? [])
+  const buttonFor = (decision: 'allow' | 'deny') => buttons.find((b: any) => {
+    const action = parseAction(b.action_id ?? '')
+    return b.type === 'button' && action?.decision === decision && action.instanceId === 'cscb_codex78'
+      && action.requestToken === request.request_token
+  })
+  const allow = buttonFor('allow'), deny = buttonFor('deny')
+  requireEvidence(buttons.length === 2 && allow && deny, 'permission-action-missing')
+  const click = { label: prompt.label, interactive: { type: 'block_actions', user: { id: 'U0HUMAN78' },
+    channel: { id: prompt.channel }, message: { ts: prompt.response_ts }, actions: [{ type: 'button', action_id: deny.action_id }] } }
+  return { click, reason: botReasonLiteral('stale-tool-prompt:' + (staleToolName(request) ?? 'unknown')) }
 }
 
-/** Recheck the full, unfiltered prompt/click population for this input before
- * admitting any prompt to the scenario-wide expected output population. */
-export function verifyToolPermissions(turn: ToolTurn, before: readonly any[], after: readonly any[],
-  native: readonly NativeTool[], trail: readonly any[]): ExpectedSlackOutput[] {
-  const { records, item } = turn, names = requestedTools(turn.phase)
-  const unexpected = unexpectedFilePrompt(turn.phase, before, turn.attachmentTs)
-  if (unexpected) throw new Error(unexpected)
-  const current = records.filter(r => Date.parse(r.ts) >= item.received_at)
-  const prompts = current.filter(r => r.event === 'api' && r.method === 'chat.postMessage' && r.blocks?.some((b: any) => b.elements?.length))
-  const clicks = current.filter(r => r.event === 'push' && r.event_type === 'block_actions')
+/** Read complete per-turn populations: preapproval removes permissions,
+ * never native calls, their order, exact arguments or successful results. */
+export function verifyPromptFreeTools(turn: ToolTurn, row: { permission_requests: readonly unknown[]; unproven_requests: readonly unknown[] },
+  native: readonly NativeTool[], trail: readonly any[]) {
+  const { phase, item } = turn
+  const names = requestedTools(phase)
+  const current = turn.records.filter(r => Date.parse(r.ts) >= item.received_at)
   const events = trail.filter(r => r.instance_id === 'cscb_codex78' && Date.parse(r.ts) >= item.received_at)
-  const hooks = events.filter(r => r.event === 'ad.hook.fired' && r.event_name === 'PermissionRequest')
-  const decisions = events.filter(r => r.event === 'ad.decide.called')
-  const calls = native.filter(c => c.name !== 'reply')
-  requireEvidence([before, after, prompts, clicks, hooks, decisions, calls].every(a => a.length === names.length),
+  requireEvidence(row.permission_requests.length === 0 && row.unproven_requests.length === 0
+    && !current.some(r => r.event === 'api' && r.method === 'chat.postMessage' && r.blocks?.some((b: any) => b.elements?.length))
+    && !current.some(r => r.event === 'push' && r.event_type === 'block_actions')
+    && !events.some(r => r.event_name === 'PermissionRequest' || r.hook_event === 'PermissionRequest' || r.event === 'ad.decide.called'),
     'tool-permission-count-invalid')
-  return before.map((request, i) => {
-    const { name, prompt, action, args } = toolPermissionPrompt(turn, request, before.slice(0, i), 'verify')
-    const matching = calls.filter(c => c.name === name && isDeepStrictEqual(JSON.parse(c.arguments), args))
-    const at = Date.parse(prompt.ts)
-    requireEvidence(matching.length === 1 && at >= matching[0].at && at <= matching[0].resultAt, 'tool-permission-invalid')
-    const clicksForPost = clicks.filter(c => c.message_ts === prompt.response_ts)
-    const click = clicksForPost[0]
-    requireEvidence(clicksForPost.length === 1 && click.label === prompt.label && click.channel === prompt.channel
-      && click.user === 'U0HUMAN78' && isDeepStrictEqual(click.actions, [action])
-      && Date.parse(click.ts) >= at && Date.parse(click.ts) <= matching[0].resultAt, 'permission-click-invalid')
-    requireEvidence(hooks.filter(h => h.request_token === request.request_token).length === 1
-      && decisions.filter(d => d.request_token === request.request_token && d.submitted_decision === 'allow').length === 1
-      && after.filter(r => sameRequest(request, r) && r.decision === 'allow' && r.delivery === 'delivered').length === 1,
-      'permission-decision-invalid')
-    return { method: 'chat.postMessage', label: prompt.label, channel: prompt.channel, thread: null, text: prompt.text, since: at, until: at }
-  })
+  requireEvidence(events.some(r => r.event === 'ad.hook.fired' && r.event_name === 'Stop'), 'ad-completion-trail-missing')
+  const expected = phase === 'exercise' ? ['reply', ...names, 'reply'] : [...names, 'reply']
+  requireEvidence(isDeepStrictEqual(native.map(c => c.name), expected), 'native-tool-result-invalid')
+  const posts = current.filter(r => r.event === 'api' && r.method === 'chat.postMessage' && r.label === 'codex78'
+    && r.channel === item.channel && r.thread_ts === undefined && r.answer === 'ok' && r.text === 'TOOLS78-FIRST')
+  for (const call of native) {
+    if (call.name === 'reply') continue // Destination, files and text are bound by the existing reply/file oracles.
+    let args: any
+    try { args = JSON.parse(call.arguments) } catch { throw new Error('native-tool-result-invalid') }
+    const valid = call.name === 'edit_message' ? posts.length === 1 && !!posts[0].response_ts
+        && isDeepStrictEqual(args, { chat_id: item.channel, message_id: posts[0].response_ts, text: 'TOOLS78-EDITED' })
+      : call.name === 'react' ? isDeepStrictEqual(args, { chat_id: item.channel, message_id: item.ts, emoji: 'white_check_mark' })
+      : call.name === 'fetch_messages' ? args?.channel === item.channel && Object.keys(args).every(k => ['channel', 'limit'].includes(k))
+      : call.name === 'download_attachment' ? !!turn.attachmentTs
+        && isDeepStrictEqual(args, { chat_id: item.channel, message_id: turn.attachmentTs })
+      : args?.channel === item.channel && args.intent === 'assignment' && args.delivery === (phase === 'restore' ? 'all' : 'mentions')
+        && typeof args.attempt_id === 'string' && args.attempt_id.trim() && Object.keys(args).length === 4
+    requireEvidence(valid, 'native-tool-result-invalid')
+  }
 }
 
 export function verifyPermission(input: {

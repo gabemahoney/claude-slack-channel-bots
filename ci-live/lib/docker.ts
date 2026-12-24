@@ -41,7 +41,7 @@ import { privateBytes } from './guided-files.ts'
 import { CODEX_LOGIN_TARGET, CODEX_LOGIN_RECOVERY, refuseLoginInBuildInputs } from './codex-auth.ts'
 import type { ProcResult, SpawnFn } from './proc.ts'
 
-export const BASE_IMAGE = 'cscb-ci-base:v21'
+export const BASE_IMAGE = 'cscb-ci-base:v23'
 /** Claude Code 2.1.296 for typed delivery; the base pin is separate. */
 export const LIVE_IMAGE = 'cscb-ci-live:v2'
 export const CONTAINER_LABEL_KEY = 'cscb-live'

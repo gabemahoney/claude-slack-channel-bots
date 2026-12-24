@@ -18,6 +18,11 @@ describe('Codex launch arguments', () => {
       `--config=mcp_servers.${MCP_SERVER_NAME}.url="http://127.0.0.1:4567/mcp"`,
       `--config=mcp_servers.${MCP_SERVER_NAME}.http_headers={"X-CSCB-Persona" = "alpha"}`,
       `--config=mcp_servers.${MCP_SERVER_NAME}.tools.reply.approval_mode="approve"`,
+      `--config=mcp_servers.${MCP_SERVER_NAME}.tools.react.approval_mode="approve"`,
+      `--config=mcp_servers.${MCP_SERVER_NAME}.tools.edit_message.approval_mode="approve"`,
+      `--config=mcp_servers.${MCP_SERVER_NAME}.tools.fetch_messages.approval_mode="approve"`,
+      `--config=mcp_servers.${MCP_SERVER_NAME}.tools.download_attachment.approval_mode="approve"`,
+      `--config=mcp_servers.${MCP_SERVER_NAME}.tools.set_channel_delivery.approval_mode="approve"`,
       '--disable=default_mode_request_user_input',
       ...(options.disableAskUser === true ? [] : ['--config=tools.experimental_request_user_input.enabled=false']),
       '--disable=send_message_to_user_async',
@@ -38,11 +43,14 @@ describe('Codex launch arguments', () => {
     const personaPromptText = 'Read /tmp/a\\b\r\n"; --resume=other\n[hooks]\nrun="x"\ud800'
     const effort = 'high"\nlog_dir="/tmp/other"'
     const args = buildCodexAgentArgs({ mcpServerName: MCP_SERVER_NAME, key, mcpUrl, personaPromptText, model, effort })
-    expect(args).toHaveLength(13)
-    expect(args[11]).toBe(`--model=${model}`)
+    expect(args).toHaveLength(18)
+    expect(args[16]).toBe(`--model=${model}`)
     const settings = parse(args.filter(arg => arg.startsWith('--config=')).map(arg => arg.slice('--config='.length)).join('\n'))
     expect(settings).toEqual({
-      mcp_servers: { [MCP_SERVER_NAME]: { url: mcpUrl, http_headers: { 'X-CSCB-Persona': key }, tools: { reply: { approval_mode: 'approve' } } } },
+      mcp_servers: { [MCP_SERVER_NAME]: { url: mcpUrl, http_headers: { 'X-CSCB-Persona': key }, tools: {
+        reply: { approval_mode: 'approve' }, react: { approval_mode: 'approve' }, edit_message: { approval_mode: 'approve' },
+        fetch_messages: { approval_mode: 'approve' }, download_attachment: { approval_mode: 'approve' }, set_channel_delivery: { approval_mode: 'approve' },
+      } } },
       tools: { experimental_request_user_input: { enabled: false } },
       check_for_update_on_startup: false, notice: { hide_rate_limit_model_nudge: true },
       developer_instructions: Buffer.from(personaPromptText, 'utf8').toString('utf8'), model_reasoning_effort: effort,

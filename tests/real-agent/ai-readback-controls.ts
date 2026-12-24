@@ -362,19 +362,19 @@ try {
     ]
     for (const [name, change, reason] of invalidWindows) { const e = single(); change(e); rejectedLate(e, name, reason) }
 
-    // Use the unchanged scenario's seeded body and the packed production
-    // splitter, including the real 1700/1700/1600-byte multipart boundaries.
+    // Use the scenario's seeded 1900-byte body and the packed production
+    // splitter, including the real 680/680/540-byte multipart boundaries.
     const bodyStart = scenario.indexOf('        BODY="$(python3'), bodyEnd = scenario.indexOf('        real_dm ', bodyStart)
     check(bodyStart >= 0 && bodyEnd > bodyStart, 'AC15 body generator missing')
     succeeded(run(['bash', '-eu', '-c', scenario.slice(bodyStart, bodyEnd)], { EXPECTED: root }), 'late-reference AC15 body generator')
     const ac15 = JSON.parse(readFileSync(join(root, '1.json'), 'utf8'))
-    const { buildTagParts } = await import(join(resolve(process.env.CSCB_PKG_DIR ?? '/test-repo/node_modules/claude-slack-channel-bots'), 'src/tag-wrapper.ts'))
+    const { buildTagParts, TAG_MAX_BYTES_MACOS } = await import(join(resolve(process.env.CSCB_PKG_DIR ?? '/test-repo/node_modules/claude-slack-channel-bots'), 'src/tag-wrapper.ts'))
     const ts = '1792226929.000001'
     const ac15Message = { chat_id: 'D0AIAC15', channel_name: 'dm', message_id: ts,
       user: 'stub-u0aiac15', user_id: 'U0AIAC15', ts, via: 'dm', text: ac15.body }
-    const parts = buildTagParts(ac15Message)
+    const parts = buildTagParts(ac15Message, TAG_MAX_BYTES_MACOS)
     const bodies = parts.map((part: string) => part.slice(part.indexOf('>') + 1, -'</channel>'.length))
-    same(bodies.map((body: string) => Buffer.byteLength(body)), [1700, 1700, 1600], 'AC15 split changed')
+    same(bodies.map((body: string) => Buffer.byteLength(body)), [680, 680, 540], 'AC15 split changed')
     same(bodies.join(''), ac15.body, 'AC15 body changed')
     const multipartLate = (allPathless = false): LateEvidence => {
       const e = single(); e.rows = [structuredClone(prior)]; e.expected = ac15; e.sends = ''; e.deliveredAt = 62000

@@ -207,7 +207,7 @@ t18_row_is() {
 # t18_row_get <id> <step>: a harness `get` of the row (AD_OUT holds it); fail
 # when it fails.
 t18_row_get() {
-    ad_capture get --instance-id "$1"
+    ad_capture_retry get --instance-id "$1"
     [[ "${AD_RC}" == 0 ]] || fail "$2: harness get of $1 exited ${AD_RC}: $(tr '\n' ' ' < "${AD_ERR}")"
 }
 
@@ -417,7 +417,7 @@ t18_setup() {
     stop_server
     for p in "${KEPT[@]}" "${ABSENT[@]}"; do
         id_var="${p}_ID"
-        t18_row_is "${!id_var}" waiting \
+        with_ad_read_retry t18_row_is "${!id_var}" waiting \
             || fail "${step}: ${!id_var} reads '$(t18_row_state "${!id_var}")' after the plain stop, not waiting"
     done
     t18_write_config "${KEPT[@]}"

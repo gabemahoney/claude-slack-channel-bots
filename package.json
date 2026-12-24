@@ -1,6 +1,6 @@
 {
   "name": "claude-slack-channel-bots",
-  "version": "0.19.5",
+  "version": "0.20.0",
   "description": "Run several Claude Code personas, each its own Slack app, from one server via Socket Mode",
   "type": "module",
   "bin": {
@@ -43,7 +43,7 @@
     "@modelcontextprotocol/sdk": "^1.0.0",
     "@slack/socket-mode": "^2.0.0",
     "@slack/web-api": "^7.0.0",
-    "agent-director": "0.22.0-rc.3",
+    "agent-director": "0.22.0",
     "croner": "^10.0.1",
     "semver": "^7.6.0",
     "smol-toml": "1.9.0"

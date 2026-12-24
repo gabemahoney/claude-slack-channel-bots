@@ -133,6 +133,16 @@ export const HISTORICAL_AD_LATEST_RELEASE = Object.freeze({
   clientIntegrity: 'sha512-H+C3k91mhGca15VyFOUlobZKGFp90GbCLAO7uzNTUzF04/AY72ewzRW/t81EbYispR6YDnFG6/2FIMh981Oivg==',
 })
 
+/** Immutable rc.6 public bytes; independent of later CI pin moves. */
+export const AD_LATEST_RC6_RELEASE = Object.freeze({
+  version: '0.22.0-rc.6', clientVersion: '0.22.0-rc.6', commit: 'fa63abacab4a0d7b3c09e594be8af35154b22d0a',
+  binarySha256: '81bb2246c81a871d018e71e40b7c1ad18acd6142d7765cfae585dd8f14677ed7',
+  adminSha256: 'fec9b59f391c72ba31a9a47f9b9edda2b0673384dc9f8fc63b064de3859ef5eb',
+  installerSha256: '1c07ff25ffaaf78c5196cc7e79dfe8543ed382e51d4b1d4d5db915f19bcf2423',
+  clientTarballSha256: 'cabb6c759d997bfbfec5a6a6a3f137a64371aa28e33869a0a49bdab8d8ebc04d',
+  clientIntegrity: 'sha512-7w00SGvMSuPxetFzrkfuF6ngyujaZpqxuZOh8uPCRxA/9g10K9HZCltTs+5Bzw0F6prWXFJGKRTdu4D8U+guHQ==',
+})
+
 /** Last release with displayed values in state and aged permission prompts. */
 export const LEGACY_DISPLAYED_STATE_AD_VERSION = '0.17.0'
 export const LEGACY_DISPLAYED_STATE_AD_COMMIT = '3ece400076aba2e6e675d51fc0533b8430bb8f2f'

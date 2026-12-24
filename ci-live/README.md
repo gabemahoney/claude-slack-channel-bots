@@ -35,10 +35,10 @@ exception is `hgx`, which takes a value only as an argument (see
 - On the VM, install Docker, Google Chrome (`google-chrome --version`) and
   Bun >=1.4.1 (tested on 1.4.4). Set `CSCB_AD_SRC_DIR` to an agent-director
   checkout holding the base's release tag (`ARG AD_VERSION` in
-  `docker/Dockerfile.test.base`, `v0.22.0-rc.3`).
+  `docker/Dockerfile.test.base`, `v0.22.0`).
 
   Check the base with
-  `bun scripts/safe-docker-inspect.ts docker image inspect cscb-ci-base:v21`.
+  `bun scripts/safe-docker-inspect.ts docker image inspect cscb-ci-base:v23`.
   If confirmed missing, run `/ci` once with `CSCB_AD_SRC_DIR` set (see
   [the base build procedure](../docker/README.md#how-the-base-gets-the-release)).
   Stop on an inspection error without falling back to raw inspection.
@@ -50,7 +50,7 @@ exception is `hgx`, which takes a value only as an argument (see
   running it on the host.
 
   The build checks the version, commit and SHA-256 against the runtime
-  record and proves the independently pinned `0.22.0-rc.3` client accepts it.
+  record and proves the independently pinned `0.22.0` client accepts it.
   Without the option the runner stages the host's own agent-director binary,
   which the build refuses unless it matches [that release](../docker/README.md#the-live-images-agent-director).
 
@@ -59,7 +59,7 @@ exception is `hgx`, which takes a value only as an argument (see
   sign-in in your terminal before running. Never transfer a login from
   another host.
 
-  The runner rebuilds `cscb-ci-live:v2` from `cscb-ci-base:v21`. As `testuser`,
+  The runner rebuilds `cscb-ci-live:v2` from `cscb-ci-base:v23`. As `testuser`,
   the build requires the launch PATH to select `/usr/local/bin/codex` and
   [verifies the native 0.179.0 package](../docker/README.md#what-the-base-holds),
   including the resolved `/opt/codex/0.179.0/bin/codex` and its companions.
@@ -92,7 +92,7 @@ its group to the files. After a reboot, check the modes with the `stat`
 above before a run.
 
 The base pins Bun to `1.4.4` and the agent-director runtime and bundled client
-to `0.22.0-rc.3`. The runtime's peeled release commit is `AD_COMMIT` in that block.
+to `0.22.0`. The runtime's peeled release commit is `AD_COMMIT` in that block.
 
 These pins are independent of the [host CLI checks](../docs/agent-director.md#checking-your-agent-director-install).
 The Codex Bots check sets the serving minimum at `0.20.0` (release candidates

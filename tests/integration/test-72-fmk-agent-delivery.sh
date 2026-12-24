@@ -84,7 +84,7 @@ t72_check() {
     local i expected_count wants_source seen_flags
     local index modes=() deliveries=()
     wait_until 150 "${leg}: ${choice} not live/connected with its coverage" t72_ready "${choice}"
-    ad_capture get --instance-id "${ID[${choice}]}"
+    ad_capture_retry get --instance-id "${ID[${choice}]}"
     (( AD_RC == 0 )) || fail 'authoritative get failed'
     row="$(cat "${AD_OUT}")"; sid="$(jq -r .session_id <<< "${row}")"
     if [[ "${kind}" == replace ]]; then
@@ -223,7 +223,7 @@ t72_peer_mcp() {
 }
 t72_peer_unchanged() {
     local peer="$1" old_count="$2" old_mcp="$3" verb
-    ad_capture get --instance-id "${ID[${peer}]}"
+    ad_capture_retry get --instance-id "${ID[${peer}]}"
     (( AD_RC == 0 )) && jq -e --arg id "${ID[${peer}]}" --arg sid "${SID[${peer}]}" --arg coverage "${COVERAGE[${peer}]}" \
         '.instance_id==$id and .session_id==$sid and .busy_send==$coverage and .state=="waiting"' "${AD_OUT}" >/dev/null || fail 'named restart changed its peer'
     [[ "$(t72_count "${peer}")" == "${old_count}" ]] || fail 'named restart relaunched its peer'
@@ -265,7 +265,7 @@ t72_ack_identity() {
     pid_alive "${pid}" || fail 'ACK server is not alive'
     printf 'server %s %s\n' "${pid}" "$(_scenario_proc_starttime "${pid}")"
     for choice in typed busy_send; do
-        ad_capture get --instance-id "${ID[${choice}]}"
+        ad_capture_retry get --instance-id "${ID[${choice}]}"
         (( AD_RC == 0 )) || fail 'ACK identity get failed'
         jq -c '{instance_id,session_id,state,busy_send,launch_started_at}' "${AD_OUT}"
         printf 'launches %s %s\n' "${choice}" "$(t72_count "${choice}")"
@@ -729,7 +729,7 @@ t72_handoff() {
     if [[ "${kind}" == accepted ]]; then t72_check "${leg}" typed handoff; else t72_check "${leg}" typed refusal; fi
     end="$(ad_shim_mark)"
     t72_cli_regions typed "${MARK}" "${end}" handoff "${SOURCE_ID}" "${leg}"
-    ad_capture get --instance-id "${ID[typed]}"
+    ad_capture_retry get --instance-id "${ID[typed]}"
     (( AD_RC == 0 )) || fail 'final Original observation failed'
     cp "${AD_OUT}" "${HANDOFF_ROOT}/${leg}.final-row"
     t72_source_life capture "${HANDOFF_ROOT}/${leg}.final-row" "${HANDOFF_ROOT}/${leg}.original.life"
@@ -827,7 +827,7 @@ if [[ "${HANDOFF_SUPPORTED}" == true ]]; then
     # real provider must mark its refusal. No shim fault or seeded result.
     t72_source_spawn refused
     t72_handoff refused failed
-    t72_source_ready || fail 'refusal control interrupted its live Source'
+    with_ad_read_retry t72_source_ready || fail 'refusal control interrupted its live Source'
     [[ "$(jq -r .session_id "${AD_OUT}")" == "${SOURCE_SID}" ]] || fail 'refusal changed its Source session'
     # Explicitly clean this owned Source, with the same process/session proof.
     # Use a second exclusive life file; never overwrite a prior barrier.

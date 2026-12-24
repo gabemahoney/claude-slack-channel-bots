@@ -557,7 +557,8 @@ interface AcceptDependencies {
   effects: number; unknownThreads: number
 }
 interface AcceptGroupState {
-  batch: PreparedAccept[]; stores: number; active: number; committed: Promise<void>; dependencies: AcceptDependencies
+  ready: Array<PreparedAccept | undefined>; readyIndex: number; stores: number
+  active: boolean; committed: Promise<void>; dependencies: AcceptDependencies
 }
 interface StageCursor { nextSeq: number; lastInjected?: bigint }
 const effectThreadKey = (thread: QueueEffectThread): string => JSON.stringify([thread.channel, thread.root])
@@ -1230,7 +1231,7 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
   function finishPreparedBatch(key: string, prepared: readonly PreparedAccept[], state: AcceptGroupState): void {
     for (const entry of prepared) if (entry.input) trackPreparedAccept(state.dependencies, entry, -1)
     if (preparingHolds.get(key)?.size === 0) preparingHolds.delete(key)
-    state.active--
+    state.active = false
   }
   async function commitPreparedBatch(key: string, prepared: readonly PreparedAccept[], state: AcceptGroupState): Promise<void> {
     const entries = stagePreparedBatch(key, prepared)
@@ -1239,9 +1240,20 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
     finally { finishPreparedBatch(key, prepared, state) }
   }
   function flushPreparedBatch(key: string, state: AcceptGroupState): void {
-    if (!state.batch.length) return
-    const prepared = state.batch
-    state.batch = []; state.stores = 0; state.active++
+    // Leave ready arrivals together until the preceding commit, including
+    // its publication or rollback, finishes. Only the writer freezes a group.
+    if (state.active || state.readyIndex === state.ready.length) return
+    const prepared: PreparedAccept[] = []
+    let stores = 0
+    while (state.readyIndex < state.ready.length && stores < QUEUE_GROUP_COMMIT_MAX) {
+      const entry = state.ready[state.readyIndex]!
+      state.ready[state.readyIndex++] = undefined
+      prepared.push(entry)
+      if (entry.input) stores++
+    }
+    state.stores -= stores
+    if (state.readyIndex === state.ready.length) { state.ready = []; state.readyIndex = 0 }
+    state.active = true
     state.committed = state.committed.then(() => commitPreparedBatch(key, prepared, state))
   }
   /** Decisions remain serial while the single writer commits earlier batches.
@@ -1249,23 +1261,25 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
    * its input without waiting for disk. Sequence allocation stays with the
    * writer, so a failed batch cannot leave gaps in a later batch. */
   async function storeGroup(key: string, group: AcceptGroup): Promise<void> {
-    const state: AcceptGroupState = { batch: [], stores: 0, active: 0, committed: Promise.resolve(), dependencies: {
+    const state: AcceptGroupState = { ready: [], readyIndex: 0, stores: 0, active: false, committed: Promise.resolve(), dependencies: {
       pendingKeys: new Map(), pendingReactions: new Map(), effectThreads: new Map(), effects: 0, unknownThreads: 0,
     } }
     let index = 0
     for (;;) {
       while (index < group.members.length) {
         const member = group.members[index++]!
-        if (acceptanceBlocked(state.dependencies, member)) { flushPreparedBatch(key, state); await state.committed }
+        // The relevant key/effect may be beyond the next bounded prefix.
+        // Keep this head unrun until its own dependency has finished.
+        while (acceptanceBlocked(state.dependencies, member)) { flushPreparedBatch(key, state); await state.committed }
         // Waiting for a prior group's writer is queueing, outside storeMs.
         // The first batch still includes its members' own staging work.
-        const entry = await prepareAcceptMember(key, member, state.active === 0 ? turnStart() : undefined)
+        const entry = await prepareAcceptMember(key, member, !state.active && state.stores < QUEUE_GROUP_COMMIT_MAX ? turnStart() : undefined)
         if (entry.input) { trackPreparedAccept(state.dependencies, entry, 1); state.stores++ }
-        state.batch.push(entry)
+        state.ready.push(entry)
         if (state.stores >= QUEUE_GROUP_COMMIT_MAX) flushPreparedBatch(key, state)
       }
       flushPreparedBatch(key, state)
-      if (!state.active) { if (formingAccepts.get(key) === group) formingAccepts.delete(key); return }
+      if (!state.active && state.readyIndex === state.ready.length) { if (formingAccepts.get(key) === group) formingAccepts.delete(key); return }
       // New arrivals may join only while no other queue write has closed
       // this group. Wake to decide them even if the current fsync is held.
       await Promise.race([state.committed, new Promise<void>(resolve => { group.notify = resolve })])

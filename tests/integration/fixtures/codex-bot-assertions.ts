@@ -417,7 +417,6 @@ async function main() {
     const privateOutputs = () => proof.privateSlackOutputs(json(join(dir, 'outputs.json')), warningBody)
     const permissionActions = () => import(join(pkg, 'src/permission-action-id.ts'))
     // Raw requests and action IDs stay outside the retained codex-bot tree.
-    const toolRequests = join(paths.root, 'bot-tool-requests.json')
     const { readAdFixture } = await import('./ad-read-retry.ts')
     // Drain both pipes concurrently, limiting each before buffering. Nothing from
     // stderr enters a thrown diagnostic, the retained files or the login owner.
@@ -708,7 +707,6 @@ async function main() {
         // repeat a click, even from the next leg or after a failed file turn.
         const attempts = join(paths.root, 'bot-stale-attempts.jsonl')
         const seen = new Set(existsSync(attempts) ? lines(attempts) : [])
-        if (existsSync(toolRequests)) for (const r of json(toolRequests)) seen.add(r.request_token)
         const open = value.permission_requests.filter((r: any) => r.hook_alive === true && r.decision == null
           && typeof r.request_token === 'string' && !seen.has(r.request_token))
         const router = open.filter(proof.isRouterToolRequest)
@@ -906,16 +904,12 @@ async function main() {
       }
     } else if (command === 'tools') {
       const { journal, bindings, result, value } = await observe(), item = target(journal, args[0])
-      const { parsePermissionActionId } = await permissionActions()
       const records = slack(), phase = args[1], complete = result.completions.find(c => c.seq === item.seq)
       proof.requireEvidence(complete && value.state === 'waiting' && !value.permission_requests.length
         && !value.unproven_requests.length, 'unexpected-ad-permission')
       const outputs = proof.verifyNativeTools(ownNative(bindings, complete), complete.receiptAt, complete.at,
-        ['reply', ...proof.requestedTools(phase)], complete)
-      const before: any[] = json(toolRequests)
-      const after = await Promise.all(before.map(r => ad('get-permission', '--request-token', r.request_token)))
-      const prompts = proof.verifyToolPermissions({ item, phase, records, parseAction: parsePermissionActionId },
-        before, after, outputs, lines(join(paths.home, '.config/agent-director/ad-trail.jsonl')))
+        ['reply', ...proof.requestedTools(phase)], { ...complete, exact: true })
+      proof.verifyPromptFreeTools({ item, phase, records }, value, outputs, lines(join(paths.home, '.config/agent-director/ad-trail.jsonl')))
       if (phase === 'exercise') {
         const operations = records.filter(r => Date.parse(r.ts) >= item.received_at && r.label === key && r.answer === 'ok')
         for (const method of ['reactions.add', 'chat.update', 'conversations.history'])
@@ -923,41 +917,8 @@ async function main() {
         proof.verifyToolEffects(operations, outputs, item.channel, item.ts)
         expectReply(item, complete, 'TOOLS78-FIRST', null)
       }
-      for (const prompt of prompts) expectOutput(prompt)
-    } else if (command === 'tool-open') {
-      const { parsePermissionActionId } = await permissionActions()
-      const item = target(ownJournal(), args[0]), phase = args[1], index = Number(args[2])
-      const previous: any[] = index === 0 ? [] : json(toolRequests)
-      const files = phase === 'upload' || phase === 'download'
-      proof.requireEvidence(process.env.BOT_DIAGNOSTIC_LEG === (files ? 'files' : 'tools') && previous.length === index
-        && (files || index < proof.requestedTools(phase).length) && item.source === 'slack', 'tool-permission-invalid')
-      const value = await row()
-      if (files && value.state !== 'check_permission') {
-        // A failed upload can produce a follow-up tool instead of a reply.
-        // Drain all of its prompts before surfacing the sticky failure.
-        console.log(value.state === 'waiting' && proof.unexpectedFilePrompt(phase, previous, args[3]) ? 'unexpected' : 'reply')
-      } else {
-        const open = value.permission_requests.find((r: any) => !previous.some(p => p.request_token === r.request_token))
-        proof.requireEvidence(open && value.state === 'check_permission', 'permission-request-missing')
-        const request = await ad('get-permission', '--request-token', open.request_token)
-        proof.requireEvidence(request.request_token === open.request_token, 'tool-permission-invalid')
-        const click = proof.toolPermissionClick({ item, phase, records: slack(), parseAction: parsePermissionActionId }, value, request, previous)
-        const requests = [...previous, request]
-        writeFileSync(join(paths.root, 'bot-tool-click.json'), JSON.stringify(click), { mode: 0o600 })
-        writeFileSync(toolRequests, JSON.stringify(requests), { mode: 0o600 })
-        if (files) {
-          const unexpected = proof.unexpectedFilePrompt(phase, requests, args[3])
-          if (unexpected && !proof.unexpectedFilePrompt(phase, previous, args[3]))
-            proof.recordBotAssertion(paths.root, 'files', unexpected)
-          console.log('click')
-        }
-      }
     } else if (command === 'upload' || command === 'files') {
       const phase = command === 'files' ? 'download' : 'upload'
-      const before: any[] = args[1] === '0' ? [] : json(toolRequests)
-      proof.requireEvidence(before.length === Number(args[1]), 'tool-permission-count-invalid')
-      const unexpected = proof.unexpectedFilePrompt(phase, before, args[2])
-      if (unexpected) throw new Error(unexpected)
       const { journal, bindings, result, value } = await observe(), item = target(journal, args[0])
       const { verifyDownload, verifyUpload, digest, FILE_BYTES } = await import('./codex-bot-file-host.ts')
       const fileDir = join(dir, 'files'), records = slack(), sha256 = digest(FILE_BYTES), bytes = Buffer.byteLength(FILE_BYTES)
@@ -965,12 +926,9 @@ async function main() {
       proof.requireEvidence(complete && value.state === 'waiting' && !value.permission_requests.length
         && !value.unproven_requests.length, 'unexpected-ad-permission')
       const native = proof.verifyNativeTools(ownNative(bindings, complete), complete.receiptAt,
-        complete.at, [...proof.requestedTools(phase), 'reply'], complete)
-      const { parsePermissionActionId } = await permissionActions()
-      const after = await Promise.all(before.map(r => ad('get-permission', '--request-token', r.request_token)))
-      const prompts = proof.verifyToolPermissions({ item, phase, attachmentTs: args[2], records, parseAction: parsePermissionActionId },
-        before, after, native, lines(join(paths.home, '.config/agent-director/ad-trail.jsonl')))
-      for (const prompt of prompts) expectOutput(prompt)
+        complete.at, [...proof.requestedTools(phase), 'reply'], { ...complete, exact: true })
+      proof.verifyPromptFreeTools({ item, phase, attachmentTs: args[1], records }, value, native,
+        lines(join(paths.home, '.config/agent-director/ad-trail.jsonl')))
       if (command === 'files') {
         const m = json(join(fileDir, 'manifest.json'))
         const requests = join(fileDir, 'requests.jsonl')

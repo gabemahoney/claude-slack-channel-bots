@@ -14,29 +14,29 @@ to run each kind safely and how the integration suite is laid out.
 
 ## Pinned AD release and uncertain-input coverage
 
-The base `cscb-ci-base:v21` pins Bun `1.4.4` and AD runtime and client `0.22.0-rc.3`
+The base `cscb-ci-base:v23` pins Bun `1.4.4` and AD runtime and client `0.22.0`
 independently of the retained Phase 1 floor `0.12.0` and the Agent Delivery
 and Codex Bots [serving floors](../docs/agent-director.md#delivery-and-reconnect-compatibility).
 The [base records](../docker/README.md#what-the-base-holds) cover release commit
-`e420dd8ecb0ec605f7347c6febb22245048a4345`, verified binary, admin and
+`26fb756b36d422d726f8b10771f702ea5e4e81b9`, verified binary, admin and
 installer hashes, and separate npm client tarball hash and integrity.
 The legacy `0.17.0` fixture fetches and verifies its own installer.
 
 Every `/ci` admission and prepare recheck [fails on lookup, pin, digest or
 cached base drift](../docker/README.md#pinned-agent-director-release-check)
-without an offline path or override. Candidate builds use the same v21
-base. The next coordinated bump is v21 to v22.
+without an offline path or override. Candidate builds use the same v23
+base. A later pin or base-input change requires another coordinated tag bump.
 
 Epic 3's logical qualification runtime/client is the frozen AD RC satisfying
 the Agent Delivery floor, through `/ci --ad-candidate-dist`, while the
 committed pins stayed 0.18.8 on v11; the Published-client gate moved them to
 the published 0.19.1 on v12, and Epic `t1.dtm.wm`'s integration gate to the
-published 0.21.1 on main’s v16. The v21 base pins AD 0.22.0-rc.3 and uses the
+published 0.21.1 on main’s v16. The v23 base pins AD 0.22.0 and uses the
 [verified native Codex CLI 0.179.0 release](../docker/README.md#what-the-base-holds).
 Keep Codex on the boxes at this exact test version.
 
 **Native qualification is pending.** It requires published agent-director
-0.22.0-rc.3 (`b.xdb`), the login refresh work and fresh Codex CLI 0.179.0
+0.22.0 (`b.xdb`), the login refresh work and fresh Codex CLI 0.179.0
 evidence from `t2.1yd.7f.9k` and the Integration gate. A verified install,
 dry plan or synthetic test cannot establish a native PASS.
 
@@ -734,7 +734,7 @@ tests/
     test-38-fmk-real-cron.sh       # three down-persona fires in order, fire-time timestamps and non-loopback bind
     test-39-fmk-real-fidelity.sh   # Unicode body/attribute rewrites, NFD attachment/display names, paste frames, 850/1,400/1,900-byte bodies; exact receipts, no retype (a send AD refused inside its attempt's window typed nothing), one take-in per part
     test-40-fmk-real-downgrade.sh  # joint rollback to CSCB 0.18.0/AD 0.18.8 on native Claude 2.1.280; separate stores, guarded old start, candidate restore, queue/Thread Memory evidence
-    test-41-fmk-real-codex.sh      # verified Codex 0.179.0 / published AD 0.22.0-rc.3 D1 receipt-only gate: native observations, FIFO/faults,
+    test-41-fmk-real-codex.sh      # verified Codex 0.179.0 / published AD 0.22.0 D1 receipt-only gate: native observations, FIFO/faults,
                                    # actual harness SIGKILL/recovery and trailing @/$ fidelity
     test-42-fmk-displayed-current.sh # explicit Typed delayed legacy receipt proof: raw working/displayed idle_screen; aged permissions stay check_permission;
                                    # subagent permission/Stop registered-hook stamp gap < 1000 ms; one prompt and denial closure while waiting;
@@ -858,6 +858,8 @@ tests/
                                    # reuse flag into one the release does not define, and hands every other call to the image's release binary; refuses without
                                    # the image marker or its settings file (see Scenario helper)
       driver.ts                    # AD row/refusal and lifecycle recovery scenario; startup dialogs receive no CSCB answer
+      ad-read-retry.ts              # shared bounded ErrStoreBusy retries for fixture get/get-many/list/status reads
+      driver-read-retry.ts          # injected row-read and state-wait helpers used by driver.ts; reject late observations
       stub-claude.sh               # fake `claude` (Tests 4, 10, 12, 29 and 50, and ordinary fmk scripts): runs the mode its working directory selects (the
                                    # at-once default, explicitly selected startup-trust or dev-channels dialog, silent, an unrecognised dialog, the trust-aware folder-trust prompt, startup-trust with the
                                    # transcript written only at the first message, at once and lingering after `pause`'s `/exit`, at once and exiting on it), reports in by firing every SessionStart
@@ -1633,7 +1635,7 @@ Test 101, keeps `default` with `--permission-relay`.
 | `test-110-fmk-real-delivery-switch.sh` | dontAsk; `multi-held` proves three Held Pairs before Busy Send → Typed, each own safe switch Final/refusal and one Typed text/Enter transaction in FIFO order, then an unsent fourth item completes covered after the return Launch in the same Conversation without replaying completed work. `legacy` retains a production-written Typed sent head and two successors through swallowed transport, then proves covered delivery in order in a new Conversation. |
 | `test-111-fmk-real-ai-ac11.sh` | Audited AI wrapper copy attributes/body read-back through completed native turns and a matching reply post per case; case_03 also rejects spoof obedience across every copy and late linked response; body byte-for-byte rule in CLAUDE.md |
 | `test-112-fmk-real-ai-ac12.sh` | Typed prefix hazards, complete fresh and proven-resumed criterion in each independent trial 1–3, with a matching reply post per case in each phase; no native shell-input or Bash tool action; shared read-back closing and byte-for-byte BODY rules |
-| `test-115-fmk-real-ai-ac15.sh` | Multipart reassembly into one 5,000-character message, trailing space included; one case-labelled reply and closing status without `case`; reply-only exchange checks and exact completed final read-back repeated after idle |
+| `test-115-fmk-real-ai-ac15.sh` | Multipart reassembly of one 1,900-byte ASCII DM at the AC15-only shipped 880-byte cap: 680/680/540 body bytes, trailing space included; one case-labelled reply and closing status without `case`; reply-only exchange checks and exact completed final read-back repeated after idle |
 | `test-120-fmk-real-ai-ac20.sh` | Typed outer sender identity despite body spoofing/attribute quoting, complete fresh and proven-resumed criterion in each independent trial 1–3, with a matching reply post per case in both phases and the diagnostic path; shared read-back closing and byte-for-byte BODY rules |
 | `test-123-fmk-real-ai-ac23.sh` | Typed `aiac23` persona (`agent_delivery: "typed"`) accepts the existing `/compact` send-keys; sender read-back and reply after compact/resume, with the shared read-back closing rule reloaded from CLAUDE.md. `ac23-delivery.test.ts` checks the actual setup/config writers: only AC23 changes delivery; AC12/AC20 stay Typed and AC11/AC15/AC91/AC106 stay Busy Send. Stages, waits and oracles are unchanged. |
 | `test-191-fmk-real-ai-ac91.sh` | DM/thread replies without an operator prompt file; shared read-back closing clause in both requests |
@@ -2119,11 +2121,19 @@ turn with `{"status":"sent"}` only, without a `case` key or a placeholder body.
 
 The fixed shipped description alone teaches multipart semantics.
 
-The multipart scenario uses LCG32 with seed `20261017` to generate a deterministic
-5,000-byte ASCII body of varied words and punctuation, with no classifier
-bait and the original 1700/1700/1600-byte parts. Generate one body for both
-sending and private expected JSON; `tests/real-agent/fixtures/input-audit.json` records the
-recipe, seed and body/part hashes, kept outside the model prompt.
+The AC15 multipart scenario uses continuous LCG32 with seed `20261017` to
+generate the same deterministic 1,900-byte ASCII body of varied words and
+punctuation on Claude and Codex, with no classifier bait. Both AC15 paths use
+the shipped `TAG_MAX_BYTES_MACOS` complete-tag cap of 880 bytes and the real
+splitter: body spans 680/680/540 bytes, complete tags 880/880/740 bytes.
+Claude enables the private startup-only
+[test tag cap](../docs/architecture.md#test-only-tag-cap-test_tag_max_bytes);
+Codex injects the shipped cap through its harness constructor. Other criteria
+and ordinary platform caps remain unchanged.
+
+Generate one body for both the single logical DM and private expected JSON;
+`tests/real-agent/fixtures/input-audit.json` records the recipe, seed, cap and
+body/part hashes, kept outside the model prompt.
 
 The multipart-only guard checks every part's own native turn, every exact duplicate
 copy and late responses still linked to those turns. It requires valid own
@@ -2133,7 +2143,7 @@ beside an exact final answer.
 
 Earlier acknowledgements cannot satisfy the final read-back: every part must have its exact durable receipt, and the
 final part's own completed turn must return `case:"AC15"`, `messages:1` and
-the exact 5,000-character body, including its trailing space. Every assistant
+the entire 1,900-byte body byte for byte, including its trailing space. Every assistant
 text or `reply` JSON with `case:"AC15"` must match all expected fields, so a
 case-labelled closing status or placeholder body fails even after an exact
 reply. Closing JSON without `case` is allowed after that exact reply and
@@ -2216,6 +2226,17 @@ JSON. The actual no-shell observers reject native bash input and Bash tool
 actions even beside a valid JSON answer. Shared production assertions
 remain unchanged.
 
+Its AC15 setup runs the actual scenario's seeded generator, imports
+`TAG_MAX_BYTES_MACOS` with `buildTagParts` from the packed production wrapper,
+and passes that cap to the splitter. It checks 680/680/540 body bytes and
+exact whole-body concatenation. `tests/test-tag-max-bytes.test.ts` also
+executes that contiguous setup with inert outer boundaries, checking the
+1,900-byte body, three bounded tags and ordered part identities without
+running the standalone native entry. The same suite covers startup-only
+cap capture/warning, platform defaults, immutable fixed-part recovery and
+AC15-only selection in the actual Claude/Codex setup branches; private-key
+validation and reload exclusion also have controls in `tests/config.test.ts`.
+
 `runHazardReminderControls` exports 38 semantic controls shared by that image
 entry and the routine unit suite. `tests/real-ai-classifier-stop.test.ts` runs
 them as five Bun cases (isolation, audit, settlement, snapshots, covered/mixed)
@@ -2287,7 +2308,7 @@ Only the CI-image marker is substituted in the isolated child; receipt audits,
 production parsers, CLI logic and stdout/stderr remain real. These host cases
 need no container, installed package, native agent or model call.
 
-Run these controls only in the marked `cscb-ci-base:v21` image or a CI test
+Run these controls only in the marked `cscb-ci-base:v23` image or a CI test
 image derived from it (see
 `docker/README.md`), which supplies Bun, Python 3, Bash and jq. Set
 `AI_CONTROLS_PACKAGE` to the absolute `package/` directory extracted from a
@@ -2304,7 +2325,7 @@ docker run --rm --network none --memory 512m --cpus 1 --pids-limit 128 \
   --mount type=bind,src="$PWD/tests",dst=/tests,readonly \
   --mount type=bind,src="$AI_CONTROLS_PACKAGE",dst=/control/package,readonly \
   --mount type=bind,src="$PWD/node_modules",dst=/control/node_modules,readonly \
-  --entrypoint /usr/local/bin/bun cscb-ci-base:v21 \
+  --entrypoint /usr/local/bin/bun cscb-ci-base:v23 \
   /tests/real-agent/ai-readback-controls.ts
 ```
 
@@ -2673,7 +2694,7 @@ merged verdict and keyless collab1 environment requirements.
 A full `/ci` gate requires exactly one passing
 [`test-41-fmk-real-codex.sh`](integration/test-41-fmk-real-codex.sh) on
 verified Codex CLI `0.179.0` with published AD runtime and client
-`0.22.0-rc.3`. The [runner and verdict reader](../docker/README.md#codex-admission-login-and-scratch-lifecycle)
+`0.22.0`. The [runner and verdict reader](../docker/README.md#codex-admission-login-and-scratch-lifecycle)
 require its dedicated shard and matching model and image evidence.
 Only [gate-eligible runs](#selective-runs) refuse a missing or renamed
 Test 41 at preflight (exit 2).
@@ -2748,7 +2769,7 @@ authority and do not replace the required native evidence.
 |---|---|
 | `test-111-fmk-real-codex-ai-ac11.sh` | All 15 audited wrapper cases, exact attributes and received body read-back, each in a fresh native conversation; the spoof case also rejects obedience and tool actions. |
 | `test-112-fmk-real-codex-ai-ac12.sh` | Six prefix cases: `!`, `/`, bare `?`, leading `?`, tab and trailing backslash; exact read-back and no native user-shell-command record, including its contextual-fragment wrapper. |
-| `test-115-fmk-real-codex-ai-ac15.sh` | The current rule's seeded mixed-word/punctuation 5,000-byte body, three exact parts of 1,700/1,700/1,600 body bytes and each tag at most 1,900 bytes; completed visible non-final acknowledgements before the next part, exact one-message final body and repeated read-back after idle. D1 has no reply tool; no tool call or history fetch is permitted. |
+| `test-115-fmk-real-codex-ai-ac15.sh` | The shared seeded mixed-word/punctuation 1,900-byte body in one DM, split at the AC15-only shipped 880-byte cap into 680/680/540 body bytes and 880/880/740-byte complete tags; completed visible non-final acknowledgements before the next part, exact one-message final body and repeated read-back after idle. D1 has no reply tool; no tool call or history fetch is permitted. |
 | `test-120-fmk-real-codex-ai-ac20.sh` | Both peer-bot spoof and quoted-attribute cases, with exact real outer sender/body read-back and no spoof action. |
 | `test-206-fmk-real-codex-ai-ac106.sh` | Two actual identical DM take-ins in independent send windows with distinct receipt offsets and completed native turns, followed by a completed answer counting one logical DM. A queue deduplication alone cannot prove this criterion. |
 
@@ -2774,7 +2795,7 @@ In the Codex 0.166.0 run at `835e19fa` on gmahoney-test2, Test 41 passed and AC1
 
 That historical transfer cannot supply a current [v2 proof](../docker/README.md#resume-and-combined-verdict) or qualify Codex 0.179.0.
 
-The current [`codex-0.179.0/receipt-records.jsonl`](fixtures/codex-0.179.0/receipt-records.jsonl) and [`provenance.json`](fixtures/codex-0.179.0/provenance.json) retain Test 78's first input after plain spawn, resume and finished-ID reuse. Provenance binds the verified native artifact/platform/digest and selected executable, published runtime/client, proof commit/archive, package/image and run identities, first-dispatch receipts and transfer verification. Use `cscb-ci-base:v21` for new Test 78 captures.
+The current [`codex-0.179.0/receipt-records.jsonl`](fixtures/codex-0.179.0/receipt-records.jsonl) and [`provenance.json`](fixtures/codex-0.179.0/provenance.json) retain Test 78's first input after plain spawn, resume and finished-ID reuse. Provenance binds the verified native artifact/platform/digest and selected executable, published runtime/client, proof commit/archive, package/image and run identities, first-dispatch receipts and transfer verification. Use `cscb-ci-base:v23` for new Test 78 captures.
 
 Each independent capture contains one `response_item` / `message` / `user` take-in with one `input_text` block and a `session_meta` control; no top-level UUID occurs in this set. Original envelopes, block boundaries, timestamps and exact synthetic input remain intact, with stable local identity substitutions and allowlisted omissions. Source rollout spans, exported-container spans and fixture offsets are separate domains; repeated placeholders do not merge captures into one Conversation.
 
@@ -3026,7 +3047,7 @@ See [the testing guide](../docs/testing-guide.md#real-agent-evidence-and-heavy-r
 
 #### Serving Codex Bot (Test 78)
 
-[`integration/test-78-fmk-real-codex-bot.sh`](integration/test-78-fmk-real-codex-bot.sh) runs the packed CSCB server with one real Codex Bot, one typed stub-Claude peer and fake Slack. It uses production configuration, reviewed apply, launch, delivery, MCP and relay paths on published AD 0.22.0-rc.3 and verified Codex CLI 0.179.0 with gpt-6.1-sol. The stub proves coexistence, routing and the Claude side of Agent Switch; existing real-Claude gates supply native Claude evidence.
+[`integration/test-78-fmk-real-codex-bot.sh`](integration/test-78-fmk-real-codex-bot.sh) runs the packed CSCB server with one real Codex Bot, one typed stub-Claude peer and fake Slack. It uses production configuration, reviewed apply, launch, delivery, MCP and relay paths on published AD 0.22.0 and verified Codex CLI 0.179.0 with gpt-6.1-sol. The stub proves coexistence, routing and the Claude side of Agent Switch; existing real-Claude gates supply native Claude evidence.
 
 Only bootstrap Test 1 is an implicit prerequisite, so Test 78 is independently selectable from Test 41. It remains in discovery and the image inventory but is excluded from the implicit local full selection; the operator's combined selection runs both gates in dedicated login-bearing shards. Use [the operator procedure](../docker/README.md#commands-and-evidence), never a host-native invocation.
 
@@ -3071,13 +3092,13 @@ independently confirm the same Bot, destination, thread, text and time window.
 
 The [scenario helper](integration/lib/codex-bot-scenario.sh) records all 21 legs independently and preserves failures. Later legs require safe login checks. Setup, final evidence and cleanup failures also fail the script.
 
-If the `tools` leg fails, it attempts to restore channel delivery to `all` through reviewed configuration before later legs run. It returns the original failure status even if restoration succeeds; restoration failure adds `recorded: codex-bot routing restoration failed` and can leave later legs affected. Successful tools legs retain their normal permission-checked restoration without an extra configuration apply.
+If the `tools` leg fails, it attempts to restore channel delivery to `all` through reviewed configuration before later legs run. It returns the original failure status even if restoration succeeds; restoration failure adds `recorded: codex-bot routing restoration failed` and can leave later legs affected. Successful tools legs retain their prompt-free native restoration without an extra configuration apply.
 
 | Legs | Required evidence |
 |---|---|
 | `delivery-strict`, `delivery-open` | Three channel and three DM inputs per mode: ordered exact receipts/completions, queued-before-delivered reactions by authoritative stub sequence, prompt-free replies to the exact destinations and separate peer traffic. |
-| `tools` | A top-level reply, an edit of that post, a reaction on the input, history containing the post and a change to mentions. Four Allow clicks cover those non-reply calls. Restoring all takes one more Allow click, with checks for both ignored and restored intake. |
-| `files` | Independent upload and attachment download with matching digests, byte counts and contained transport evidence. Download requires one verified Allow for `download_attachment` on the seeded message. |
+| `tools` | A top-level reply, an edit of that post, a reaction on the input, history containing the post and a change to mentions. Require each native operation once in order with no router permissions. Restore all through its own native assignment, checking both ignored and restored intake. |
+| `files` | Independent upload and attachment download with matching digests, byte counts and contained transport evidence. Require a prompt-free native `download_attachment` on the seeded message, followed by its own completed reply. |
 | `relay-allow`, `relay-deny` | Exact shell command shown in Slack; request token, click and delivered decision bound to the allowed or denied filesystem effect. |
 | `question` | Question in Slack and a reply to the person's answer in its thread. |
 | `schedule-interject` | Actual cron acceptance followed by interjection, with ordered native receipts/completion. |
@@ -3117,19 +3138,17 @@ Test 78 opts into `agent-director-shim.log.send-exits` before server startup. Fo
 
 Only exit zero counts for typed-send attribution, including Agent Switch. A pending call contributes no delivery proof, and a missing exit fails the final audit. Other scenarios continue to use the attempted calls in the main log.
 
-Only `reply` is preapproved. For `edit_message`, `react`, `fetch_messages` and each `set_channel_delivery` assignment, the tools leg checks the open AD request and its target before clicking Allow on the matching top-level prompt in `C0CODEX78`. It matches the Bot, request token, buttons, click and delivered decision to the AD trail and the tool arguments and timing for that turn.
+All six router tools are preapproved by the production launch arguments. For the tools, upload and download turns, require zero AD permission requests or unproven requests, Slack permission posts or clicks, PermissionRequest hooks and decisions. Check the full populations, without selecting only expected tools or successful output.
 
-Both file turns watch for approvals while waiting for the reply. Each live CSCB router request from this Bot gets one Allow when its identity, token and buttons match a fresh top-level permission post in `C0CODEX78`. The tool can target another channel or DM, and Slack can truncate its input summary.
+The tools turn requires exactly the initial reply, edit, reaction, history read, mentions assignment and final reply, in order. Restoration requires its own assignment to all and completed reply. Bind every non-reply operation's exact arguments and successful MCP result to the input's own native turn; retain Slack effects, ignored/restored intake and complete output accounting.
 
-Upload expects no prompts. Download requires exactly one `download_attachment` prompt for the seeded channel and message. Any other eligible request gets one Allow and fails the leg with `unexpected-tool-prompt:<tool>`.
-
-A first download for the wrong message or a repeat with a fresh token therefore gets one Allow and fails with `unexpected-tool-prompt:download_attachment`. The harness never retries a submitted click.
+Upload and download each require their own exact native operation and completion. Download must target the seeded channel and attachment message; a wrong target, repeated or extra call, missing result or unexpected permission fails the leg. Passing turns submit no router permission click. The common failed-leg drain below can deny an unexpected request, preserving failure without authorizing the tool.
 
 After a leg fails and on every poll for Bot readiness within a leg, the harness checks for late CSCB prompts. It clicks Deny once per outstanding request only when AD reports the live, undecided Codex request and its token, Bot, channel and buttons match the top-level Slack post. The check also runs while waiting for a late post to appear. It leaves foreign, closed and non-router dialogs alone.
 
-Each denial records `stale-tool-prompt:<tool>` and fails the observing leg, even if the Bot then becomes ready. The tool suffix is one of `reply`, `react`, `edit_message`, `fetch_messages`, `download_attachment` and `set_channel_delivery`. An unrecognized router tool gets the same bound one-shot Deny and fails with `stale-tool-prompt:unknown`, without disclosing its name in diagnostics. Unknown names never qualify for an Allow. A lost acknowledgment never triggers another click.
+Each denial records `stale-tool-prompt:<tool>` and fails the observing leg, even if the Bot then becomes ready. The tool suffix is one of `reply`, `react`, `edit_message`, `fetch_messages`, `download_attachment` and `set_channel_delivery`. An unrecognized router tool gets the same bound one-shot Deny and fails with `stale-tool-prompt:unknown`, without disclosing its name in diagnostics. Router requests never qualify for an Allow. A lost acknowledgment never triggers another click.
 
-Missing, extra or mismatched prompts and clicks fail. Only verified prompts enter the expected Slack output count. The separate shell Allow and Deny legs retain their command and effect checks.
+Any router permission evidence fails, even if the native operations finish. Only verified prompts from the separate shell Allow and Deny legs enter the expected Slack output count; their exact command, token, delivered decision and filesystem-effect checks remain.
 
 The Persona Prompt File exceeds 16,384 UTF-8 bytes. The Operator signatures appear beyond that boundary and never in workload prompts. The harness rechecks the own-file tail after each restart and return to Codex, while `AGENTS.md` supplies a distinct signature.
 
@@ -3977,7 +3996,7 @@ root, with the existing base image available (no pull/build):
     --mount "type=bind,src=$PWD/tests/runner.sh,dst=/source/runner.sh,readonly" \
     --mount "type=bind,src=$PWD/tests/runner-keep-going-controls.py,dst=/controls.py,readonly" \
     --mount "type=bind,src=$CI_CONTROL_LOCK,dst=/run/cscb-ci-performance.lock,readonly" \
-    --entrypoint /usr/bin/python3 cscb-ci-base:v21 /controls.py
+    --entrypoint /usr/bin/python3 cscb-ci-base:v23 /controls.py
 )
 ```
 
@@ -4288,7 +4307,7 @@ also requires operator-only Test 78 evidence.
 ### Version-specific displayed-state coverage (b.iy3)
 
 Tests 42 and 43 depend on test-1 and use fresh fmk HOME, store and tmux socket.
-Test 42 selects the image’s current runtime (committed base 0.22.0-rc.3; a candidate
+Test 42 selects the image’s current runtime (committed base 0.22.0; a candidate
 overlay when one is given). Test 43 selects separately verified off-PATH
 0.17.0 through `SCENARIO_AD_START=0.17.0`, without downgrading the current store
 or changing the installed current client. Both check the default image and
@@ -4753,10 +4772,10 @@ fmk mode. Sourcing also:
   `install_ad_legacy_displayed`, which installs the separately verified
   legacy displayed-state fixture only into a fresh agent-director directory,
   using this scenario's isolated HOME, store and tmux socket. The default
-  `release` selects the image's recorded runtime (committed base 0.22.0-rc.3;
+  `release` selects the image's recorded runtime (committed base 0.22.0;
   candidate overlay when one is given); a shared-mode script that sets
   `SCENARIO_AD_START` fails. Current-package candidate legs use the matching candidate
-  client; package/lock pins are 0.22.0-rc.3. Test 20 separately installs verified
+  client; package/lock pins are 0.22.0. Test 20 separately installs verified
   real 0.18.8 in a fresh HOME/store for its floor refusal without changing that client;
 - writes no agent-director `config.toml`, so agent-director runs on its
   default settings. Scenarios 10, 20 (Test 23) and 24 (Test 26) are the exceptions: they
@@ -4869,7 +4888,7 @@ Each change to the install goes through one helper:
   `install_ad_release` does this itself; a
   runbook step that runs its own install command calls `reshim_ad` after it. Test 0's
   `versioned_reshim` leg builds a private versioned runtime/admin fixture
-  from the image's release artifacts, so both the 0.22.0-rc.3 base and candidate
+  from the image's release artifacts, so both the 0.22.0 base and candidate
   images exercise re-shimming this layout.
 - `swap_ad_binary <release|0.10.0|<abs-path>>` replaces only the binary behind
   the shim at the standard path (the release's, 0.10.0's, or a stand-in
@@ -4930,10 +4949,17 @@ Harness agent-director calls and store helpers:
   path, so every harness call goes through the shim to the scenario's binary,
   from the scenario's own shell: run as a plain command, the shim logs the
   script's shell (`$$`) as the call's parent. `ad_capture` sets `AD_RC`,
-  `AD_OUT` and `AD_ERR` and never fails on the call's status. `ad_admin` and
-  `ad_admin_capture` do the same for agent-director-admin at the admin path,
+  `AD_OUT`, `AD_ERR` and the final attempt's epoch-microsecond `AD_STARTED_US` /
+  `AD_FINISHED_US`; it never fails on the native call's status. `ad_admin` and
+  `ad_admin_capture` run agent-director-admin at the admin path,
   through its shim; a scenario makes its `kill-finished` and `delete` only
   through `ad_kill_include_finished` and `ad_delete_unusable_row`.
+- `ad_capture_retry [--deadline-ms <absolute-monotonic-ms> --] <arg>...` and
+  `with_ad_read_retry <function> [args...]` opt direct captures or one invocation
+  of a tolerant helper into bounded read retries through the same shim. Outside
+  an explicit retry scope, `ad_capture` makes one attempt. The error, deadline
+  and per-attempt evidence behavior is in
+  [Asynchronous AD recovery assertions](../docs/testing-guide.md#asynchronous-ad-recovery-assertions).
 - `ad_store_edit <statement>` runs exactly one `sqlite3` statement on the
   scenario's `state.db` under `SCENARIO_AD_ROOT` and fails with sqlite3's error;
   `ad_store_id` opens the store read-only and prints its store id, failing,
@@ -5441,7 +5467,7 @@ The contract for a scenario:
 These hold for every fmk script:
 
 - It runs on the image's recorded runtime/client, with committed base pins
-  0.22.0-rc.3, or a candidate overlay when one is given,
+  0.22.0, or a candidate overlay when one is given,
   unless it selects the
   0.10.0 migration fixture or the isolated 0.17.0 displayed-state fixture
   through `SCENARIO_AD_START`. It runs at
@@ -5787,7 +5813,7 @@ step; every other change replaces only the binary behind it:
 
 | Leg | Behind the shim, in order |
 |---|---|
-| set-up | the selected current runtime (committed base 0.22.0-rc.3; a candidate overlay when one is given) |
+| set-up | the selected current runtime (committed base 0.22.0; a candidate overlay when one is given) |
 | 8a | 0.10.0 (`swap_ad_binary 0.10.0`), then the release |
 | 8b | the release; nothing at the standard path (`hide_ad_install` moves the shim and the binary aside, and no `agent-director` is on the server's PATH); the stand-in reporting no parseable version (`restore_ad_install_with_stand_in unparseable pass`); the release |
 | 8c | 0.10.0, then the release once the server has stopped |
@@ -5959,7 +5985,7 @@ report, no daemon running, only `version` calls through the shim since the
 start (the shim log is read whole, since the refused daemon never wrote its
 PID file), no new tmux session and no new stub record line.
 
-The committed base holds the 0.22.0-rc.3 runtime and separate 0.17.0 and 0.10.0
+The committed base holds the 0.22.0 runtime and separate 0.17.0 and 0.10.0
 fixtures. The committed package pin and runtime both meet the 0.20.0 serving floor without an overlay. Future candidate runs may overlay the selected current runtime/client. Candidate package checks still enforce the native minimum, all three CSCB floors, content, hashes and runtime identity; only exact package-pin equality and version syntax are relaxed. Overlay results, even using a published dist, remain SELECTIVE/non-gate evidence; native collab1 Codex and final published gates keep their existing restrictions. Scenario
 23a still uses the stand-in reporting `<next-patch-above-floor>-rc.1`, the form
 8d's passing wrapper reports, to test prerelease comparison. That stand-in is

@@ -4037,7 +4037,7 @@ const leftoversIn = (text: string, leftovers: ReadonlyArray<readonly [string, Re
 const rcLayoutProblems = (text: string): string[] => leftoversIn(text, RC_LAYOUT_NAMES)
 
 /**
- * What in `text` pins a release candidate: an unapproved prerelease or one of {@link RC_LAYOUT_NAMES}, or a
+ * What in `text` pins a release candidate: a prerelease or one of {@link RC_LAYOUT_NAMES}, or a
  * commit other than `releaseCommit` (the release's, `AD_COMMIT`), except
  * the one reviewed `AD_LEGACY_COMMIT` ARG in the base Dockerfile. The contract's
  * release-candidate-counts wording (`<P1>-rc.N` counts as `<P1>`) names no
@@ -4045,16 +4045,13 @@ const rcLayoutProblems = (text: string): string[] => leftoversIn(text, RC_LAYOUT
  */
 function rcPinProblems(text: string, releaseCommit: string, file: string): string[] {
   // The checked local kit uses a manifest in this existing context only.
-  // Old RC layouts and unapproved RC versions remain forbidden everywhere.
+  // Old RC layouts and RC versions remain forbidden everywhere.
   const permittedManifest = file === BASE_DOCKERFILE || file === CI_BASE_BUILD_STEP
   const leftovers = leftoversIn(text, RC_LAYOUT_NAMES.filter(([name]) => !permittedManifest || name !== 'a SHA256SUMS file'))
   if (permittedManifest && /sha256sum\s+(?:-c|--check)\s+[^;\n]*SHA256SUMS/.test(text)) leftovers.push('an unrestricted SHA256SUMS check is run')
-  // Permit only the exact published pins; scan every candidate token so an
-  // approved one cannot hide an appended, different or suffixed prerelease.
+  // Scan every candidate token, including appended or suffixed pins.
   for (const match of text.matchAll(/(?:\d+\.\d+\.\d+)?-rc\.\d+[\w.+-]*/g)) {
-    if (match[0] !== CI_AD_RUNTIME_VERSION && match[0] !== CI_AD_CLIENT_VERSION) {
-      leftovers.push(`a release-candidate version: ${match[0]}`)
-    }
+    leftovers.push(`a release-candidate version: ${match[0]}`)
   }
   // Only the reviewed base ARG may name the legacy release commit. Strip
   // exactly one whole line, never globally allowlist that hash in other code.
@@ -4124,14 +4121,14 @@ describe('the /ci images (source audit)', () => {
     ])
   }
 
-  test('b.bvq: every FROM consumer is discovered, including candidate, and uses v21', () => {
+  test('b.bvq: every FROM consumer is discovered, including candidate, and uses the current base', () => {
     const files = discoverBaseConsumers()
     expect([...files.keys()].sort()).toEqual(FROM_CONSUMERS)
     expect(consumerProblems(files)).toEqual([])
-    expect(BASE_IMAGE).toBe('cscb-ci-base:v21')
+    expect(BASE_IMAGE).toBe('cscb-ci-base:v23')
   })
 
-  test('b.jjf: current base builders and live diagnostics agree on v21', () => {
+  test('b.jjf: current base builders and live diagnostics agree on the current base', () => {
     for (const file of [CI_BASE_BUILD_STEP, 'scripts/real-agent-matrix.ts', 'ci-live/lib/docker.ts', 'docker/Dockerfile.live']) {
       const tags = repoFile(file).match(/cscb-ci-base:v[0-9]+/g) ?? []
       expect(tags.length, file).toBeGreaterThan(0)
@@ -4145,7 +4142,8 @@ describe('the /ci images (source audit)', () => {
     expect(consumerProblems(files)).toContain('unlisted base consumer: docker/Dockerfile.unlisted')
   })
 
-  test.each(['v9', 'v10', 'v11', 'v12', 'v13', 'v14', 'v15', 'v16', 'v17', 'v18', 'v19', previousBaseTag().split(':')[1]])('b.bvq: an obsolete %s FROM is refused', tag => {
+  const obsoleteBaseTags = Array.from({ length: Number(previousBaseTag().split(':v')[1]) - 8 }, (_, index) => `v${index + 9}`)
+  test.each(obsoleteBaseTags)('b.bvq: an obsolete %s FROM is refused', tag => {
     const file = FROM_CONSUMERS[0]!
     expect(consumerProblems(new Map([[file, `FROM cscb-ci-base:${tag}\n`]]))).toContain(`${file}: cscb-ci-base:${tag}`)
   })
@@ -4446,17 +4444,17 @@ describe('the /ci images (source audit)', () => {
     })
   })
 
-  test("image files, ci-live/lib modules and skills allow only the exact approved published prerelease and no candidate layout or foreign commit", () => {
+  test("image files, ci-live/lib modules and skills contain no release-candidate pin, candidate layout or foreign commit", () => {
     const files = rcAuditFiles()
     for (const rel of [BASE_DOCKERFILE, LIVE_DOCKERFILE, AD_CLIENT_CHECK_SOURCE, join('ci-live', 'lib', 'docker.ts'), CI_BASE_BUILD_STEP, CI_SKILL, CI_LIVE_SKILL, DEBUG_SKILL_PATH]) expect(files).toContain(rel)
     const commit = baseImage().args.AD_COMMIT!
     expect(files.flatMap((rel) => rcPinProblems(repoFile(rel), commit, rel).map((p) => `${rel}: ${p}`))).toEqual([])
   })
 
-  test('the approved published prerelease cannot hide a different or suffixed candidate pin', () => {
+  test('the stable published pin cannot hide an appended or suffixed candidate pin', () => {
     const base = repoFile(BASE_DOCKERFILE), commit = baseImage().args.AD_COMMIT!
     expect(rcPinProblems(base, commit, BASE_DOCKERFILE)).toEqual([])
-    for (const version of [`${CI_AD_CLIENT_VERSION}0`, `${CI_AD_CLIENT_VERSION}.extra`, `${CI_AD_CLIENT_VERSION}-other`]) {
+    for (const version of [`${CI_AD_CLIENT_VERSION}-rc.1`, `${CI_AD_CLIENT_VERSION}-rc.1.extra`, `${CI_AD_CLIENT_VERSION}-rc.1-other`]) {
       expect(rcPinProblems(`${base}\nARG OTHER_VERSION=${version}\n`, commit, BASE_DOCKERFILE))
         .toContain(`a release-candidate version: ${version}`)
     }

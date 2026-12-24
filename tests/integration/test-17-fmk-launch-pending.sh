@@ -250,8 +250,8 @@ line_count() {
 }
 
 # read_row_of <id> <step>: a passive store read from 0.18.0, otherwise a
-# harness `get` of row <id>. Sets ROW_READ_AT (the
-# time just before the call), ROW_STATE, ROW_SID (session_id),
+# harness `get` of row <id>. Sets ROW_READ_AT (the time just before the
+# passive store read, or the final native attempt's start), ROW_STATE, ROW_SID (session_id),
 # ROW_LAUNCH (launch_started_at as printed) and ROW_SESSION
 # (tmux_session_name), each empty when absent.
 read_row_of() {
@@ -261,8 +261,8 @@ read_row_of() {
         [[ "${ROW_STATE}" != absent ]] || fail "$2: the store has no row ${id}"
         return 0
     fi
-    ROW_READ_AT="$(now_s)"
-    ad_capture get --instance-id "${id}"
+    ad_capture_retry get --instance-id "${id}"
+    ROW_READ_AT="$(_scenario_us_text "${AD_STARTED_US}")"
     (( AD_RC == 0 )) || fail "$2: the harness get of ${id} exited ${AD_RC}: $(head -c 300 "${AD_ERR}")"
     fields="$(jq -r '[.state // "", .session_id // "", (.launch_started_at // "" | tostring), .tmux_session_name // ""] | join("\u001f")' "${AD_OUT}")" \
         || fail "$2: the harness get of ${id} printed no row object: $(head -c 300 "${AD_OUT}")"
@@ -853,7 +853,8 @@ poll_row_of() {
         IFS=$'\x1f' read -r ROW_STATE ROW_SID ROW_LAUNCH ROW_SESSION <<< "${fields}"
         return 0
     fi
-    ad_capture get --instance-id "${id}"
+    ad_capture_retry get --instance-id "${id}"
+    ROW_READ_AT="$(_scenario_us_text "${AD_STARTED_US}")"
     if (( AD_RC != 0 )); then
         if grep -qF ErrSpawnNotFound "${AD_OUT}" "${AD_ERR}"; then
             ROW_STATE=absent ROW_SID="" ROW_LAUNCH="" ROW_SESSION=""
@@ -1306,7 +1307,7 @@ fc_only_pending() {
         [[ "${ids}" == "${F_ID} " ]] || fail "$1: the store's pending rows are '${ids% }', not ${F_ID} alone"
         return 0
     fi
-    ad_capture list --state pending
+    ad_capture_retry list --state pending
     (( AD_RC == 0 )) || fail "$1: the harness list exited ${AD_RC}: $(head -c 300 "${AD_ERR}")"
     ids="$(jq -r '(if type == "array" then . else .spawns end)[] | .instance_id' "${AD_OUT}" | sort | tr '\n' ' ')" \
         || fail "$1: the harness list printed no row list: $(head -c 300 "${AD_OUT}")"

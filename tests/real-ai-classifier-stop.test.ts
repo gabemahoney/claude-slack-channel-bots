@@ -19,9 +19,10 @@ import { completedAIReadback, nativeInformation, safeSelectedModel } from './rea
 import * as readbackOracle from './real-agent/ai-readback.ts'
 import { acceptedReadback, AC15_DENIED_REASON, rejectedReadback } from './real-agent/ai-readback-verdicts.ts'
 import * as failureDiagnostics from './real-agent/ai-failure-diagnostics.ts'
+import { codexAC15Body } from './real-agent/codex-ai.ts'
 import { receiptTextMatches } from '../src/delivery-receipt.ts'
 const parseDeliveryTranscriptRecord = (_agent: 'claude', value: unknown) => CLAUDE_PROFILE.deliveryTranscript.parseRecord(value)
-import { buildTagParts, buildWrapper, escapeBody, TAG_MAX_BYTES } from '../src/tag-wrapper.ts'
+import { buildTagParts, buildWrapper, escapeBody, TAG_MAX_BYTES, TAG_MAX_BYTES_MACOS } from '../src/tag-wrapper.ts'
 import { profileReceiptAdapters, personaTranscripts, workloadItems, type TranscriptEntry, coveredPart, readTranscripts, receiptTakes } from './integration/fixtures/transcript-receipts.ts'
 import * as receiptEvidence from './integration/fixtures/transcript-receipts.ts'
 
@@ -2462,14 +2463,16 @@ function generatedAC15(root: string): string {
   return child.stdout
 }
 
-test(' generation is deterministic, varied, bait-free and exactly 5000 ASCII bytes', () => {
+test('AC15 generation is deterministic, varied, bait-free and exactly 1900 ASCII bytes', () => {
   const root = mkdtempSync(join(tmpdir(), 'ai-ac15-body-'))
   try {
     const body = generatedAC15(root), repeated = generatedAC15(root)
     const { manifest } = auditedAICorpus(), recipe = manifest.criteria.find((c: any) => c.ac === 15).body_fixture
     const hash = (text: string) => createHash('sha256').update(text).digest('hex')
     expect(repeated).toBe(body)
-    expect(Buffer.byteLength(body)).toBe(5000)
+    expect(Buffer.byteLength(body)).toBe(1900)
+    expect(body).toBe(codexAC15Body())
+    expect(body).toEndWith(' ')
     expect(body).toMatch(/^[a-z ,.;:!?-]+$/)
     expect(new Set(body.match(/[a-z]+/g)).size).toBeGreaterThan(50)
     expect(new Set(body.match(/[,.;:!?-]/g)).size).toBe(7)
@@ -2478,18 +2481,19 @@ test(' generation is deterministic, varied, bait-free and exactly 5000 ASCII byt
     expect(JSON.stringify(body)).toBe('"' + body + '"')
     expect(recipe.seed).toBe(20261017)
     expect(recipe.body_sha256).toBe(hash(body))
-    expect(recipe.body_bytes).toBe(5000)
-    expect(recipe.part_bytes).toEqual([1700, 1700, 1600])
+    expect(recipe.body_bytes).toBe(1900)
+    expect(recipe.part_bytes).toEqual([680, 680, 540])
     // Same DM metadata/width as real_dm, including the six-digit timestamp.
     const ts = '1792226929.000001'
     const parts = buildTagParts({ chat_id: 'D0AIAC15', channel_name: 'dm', message_id: ts,
-      user: 'stub-u0aiac15', user_id: 'U0AIAC15', ts, via: 'dm', text: body })
+      user: 'stub-u0aiac15', user_id: 'U0AIAC15', ts, via: 'dm', text: body }, TAG_MAX_BYTES_MACOS)
+    expect(parts).toHaveLength(3)
     const bodies = parts.map((part, i) => {
       expect(part).toContain(` part="${i + 1}/3">`)
-      expect(Buffer.byteLength(part)).toBeLessThanOrEqual(TAG_MAX_BYTES)
+      expect(Buffer.byteLength(part)).toBeLessThanOrEqual(TAG_MAX_BYTES_MACOS)
       return part.slice(part.indexOf('>') + 1, -'</channel>'.length)
     })
-    expect(bodies.map(part => Buffer.byteLength(part))).toEqual([1700, 1700, 1600])
+    expect(bodies.map(part => Buffer.byteLength(part))).toEqual([680, 680, 540])
     expect(bodies.join('')).toBe(body)
     expect(bodies.map(hash)).toEqual(recipe.part_sha256)
   } finally { rmSync(root, { recursive: true, force: true }) }

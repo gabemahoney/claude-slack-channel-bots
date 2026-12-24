@@ -95,7 +95,7 @@ t14_upgrade_row_quiescent() {
 t14_upgrade_seeded_rows() {
     local id session pid before after
     for id in "${UA_ID}" "${UB_ID}" "${P_ID}" "${Q_ID}"; do
-        ad_capture get "${SCENARIO_AD_ID_FLAG}" "${id}"
+        ad_capture_retry get "${SCENARIO_AD_ID_FLAG}" "${id}"
         (( AD_RC == 0 )) || fail "setup: cannot read seeded row ${id}"
         session="$(jq -er '.tmux_session_name' "${AD_OUT}")"
         pid="$("${SCENARIO_REAL_TMUX}" display-message -p -t "=${session}:" '#{pane_pid}')"
@@ -108,7 +108,7 @@ t14_upgrade_seeded_rows() {
     install_ad_release "setup: the release's install.sh over quiescent 0.10.0 rows"
     check_ad_shim "setup: the agent-director shim after the release's install"
     for id in "${UA_ID}" "${UB_ID}" "${P_ID}" "${Q_ID}"; do
-        ad_capture get "${SCENARIO_AD_ID_FLAG}" "${id}"
+        ad_capture_retry get "${SCENARIO_AD_ID_FLAG}" "${id}"
         (( AD_RC == 0 )) || fail "setup: migration lost seeded row ${id}"
         before="${SCENARIO_ROOT}/upgrade-${id}.json"
         after="${SCENARIO_ROOT}/upgrade-${id}-after.json"
@@ -352,7 +352,7 @@ export CSCB_SLACK_API_URL
 # t14_row_get <id>: a harness `get` of the row (AD_OUT holds it); fail when it
 # fails.
 t14_row_get() {
-    ad_capture get --instance-id "$1"
+    ad_capture_retry get --instance-id "$1"
     [[ "${AD_RC}" == 0 ]] || fail "harness get of $1 exited ${AD_RC}: $(tr '\n' ' ' < "${AD_ERR}")"
 }
 
@@ -795,11 +795,11 @@ t14_check_workers_have_rows() {
         # list's session filter is supported even when its Light Rows omit
         # tmux_session_name. Fetch only one matching ID's Full Row; get also
         # works on releases before get-many. Never derive the ID from a name.
-        ad_capture list --tmux-session-name "${session}" --limit 1
+        ad_capture_retry list --tmux-session-name "${session}" --limit 1
         [[ "${AD_RC}" == 0 ]] || fail "${step}: harness list for worker ${pid} exited ${AD_RC}"
         id="$(jq -er '.spawns | select(type == "array" and length == 1) | .[0].instance_id | select(type == "string" and length > 0)' "${AD_OUT}")" \
             || fail "${step}: no usable row ID discovered for stub worker ${pid} in session ${session}"
-        ad_capture get "${SCENARIO_AD_ID_FLAG}" "${id}"
+        ad_capture_retry get "${SCENARIO_AD_ID_FLAG}" "${id}"
         [[ "${AD_RC}" == 0 ]] || fail "${step}: harness get for worker ${pid} exited ${AD_RC} (row disappeared or could not be read)"
         jq -e --arg id "${id}" --arg session "${session}" \
             '.instance_id == $id and .tmux_session_name == $session' "${AD_OUT}" > /dev/null \
@@ -1099,7 +1099,7 @@ t14_p_marked() {
         [.instance_id, .tmux_session_name, (.session_id // ""), .cwd, .labels] ==
         ($seed | [.instance_id, .tmux_session_name, (.session_id // ""), .cwd, .labels])
     ' <<< "${passive}" > /dev/null || fail "${step}: passive P mark belongs to another no-launch episode"
-    ad_capture get --instance-id "${P_ID}"
+    ad_capture_retry get --instance-id "${P_ID}"
     (( AD_RC == 0 )) || fail "${step}: P's verifier get failed"
     row="$(cat "${AD_OUT}")"
     jq -e --arg id "${P_ID}" --arg session "${P_SESSION}" --argjson seed "${T14_P_SEED_ROW}" '
@@ -1145,14 +1145,14 @@ leg_upgrade_sweep() {
             || fail "${step}: after the migration the store does not hold ${P_ID} pending with no launch start: ${p_row}"
         T14_P_SEED_ROW="${p_row}"
     else
-        ad_capture status --instance-id "${P_ID}"
+        ad_capture_retry status --instance-id "${P_ID}"
         [[ "${AD_RC}" == 0 ]] && jq -e '.state == "pending" and ((.launch_started_at // "") == "")' "${AD_OUT}" > /dev/null \
             || fail "${step}: after the migration ${P_ID} does not read pending with no launch start: $(tr '\n' ' ' < "${AD_OUT}" "${AD_ERR}")"
     fi
     for id in "${UA_ID}" "${UB_ID}" "${Q_ID}"; do
         echo "${TEST_NAME}: ${step}: ${id} reads '$(t14_row_state "${id}")' after the migration"
     done
-    ua_state="$(t14_row_state "${UA_ID}")"
+    ua_state="$(with_ad_read_retry t14_row_state "${UA_ID}")"
     [[ -n "${ua_state}" && "${ua_state}" != pending ]] || fail "${step}: ${UA_ID} reads '${ua_state}' after the migration, not a reported-in live state"
     ids="$(t14_session_ids "${UA_SESSION}")" || fail "${step}: no session ${UA_SESSION}"
     read -r sid pane <<< "${ids}"
@@ -1301,7 +1301,7 @@ leg_start_sweep() {
 
     # A plain stop: the worker keeps running and the row stays live.
     stop_server
-    t14_row_is "${X_ID}" waiting || fail "${step}: ${X_ID} reads '$(t14_row_state "${X_ID}")' after the plain stop, not waiting"
+    with_ad_read_retry t14_row_is "${X_ID}" waiting || fail "${step}: ${X_ID} reads '$(t14_row_state "${X_ID}")' after the plain stop, not waiting"
 
     t14_mark
     t14_config_for_next_start
@@ -1334,7 +1334,7 @@ leg_start_sweep() {
 
     # No delete, no launch; the row kept, still live.
     t14_no_launch_since "${MARK_TIME}" "${X_ID}" "${step}"
-    t14_row_is "${X_ID}" waiting || fail "${step}: ${X_ID} reads '$(t14_row_state "${X_ID}")' after the failed kill, not waiting"
+    with_ad_read_retry t14_row_is "${X_ID}" waiting || fail "${step}: ${X_ID} reads '$(t14_row_state "${X_ID}")' after the failed kill, not waiting"
 
     # Nothing about X reaches the Slack stub; no tmux-unresponsive post.
     n="$(t14_records_after "${MARK_RECORD}" \
@@ -1415,7 +1415,7 @@ t14_check_destination_alert() {
 
     # No delete and no launch after the first failed kill; the row kept.
     t14_no_launch_since "${first_kill}" "${id}" "${step}"
-    state="$(t14_row_state "${id}")"
+    state="$(with_ad_read_retry t14_row_state "${id}")"
     if [[ -z "${state}" ]]; then
         if ad_release_at_least 0.18.0; then
             fail "${step}: the store has no row ${id}"
@@ -1445,7 +1445,7 @@ leg_config_dir() {
 
     # A plain stop; the worker keeps running and the row stays pending.
     stop_server
-    t14_row_pending_launched "${C_ID}" || fail "${step}: ${C_ID} reads '$(t14_row_state "${C_ID}")' after the plain stop, not pending with a launch start"
+    with_ad_read_retry t14_row_pending_launched "${C_ID}" || fail "${step}: ${C_ID} reads '$(t14_row_state "${C_ID}")' after the plain stop, not pending with a launch start"
 
     t14_mark
     repoint_symlink "${C_CFG_LINK}" "${C_CFG_TWO}"
@@ -1568,7 +1568,7 @@ leg_persona_removal() {
     # No delete; R's row present; R's key recorded as retired, removed.
     n="$(t14_cscb_count_since "${MARK_TIME}" delete "")"
     [[ "${n}" == 0 ]] || fail "${step}: ${n} CSCB delete call(s) after the edit"
-    state="$(t14_row_state "${R_ID}")"
+    state="$(with_ad_read_retry t14_row_state "${R_ID}")"
     if [[ -z "${state}" ]]; then
         if ad_release_at_least 0.18.0; then
             fail "${step}: the store has no row ${R_ID}"

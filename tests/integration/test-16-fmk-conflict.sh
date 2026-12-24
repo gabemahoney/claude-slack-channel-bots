@@ -176,7 +176,7 @@ write_personas_config() {
 # empty when absent.
 read_row() {
     local fields
-    ad_capture get --instance-id "$2"
+    ad_capture_retry get --instance-id "$2"
     (( AD_RC == 0 )) || fail "$1: the harness get of $2 exited ${AD_RC}: $(head -c 300 "${AD_ERR}")"
     fields="$(jq -r '[.state // "", .session_id // "", .tmux_session_name // ""] | join("\u001f")' "${AD_OUT}")" \
         || fail "$1: the harness get of $2 printed no row object: $(head -c 300 "${AD_OUT}")"
@@ -1049,7 +1049,7 @@ s19_pending_marked() {
         return
     fi
     local step="phase 4: ${PEND_KEY}'s row marked missing" id="${PERSONA_ID[${PEND_KEY}]}"
-    local deadline=$(( PEND_LAUNCH_MS + BOUND_MS + SETTLE_S * 1000 )) timeout_s cut row callers pos time parent verb role pid ended other calls found="" proof
+    local deadline=$(( PEND_LAUNCH_MS + BOUND_MS + SETTLE_S * 1000 )) read_deadline remaining timeout_s cut row callers pos time parent verb role pid ended other calls found="" proof
     # The raw pre-mark seed retains numeric launch time and SQL nulls. AD's
     # missing mark clears that time; its private launch token still binds the seed.
     jq -e --arg token "${PEND_LAUNCH_TOKEN}" --arg leftover "${PEND_LEFTOVER_TOKEN}" --arg id "${id}" \
@@ -1066,7 +1066,14 @@ s19_pending_marked() {
         .instance_id == $id and .state == "missing" and .launch_token == $token and .tmux_session_name == $session and
         (has("launch_started_at") | not)
     ' <<< "${S19_PENDING_PASSIVE_ROW}" > /dev/null || fail "${step}: passive mark belongs to another launch"
-    ad_capture get --instance-id "${id}"
+    # Admit retries only within the existing B-plus-settle window. Keep the
+    # epoch completion check below as well: a running read may finish late.
+    read_deadline="$(_scenario_monotonic_ms)" || fail "${step}: cannot read the observation clock"
+    remaining=$(( deadline - $(now_ms) ))
+    (( remaining > 0 )) || fail "${step}: the verifier get finished after B plus settle"
+    read_deadline=$(( read_deadline + remaining ))
+    ad_capture_retry --deadline-ms "${read_deadline}" -- get --instance-id "${id}" \
+        || fail "${step}: the verifier get could not start inside B plus settle"
     (( AD_RC == 0 )) || fail "${step}: the verifier get failed"
     row="$(cat "${AD_OUT}")"
     (( $(now_ms) <= deadline )) || fail "${step}: the verifier get finished after B plus settle"

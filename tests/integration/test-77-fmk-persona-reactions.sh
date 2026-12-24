@@ -445,7 +445,7 @@ t77_leg open-shared shared
 
 # Both workers kept their conversations: no Launch replaced either persona's reactions.
 for who in alpha bravo; do
-    ad_capture get --instance-id "${ID[${who}]}"
+    ad_capture_retry get --instance-id "${ID[${who}]}"
     (( AD_RC == 0 )) && jq -e --arg sid "${SID[${who}]}" '.session_id == $sid' "${AD_OUT}" > /dev/null \
         || fail "${who}'s conversation changed during the scenario"
 done

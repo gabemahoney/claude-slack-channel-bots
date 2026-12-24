@@ -4176,6 +4176,8 @@ describe('AD candidate overlay regression', () => {
         writeFileSync(join(oracle, file), boundedAptRecipe(readFileSync(join(oracle, file), 'utf8')))
       }
       writeFileSync(join(oracle, APT_HELPER), helperBytes, { mode: 0o644 })
+      // Creation mode is filtered by umask; staging explicitly pins 0644.
+      chmodSync(join(oracle, APT_HELPER), 0o644)
       expect(readFileSync(join(ctx, 'package.tgz'))).toEqual(readFileSync(join(after, image, 'package.tgz')))
       expectAptCopy(ctx, boundedTree)
       expect(bounded[image]).toBe(treeDigest(oracle))

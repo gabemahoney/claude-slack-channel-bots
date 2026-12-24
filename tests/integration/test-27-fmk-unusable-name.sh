@@ -126,7 +126,7 @@ EOF
 # (liveness_note), each empty when absent.
 read_row() {
     local fields
-    ad_capture get --instance-id "$2"
+    ad_capture_retry get --instance-id "$2"
     (( AD_RC == 0 )) || fail "$1: the harness get of $2 exited ${AD_RC}: $(head -c 300 "${AD_ERR}")"
     fields="$(jq -r '[.state // "", .session_id // "", .tmux_session_name // "", .liveness_note // ""] | join("\u001f")' "${AD_OUT}")" \
         || fail "$1: the harness get of $2 printed no row object: $(head -c 300 "${AD_OUT}")"

@@ -259,6 +259,7 @@ const [engineModule, queueModule, intakeModule, diagnostics, identity, notices, 
   import(join(pkg, 'src/ad-error-class.ts')),
   import(join(pkg, 'src/agent-director-errors.ts')),
 ]).catch(startupFailure)
+const { TAG_MAX_BYTES_MACOS } = await import(join(pkg, 'src/tag-wrapper.ts')).catch(startupFailure)
 failureContext = failure.createCodexFailureContext({
   AgentDirectorError, ErrStoreBusy, ErrTrailWrite, ErrCantSend,
   ErrExperimentalAgentDisabled, ErrAgentCapabilityUnsupported, ErrModelMissing, ErrHostCredentialMissing,
@@ -316,13 +317,14 @@ async function engineRow(params: any) {
   lastObservation = { sampledAt: Date.now(), source: 'engine', rolloutSampledAt: null, rolloutSource: null }
   return r
 }
-async function buildEngine() {
+async function buildEngine(tagMaxBytes?: number) {
   queue = queueModule.createDeliveryQueue({ stateDir })
   await queue.start()
   lifecycle = engineModule.createDeliveryLifecycle({ startId: randomBytes(16).toString('hex') })
   preparation = intakeModule.createDeliveryPreparation({ queue, clientFor: () => ({ conversations: {
     info: async ({ channel }: { channel: string }) => ({ channel: { name: channelNames.get(channel) ?? channel } }),
   } }),
+    tagMaxBytes,
     resolveUserName: async (_key: string, user: string) => userNames.get(user) ?? user,
     // D1 injects lookup answers, never a Slack/MCP server or client.
     onReceived: (_key: string, item: any) => receivedItem(item), wake: () => engines.wake(key), onPending: () => engines?.wake(key) })
@@ -776,7 +778,7 @@ async function ai(ac: number) {
   const begin = async (label: string, instructions: string) => {
     if (engines) await stopEngine()
     await start(label, instructions)
-    await buildEngine()
+    await buildEngine(ac === 15 ? TAG_MAX_BYTES_MACOS : undefined)
     return queue.items(key).at(-1)?.accepted.seq ?? 0
   }
   const audit = async (after: number) => {

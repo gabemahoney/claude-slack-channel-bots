@@ -37,6 +37,7 @@ import { homedir } from 'os'
 import { basename, dirname, isAbsolute, join, resolve } from 'path'
 
 import { jsonSyntaxErrorOffset, positionAt } from './json-position.ts'
+import { TAG_MAX_BYTES_MACOS } from './tag-wrapper.ts'
 import {
   AGENT_ONLY_SETTINGS, AGENT_FOLDER_SETTINGS, CLAUDE_PROFILE, EFFORT_LEVELS, SUPPORTED_AGENTS,
   agentOnlySettingApplies, agentOnlySettingReason, agentProfileFor, effortInvalidReason, isSupportedAgent,
@@ -128,6 +129,9 @@ export const TEST_MEASUREMENTS_KEY = 'test_measurements'
  * carry. Captured at start like `test_measurements`; never applied by a reload.
  */
 export const TEST_MEASUREMENT_TIMINGS_KEY = 'test_measurement_timings'
+/** Private complete-tag cap, captured only at startup; the shipped small cap is its only supported value. */
+export const TEST_TAG_MAX_BYTES_KEY = 'test_tag_max_bytes'
+export const TEST_TAG_MAX_BYTES_WARNING = `[test-only] ${TEST_TAG_MAX_BYTES_KEY}=${TAG_MAX_BYTES_MACOS}, captured at startup; not for production use`
 
 /** The keys of the test-only timer override block, each optional; milliseconds when the name ends `_ms`, seconds when it ends `_s`. */
 export const TEST_TIMER_OVERRIDE_KEYS = [
@@ -532,6 +536,8 @@ export interface ServerSettings {
   test_measurements?: boolean
   /** test-only, captured at startup and never applied by reload. */
   test_measurement_timings?: boolean
+  /** test-only, absent by default and captured at startup; never applied by reload. */
+  test_tag_max_bytes?: typeof TAG_MAX_BYTES_MACOS
 }
 
 // ---------------------------------------------------------------------------
@@ -799,6 +805,9 @@ function applyServerDefaults(input: ServerSettingsInput, configDir: string, cron
     }),
     ...((input as { test_measurement_timings?: boolean }).test_measurement_timings === undefined ? {} : {
       test_measurement_timings: (input as { test_measurement_timings?: boolean }).test_measurement_timings,
+    }),
+    ...((input as { test_tag_max_bytes?: typeof TAG_MAX_BYTES_MACOS }).test_tag_max_bytes === undefined ? {} : {
+      test_tag_max_bytes: (input as { test_tag_max_bytes?: typeof TAG_MAX_BYTES_MACOS }).test_tag_max_bytes,
     }),
   }
 }
@@ -1293,7 +1302,7 @@ export function describeUnknownKeys(keys: readonly string[]): string {
 // ---------------------------------------------------------------------------
 
 /** Lookup form of PERSONA_TOP_LEVEL_KEYS. */
-const PERSONA_TOP_LEVEL_KEY_SET: ReadonlySet<string> = new Set([...PERSONA_TOP_LEVEL_KEYS, TEST_TIMER_OVERRIDES_KEY, TEST_MCP_DROP_ENDPOINT_KEY, TEST_MEASUREMENTS_KEY, TEST_MEASUREMENT_TIMINGS_KEY])
+const PERSONA_TOP_LEVEL_KEY_SET: ReadonlySet<string> = new Set([...PERSONA_TOP_LEVEL_KEYS, TEST_TIMER_OVERRIDES_KEY, TEST_MCP_DROP_ENDPOINT_KEY, TEST_MEASUREMENTS_KEY, TEST_MEASUREMENT_TIMINGS_KEY, TEST_TAG_MAX_BYTES_KEY])
 
 /**
  * Top-level path settings that today's resolution expands without a type
@@ -1371,6 +1380,9 @@ function validatePersonaServerSettings(settings: PersonaServerSettings): void {
   if (settings.test_mcp_drop_endpoint !== undefined) checkBoolean(settings.test_mcp_drop_endpoint, TEST_MCP_DROP_ENDPOINT_KEY, style)
   if (settings.test_measurements !== undefined) checkBoolean(settings.test_measurements, TEST_MEASUREMENTS_KEY, style)
   if (settings.test_measurement_timings !== undefined) checkBoolean(settings.test_measurement_timings, TEST_MEASUREMENT_TIMINGS_KEY, style)
+  if (settings.test_tag_max_bytes !== undefined && settings.test_tag_max_bytes !== TAG_MAX_BYTES_MACOS) {
+    throw ruleError(style, `${TEST_TAG_MAX_BYTES_KEY} must be the number ${TAG_MAX_BYTES_MACOS} when set.`)
+  }
 }
 
 // ---------------------------------------------------------------------------

@@ -1,5 +1,6 @@
 import { CODEX_BOTS_REQUIRED_PHRASE, CODEX_BOTS_UPGRADE_INSTRUCTION, buildBelowCodexBotsFloorMessage, FOUND_BY_RUNTIME_RECHECK } from '../src/ad-version-gate.ts'
 import { AD_BELOW_CODEX_BOTS_FLOOR } from '../src/install-check-labels.ts'
+import { RESUME_FROM_MIN_VERSION } from '../src/covered-delivery.ts'
 import { INSTALL_PAIR_AD_VERSION, PRE_CODEX_BOTS_AD_VERSION, ROLLBACK_INSTALL_PAIR_AD_VERSION } from './test-helpers/agent-director-versions.ts'
 import { CI_AD_RUNTIME_VERSION } from './test-helpers/ci-agent-director-versions.ts'
 import { CLAUDE_PROFILE, CODEX_PROFILE, SUPPORTED_AGENTS, CODEX_READINESS_EXECUTABLE_UNAVAILABLE_LINE, CODEX_READINESS_VERSION_UNQUALIFIED_LINE, CODEX_READINESS_RESUME_GOAL_LINE, CODEX_READINESS_UNKNOWN_LINE, agentProfileFor } from '../src/agent-profiles.ts'
@@ -1575,8 +1576,8 @@ describe('README.md', () => {
         for (const part of Object.keys(DOWNGRADE_0195_PARTS) as DowngradeTo0195Part[]) {
           if (part !== 'pointer') expect([part, sentences.indexOf(clause[part]) < pointerAt]).toEqual([part, true])
         }
-        // Before the pointer, phase 2 names no release but 0.19.5.
-        expect(sentences.slice(0, pointerAt).flatMap(sentence => sentence.match(/\b\d+\.\d+\.\d+\b/g) ?? []).filter(version => version !== '0.19.5')).toEqual([])
+        // Before the older-target pointer, only the published 0.20.0 and 0.19.5 branches are admitted.
+        expect(sentences.slice(0, pointerAt).flatMap(sentence => sentence.match(/\b\d+\.\d+\.\d+\b/g) ?? []).filter(version => !['0.20.0', '0.19.5'].includes(version))).toEqual([])
         // The existing delivery/timing removal and the target-release precautions come after it, for 0.19.4 or earlier only.
         expect(sentences.findIndex(sentence => sentence.includes(downgradeRemovalInstruction(text)))).toBeGreaterThan(pointerAt)
         const older = sentences.flatMap((sentence, i) => /\bthe target release\b|\bReleases 0\.19\.2 and earlier\b|\bthe 0\.19\.4 bridge\b/i.test(sentence) ? [i] : [])
@@ -5567,7 +5568,7 @@ const PROMPT_RELEASE_ITEMS = [
 const PROMPT_UPGRADE_ELEMENT = 'per-persona launch files, earlier conversations and the ordered fresh-start procedure'
 const PROMPT_UPGRADE_ITEMS = [
   /(?:each persona|per.persona|persona.s own)[^.]*prompt file[^.]*launch|launch[^.]*prompt file[^.]*each persona/i,
-  /`fresh_system_prompt`[^.]*\btrue\b[^.]*earlier release[^.]*shared prompt file/i,
+  /`fresh_system_prompt`[^.]*\btrue\b[^.]*earlier release(?:[^.`]|`[^`]*`)*shared prompt file/i,
   /shared prompt file[^.]*tag description[^.]*readable[^.]*(?:server-wide|top-level)[^.]*file/i,
   /(?:applied|confirmed) (?:top-level|server-wide) mode/i,
   /(?:own|override)[^.]*next fresh conversation/i,
@@ -5577,12 +5578,13 @@ const PROMPT_UPGRADE_ITEMS = [
   /clean_restart --server`.*(?:restore|re-enable|set back)[^.]*`resume_enabled`[^.]*confirm[^.]*(?:server start|restart the server)/i,
 ]
 
-/** Follow the feature note through publication, excluding numbered downgrade steps. */
+const PROMPT_RELEASE_NOTE_IDENTITY = '- **Per-persona system prompt file and mode.**'
+
+/** Follow the unique revised feature note through publication, never a historical substitute. */
 function promptReleaseNote(text: string): string {
-  const notes = textUnits(text).filter(unit => unit.startsWith('- ') &&
-    unit.includes(code('append_system_prompt_file')) && unit.includes(code('system_prompt_mode')))
-  const note = notes.find(unit => lacking(unit, PROMPT_RELEASE_ITEMS).length === 0)
-  return note ?? notes[0] ?? ''
+  const notes = textUnits(text).filter(unit => unit.startsWith(PROMPT_RELEASE_NOTE_IDENTITY))
+  if (notes.length !== 1) throw new Error(`expected one revised persona prompt release note, found ${notes.length}`)
+  return notes[0]!
 }
 
 /**
@@ -5913,6 +5915,45 @@ describe('the CHANGELOG release entry, read through OPERATOR_TEXTS (list)', () =
     test.each(RELEASE_ENTRY_CHECKS)('%s', (element, problems) => {
       expect({ element, problems: problems(changelog()) }).toEqual({ element, problems: [] })
     })
+
+    const promptNoteReverts: [how: string, count: number, edit: (text: string, note: string) => string][] = [
+      ['the entire revised note removed', 0, (text, note) => text.replace(rawLiteral(note), '')],
+      ['the revised identity and obligations removed', 0, (text, note) => text.replace(rawLiteral(note), () =>
+        note.replace(PROMPT_RELEASE_NOTE_IDENTITY, '- **Prompt settings.**')
+          .replaceAll(code('system_prompt_mode'), 'omitted')
+          .replaceAll(code('fresh_system_prompt'), 'omitted'))],
+      ['a duplicate complete revised note', 2, (text, note) =>
+        text.replace(rawLiteral(note), () => `${note}\n\n${note}`)],
+      ['an incomplete revised identity under another heading', 2, text =>
+        `${text}\n## Duplicate prompt context\n\n${PROMPT_RELEASE_NOTE_IDENTITY} Incomplete duplicate.\n`],
+    ]
+    test.each(promptNoteReverts.flatMap(([how, count, edit]) =>
+      [PROMPT_RELEASE_ELEMENT, PROMPT_UPGRADE_ELEMENT].map(element => [element, how, count, edit] as const),
+    ))('self-check: "%s" rejects %s despite complete historical prompt text', (element, _how, count, edit) => {
+      const text = changelog()
+      // Explicitly historical: this complete rc.2 note must never satisfy the revised-note rows.
+      const historical = textUnits(requiredSection(text, /^## 0\.20\.0-rc\.2 \(/, CHANGELOG_FILE))
+        .filter(unit => unit.startsWith('- Each persona now has its own generated prompt file at launch.'))
+      expect(historical).toHaveLength(1)
+      expect(lacking(historical[0]!, [...PROMPT_RELEASE_ITEMS, ...PROMPT_UPGRADE_ITEMS])).toEqual([])
+      expect(releaseCheck(element)(text)).toEqual([])
+      const edited = edit(text, promptReleaseNote(text))
+      expect(edited).not.toBe(text)
+      expect(textUnits(edited)).toContain(historical[0]!)
+      expect(releaseCheck(element)(edited)).toEqual([
+        `expected one revised persona prompt release note, found ${count}`,
+      ])
+    })
+
+    test.each([PROMPT_RELEASE_ELEMENT, PROMPT_UPGRADE_ELEMENT])(
+      'self-check: "%s" follows the revised prompt note through publication and an empty Unreleased', element => {
+        const text = changelog()
+        const published = text.replace(/^## Unreleased\b.*$/m, '## Unreleased\n\n## Published prompt release')
+        expect(published).not.toBe(text)
+        expect(promptReleaseNote(published)).toBe(promptReleaseNote(text))
+        expect(releaseCheck(element)(published)).toEqual([])
+      },
+    )
 
     const breakingNote = (text: string) => text.replace(/^### Requires agent-director Phase 1\n[\s\S]*?(?=^### )/m, '')
     const REVERTS: [element: string, how: string, edit: (text: string) => string][] = [
@@ -6530,7 +6571,7 @@ describe("the prefix-key rule's reason is in every carrier, and its example stan
 //), read through OPERATOR_TEXTS
 // ---------------------------------------------------------------------------
 
-const INSTALL_CHECK_HEADING = '## Checking your agent-director install'
+const INSTALL_CHECK_HEADING = '## Install-check failures'
 const PREFLIGHT_GATES_HEADING = '### Preflight gates'
 const TROUBLESHOOTING_HEADING = '# Troubleshooting'
 
@@ -6544,17 +6585,15 @@ function readmeLabelItem(heading: string, label: string, readme: string): string
 }
 
 /**
- * The install-check and startup-error entries of the classes this section
- * rewrote (the too-old and below-floor lines of "Startup errors" are checked
- * under the contract above): each names the switch-over runbook section by its
- * title, and the install check's not-found entry its publishing-host block by
- * its heading (the design note's third bullet). The startup gate's
+ * The debug skill's install-check and startup-error entries each name the
+ * switch-over runbook section by title. The host check's not-found entry
+ * retains the publishing-host pointer; the startup gate's
  * not-found entry runs on a bot host, so it names the section's step 1, never
  * that block (the code-review fix; `startupNotFoundItemProblems`).
  */
 const README_REMEDY_ITEMS: readonly [heading: string, label: string, required: readonly string[]][] = [
   [INSTALL_CHECK_HEADING, AD_SYSTEM_INSTALL_NOT_FOUND, [PHASE1_RUNBOOK_SECTION_TITLE, `"${PUBLISHING_HOST_BLOCK_HEADING}"`]],
-  [INSTALL_CHECK_HEADING, AD_SYSTEM_INSTALL_TOO_OLD, [PHASE1_RUNBOOK_SECTION_TITLE, '(migration.md#upgrading-to-per-bot-agent-delivery)']],
+  [INSTALL_CHECK_HEADING, AD_SYSTEM_INSTALL_TOO_OLD, [PHASE1_RUNBOOK_SECTION_TITLE, '(../../docs/migration.md#upgrading-to-per-bot-agent-delivery)']],
   [INSTALL_CHECK_HEADING, AD_SYSTEM_INSTALL_UNREACHABLE, [PHASE1_RUNBOOK_SECTION_TITLE]],
   [INSTALL_CHECK_HEADING, AD_VERSION_FLOOR_UNREADABLE, [PHASE1_RUNBOOK_SECTION_TITLE]],
   [SKILL_STARTUP_ERRORS_HEADING, AD_SYSTEM_INSTALL_NOT_FOUND, [PHASE1_RUNBOOK_SECTION_TITLE]],
@@ -6704,15 +6743,15 @@ function preflightGateProblems(readme: string = operatorText(CONTRIBUTING_FILE))
   ]
 }
 
-describe("the README's install and startup texts point to the runbook and name no install, re-install or removal (gate, , )", () => {
+describe("install and startup remedies point to the runbook and name no install, re-install or removal", () => {
   test.each(README_REMEDY_ITEMS)('README.md "%s": the `%s` item names %p and carries no upgrade or re-install form', (heading, label, required) => {
     expect(remedyItemProblems(heading, label, required)).toEqual([])
   })
 
   test(`"${INSTALL_CHECK_HEADING.replace(/^#+ /, '')}": the not-found item's "${PUBLISHING_HOST_BLOCK_HEADING}" link resolves to that block's heading in the switch-over section`, () => {
-    const readme = userDocsText()
+    const readme = referenceText()
     const anchor = headingSlug(PUBLISHING_HOST_BLOCK_HEADING)
-    expect(readmeLabelItem(INSTALL_CHECK_HEADING, AD_SYSTEM_INSTALL_NOT_FOUND, readme)).toContain(`(${RUNBOOK_FROM_DOCS}#${anchor})`)
+    expect(readmeLabelItem(INSTALL_CHECK_HEADING, AD_SYSTEM_INSTALL_NOT_FOUND, readme)).toContain(`(${SKILL_RUNBOOK_LINK}#${anchor})`)
     expect(headingAt(readme, anchor)?.title).toBe(PUBLISHING_HOST_BLOCK_HEADING)
     const block = sectionRange(readme, new RegExp(`^#+ ${escapeRegExp(PUBLISHING_HOST_BLOCK_HEADING)}$`))
     const runbook = sectionRange(readme, SWITCH_OVER_HEADING)
@@ -6740,7 +6779,7 @@ describe("the README's install and startup texts point to the runbook and name n
     expect(upgradeFormsIn(flat(read())).filter((form) => form === REINSTALL_FORM)).toEqual([])
   })
 
-  describe('self-checks (each edits an in-memory README back to the wording the earlier wording used)', () => {
+  describe('self-checks (each edits the in-memory operator reference)', () => {
     const readme = () => referenceText()
 
     test.each([
@@ -7974,10 +8013,10 @@ function underscored(n: number): string {
 }
 
 /**
- * The startup call-timeout warning as the README shows it: the line
+ * The startup call-timeout warning in the debug catalogue: the line
  * `buildAdCallTimeoutWarningLine` renders at the defaults for a value one
  * below the need, with the value, the need and the ceiling's name replaced by
- * the README's placeholders `<value>`, `<need>` and `<verb>`. Throws when a
+ * the catalogue's placeholders `<value>`, `<need>` and `<verb>`. Throws when a
  * placeholder's place is not found, so a reworded line fails naming it.
  */
 function callTimeoutWarningTemplate(): string {
@@ -8143,9 +8182,9 @@ const README_NOTICE_ROWS: readonly DocRow[] = [
   ]],
   ['call timeout: the ceilings\' formulas, one table row per ceiling CSCB calls (ADSRD)', sectionOf(USER_DOCS_NAME, CALL_TIMEOUT_SIZING_HEADING),
     CSCB_CEILINGS.map((name) => `| ${vocab(`ceiling ${name}`)} |`)],
-  ['call timeout: the startup warning, its line in server.log', sectionOf(USER_DOCS_NAME, CALL_TIMEOUT_SIZING_HEADING), [
-    ci('**The startup warning.**'),
-    callTimeoutWarningTemplate(),
+  ['call timeout: the startup warning points to the debug remedy and changes no value', sectionOf(USER_DOCS_NAME, CALL_TIMEOUT_SIZING_HEADING), [
+    code('server.log'), ci('The server still starts and no value changes'),
+    '(../skills/debug-slack-channel-bots/SKILL.md#the-call-timeout)',
   ]],
 
   // clear-latch under "CLI Reference".
@@ -8469,6 +8508,9 @@ const READ_PANE_CHECK = `agent-director read-pane --instance-id ${PERSONA_INSTAN
  * passage and its items; titles rendered from `src/`, labels imported.
  */
 const DEBUG_SKILL_NOTICE_ROWS: readonly DocRow[] = [
+  ['call timeout: the exact startup warning remains in the debug log catalogue', sectionOf(DEBUG_SKILL_FILE, '## Other lines you may see'), [
+    callTimeoutWarningTemplate(),
+  ]],
   ['pending prompt changes distinguish earlier conversations on own and inherited lines', sectionOf(DEBUG_SKILL_FILE, '### Pending changes'), [
     () => nextLaunchClause('append_system_prompt_file', 'own'),
     () => nextLaunchClause('system_prompt_mode', 'top-level'),
@@ -9705,7 +9747,7 @@ const R55_DOWNGRADE_ROWS: readonly DocRow[] = [
     '](#step-4-wait-for-the-new-rows-to-end)',
     '](#step-5-check-for-leftover-persona-sessions)',
     '](#upgrading-to-per-bot-agent-delivery)',
-    `](https://github.com/gabemahoney/agent-director/blob/v${ROLLBACK_INSTALL_PAIR_AD_VERSION}/docs/operator-actions.md#going-back-to-the-previous-release)`,
+    `](https://github.com/gabemahoney/agent-director/blob/v${INSTALL_PAIR_AD_VERSION}/docs/operator-actions.md#going-back-to-the-previous-release)`,
   ]],
   ['Downgrading: step 3 excludes the runbook CSCB steps and keeps startup in phase 4', downgradeStep(3), [
     ci('CSCB/autostart off until phase 4'), ci('these phases replace historical rollback steps 8/9'),
@@ -9720,8 +9762,11 @@ const R55_DOWNGRADE_ROWS: readonly DocRow[] = [
     ci("On the running bridge, perform step 2's fresh per-Bot choices, config-only edits and preview/confirmation"),
     ci('then steps 3–4'), ci('coordinated current install'),
   ]],
-  ['Downgrading: step 4 starts fresh with channels before restoring and confirming resume', downgradeStep(4), [
+  ['Downgrading: step 4 starts fresh with the target launch before restoring and confirming resume', downgradeStep(4), [
     /start[^.]*(?:earlier|older|previous) release/i, /(?:new|fresh) conversation/i, /channels/,
+    ci('For 0.20.0 or 0.19.5, verify its MCP launch without `--channels`'),
+    ci('require a channels launch only for a verified older target that uses it'),
+    /no configuration load error[\s\S]*Only then set `resume_enabled`[\s\S]*confirm the change[\s\S]*After the fresh start and resume confirmation succeed, re-enable CSCB's autostart/i,
     /`resume_enabled`[^.]*(?:back|`true`)[^.]*confirm/i,
     ci("After the fresh start and resume confirmation succeed, re-enable CSCB's autostart (operator action)"),
   ]],
@@ -9766,16 +9811,18 @@ const DOWNGRADE_STATE_ROWS: readonly DocRow[] = [
     ci(`If the target release does not support ${code(QUEUED_ACK_KEY)}, remove it from ${code(CONFIG_FILE_NAME)}`),
     ci(`confirm while the current server is running, and verify it is absent from ${code(CHANNEL_DELIVERY_FILE_NAME)}`),
   ]],
-  ['Downgrading: earlier releases leave memory files and deliver waiting replies as ordinary messages', readmeSection(DOWNGRADE_HEADING), [
-    ci('earlier release ignores Thread Memory and leaves its files alone'),
+  ['Downgrading: only verified targets without Thread Memory leave files and deliver waiting replies as ordinary messages', readmeSection(DOWNGRADE_HEADING), [
+    ci('0.20.0 and 0.19.5 read retained Thread Memory journals and their seal even after `thread_hybrid` is removed'),
+    ci('Only a verified older target without Thread Memory ignores it and leaves its files alone'),
     ci('delivers as ordinary messages replies still waiting for a thread decision'),
     ci('or decided since the queue was last tidied'),
     ci("sets aside those decisions' records as unreadable"), ci('logs each in `server.log`, with no alert'),
   ]],
-  ['Downgrading: upgrading again restores current inputs and reports changed memory', readmeSection(DOWNGRADE_HEADING), [
+  ['Downgrading: upgrading again restores current inputs and reports changed memory when evidenced', readmeSection(DOWNGRADE_HEADING), [
     ci("keep phase 3's pending intent aside without replaying a confirmation gesture"),
     ci('review pending intent afresh afterward'),
-    () => ci(`expect *${memoryChangedTitle()}* on upgrading again`),
+    () => ci(`After running a verified older target without Thread Memory, expect *${memoryChangedTitle()}* when the retained journal/seal evidence warrants it`),
+    ci('neither a 0.20.0 nor a 0.19.5 round trip alone requires that report'),
   ]],
 ]
 
@@ -10040,7 +10087,7 @@ const PROMPT_TIMING_ROWS: readonly DocRow[] = [
     ci('Prompt and reaction timing follows'),
     '[the effects table](#what-a-confirmation-applies)',
     '[full preview catalogue](../skills/debug-slack-channel-bots/SKILL.md#pending-changes)',
-    ci('for Claude-only, Codex-only, mixed and no-inheritor variants, including the earlier-release shared-file warning'),
+    ci('for Claude-only, Codex-only, mixed and no-inheritor variants, including the saved shared-file warning'),
   ]],
   ['What a confirmation applies: the Inherited defaults bullet gives the top-level prompt keys their next-launch timing', unitOf(USER_DOCS_NAME, '## What a confirmation applies', '- **Inherited defaults.**'), [
     () => promptKeysTiming(),
@@ -11888,7 +11935,7 @@ describe('released agent-director 0.12 migration instructions', () => {
   })
 
   test('both package and host CLI require the released client floor, including publish and startup refusal', () => {
-    expect(flat(migration())).toContain(`this CSCB and agent-director ${INSTALL_PAIR_AD_VERSION} install together`)
+    expect(flat(migration())).toContain('this CSCB and the agent-director version in [README Prerequisites](../README.md#prerequisites) install together')
     expect(textAt(upgrade(), 'step 7')).toContain('An older CLI is refused by the 0.12.0 client')
     expect(flat(refusalBlock(upgrade()))).toContain('Current hosts follow')
     expect(flat(refusalBlock(upgrade()))).toContain('only the historical transition uses')
@@ -11956,7 +12003,7 @@ const PRIVACY_ROW = `privacy: undelivered and removed-persona text persists, del
 
 const PROMPT_TIMING_ITEMS = [
   /`append_system_prompt_file` (?:or|and) `system_prompt_mode`(?: changes)?, own or inherited,[^.]*apply at (?:the persona's |the )?next launch/i,
-  /earlier release gets top-level changes at its next launch\b[^.]* and own changes at its next fresh conversation/i,
+  /shared-file Claude conversation gets top-level changes at its next launch\b[^.]* and own changes at its next fresh conversation/i,
   /fresh_system_prompt[^.]*false[^.]*fresh conversation/i,
 ]
 const PROMPT_TIMING_EDITS = [
@@ -11978,7 +12025,7 @@ const WRITE_FAILURE = buildDeliveryDiagnostic(SYSTEM_PROMPT_UNWRITABLE, '<key>',
 /** Operator guidance with in-memory omissions. Marker and fixed notice rows stay above. */
 const QUEUED_DOC_ROWS: readonly (readonly [file: string, heading: HeadingMatch | undefined, element: string, required: readonly (string | RegExp)[], example: string])[] = [
   [CONFIGURATION_DOC, '### Next-launch settings', 'own and inherited prompt timing', PROMPT_TIMING_ITEMS,
-    'Confirmed changes to `append_system_prompt_file` or `system_prompt_mode`, own or inherited, apply at the next launch. A conversation started by an earlier release gets top-level changes at its next launch and own changes at its next fresh conversation. With `fresh_system_prompt` false wait for a fresh conversation.'],
+    'Confirmed changes to `append_system_prompt_file` or `system_prompt_mode`, own or inherited, apply at the next launch. A shared-file Claude conversation gets top-level changes at its next launch and own changes at its next fresh conversation. With `fresh_system_prompt` false wait for a fresh conversation.'],
   [SERVER_SETTINGS_DOC, '## Server-wide settings', PROMPT_SELECTION, [
     /tag description[^.]*always/i, /`system_prompt_mode`/, /`none`/,
     PROMPT_OWN, PROMPT_INHERIT, PROMPT_REPLACE, /(?:whom|whose)[^.]*(?:obey|follow)/i,
@@ -11994,7 +12041,7 @@ const QUEUED_DOC_ROWS: readonly (readonly [file: string, heading: HeadingMatch |
     /`none`[^.]*no warning/i,
   ], 'An own append_system_prompt_file or system_prompt_mode change and a default inherited by others. A warning allows confirmation. Mode `none` gives no warning.'],
   [RELOAD_DOC, '## When next-launch and server-wide changes take effect', 'prompt exceptions for resumed conversations', PROMPT_TIMING_ITEMS,
-    'Confirmed `append_system_prompt_file` and `system_prompt_mode` changes, own or inherited, apply at the next launch. A conversation started by an earlier release gets top-level changes at its next launch, even on a persona with overrides, and own changes at its next fresh conversation. With `fresh_system_prompt` false wait for the next fresh conversation.'],
+    'Confirmed `append_system_prompt_file` and `system_prompt_mode` changes, own or inherited, apply at the next launch. A shared-file Claude conversation gets top-level changes at its next launch, even on a persona with overrides, and own changes at its next fresh conversation. With `fresh_system_prompt` false wait for the next fresh conversation.'],
   [DEBUG_SKILL_FILE, '### Persona entries', 'prompt rejections give the exact safe rules and remedies', [
     'append_system_prompt_file must be a string when set.', 'system_prompt_mode is invalid. Allowed values are: append, none.',
     /rejected (?:values|data)[^.]*never echoed/i,
@@ -12526,9 +12573,9 @@ Downgrade only to a target supporting the current queue format: after \`submitte
 3. **Stop with the bots and roll back both releases:** disable autostart, run \`claude-slack-channel-bots stop --stop-bots\` and check success; roll back agent-director and CSCB together, never CSCB alone.
 
    - **Save references:** while stopped, preserve \`config.json\`/\`config.json.last-applied\` outside the state directory as a current-format starting baseline (bridge-loadable, with neither \`agent_delivery\` nor \`busy_send_timing\`); phase 2 removed delivery choices, so it is not delivery-ready. Keep wanted per-Bot timing preferences, \`config.json.request\`, \`config.json.pending\`, \`config.json.apply\` and unconfirmed config differences separately as intent, not confirmation authority.
-   - **Restore AD:** [remove daily expire](#step-2-remove-the-daily-expire-from-the-sweep-schedule), [reconcile rows](#step-4-wait-for-the-new-rows-to-end), [check sessions](#step-5-check-for-leftover-persona-sessions) and apply the current installation's [existing-AD shutdown/backup checks](#upgrading-to-per-bot-agent-delivery), independently verifying process exit before restoration. Use the installed release's [operator procedure](https://github.com/gabemahoney/agent-director/blob/v${ROLLBACK_INSTALL_PAIR_AD_VERSION}/docs/operator-actions.md#going-back-to-the-previous-release) to restore the earlier CSCB's compatible AD, registrations and matching store, preserving external DB/WAL/SHM copies and later-write-loss precautions; the historical ${PHASE1_FLOOR_VERSION} directory-move recipe applies only to that transition. Keep daily expire off until successful re-upgrade, and CSCB/autostart off until phase 4; these phases replace historical rollback steps 8/9.
+   - **Restore AD:** [remove daily expire](#step-2-remove-the-daily-expire-from-the-sweep-schedule), [reconcile rows](#step-4-wait-for-the-new-rows-to-end), [check sessions](#step-5-check-for-leftover-persona-sessions) and apply the current installation's [existing-AD shutdown/backup checks](#upgrading-to-per-bot-agent-delivery), independently verifying process exit before restoration. Use the installed release's [operator procedure](https://github.com/gabemahoney/agent-director/blob/v${INSTALL_PAIR_AD_VERSION}/docs/operator-actions.md#going-back-to-the-previous-release) to restore the earlier CSCB's compatible AD, registrations and matching store, preserving external DB/WAL/SHM copies and later-write-loss precautions; the historical ${PHASE1_FLOOR_VERSION} directory-move recipe applies only to that transition. Keep daily expire off until successful re-upgrade, and CSCB/autostart off until phase 4; these phases replace historical rollback steps 8/9.
    - **Prepare earlier CSCB:** install the earlier build, for example \`bun install -g claude-slack-channel-bots@<version>\`, then validate old-reference copies with \`resume_enabled: false\` and phase 2's precautions using that release before restoring them as \`config.json\`/\`config.json.last-applied\`. An earlier loader cannot use \`channel_mode\`, the shared list or \`thread_hybrid\`: use the [preserved upgrade references](#upgrading-from-018x), which contain no later changes; \`channel-delivery.json\` is stale and never read by current CSCB. Keep current request/pending/apply files out of the state directory and restore the earlier build's required Claude Code version pin before starting.
-4. **Start the earlier release fresh with channels, then restore resume:** run \`claude-slack-channel-bots start\`; verify every bot starts a new conversation with that release’s channels launch and no configuration load error. Only then set \`resume_enabled\` back to its previous value and confirm the change. After the fresh start and resume confirmation succeed, re-enable CSCB's autostart (operator action).
+4. **Start the earlier release fresh, then restore resume:** run \`claude-slack-channel-bots start\`; verify every bot starts a new conversation with no configuration load error. For 0.20.0 or 0.19.5, verify its MCP launch without \`--channels\`; require a channels launch only for a verified older target that uses it. Only then set \`resume_enabled\` back to its previous value and confirm the change. After the fresh start and resume confirmation succeed, re-enable CSCB's autostart (operator action).
 
 The earlier release ignores Thread Memory and leaves its files alone; it delivers as ordinary messages replies still waiting for a thread decision, or decided since the queue was last tidied; it sets aside those decisions' records as unreadable and logs each in \`server.log\`, with no alert.
 
@@ -12911,7 +12958,7 @@ const SHARED_RELEASE_ROWS: readonly DocRow[] = [
 /** These passages read README.md itself; other pages cannot satisfy a pointer. */
 const README_UPGRADE_ROWS: readonly DocRow[] = [
   ['prerequisites link the manual upgrade for existing installations', sectionOf('README.md', PREREQUISITES_HEADING), [
-    ci('for the current pair'), `(${RUNBOOK_DOC}#${headingSlug(AGENT_DELIVERY_UPGRADE_HEADING.slice(4))})`, ci('Only hosts needing 0.18.x schema preparation'), `(${RUNBOOK_DOC}#${UPGRADE_ANCHOR})`,
+    ci('for the coordinated installation'), `(${RUNBOOK_DOC}#${headingSlug(AGENT_DELIVERY_UPGRADE_HEADING.slice(4))})`, ci('Only hosts needing 0.18.x schema preparation'), `(${RUNBOOK_DOC}#${UPGRADE_ANCHOR})`,
   ]],
   ['the wizard pointer requires one existing-app update and reinstall', sectionOf('README.md', '## Quick Start'), [
     ci('An existing app needs one manifest update and reinstall'), `(${WIZARD_FILE}#${REINSTALL_ANCHOR})`,
@@ -13163,6 +13210,15 @@ const readinessCapability = (cell: 0 | 1 | 2) => (text: string): string => {
   return flat(rows[0]![cell]!)
 }
 const CODEX_SUPPORT_ROWS: readonly (readonly [string, DocRow])[] = [
+  [AGENT_DIRECTOR_DOC, ['current published release supplies Codex readiness', unitOf(AGENT_DIRECTOR_DOC, '# agent-director', 'CSCB requires', true), [
+    /The published stable Resume From Release supplies readiness for the Supported Codex Version\./i,
+    docLink(AGENT_DIRECTOR_DOC, 'README.md', 'prerequisites'),
+    docLink(AGENT_DIRECTOR_DOC, RUNBOOK_DOC, 'upgrading-to-per-bot-agent-delivery'),
+  ]]],
+  [AGENT_DIRECTOR_DOC, ['published release meets the Resume From feature floor', unitOf(AGENT_DIRECTOR_DOC, '# agent-director', 'Resume From requires'), [
+    `Resume From requires feature version ${code(RESUME_FROM_MIN_VERSION)}`,
+    /the published stable release meets it\./i,
+  ]]],
   ['README.md', ['Codex product support in Prerequisites', unitOf('README.md', '## Prerequisites', '- Codex Bots support', true), [
     CODEX_PRODUCT_SUPPORT, NO_RUNTIME_CODEX_CHECK, /installed and authenticated/i,
     docLink('README.md', BOTS_DOC, 'running-a-codex-persona'),
@@ -13846,7 +13902,7 @@ const AGENT_DELIVERY_STOP_ROWS: readonly DocRow[] = [
   ]],
   ['joint installation checks shutdown using the still-installed bridge after confirmation', agentDeliveryUpgradeStep(3), [
     ci('disable existing autostart'), ci("use the still-installed bridge's"),
-    AGENT_DELIVERY_STOP, ci('check success'), ci(`bash <absolute path to staged v${INSTALL_PAIR_AD_VERSION} install.sh>`), ci('bun install -g claude-slack-channel-bots@<exact current version recorded in step 1>'),
+    AGENT_DELIVERY_STOP, ci('check success'), ci('bash <absolute path to staged AD install.sh>'), ci('bun install -g claude-slack-channel-bots@<exact current version recorded in step 1>'),
   ]],
 ]
 
@@ -13915,12 +13971,12 @@ const AGENT_DELIVERY_DOC_ROWS: readonly (readonly [file: string, row: DocRow])[]
     code(CONFIG_FILE_NAME), /read[^.]*preview/i, /confirm/i, /before[^.]*upgrad/i,
     /This delivery-only confirmation keeps the bridge's Bot\/session\/Conversation unchanged/i,
     /verify `reload-applied` and every chosen value in `config\.json\.last-applied`/i,
-    ci(`Install this CSCB release and agent-director ${INSTALL_PAIR_AD_VERSION} together in one coordinated install step`),
+    ci('Install this CSCB release and the agent-director version in [README Prerequisites](../README.md#prerequisites) together in one coordinated install step'),
     /Start and verify the Bots return with their Conversations/i,
     /A missing choice refuses only that Bot/i,
     /add its own choice, read\/confirm the preview/i,
     /every expected Bot's applied choice and actual service/i,
-    /comparing eligible existing Bots' `session_id`\/Conversation with the bridge record/i,
+    /comparing eligible existing Bots' `session_id`\/Conversation with the saved pre-upgrade record for the classified host \(the bridge record only after bridge preparation\)/i,
     '(configuration.md#personas-configjson)', '(agent-director.md#sizing-the-agent-director-call-timeout)',
     '(../skills/debug-slack-channel-bots/SKILL.md#persona-agent-refused)',
     '(reload.md#what-a-confirmation-applies)',
@@ -13977,7 +14033,7 @@ const AGENT_DELIVERY_PREPARE_ORDER = [
   /read[^.]*preview/i,
   /\bconfirm\b/i,
   /verify `reload-applied`/i,
-  ci(`Install this CSCB release and agent-director ${INSTALL_PAIR_AD_VERSION} together in one coordinated install step`),
+  ci('Install this CSCB release and the agent-director version in [README Prerequisites](../README.md#prerequisites) together in one coordinated install step'),
   /Start and verify the Bots return with their Conversations/i,
 ]
 
@@ -14105,7 +14161,7 @@ describe('required Agent Delivery and retained bridge documentation', () => {
     const text = passage(operatorText(RUNBOOK_DOC))
     const order = element.startsWith('bridge installation')
       ? [ci("use the still-installed compatible release's"), ci(AGENT_DELIVERY_STOP), ci('checking success'), ci('bun install -g claude-slack-channel-bots@0.19.4')]
-      : [ci("use the still-installed bridge's"), ci(AGENT_DELIVERY_STOP), ci('check success'), ci(`bash <absolute path to staged v${INSTALL_PAIR_AD_VERSION} install.sh>`), ci('bun install -g claude-slack-channel-bots@<exact current version recorded in step 1>')]
+      : [ci("use the still-installed bridge's"), ci(AGENT_DELIVERY_STOP), ci('check success'), ci('bash <absolute path to staged AD install.sh>'), ci('bun install -g claude-slack-channel-bots@<exact current version recorded in step 1>')]
     expect(orderedTextProblems(text, order)).toEqual([])
     for (const pattern of order.slice(0, -1)) {
       const action = text.match(pattern)!
@@ -14363,7 +14419,7 @@ describe('Agent Delivery launch documentation', () => {
 // agent-director.md supplies settings/checks, and Phase 1 remains historical.
 const CURRENT_INSTALL_ROWS: readonly DocRow[] = [
   ['stage released artifacts and distinguish new hosts from missing launcher paths', agentDeliveryUpgradeStep(1), [
-    ci("operator's go-ahead and exact current CSCB version"), code(`v${INSTALL_PAIR_AD_VERSION}`), code('claude-slack-channel-bots@0.19.4'),
+    ci("operator's go-ahead and exact current CSCB version"), '(../README.md#prerequisites)', code('claude-slack-channel-bots@0.19.4'),
     ci('verifying release identities and availability before downtime'), ci('unavailable releases mean stop, with no RC/source substitute'),
     ci("as the workers' user, check the bot launcher's HOME/PATH"), code('$HOME/.config/agent-director/bin/agent-director'),
     ci('run `agent-director version` only when its binary is found'),
@@ -14397,14 +14453,14 @@ const CURRENT_INSTALL_ROWS: readonly DocRow[] = [
     ci('no original-install lookup or old-store backup is required'),
   ]],
   ['install the pair here and verify the launcher before restarting compatible callers', agentDeliveryUpgradeStep(3), [
-    `(https://github.com/gabemahoney/agent-director/blob/v${INSTALL_PAIR_AD_VERSION}/skills/install-agent-director/SKILL.md)`,
+    code('https://github.com/gabemahoney/agent-director/blob/<AD release tag>/skills/install-agent-director/SKILL.md'), '(../README.md#prerequisites)', ci('replace `<AD release tag>` with `v` followed by that version'),
     ci('from a shell AD did not launch'), ci('applicable existing-install/store precautions'),
     ci('original directory/repository for an existing installation or the chosen directory for a new one'),
     ci('reviewed flags, omitting flags only as that installer directs'), ci('never copy a binary by hand'),
-    ci(`bash <absolute path to staged v${INSTALL_PAIR_AD_VERSION} install.sh> --from-release v${INSTALL_PAIR_AD_VERSION} <reviewed installer flags>`),
+    ci('bash <absolute path to staged AD install.sh> --from-release <AD release tag> <reviewed installer flags>'),
     ci('bun install -g claude-slack-channel-bots@<exact current version recorded in step 1>'),
     ci('Keep CSCB stopped between these changes'),
-    ci(`its resolved binary must report the staged ${INSTALL_PAIR_AD_VERSION} identity and intended`), code('config_dir'),
+    ci('its resolved binary must report the staged agent-director version from [README Prerequisites](../README.md#prerequisites) and intended'), code('config_dir'),
     ci('fix stale PATH/hook/MCP registrations using that installer'), '(agent-director.md#sizing-the-agent-director-call-timeout)',
     ci('recorded user/HOME/tmux identity'), ci('restart only compatible callers'), ci('process start identities postdate installation'),
   ]],
@@ -14413,7 +14469,7 @@ const CURRENT_INSTALL_ROWS: readonly DocRow[] = [
     ci("verify the installed package's two postinstall files exist"), ci('configure personas with explicit delivery choices'),
     ci("write credentials only through the operator's terminal command"),
     ci('Then run `claude-slack-channel-bots start`'), ci("every expected Bot's applied choice and actual service"),
-    ci("comparing eligible existing Bots' `session_id`/Conversation with the bridge record"), ci('this path requires no new Conversation for those Bots'),
+    ci("comparing eligible existing Bots' `session_id`/Conversation with the saved pre-upgrade record for the classified host (the bridge record only after bridge preparation)"), ci('this path requires no new Conversation for those Bots'),
     ci('A missing choice refuses only that Bot'), ci('add its own choice, read/confirm the preview'),
     ci('A host check alone proves no'), ci('enable intended autostart, launchers and compatible sweep/daily expiry only after choices, service and applicable Conversation continuity are verified'),
   ]],
@@ -14428,9 +14484,9 @@ const CURRENT_INSTALL_ORDER = [
   /use the still-installed bridge's/i, /check success/i,
   /stop all workers, callers and long-running AD processes/i,
   /independently verify process exit/i, /retain original flags\/install directory/i,
-  ci(`bash <absolute path to staged v${INSTALL_PAIR_AD_VERSION} install.sh> --from-release v${INSTALL_PAIR_AD_VERSION}`),
+  ci('bash <absolute path to staged AD install.sh> --from-release <AD release tag>'),
   /bun install -g claude-slack-channel-bots@<exact current version recorded in step 1>/i,
-  ci(`its resolved binary must report the staged ${INSTALL_PAIR_AD_VERSION} identity`),
+  ci('its resolved binary must report the staged agent-director version from [README Prerequisites](../README.md#prerequisites)'),
   /restart only compatible callers/i, /before a first server start/i,
   /verify the installed package's two postinstall files exist/i, /configure personas with explicit delivery choices/i,
   /write credentials only through the operator's terminal command/i,
@@ -14491,7 +14547,7 @@ describe('round-1 current installation and re-upgrade safety', () => {
   test.each([PHASE1_FLOOR_VERSION, PRE_AGENT_DELIVERY_AD_VERSION, AGENT_DELIVERY_FLOOR_VERSION, PRE_CODEX_BOTS_AD_VERSION, CODEX_BOTS_FLOOR_VERSION])('current installer cannot regress from its release pin to %s', version => {
     const original = operatorText(RUNBOOK_DOC)
     const section = requiredSection(original, AGENT_DELIVERY_UPGRADE_HEADING, RUNBOOK_DOC)
-    const edited = original.replace(section, section.replaceAll(CI_AD_RUNTIME_VERSION, version))
+    const edited = original.replace(section, section.replaceAll('[README Prerequisites](../README.md#prerequisites)', version))
     expect(edited).not.toBe(original)
     expect(currentInstallProblems(edited).length).toBeGreaterThan(0)
   })
@@ -14532,6 +14588,43 @@ describe('round-1 current installation and re-upgrade safety', () => {
       const edited = text.replace(item, `${item} ${advice}`)
       expect(edited).not.toBe(text)
       expect(remedyItemProblems(INSTALL_CHECK_HEADING, AD_SYSTEM_INSTALL_TOO_OLD, required, edited).length).toBeGreaterThan(0)
+    }
+  })
+
+  test.each([RUNBOOK_DOC, CHANGELOG_FILE])('%s rejects the earlier release as current rollback authority', file => {
+    const text = file === CHANGELOG_FILE ? asReadmeText(operatorText(file)) : operatorText(file)
+    const row = R55_DOWNGRADE_ROWS.find(([label]) => label.startsWith('Downgrading: step 3 delegates'))!
+    const current = `/blob/v${INSTALL_PAIR_AD_VERSION}/docs/operator-actions.md#going-back-to-the-previous-release`
+    const stale = `/blob/v${ROLLBACK_INSTALL_PAIR_AD_VERSION}/docs/operator-actions.md#going-back-to-the-previous-release`
+    expect(current).not.toBe(stale)
+    expect(docRowProblems(row[1], row[2], text)).toEqual([])
+    const section = requiredSection(text, DOWNGRADE_HEADING, file)
+    expect(section).toContain(current)
+    const edited = text.replace(section, section.replace(current, stale))
+    expect(edited).not.toBe(text)
+    expect(docRowProblems(row[1], row[2], edited).length).toBeGreaterThan(0)
+  })
+
+  test('operator settings link to diagnostic detail and keep transcript internals out of timeout sizing', () => {
+    const page = operatorText(AGENT_DIRECTOR_DOC)
+    const debug = operatorText(DEBUG_SKILL_FILE)
+    const diagnosticTokens = [
+      AD_SYSTEM_INSTALL_NOT_FOUND, AD_SYSTEM_INSTALL_TOO_OLD,
+      AD_SYSTEM_INSTALL_UNREACHABLE, AD_VERSION_FLOOR_UNREADABLE,
+      callTimeoutWarningTemplate(),
+      'prior_sessions', 'transcript_status', 'ErrJsonlMissing', 'ErrJsonlNeverWritten',
+    ]
+    const misplaced = (text: string) => diagnosticTokens.filter(token => text.includes(token))
+    expect(misplaced(page)).toEqual([])
+    for (const token of diagnosticTokens) {
+      expect(debug).toContain(token)
+      expect(misplaced(`${page}\n${token}`)).toContain(token)
+    }
+    for (const anchor of ['install-check-failures', 'the-call-timeout']) {
+      const target = `../skills/debug-slack-channel-bots/SKILL.md#${anchor}`
+      expect(markdownLinks(page).map(link => link.target)).toContain(target)
+      expect(markdownLinks(operatorText('docs/troubleshooting.md')).map(link => link.target)).toContain(target)
+      expect(headingAt(debug, anchor)).toBeDefined()
     }
   })
 
@@ -14730,4 +14823,159 @@ describe('documented input and result contracts', () => {
     expect(restored).not.toBe(current)
     expect(restored).not.toMatch(groupDmNoDelivery)
   })
+})
+
+describe('published 0.20.0 migration and saved shared-file population', () => {
+  const rows: readonly DocRow[] = [
+    ['published predecessor bypasses the bridge, with its own checked stop', unitOf(RUNBOOK_DOC, AGENT_DELIVERY_UPGRADE_HEADING, '- **0.20.0 or 0.19.5 Bots:**'), [
+      'skip bridge installation and step 2', 'retain their confirmed delivery choices',
+      "use the installed compatible package for step 3's checked stop",
+    ]],
+    ['0.20.0 rollback removes only unsupported declarations and Codex entries', unitOf(RUNBOOK_DOC, DOWNGRADE_HEADING, '- For 0.20.0,'), [
+      "discard each Codex Bot's whole entry", 'delete `agent` and `codex_home`',
+      'Keep `append_system_prompt_file`, `system_prompt_mode`, `queued_ack_reaction`, `ack_reaction`, `box_admin_channel`, `messages_waiting_grace_period`, `agent_delivery` and `busy_send_timing`',
+      /running current release[^.]*preview[^.]*confirm[^.]*verify `config\.json` and `config\.json\.last-applied`/i,
+      'before installing 0.20.0', 'never hand-edit the adopted record',
+    ]],
+    ['0.20.0 retains full compatible retirement and handoff contents', unitOf(RUNBOOK_DOC, DOWNGRADE_HEADING, "- Read `retired-keys.json`'s format"), [
+      "only through a projection", 'For 0.20.0, retain the current record',
+      'full version 1/2 retirement and handoff shapes are compatible', 'no Agent declarations or Codex-only fields',
+      /For 0\.19\.5 or earlier, move a version 2 record[^.]*empty `handoffs`[^.]*target refuses every version 2 record/i,
+      'leave a version 1 record in place',
+    ]],
+    ['backup replacement and retirement-loss warning apply only to an incompatible target', unitOf(RUNBOOK_DOC, DOWNGRADE_HEADING, '- Only for a target requiring'), [
+      'version 2 record moved aside', 'compatible `retired-keys.json` backup',
+      'restoring no file only if none existed at upgrade', 'backup lacks later retirements',
+      'If the backup is missing for a record that existed, stop',
+    ]],
+  ]
+  for (const file of [RUNBOOK_DOC, CHANGELOG_FILE]) {
+    const current = () => file === CHANGELOG_FILE ? asReadmeText(operatorText(file)) : operatorText(file)
+    for (const [name, passage, items] of rows) {
+      // The upgrade is maintained only in migration; the rollback has a
+      // separately selected, word-for-word CHANGELOG copy.
+      if (file === CHANGELOG_FILE && name.startsWith('published predecessor')) continue
+      test(`${file}: ${name}, with omission and fenced-only controls`, () => {
+        const text = current()
+        expect(docRowProblems(passage, items, text)).toEqual([])
+        const selected = passage(text)
+        const section = requiredSection(text, name.startsWith('published predecessor') ? AGENT_DELIVERY_UPGRADE_HEADING : DOWNGRADE_HEADING, file)
+        for (const item of items) {
+          const pattern = resolveItem(item)
+          const found = typeof pattern === 'string' ? pattern : selected.match(pattern)?.[0]
+          expect(typeof found).toBe('string')
+          const omitted = section.replace(rawLiteral(found!), '')
+          expect(omitted).not.toBe(section)
+          const edited = text.replace(section, () => omitted)
+          expect(passage(edited)).not.toBe(selected)
+          expect(docRowProblems(passage, items, edited).length).toBeGreaterThan(0)
+        }
+        const fenced = text.replace(section, '\n```text\n' + section + '\n```\n')
+        expect(docRowProblems(passage, items, fenced).length).toBeGreaterThan(0)
+        const elsewhere = text.replace(section, '') + '\n# Unrelated reference\n' + section
+        expect(docRowProblems(passage, items, elsewhere).length).toBeGreaterThan(0)
+      })
+    }
+  }
+
+  const timingHeading = '## When next-launch and server-wide changes take effect'
+  const population = unitOf(RELOAD_DOC, timingHeading, 'Shared-file Claude conversations are those', true)
+  const populationItems = [
+    'saved launch arguments still name `bot-system-prompt.md`, regardless of release age',
+    'including ordinary 0.20.0 launches', 'ordinary persona-file timing and saved snapshot rules',
+    /`fresh_system_prompt` true[^.]*top-level changes at its next launch[^.]*own changes at its next fresh conversation/i,
+    'next covered recovery', 'when saved options permit rereading',
+  ]
+  test('canonical timing identifies the saved path, preserves snapshot limits and rejects each missing fact', () => {
+    const text = operatorText(RELOAD_DOC), selected = population(text)
+    const section = requiredSection(text, timingHeading, RELOAD_DOC)
+    expect(docRowProblems(population, populationItems, text)).toEqual([])
+    for (const item of populationItems) {
+      const found = typeof item === 'string' ? item : selected.match(item)![0]
+      const omitted = section.replace(rawLiteral(found), '')
+      expect(omitted).not.toBe(section)
+      const edited = text.replace(section, () => omitted)
+      expect(population(edited)).not.toBe(selected)
+      expect(docRowProblems(population, populationItems, edited).length).toBeGreaterThan(0)
+    }
+    expect(docRowProblems(population, populationItems, text.replace(section, '\n```text\n' + section + '\n```')).length).toBeGreaterThan(0)
+    expect(docRowProblems(population, populationItems, text.replace(section, '') + '\n# Unrelated reference\n' + section).length).toBeGreaterThan(0)
+  })
+  test('troubleshooting links canonical timing while retaining Codex fresh-conversation instructions', () => {
+    const text = operatorText(TROUBLESHOOTING_DOC)
+    const entry = boldEntry(text, '**A persona ignores its own prompt file or answers without its operator instructions**', TROUBLESHOOTING_DOC)
+    expect(entry).toContain('(reload.md#when-next-launch-and-server-wide-changes-take-effect)')
+    expect(entry).toContain('Codex resume retains stored instructions')
+    expect(entry).toContain('Codex needs a [fresh Conversation]')
+    expect(entry).not.toMatch(/conversation started by an earlier release/)
+  })
+  test('the uniquely selected current prompt note scopes earlier-release wording to saved shared-file arguments', () => {
+    const text = operatorText(CHANGELOG_FILE)
+    const pattern = /earlier release whose saved launch arguments still name `bot-system-prompt\.md` reads the Shared Prompt File/i
+    expect(promptReleaseNote(text)).toMatch(pattern)
+    const edited = text.replace('earlier release whose saved launch arguments still name `bot-system-prompt.md` ', 'earlier release ')
+    expect(edited).not.toBe(text)
+    expect(promptReleaseNote(edited)).not.toMatch(pattern)
+  })
+})
+
+describe('target-qualified rollback postconditions', () => {
+  const rows: readonly DocRow[] = [
+    ['fresh launch follows the verified target before resume and autostart', text => downgradeStep(4)(splitFences(text).prose), [
+      'For 0.20.0 or 0.19.5, verify its MCP launch without `--channels`',
+      'require a channels launch only for a verified older target that uses it',
+      /no configuration load error[\s\S]*Only then set `resume_enabled`[\s\S]*confirm the change[\s\S]*After the fresh start and resume confirmation succeed, re-enable CSCB's autostart/i,
+    ]],
+    ['retained Thread Memory is read by supported targets and ignored only without support', text => downgradeStep(4)(splitFences(text).prose), [
+      '0.20.0 and 0.19.5 read retained Thread Memory journals and their seal even after `thread_hybrid` is removed',
+      'Only a verified older target without Thread Memory ignores it and leaves its files alone',
+      'that target delivers as ordinary messages replies still waiting for a thread decision',
+      'or decided since the queue was last tidied',
+      "it sets aside those decisions' records as unreadable and logs each in `server.log`, with no alert",
+    ]],
+    ['re-upgrade report depends on the older path and retained evidence', text => downgradeReupgrade(splitFences(text).prose), [
+      'After running a verified older target without Thread Memory, expect *Thread Memory changed while stopped* when the retained journal/seal evidence warrants it',
+      'neither a 0.20.0 nor a 0.19.5 round trip alone requires that report',
+    ]],
+  ]
+  for (const file of [RUNBOOK_DOC, CHANGELOG_FILE]) {
+    const current = () => file === CHANGELOG_FILE ? asReadmeText(operatorText(file)) : operatorText(file)
+    for (const [label, passage, required] of rows) {
+      test(`${file}: ${label}, including omission, fenced-only and wrong-section controls`, () => {
+        const text = current(), section = requiredSection(text, DOWNGRADE_HEADING, file)
+        expect(docRowProblems(passage, required, text)).toEqual([])
+        for (const item of required.map(resolveItem)) {
+          const edited = withItemCut(text, passage, item)
+          expect(edited).not.toBe(text)
+          expect(docRowProblems(passage, [item], edited).length).toBeGreaterThan(0)
+        }
+        const fenced = text.replace(section, '\n```text\n' + section + '\n```\n')
+        expect(docRowProblems(passage, required, fenced).length).toBeGreaterThan(0)
+        const elsewhere = text.replace(section, '') + '\n# Unrelated reference\n' + section
+        expect(docRowProblems(passage, required, elsewhere).length).toBeGreaterThan(0)
+      })
+    }
+    test(`${file}: universal predecessor claims fail even when the conditional facts survive elsewhere`, () => {
+      const text = current()
+      for (const [row, before, after] of [
+        [rows[0]!, 'For 0.20.0 or 0.19.5, verify its MCP launch without `--channels`; require a channels launch only for a verified older target that uses it.', 'Every earlier release must use its channels launch.'],
+        [rows[1]!, 'Only a verified older target without Thread Memory ignores it and leaves its files alone', 'The earlier release ignores Thread Memory and leaves its files alone'],
+        [rows[2]!, 'After running a verified older target without Thread Memory, expect *Thread Memory changed while stopped* when the retained journal/seal evidence warrants it', 'expect *Thread Memory changed while stopped* on upgrading again'],
+      ] as const) {
+        const edited = text.replace(before, after) + '\n# Unrelated reference\n' + before
+        expect(edited).not.toBe(text)
+        expect(docRowProblems(row[1], row[2], edited).length).toBeGreaterThan(0)
+      }
+    })
+    test(`${file}: resume confirmation cannot move before the checked fresh start`, () => {
+      const text = current(), phase = downgradeStep(4)(text)
+      const start = 'no configuration load error'
+      const resume = 'Only then set `resume_enabled` back to its previous value and confirm the change'
+      expect(phase).toContain(start)
+      expect(phase).toContain(resume)
+      const swapped = text.replace(start, 'SWAP_START_CHECK').replace(resume, start).replace('SWAP_START_CHECK', resume)
+      expect(swapped).not.toBe(text)
+      expect(docRowProblems(rows[0]![1], rows[0]![2], swapped).length).toBeGreaterThan(0)
+    })
+  }
 })

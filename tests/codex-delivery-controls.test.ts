@@ -5,6 +5,7 @@ import { expectRejection, expectRejectionToThrow, expectResolution } from './tes
 import { afterEach, describe, expect, test } from 'bun:test'
 import { AD_SETTINGS_RELATIVE_PATH } from '../src/ad-settings.ts'
 import { isAdErrorInstance } from '../src/ad-error-class.ts'
+import { TAG_MAX_BYTES_MACOS } from '../src/tag-wrapper.ts'
 import { ErrDialogMaybeOpen, ErrInvalidFlags, ErrSendKeysWhileRelayed, ErrRelayFallenBack, ErrSubmissionUnconfirmed } from 'agent-director'
 import { constants, mkdtempSync, mkdirSync, rmSync, symlinkSync, realpathSync, readFileSync, writeFileSync, lstatSync, linkSync, chmodSync, renameSync, existsSync, unlinkSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -173,7 +174,7 @@ describe('round 3 Codex cleanup after a fatal scenario (synthetic; no native pro
 })
 
 describe('Codex driver late AD readiness (synthetic; no native process)', () => {
-  function driver(observations: Record<string, unknown>[], rejection?: Error) {
+  function driver(observations: Record<string, unknown>[], rejection?: Error, ac = 11) {
     // Execute the actual poll, identity guard, launch and AI begin closure.
     // The guarded driver entrypoint is never imported or executed.
     const source = readFileSync(join(import.meta.dir, 'real-agent/codex-delivery.ts'), 'utf8')
@@ -184,7 +185,8 @@ describe('Codex driver late AD readiness (synthetic; no native process)', () => 
     }
     const begin = source.slice(source.indexOf('  const begin = async '), source.indexOf('  const audit = async '))
     expect(begin).toContain('const begin = async ')
-    let at = 0, reads = 0, builds = 0
+    let at = 0, reads = 0
+    const caps: (number | undefined)[] = []
     const records: { label: string; value: any; reads: number }[] = [], checkpoints: string[] = []
     const sends: Record<string, unknown>[] = []
     const client = makeStubClient({ getFn: ({ instance_id }) => {
@@ -193,7 +195,7 @@ describe('Codex driver late AD readiness (synthetic; no native process)', () => 
         cwd: '/synthetic/work', state: 'waiting', session_id: session, ...observation })
     }, sendKeysFn: params => { sends.push({ ...params }); if (rejection) throw rejection; return {} } })
     const program = `
-      const { client, join, codexArguments, verifiedInstall, Date, Bun, record, authContract, buildEngine } = deps;
+      const { client, join, codexArguments, verifiedInstall, Date, Bun, record, authContract, buildEngine, ac, TAG_MAX_BYTES_MACOS } = deps;
       let instance, stage, lastKey, engines, aiCase, fatalOracle;
       let lastRow = null, lastRollout = null, retainedFailure = false;
       const failureContext = failure.createCodexFailureContext(deps.transport, deps.isAdErrorInstance);
@@ -210,18 +212,19 @@ describe('Codex driver late AD readiness (synthetic; no native process)', () => 
     `
     const actual = diagnosticDriverFunction('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(program)} }`)({
       failure: failureModule, failureSnapshot, ...failureModule, ...failureSnapshot, transport: pinnedTransport, isAdErrorInstance,
-      client, join, codexArguments, verifiedInstall, ErrSubmissionUnconfirmed, Date: { now: () => at }, Bun: { sleep: async (ms: number) => { at += ms } },
+      client, join, codexArguments, verifiedInstall, ErrSubmissionUnconfirmed, ac, TAG_MAX_BYTES_MACOS, Date: { now: () => at }, Bun: { sleep: async (ms: number) => { at += ms } },
       record: (label: string, value: any) => records.push({ label, value, reads }),
-      authContract: (checkpoint: string) => checkpoints.push(checkpoint), buildEngine: async () => { builds++ },
+      authContract: (checkpoint: string) => checkpoints.push(checkpoint), buildEngine: async (cap?: number) => { caps.push(cap) },
     }) as { begin(label: string, instructions: string): Promise<number>; sessions: Set<string>; sendWaiting(params: Record<string, unknown>): Promise<unknown> }
-    return { ...actual, records, checkpoints, sends, reads: () => reads, builds: () => builds, elapsed: () => at }
+    return { ...actual, records, checkpoints, sends, caps, reads: () => reads, builds: () => caps.length, elapsed: () => at }
   }
 
-  test.each([undefined, '', null])('pre-input waiting needs no session/path facts: %j', async session_id => {
-    const d = driver([{ session_id, jsonl_path: undefined }])
+  test.each([11, 15].flatMap(ac => [undefined, '', null].map(session => [ac, session] as const)))('AC%i pre-input waiting needs no session/path facts: %j', async (ac, session_id) => {
+    const d = driver([{ session_id, jsonl_path: undefined }], undefined, ac)
     expect(await d.begin('case-one', 'synthetic instructions')).toBe(7)
     expect([...d.sessions]).toEqual([]); expect(d.reads()).toBe(1); expect(d.builds()).toBe(1)
     expect(d.checkpoints).toEqual(['postidle'])
+    expect(d.caps).toEqual([ac === 15 ? TAG_MAX_BYTES_MACOS : undefined])
     expect(d.records.filter(r => r.label === 'launch').map(r => r.value)).toEqual([{
       label: 'case-one', instance: 'cscb_codex_case_one', agent: 'codex', version: CODEX_RELEASE.version,
       relay: 'on', tagPrompt: true, nativePath: CODEX_NATIVE, model,

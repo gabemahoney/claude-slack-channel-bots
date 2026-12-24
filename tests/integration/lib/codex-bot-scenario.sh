@@ -342,23 +342,18 @@ bot_submit_click() {
     slack_wait_one_ack "${envelope}"
 }
 bot_tool_turn() {
-    local phase="$1" count="$2" n
+    local phase="$1"
     bot_wait ready
-    bot_push codex78 "${BOT_CHANNEL}" "$3"
-    # Poll only for a new bound request. A click is never retried.
-    for ((n=0; n<count; n++)); do
-        bot_wait tool-open "${BOT_TS}" "${phase}" "${n}"
-        bot_submit_click "${SCENARIO_ROOT}/bot-tool-click.json"
-    done
-    bot_wait reply "${BOT_TS}" "$4"
+    bot_push codex78 "${BOT_CHANNEL}" "$2"
+    bot_wait reply "${BOT_TS}" "$3"
     bot_assert tools "${BOT_TS}" "${phase}"
 }
 bot_tools_body() {
-    bot_tool_turn exercise 4 'Use reply to post exactly TOOLS78-FIRST with reply_in="channel" and omit thread_ts. Use edit_message to change that post to exactly TOOLS78-EDITED and react with white_check_mark on the incoming message. Use fetch_messages to read channel history. Then use set_channel_delivery to set mentions in this channel with a fresh attempt_id and intent assignment. Call each non-reply tool once in order. Finally use reply_in="thread" in the incoming thread with exactly TOOLS78-DONE and nothing else' TOOLS78-DONE
+    bot_tool_turn exercise 'Use reply to post exactly TOOLS78-FIRST with reply_in="channel" and omit thread_ts. Use edit_message to change that post to exactly TOOLS78-EDITED and react with white_check_mark on the incoming message. Use fetch_messages to read channel history. Then use set_channel_delivery to set mentions in this channel with a fresh attempt_id and intent assignment. Call each non-reply tool once in order. Finally use reply_in="thread" in the incoming thread with exactly TOOLS78-DONE and nothing else' TOOLS78-DONE
     bot_push codex78 "${BOT_CHANNEL}" 'This unmentioned message must be ignored.' no
     sleep 3
     bot_assert routing
-    bot_tool_turn restore 1 '<@U0CODEX78BOT> Use set_channel_delivery once to restore this channel to all with a fresh attempt_id and intent assignment. Then reply with exactly RESTORED78 and nothing else' RESTORED78
+    bot_tool_turn restore '<@U0CODEX78BOT> Use set_channel_delivery once to restore this channel to all with a fresh attempt_id and intent assignment. Then reply with exactly RESTORED78 and nothing else' RESTORED78
     bot_turn 'Reply with exactly ROUTING78-RESTORED and nothing else' ROUTING78-RESTORED
     bot_assert routing
 }
@@ -387,29 +382,13 @@ bot_files() {
     printf 'recorded: codex-bot files upload_exit=%s download_exit=%s\n' "${upload}" "${download}"
     (( upload == 0 && download == 0 ))
 }
-# One bounded wait covers the whole file turn. Check AD for a new prompt
-# before testing the reply. Never retry a submitted click, even on ACK loss.
-bot_file_progress() {
-    local action
-    action="$(bot_assert tool-open "${BOT_TS}" "$1" "${clicks}" "$3")" || return 1
-    case "${action}" in
-        click)
-            bot_submit_click "${SCENARIO_ROOT}/bot-tool-click.json" || exit "$?"
-            clicks=$((clicks + 1))
-            return 1 ;;
-        reply) bot_assert reply "${BOT_TS}" "$2" ;;
-        unexpected) return 0 ;; # The final assertion reports the specific tool.
-        *) return 1 ;;
-    esac
-}
+# A passing file turn has no permission interaction. Unexpected requests
+# fail its evidence and are denied only by the common failed-leg drain.
 bot_file_turn() {
-    local clicks=0
     bot_wait ready
     bot_push codex78 "${BOT_CHANNEL}" "$2"
-    local phase="$1"
-    if [[ "${phase}" == files ]]; then phase=download; fi
-    bot_poll 180 'Codex Bot file turn did not finish' bot_file_progress "${phase}" "$3" "${4:-}"
-    bot_assert "$1" "${BOT_TS}" "${clicks}" "${4:-}"
+    bot_wait reply "${BOT_TS}" "$3"
+    bot_assert "$1" "${BOT_TS}" "${4:-}"
 }
 bot_upload() {
     bot_file_turn upload "Send ${BOT_DIR}/files/codex-bot-fixture.txt using reply files, without modifying the bytes. Use exactly UPLOAD78-DONE as the message text" UPLOAD78-DONE

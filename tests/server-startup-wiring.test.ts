@@ -2408,7 +2408,10 @@ describe('the loaded store and the one handoff outcome sink at startup', () => {
         const store = loaded.store
         const sink = createHandoffOutcomeSink({ stateDir, log, now: clock.now })
         const start = startResolution(SERVER_CODE)
-        const [, end] = balancedAfter(SERVER_CODE, onlyCallOf('recordReactionsInForce'), '(', ')')
+        // Preparation now follows the immediate reaction record. Its startup
+        // dependencies run separately in test-tag-max-bytes.test.ts; execute
+        // the complete cleanup (including both shutdown guards) after it.
+        const [, end] = balancedAfter(SERVER_CODE, onlyCallOf('createDeliveryPreparation'), '(', ')')
         const block = SERVER_CODE.slice(end + 1, onlyCallOf('setPersonaEligibilityQuery'))
         const storeName = onlyCallProps('createReloadController').get('retiredKeys')!
         const sinkName = constOf('createHandoffOutcomeSink')
@@ -2782,10 +2785,10 @@ describe('server.ts wires the persona connection seams', () => {
     expect(indicesOf(new RegExp(`\\bsessionToolDeps\\s*\\.\\s*(?:${SESSION_TOOLS_CLAIM}|${SESSION_TOOLS_BOT_USER_ID})\\b`, 'g'), SERVER_CODE)).toEqual([])
   })
 
-  test('durable intake binds preparation to the shared queue, persona name resolver, wake hook and host part limit on the production clock', () => {
+  test('durable intake binds preparation to the shared queue, persona name resolver, wake hook and captured startup cap or host default on the production clock', () => {
     const props = onlyCallProps('createDeliveryPreparation')
     expect([...props.keys()].sort()).toEqual(['queue', 'resolveUserName', 'clientFor', 'wake', 'onPending', 'onReceived', 'tagMaxBytes', 'log', 'persona'].sort())
-    expect(props.get('tagMaxBytes')).toBe('tagMaxBytesFor(process.platform)')
+    expect(props.get('tagMaxBytes')).toBe('testTagMaxBytes ?? tagMaxBytesFor(process.platform)')
     expect(props.get('log')).toBe('(line) => console.error(line)')
     expect(props.get('log')).toBe(onlyCallProps('createPersonaConnectionManager').get('log')!)
     expect(props.get('persona')).toBe('getAppliedPersona')

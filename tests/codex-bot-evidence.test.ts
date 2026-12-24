@@ -15,7 +15,7 @@ import { renderPersonaRef } from '../src/persona-identity.ts'
 import { deliveredRecord, fixedRecord, makeQueue, sentRecord, slackInput } from './test-helpers/delivery-queue.ts'
 import { cannedGetResult } from './test-helpers/agent-director-stub.ts'
 import { makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
-import { buildPermissionBlocks, PROMPT_JSON_SUMMARY_MAX } from '../src/permission-poller.ts'
+import { buildPermissionBlocks } from '../src/permission-poller.ts'
 import { encodePermissionActionId, parsePermissionActionId } from '../src/permission-action-id.ts'
 import { BOT_LEGS, nativeRecords, verifyBotReceipts, verifyContinuation, verifyLegs, verifyNativeTools,
   verifyPermission, verifyReactions, verifyRouting, verifySlackReply, verifyLaunchArguments, verifyToolEffects,
@@ -236,6 +236,7 @@ describe('test 78 exact native receipt and completion controls', () => {
   test.each(['item', 'legacy', 'direct'] as const)('structured MCP reply succeeds for %s', mode => {
     const raw = replyRows(mode).map(value => ({ at: value.timestamp, value }))
     const outputs = verifyNativeTools(raw, 1030, 1070, ['reply'], { session, turn: 'turn-1' })
+    expect(verifyNativeTools(raw, 1030, 1070, ['reply'], { session, turn: 'turn-1', exact: true })).toEqual(outputs)
     expect(outputs).toHaveLength(1)
     expect(outputs[0].output.content).toEqual([{ type: 'text', text: 'sent' }])
     expect(JSON.parse(outputs[0].arguments)).toEqual({ chat_id: 'C0CODEX78', reply_in: 'thread', thread_ts: '1.000001', text: 'answer' })
@@ -370,6 +371,7 @@ function observationBranch(command: string, next: string) {
   const text = readFileSync(join(import.meta.dir, 'integration/fixtures/codex-bot-assertions.ts'), 'utf8')
   const marker = command === 'ready' ? "} else if (command === 'ready' || command === 'drain') {"
     : command === 'switch-checkpoint' ? "} else if (command === 'switch-stopped' || command === 'switch-queued' || command === 'switch-checkpoint') {"
+    : command === 'upload' ? "} else if (command === 'upload' || command === 'files') {"
     : `} else if (command === '${command}') {`
   const start = text.indexOf(marker) + marker.length, end = text.indexOf(`} else if (command === '${next}'`, start)
   expect(start).toBeGreaterThan(marker.length); expect(end).toBeGreaterThan(start)
@@ -856,8 +858,8 @@ describe('same-port MCP recovery uses existing access/admission and own-turn evi
   })
 })
 
-type ExtraPrompt = boolean | 'dm' | 'long-edit'
-function toolTurn(phase: 'exercise' | 'restore' | 'download' | 'upload' = 'exercise', extra: ExtraPrompt = false) {
+// Synthetic unexpected permission records, used only to test refusal/cleanup.
+function toolTurn(phase: 'exercise' | 'restore' | 'download' | 'upload' = 'exercise') {
   const channel = 'C0CODEX78', label = 'codex78', ts = '1700000000.000001', own = '1700000000.000002'
   const stamp = (n: number) => new Date(n).toISOString()
   const assignment = { channel, delivery: phase === 'exercise' ? 'mentions' : 'all', intent: 'assignment', attempt_id: phase }
@@ -866,35 +868,26 @@ function toolTurn(phase: 'exercise' | 'restore' | 'download' | 'upload' = 'exerc
     react: { chat_id: channel, message_id: ts, emoji: 'white_check_mark' },
     fetch_messages: { channel }, set_channel_delivery: assignment,
   } : phase === 'restore' ? { set_channel_delivery: assignment } : {
-    ...(extra === 'dm' ? { fetch_messages: { channel: 'D0CODEX78' } }
-      : extra === 'long-edit' ? { edit_message: { chat_id: channel, message_id: own, text: 'x'.repeat(PROMPT_JSON_SUMMARY_MAX) } }
-      : extra ? { fetch_messages: { channel, thread_ts: ts } } : {}),
     ...(phase === 'download' ? { download_attachment: { chat_id: channel, message_id: own } } : {}),
   }
   const post = { event: 'api', method: 'chat.postMessage', label, channel, answer: 'ok' }
-  const before: any[] = [], after: any[] = [], native: any[] = [], trail: any[] = [], records: any[] = []
+  const before: any[] = [], native: any[] = [], records: any[] = []
   if (phase === 'exercise') records.push({ ...post, response_ts: own, text: 'TOOLS78-FIRST', ts: stamp(1020) })
   for (const [i, [name, args]] of Object.entries(tools).entries()) {
     const request_token = `efe0cafe-1111-4000-8000-12345678900${i}`, at = 1100 + i * 100
     const tool_name = 'mcp__slack_channel_router__' + name
     const request = { request_token, request_id: i + 1, requested_at: stamp(1000), tool_name, tool_input: JSON.stringify(args), decision: null, hook_alive: true }
     before.push(request)
-    after.push({ ...request, decision: 'allow', delivery: 'delivered', hook_alive: false })
     const response_ts = `1700000001.00000${i}`
     records.push({ ...post, ts: stamp(at + 5), response_ts, text: tool_name,
       blocks: buildPermissionBlocks(tool_name, args, instance, request_token) })
     records.push({ event: 'push', event_type: 'block_actions', label, channel, user: 'U0HUMAN78', message_ts: response_ts,
       ts: stamp(at + 10), actions: [{ type: 'button', action_id: encodePermissionActionId('allow', instance, request_token) }] })
-    const event = { instance_id: instance, ts: stamp(at + 15), request_token }
-    trail.push({ ...event, event: 'ad.hook.fired', event_name: 'PermissionRequest' },
-      { ...event, event: 'ad.decide.called', submitted_decision: 'allow' })
     native.push({ name, arguments: request.tool_input, at, resultAt: at + 20, output: { content: [] } })
   }
   const turn = { item: { channel, ts, received_at: 1000 }, phase, records, parseAction: parsePermissionActionId, attachmentTs: own }
   const row = { state: 'check_permission', instance_id: instance, agent: 'codex', permission_requests: structuredClone(before) }
-  return { turn, row, before, after, trail, native, records,
-    click: (i = 0) => botProof.toolPermissionClick(turn, row, before[i], before.slice(0, i)),
-    verify: () => botProof.verifyToolPermissions(turn, before, after, native, trail) }
+  return { turn, row, before, native, records }
 }
 
 describe('stale CSCB prompts at leg boundaries', () => {
@@ -906,7 +899,7 @@ describe('stale CSCB prompts at leg boundaries', () => {
     try {
       const observer = getObserver()
       const f = toolTurn(), log: string[] = [], reads: string[] = []
-      const requests = join(root, 'tool-requests'), click = join(root, 'bot-tool-click.json')
+      const requests = join(root, 'bot-stale-attempts.jsonl'), click = join(root, 'bot-tool-click.json')
       const text = (file: string) => readFileSync(file, 'utf8')
       const posts = f.records.filter(r => r.event === 'api')
       let records = posts.slice(0, 1), substitute = false
@@ -920,7 +913,7 @@ describe('stale CSCB prompts at leg boundaries', () => {
         (path: string) => JSON.parse(text(path)), writeFileSync, appendFileSync, { env: { BOT_DIAGNOSTIC_LEG: 'files' } },
         { log: (s: string) => log.push(s) })
       // Already attempted by the previous turn, with an uncertain acknowledgment.
-      writeFileSync(requests, JSON.stringify(f.before.slice(0, 1)))
+      writeFileSync(requests, JSON.stringify(f.before[0].request_token) + '\n')
       await expectRejectionToThrow(observe(), 'permission-destination-invalid')
       records = posts
       substitute = true
@@ -967,8 +960,7 @@ describe('stale CSCB prompts at leg boundaries', () => {
         (path: string) => text(path).trim().split('\n').map(line => JSON.parse(line)),
         (path: string) => JSON.parse(text(path)), writeFileSync, appendFileSync,
         { env: { BOT_DIAGNOSTIC_LEG: leg } }, { log: (s: string) => log.push(s) })
-      // A bound unknown name is eligible only for Deny, never a file Allow.
-      await expectCredentialSafeRefusal(f.click, 'tool-permission-invalid')
+      // An unknown name is handled only by this sticky-failure Deny path.
       await observe('ready', 'files')
       const click = JSON.parse(text(clickPath))
       expect(click.interactive.actions).toEqual([{ type: 'button',
@@ -1056,199 +1048,353 @@ bot_leg n3 bot_wait ready
   })
 })
 
-describe('tools leg permission relay', () => {
-  test('files requires one exact download_attachment Allow, with AD delivery and complete Slack accounting', () => {
-    const f = toolTurn('download')
-    expect(f.click().interactive.actions).toEqual(f.records[1].actions)
-    const prompts = f.verify()
-    expect(prompts).toHaveLength(1)
-    verifyOutputPopulation(f.records, prompts)
-    f.after[0].delivery = 'not_confirmed'
-    expect(f.verify).toThrow('permission-decision-invalid')
-    const missing = toolTurn('download')
-    missing.before.length = 0
-    expect(missing.verify).toThrow('tool-permission-count-invalid')
-    expect(toolTurn('upload').verify()).toEqual([])
+// Synthetic current tool turns, never a native capture or acceptance result.
+function promptFreeTurn(phase: 'exercise' | 'restore' | 'download' | 'upload' = 'exercise') {
+  const rejected = toolTurn(phase)
+  const reply = (text: string) => ({ name: 'reply', arguments: JSON.stringify({ chat_id: rejected.turn.item.channel,
+    reply_in: 'thread', thread_ts: rejected.turn.item.ts, text }), output: { content: [{ type: 'text', text: 'sent' }] } })
+  const first = { ...reply('TOOLS78-FIRST'), arguments: JSON.stringify({ chat_id: rejected.turn.item.channel,
+    reply_in: 'channel', text: 'TOOLS78-FIRST' }) }
+  const calls = phase === 'exercise' ? [first, ...rejected.native, reply('TOOLS78-DONE')]
+    : [...rejected.native, reply(phase === 'restore' ? 'RESTORED78' : phase === 'download' ? 'FILES78-DONE' : 'UPLOAD78-DONE')]
+  const raw: { at: number; value: any }[] = calls.flatMap((call, i) => {
+    const at = 1100 + i * 100, call_id = `synthetic-tool-${i}`, args = JSON.parse(call.arguments)
+    return [
+      { at, value: { type: 'response_item', payload: { type: 'function_call', namespace: 'mcp__slack_channel_router',
+        name: call.name, call_id, arguments: call.arguments } } },
+      { at: at + 20, value: { type: 'event_msg', payload: { type: 'item_completed', thread_id: session, turn_id: 'turn-1',
+        item: { type: 'McpToolCall', id: call_id, server: 'slack-channel-router', tool: call.name,
+          arguments: args, status: 'completed', result: call.output } } } },
+      { at: at + 21, value: { type: 'response_item', payload: { type: 'function_call_output', call_id, output: 'synthetic output' } } },
+    ]
   })
-  test.each(['upload', 'download'] as const)('files %s allows an extra CSCB request and still fails with its reviewed name', phase => {
-    const f = toolTurn(phase, true)
-    expect(f.click().interactive.actions).toEqual(f.records[1].actions)
-    if (phase === 'download') expect(f.click(1).interactive.actions).toEqual(f.records[3].actions)
-    expect(f.verify).toThrow('unexpected-tool-prompt:fetch_messages')
-    expect(botEvidenceFailureReason(new Error('unexpected-tool-prompt:fetch_messages'))).toBe('unexpected-tool-prompt:fetch_messages')
-    expect(botEvidenceFailureReason(new Error('unexpected-tool-prompt:' + LEAK_SENTINEL))).toBe(botProof.BOT_UNKNOWN_REASON)
-  })
-  test('a repeated attachment request or the wrong fixture message gets an Allow but fails the files leg', () => {
-    const f = toolTurn('download')
-    f.turn.attachmentTs = f.turn.item.ts
-    expect(f.click().interactive.actions).toEqual(f.records[1].actions)
-    expect(f.verify).toThrow('unexpected-tool-prompt:download_attachment')
-    const repeat = toolTurn('download')
-    repeat.before.push({ ...repeat.before[0], request_id: 2 })
-    expect(repeat.verify).toThrow('unexpected-tool-prompt:download_attachment')
-  })
-  test('a file click cannot make a mismatched download summary pass verification', () => {
-    const f = toolTurn('download')
-    f.records[0].blocks[0].text.text = f.before[0].tool_name + ' {}'
-    expect(f.click().interactive.actions).toEqual(f.records[1].actions)
-    expect(f.verify).toThrow('permission-destination-invalid')
-  })
-  test('files refuses unbound, foreign or non-router approval prompts', () => {
-    for (const change of ['foreign', 'shell', 'token', 'repeat', 'closed', 'stale', 'identity', 'button', 'display']) {
-      const f = toolTurn('download')
-      if (change === 'foreign') f.records[0].channel = 'C0PEER78'
-      if (change === 'shell') f.before[0].tool_name = f.row.permission_requests[0].tool_name = 'shell'
-      if (change === 'token') f.row.permission_requests[0].request_token = 'substituted'
-      if (change === 'closed') f.row.permission_requests[0].hook_alive = false
-      if (change === 'stale') f.records[0].ts = new Date(900).toISOString()
-      if (change === 'identity') f.row.permission_requests[0].request_id++
-      if (change === 'button') f.records[0].blocks[1].elements[0].action_id = encodePermissionActionId('allow', 'cscb_peer78', f.before[0].request_token)
-      if (change === 'display') f.records[0].blocks[0].text.text = 'another tool'
-      refuse(() => botProof.toolPermissionClick(f.turn, f.row, f.before[0], change === 'repeat' ? f.before : []))
+  const row = { permission_requests: [] as any[], unproven_requests: [] as any[] }
+  const turn = { ...rejected.turn, records: rejected.records.filter(r => r.text === 'TOOLS78-FIRST') }
+  const trail = [{ instance_id: instance, ts: new Date(1800).toISOString(), event: 'ad.hook.fired', event_name: 'Stop' }]
+  const decode = () => verifyNativeTools(raw, 1000, 2000, ['reply', ...botProof.requestedTools(phase)], { session, turn: 'turn-1', exact: true })
+  return { turn, row, trail, raw, rejected, decode,
+    verify: () => botProof.verifyPromptFreeTools(turn, row, decode(), trail),
+    changeArgs(index: number, change: (args: any) => void) {
+      const args = raw[index * 3 + 1].value.payload.item!.arguments
+      change(args); raw[index * 3].value.payload.arguments = JSON.stringify(args)
+    },
+  }
+}
+
+function directLifecycle(f: ReturnType<typeof promptFreeTurn>, wrongOrder = false) {
+  const [edit, editEnd, editOutput, react, reactEnd, reactOutput] = structuredClone(f.raw.slice(3, 9))
+  const begin = (request: typeof edit, end: typeof editEnd, at: number) => ({ at,
+    value: { type: 'event_msg', payload: { type: 'mcp_tool_call_begin', turn_id: 'turn-1',
+      call_id: request.value.payload.call_id, invocation: { server: 'slack-channel-router',
+        tool: end.value.payload.item!.tool, arguments: structuredClone(end.value.payload.item!.arguments) } } } })
+  const first = wrongOrder ? react : edit, second = wrongOrder ? edit : react
+  first.at = 1200; second.at = 1210
+  // The wrong-order case has precisely the expected COMPLETION sequence.
+  // The positive reverses completion order while retaining invocation order.
+  const ends = wrongOrder ? [editEnd, editOutput, reactEnd, reactOutput] : [reactEnd, reactOutput, editEnd, editOutput]
+  ends.forEach((r, i) => { r.at = 1220 + i })
+  f.raw.splice(3, 6, first, begin(first, wrongOrder ? reactEnd : editEnd, 1201),
+    second, begin(second, wrongOrder ? editEnd : reactEnd, 1211), ...ends)
+}
+
+function nestedLifecycle(f: ReturnType<typeof promptFreeTurn>, mode: 'item' | 'legacy' = 'item', starts = true) {
+  const children = []
+  for (let i = 0; i < f.raw.length; i += 3) {
+    const [request, end] = structuredClone(f.raw.slice(i, i + 3)), call = end.value.payload.item!
+    const id = `exec-00000000-0000-4000-8000-${String(i + 1).padStart(12, '0')}`
+    const invocation = { server: call.server, tool: call.tool, arguments: call.arguments }
+    if (starts) children.push({ at: request.at + 1, value: { type: 'event_msg', payload: {
+      type: 'mcp_tool_call_begin', turn_id: 'turn-1', call_id: id, invocation: structuredClone(invocation) } } })
+    if (mode === 'legacy') children.push({ at: end.at, value: { type: 'event_msg', payload: {
+      type: 'mcp_tool_call_end', turn_id: 'turn-1', call_id: id, invocation, result: { Ok: call.result } } } })
+    else {
+      call.id = id
+      Object.assign(end.value.payload, { started_at_ms: request.at + 1, completed_at_ms: end.at })
+      children.push(end)
     }
+  }
+  // Deliberately opaque/invalid source and printed text: only structured
+  // children prove native invocations, never the enclosing cell's strings.
+  f.raw.splice(0, f.raw.length,
+    { at: 1080, value: { type: 'response_item', payload: {
+      type: 'custom_tool_call', name: 'exec', call_id: 'cell', input: 'not valid Code Mode source' } } },
+    ...children,
+    { at: 1790, value: { type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'cell', output: 'not native evidence' } } })
+}
+
+function extraNestedBegin(f: ReturnType<typeof promptFreeTurn>) {
+  nestedLifecycle(f)
+  const begin = structuredClone(f.raw[1])
+  begin.at = 1780
+  begin.value.payload.call_id = 'exec-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+  f.raw.splice(-1, 0, begin)
+}
+
+function unsupportedNativeItem(f: ReturnType<typeof promptFreeTurn>, envelope: string) {
+  const row = structuredClone(f.raw.find(r => r.value.payload.type === 'item_completed')!)
+  row.at = 1780
+  row.value.type = envelope
+  row.value.payload.type = 'item_unknown'
+  row.value.payload.item.id = 'exec-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+  f.raw.splice(-1, 0, row)
+}
+
+describe('preapproved router tools retain complete native evidence', () => {
+  test.each(['event_msg', 'unknown_envelope'])('non-strict consumers retain their existing MCP item filtering: %s', envelope => {
+    const f = promptFreeTurn(); nestedLifecycle(f); unsupportedNativeItem(f, envelope)
+    const calls = verifyNativeTools(f.raw, 1000, 2000, ['reply', ...botProof.requestedTools('exercise')], { session, turn: 'turn-1' })
+    expect(calls.map(call => call.name)).toEqual(['reply', 'edit_message', 'react', 'fetch_messages', 'set_channel_delivery', 'reply'])
   })
-  test.each(['exercise', 'restore'] as const)('%s allows each exact request once and accounts for every prompt', phase => {
-    const f = toolTurn(phase)
-    const outputs = f.verify()
-    expect(outputs).toHaveLength(phase === 'exercise' ? 4 : 1)
-    for (const [i, click] of f.records.filter(r => r.event === 'push').entries()) {
-      expect(f.click(i)).toEqual({ label: click.label, interactive: { type: 'block_actions', user: { id: click.user },
-        channel: { id: click.channel }, message: { ts: click.message_ts }, actions: click.actions } })
-    }
-    const prompts = f.records.filter(r => r.blocks)
-    verifyOutputPopulation(prompts, outputs)
-    refuse(() => verifyOutputPopulation([...prompts, prompts[0]], outputs))
-    assertNoLeak(outputs)
+  test('CAX1-TR1 rejects wrong invocation order despite the expected completion sequence', () => {
+    const f = promptFreeTurn(); directLifecycle(f, true)
+    expect(f.raw.filter(r => r.value.payload.type === 'item_completed').map(r => r.value.payload.item!.tool))
+      .toEqual(['reply', 'edit_message', 'react', 'fetch_messages', 'set_channel_delivery', 'reply'])
+    refuse(f.verify, 'native-tool-result-invalid')
   })
-  test('the observer skips already clicked requests and writes nothing for a substituted AD read', async () => {
-    const f = toolTurn(), files = new Map<string, any>(), root = '/private'
-    const branch = new Function('proof', 'permissionActions', 'target', 'receipts', 'state', 'key', 'args', 'json',
-      'toolRequests', 'process', 'row', 'ad', 'slack', 'writeFileSync', 'join', 'paths',
-      `const ownJournal = () => receipts.receiptJournal(state, key); return (async()=>{${observationBranch('tool-open', 'upload')}})()`)
-    const run = (i: number, returned: number) => branch(botProof, () => ({ parsePermissionActionId }),
-      () => ({ ...f.turn.item, source: 'slack' }), { receiptJournal: () => [] }, root, 'codex78',
-      [f.turn.item.ts, 'exercise', String(i)], (path: string) => files.get(path), 'requests',
-      { env: { BOT_DIAGNOSTIC_LEG: 'tools' } }, () => f.row,
-      (...args: string[]) => {
-        expect(args).toEqual(['get-permission', '--request-token', f.before[i].request_token])
-        return f.before[returned]
-      }, () => f.records, (path: string, body: string, options: any) => {
-        expect(options.mode).toBe(0o600)
-        files.set(path, JSON.parse(body))
-      }, join, { root })
-    await run(0, 0)
-    expect(files.get('requests')).toEqual(f.before.slice(0, 1))
-    expect(files.get('/private/bot-tool-click.json')).toEqual(f.click(0))
-    files.delete('/private/bot-tool-click.json')
-    await expectRejectionToThrow(run(1, 0), 'tool-permission-invalid')
-    expect([...files.keys()]).toEqual(['requests'])
-    await run(1, 1)
-    expect(files.get('requests')).toEqual(f.before.slice(0, 2))
-    expect(files.get('/private/bot-tool-click.json')).toEqual(f.click(1))
+  test('CAX1-TR1 rejects an unfinished nested begin inside a completed opaque Code Mode cell', () => {
+    const f = promptFreeTurn(); extraNestedBegin(f)
+    refuse(f.verify, 'native-tool-result-missing')
   })
-  test.each([false, true, 'dm', 'long-edit'] as const)('the files observer drains bound requests once and signals how to finish, extra=%s', async extra => {
-    const phase = typeof extra === 'string' ? 'upload' : 'download'
-    const f = toolTurn(phase, extra), files = new Map<string, any>(), actions: string[] = []
-    if (extra === 'long-edit') {
-      const summary = f.records[0].blocks[0].text.text
-      expect(summary).toContain('(truncated, ')
-      expect(summary).not.toContain(f.before[0].tool_input)
-    }
-    const root = mkdtempSync(join(tmpdir(), 'cscb-file-prompts-'))
-    try {
-      const branch = new Function('proof', 'permissionActions', 'target', 'receipts', 'state', 'key', 'args', 'json',
-        'toolRequests', 'process', 'row', 'ad', 'slack', 'writeFileSync', 'join', 'paths', 'console',
-        `const ownJournal = () => receipts.receiptJournal(state, key); return (async()=>{${observationBranch('tool-open', 'upload')}})()`)
-      const run = (index: number, leg = 'files') => branch(botProof, () => ({ parsePermissionActionId }),
-        () => ({ ...f.turn.item, source: 'slack' }), { receiptJournal: () => [] }, root, 'codex78',
-        [f.turn.item.ts, phase, String(index), f.turn.attachmentTs], (path: string) => files.get(path), 'requests',
-        { env: { BOT_DIAGNOSTIC_LEG: leg } }, () => f.row, (_: string, _flag: string, token: string) =>
-          f.before.find(r => r.request_token === token), () => f.records, (path: string, body: string) =>
-          files.set(path, JSON.parse(body)), join, { root }, { log: (action: string) => actions.push(action) })
-      await expectRejectionToThrow(run(0, 'tools'), 'tool-permission-invalid')
-      for (let i = 0; i < f.before.length; i++) {
-        await run(i)
-        expect(actions[i]).toBe('click')
-        expect(files.get(join(root, 'bot-tool-click.json'))).toEqual(f.click(i))
-      }
-      await expectRejectionToThrow(run(f.before.length), 'permission-request-missing')
-      f.row.state = 'waiting'
-      f.row.permission_requests = []
-      await run(f.before.length)
-      expect(actions).toEqual([...f.before.map(() => 'click'), extra ? 'unexpected' : 'reply'])
-      if (extra) {
-        const reason = 'unexpected-tool-prompt:' + (extra === 'long-edit' ? 'edit_message' : 'fetch_messages')
-        expect(readFileSync(join(root, 'bot-reasons-files.log'), 'utf8')).toBe(reason + '\n')
-        expect(f.verify).toThrow(reason)
-        if (phase === 'upload') {
-          const click = files.get(join(root, 'bot-tool-click.json'))
-          expect(click.interactive.actions).toEqual(f.records[1].actions)
-          expect(click.interactive.channel.id).toBe('C0CODEX78')
-          checkUnexpectedUpload(root, actions, click, reason)
-        }
-      }
-      assertNoLeak({ actions, clicks: [...files.values()] })
-    } finally { rmSync(root, { recursive: true, force: true }) }
+  test('native invocation order is independent of completion order', () => {
+    const f = promptFreeTurn(); directLifecycle(f)
+    expect(f.raw.filter(r => r.value.payload.type === 'item_completed').map(r => r.value.payload.item!.tool))
+      .toEqual(['reply', 'react', 'edit_message', 'fetch_messages', 'set_channel_delivery', 'reply'])
+    f.verify()
+    expect(f.decode().map(c => c.name)).toEqual(['reply', 'edit_message', 'react', 'fetch_messages', 'set_channel_delivery', 'reply'])
   })
-  const unsafe: [string, (f: ReturnType<typeof toolTurn>) => void][] = [
-    ['peer row', f => { f.row.instance_id = 'cscb_peer78' }],
-    ['closed hook', f => { f.row.permission_requests[0].hook_alive = false }],
-    ['substituted AD request', f => { f.before[0].request_id++ }],
-    ['peer post', f => { f.records[1].label = 'peer78' }],
-    ['foreign channel', f => { f.records[1].channel = 'C0PEER78' }],
-    ['threaded prompt', f => { f.records[1].thread_ts = f.turn.item.ts }],
-    ['unrelated tool display', f => { f.records[1].blocks[0].text.text = 'reply' }],
-    ['changed displayed arguments', f => { f.records[1].blocks[0].text.text = f.before[0].tool_name + ' {}' }],
-    ['stale request behind a new prompt', f => { f.before[0].requested_at = f.row.permission_requests[0].requested_at = new Date(0).toISOString() }],
-    ['stale prompt', f => { f.records[1].ts = new Date(900).toISOString() }],
-    ['wrong button Bot', f => { f.records[1].blocks[1].elements[0].action_id = encodePermissionActionId('allow', 'cscb_peer78', f.before[0].request_token) }],
-    ['swapped button token', f => { f.records[1].blocks[1].elements = f.records[3].blocks[1].elements }],
-    ['duplicate prompt', f => { f.records.push(f.records[1]) }],
-    ['wrong edit target', f => { f.records[0].response_ts = f.turn.item.ts }],
-    ['unrequested tool', f => { f.before[0].tool_name = f.row.permission_requests[0].tool_name = 'mcp__slack_channel_router__reply' }],
-  ]
-  test.each(unsafe)('refuses before clicking on %s', (_name, mutate) => {
-    const f = toolTurn()
-    mutate(f)
-    refuse(() => f.click())
-  })
-  test.each(['edit_message', 'react', 'fetch_messages', 'set_channel_delivery'])('rejects %s on another channel or a repeated request', name => {
-    const f = toolTurn(), i = f.native.findIndex(n => n.name === name)
-    refuse(() => botProof.toolPermissionClick(f.turn, f.row, f.before[i], [f.before[i]]))
-    const args = JSON.parse(f.before[i].tool_input)
-    args['chat_id' in args ? 'chat_id' : 'channel'] = 'C0PEER78'
-    f.before[i].tool_input = f.row.permission_requests[i].tool_input = JSON.stringify(args)
-    refuse(() => f.click(i))
-  })
-  const bad: [string, (f: ReturnType<typeof toolTurn>) => void][] = [
-    ['missing approval', f => { f.before.pop() }],
-    ['missing prompt', f => { f.records.splice(1, 1) }],
-    ['extra prompt', f => { f.records.push(f.records[1]) }],
-    ['extra AD request', f => { f.trail.push(f.trail[0]) }],
-    ['unrelated decision', f => { f.trail[1].request_token = f.before[1].request_token }],
-    ['wrong hook owner', f => { f.trail[0].instance_id = 'cscb_peer78' }],
-    ['duplicate click', f => { f.records.push(f.records[2]) }],
-    ['wrong click message', f => { f.records[2].message_ts = 'another' }],
-    ['wrong click token', f => { f.records[2].actions = f.records[4].actions }],
-    ['wrong click channel', f => { f.records[2].channel = 'C0PEER78' }],
-    ['peer click', f => { f.records[2].label = 'peer78' }],
-    ['undelivered decision', f => { f.after[0].delivery = 'not_confirmed' }],
-    ['deny', f => { f.after[0].decision = 'deny' }],
-    ['wrong decision token', f => { f.after[0].request_token = f.before[1].request_token }],
-    ['wrong native arguments', f => { f.native[0].arguments = '{}' }],
-    ['late click', f => { f.native[0].resultAt = 1106 }],
-    ['missing native call', f => { f.native.pop() }],
-    ['duplicate native call', f => { f.native.push(f.native[0]) }],
-  ]
-  test.each(bad)('rejects %s in completed evidence', (_name, mutate) => {
-    const f = toolTurn()
-    mutate(f)
+  test.each(['item', 'legacy'] as const)('nested %s starts close and order multiple invocations in one cell', mode => {
+    const f = promptFreeTurn(); nestedLifecycle(f, mode)
+    f.verify()
+    // Reordering only native begins must fail even if end order still fits.
+    const begins = f.raw.filter(r => r.value.payload.type === 'mcp_tool_call_begin')
+    const a = f.raw.indexOf(begins[1]), b = f.raw.indexOf(begins[2])
+    ;[f.raw[a], f.raw[b]] = [f.raw[b], f.raw[a]]
     refuse(f.verify)
   })
-  test('restore requires a new assignment to all', () => {
-    const f = toolTurn('restore')
-    f.before[0].tool_input = f.row.permission_requests[0].tool_input = toolTurn().before.at(-1).tool_input
-    refuse(() => f.click())
+  test('completed-item native start timestamps can order nested calls without persisted begins', () => {
+    const f = promptFreeTurn(); nestedLifecycle(f, 'item', false)
+    // Complete reaction before edit, retaining each native start timestamp.
+    const a = f.raw[2], b = f.raw[3]
+    a.at = 1330; a.value.payload.completed_at_ms = 1330
+    ;[f.raw[2], f.raw[3]] = [b, a]
+    f.verify()
+    // Equal native start stamps alone cannot order children in a shared cell.
+    a.value.payload.started_at_ms = b.value.payload.started_at_ms
+    refuse(f.verify, 'native-tool-result-invalid')
+  })
+  test.each(['item', 'legacy'] as const)('nested %s invocation order cannot be replaced by end order', mode => {
+    const f = promptFreeTurn(); nestedLifecycle(f, mode)
+    const begins = f.raw.filter(r => r.value.payload.type === 'mcp_tool_call_begin')
+    const ends = f.raw.filter(r => ['item_completed', 'mcp_tool_call_end'].includes(r.value.payload.type))
+    const schedule = () => {
+      begins.forEach((r, i) => { r.at = 1100 + i * 10 })
+      ends.forEach((r, i) => {
+        r.at = 1500 + i * 10
+        if (mode === 'item') {
+          r.value.payload.started_at_ms = begins.find(b => b.value.payload.call_id === r.value.payload.item.id)!.at
+          r.value.payload.completed_at_ms = r.at
+        }
+      })
+      f.raw.splice(1, f.raw.length - 2, ...begins, ...ends)
+    }
+    schedule(); f.verify()
+    ;[begins[1], begins[2]] = [begins[2], begins[1]]
+    schedule()
+    refuse(f.verify, 'native-tool-result-invalid')
+  })
+  test('distinct observed begins resolve equal native millisecond start stamps', () => {
+    const f = promptFreeTurn(); nestedLifecycle(f)
+    for (const row of f.raw) if (row.value.payload.type === 'item_completed') row.value.payload.started_at_ms = 1090
+    f.verify()
+  })
+  test('a direct legacy begin may precede its persisted request', () => {
+    const rows = replyRows('direct'), end = rows[1].payload
+    rows[1].payload = { type: 'mcp_tool_call_end', turn_id: 'turn-1', call_id: end.item.id,
+      invocation: { server: end.item.server, tool: end.item.tool, arguments: end.item.arguments }, result: { Ok: end.item.result } }
+    rows.unshift({ type: 'event_msg', timestamp: 1039, payload: { ...rows[1].payload, type: 'mcp_tool_call_begin', result: undefined } })
+    expect(verifyNativeTools(rows.map(value => ({ at: value.timestamp, value })), 1030, 1070,
+      ['reply'], { session, turn: 'turn-1', exact: true })).toHaveLength(1)
+  })
+  const lifecycleDamage: [string, (f: ReturnType<typeof promptFreeTurn>) => void][] = [
+    ['duplicate begin', f => { f.raw.splice(2, 0, structuredClone(f.raw[1])) }],
+    ['missing end', f => { f.raw.splice(2, 1) }],
+    ['duplicate end', f => { f.raw.splice(3, 0, structuredClone(f.raw[2])) }],
+    ['begin operation mismatch', f => { f.raw[1].value.payload.invocation.tool = 'react' }],
+    ['begin arguments mismatch', f => { f.raw[1].value.payload.invocation.arguments = {} }],
+    ['foreign begin server', f => { f.raw[1].value.payload.invocation.server = 'peer' }],
+    ['foreign begin session', f => { (f.raw[1].value.payload as any).thread_id = 'peer' }],
+    ['foreign begin turn', f => { f.raw[1].value.payload.turn_id = 'peer' }],
+    ['nonfinite begin', f => { f.raw[1].at = NaN }],
+    ['begin outside time window', f => { f.raw[1].at = 999 }],
+    ['begin after end', f => { const begin = f.raw.splice(1, 1)[0]; f.raw.splice(2, 0, begin) }],
+    ['begin outside enclosing cell', f => { const begin = f.raw.splice(1, 1)[0]; f.raw.unshift(begin) }],
+    ['unrecognized lifecycle event', f => { f.raw[1].value.payload.type = 'mcp_tool_call_unknown' }],
+    ['begin with unsupported envelope', f => { f.raw[1].value.type = 'response_item' }],
+    ['end with unsupported envelope', f => { f.raw[2].value.type = 'response_item' }],
+    ['unsupported MCP item event', f => { unsupportedNativeItem(f, 'event_msg') }],
+    ['unsupported MCP item envelope', f => { unsupportedNativeItem(f, 'unknown_envelope') }],
+    ['unsupported item-start variant', f => {
+      const end = f.raw[2].value.payload
+      f.raw[1].value.payload = { type: 'item_started', thread_id: session, turn_id: 'turn-1', item: end.item }
+    }],
+    ['foreign enclosing request owner', f => { (f.raw[0].value.payload as any).turn_id = 'peer' }],
+    ['foreign enclosing output session', f => { (f.raw.at(-1)!.value.payload as any).thread_id = 'peer' }],
+    ['failed enclosing output', f => { (f.raw.at(-1)!.value.payload as any).success = false }],
+    ['wrong enclosing output kind', f => { f.raw.at(-1)!.value.payload.type = 'function_call_output' }],
+    ['missing enclosing output', f => { f.raw.pop() }],
+    ['extra closed empty cell', f => {
+      const request = structuredClone(f.raw[0]), output = structuredClone(f.raw.at(-1)!)
+      request.value.payload.call_id = output.value.payload.call_id = 'empty-cell'
+      request.at = 1791; output.at = 1792
+      f.raw.push(request, output)
+    }],
+    ['incomplete native timing', f => { delete (f.raw[2].value.payload as any).completed_at_ms }],
+    ['native start outside cell', f => { (f.raw[2].value.payload as any).started_at_ms = 1070 }],
+    ['native completion outside event', f => { (f.raw[2].value.payload as any).completed_at_ms = 1800 }],
+    ['begin outside native timing', f => { f.raw[1].at = 1130 }],
+    ['unproven legacy nested start order', f => {
+      const rows = f.raw.filter(r => r.value.payload.type !== 'mcp_tool_call_begin')
+      for (const row of rows) if (row.value.payload.type === 'item_completed') {
+        const call = row.value.payload.item
+        row.value.payload = { type: 'mcp_tool_call_end', turn_id: 'turn-1', call_id: call.id,
+          invocation: { server: call.server, tool: call.tool, arguments: call.arguments }, result: { Ok: call.result } }
+      }
+      f.raw.splice(0, f.raw.length, ...rows)
+    }],
+  ]
+  test.each(lifecycleDamage)('native lifecycle rejects %s', (_name, change) => {
+    const f = promptFreeTurn(); nestedLifecycle(f); change(f); refuse(f.verify)
+  })
+  test.each(['exercise', 'restore', 'upload', 'download'] as const)('%s completes with exact calls and zero permission populations', phase => {
+    const f = promptFreeTurn(phase)
+    f.verify()
+    expect(f.decode().map(c => c.name)).toEqual(phase === 'exercise'
+      ? ['reply', 'edit_message', 'react', 'fetch_messages', 'set_channel_delivery', 'reply']
+      : phase === 'restore' ? ['set_channel_delivery', 'reply'] : phase === 'download' ? ['download_attachment', 'reply'] : ['reply'])
+    verifyOutputPopulation(f.turn.records, phase === 'exercise' ? [{ method: 'chat.postMessage', label: 'codex78',
+      channel: f.turn.item.channel, thread: null, text: 'TOOLS78-FIRST', since: 1000, until: 2000 }] : [])
+    assertNoLeak(f.decode())
+  })
+  test.each(botProof.BOT_SLACK_TOOLS.flatMap(name => ['request', 'unproven', 'prompt', 'click', 'hook', 'decision'].map(kind => [name, kind])))
+   ('rejects unexpected %s %s in the full permission population', (name, kind) => {
+      const f = promptFreeTurn()
+      const request = { ...f.rejected.before[0], tool_name: 'mcp__slack_channel_router__' + name }
+      if (kind === 'request') f.row.permission_requests.push(request)
+      if (kind === 'unproven') f.row.unproven_requests.push(request)
+      if (kind === 'prompt') f.turn.records.push({ ...f.rejected.records[1], text: request.tool_name,
+        blocks: buildPermissionBlocks(request.tool_name, {}, instance, request.request_token) })
+      if (kind === 'click') f.turn.records.push({ ...f.rejected.records[2], tool_name: request.tool_name })
+      if (kind === 'hook') f.trail.push(Object.assign({ ...f.trail[0], event_name: 'PermissionRequest' }, { tool_name: request.tool_name }))
+      if (kind === 'decision') f.trail.push(Object.assign({ ...f.trail[0], event: 'ad.decide.called' }, { tool_name: request.tool_name }))
+      refuse(f.verify, 'tool-permission-count-invalid')
+    })
+  test('unrelated or stale completion evidence cannot replace the own Stop trail', () => {
+    const f = promptFreeTurn()
+    f.trail[0].instance_id = 'cscb_peer78'
+    refuse(f.verify, 'ad-completion-trail-missing')
+    f.trail[0].instance_id = instance; f.trail[0].ts = new Date(900).toISOString()
+    refuse(f.verify, 'ad-completion-trail-missing')
+  })
+  const mutations: [string, (f: ReturnType<typeof promptFreeTurn>) => void][] = [
+    ['missing call', f => { f.raw.splice(3, 3) }],
+    ['extra call', f => { const rows = structuredClone(f.raw.slice(3, 6)); for (const r of rows) {
+      if (r.value.payload.call_id) r.value.payload.call_id += '-extra'
+      if (r.value.payload.item) r.value.payload.item.id += '-extra'
+    } f.raw.splice(6, 0, ...rows) }],
+    ['wrong order', f => { const a = f.raw.splice(3, 3); f.raw.splice(6, 0, ...a) }],
+    ['wrong owner turn', f => { f.raw[4].value.payload.turn_id = 'foreign' }],
+    ['wrong native session', f => { f.raw[4].value.payload.thread_id = 'foreign' }],
+    ['wrong server', f => { f.raw[4].value.payload.item!.server = 'foreign' }],
+    ['failed native result', f => { f.raw[4].value.payload.item!.status = 'failed' }],
+    ['missing MCP result', f => { delete (f.raw[4].value.payload.item as any).result }],
+    ['error content', f => { (f.raw[4].value.payload.item!.result as any).isError = true }],
+    ['missing outer output', f => { f.raw.splice(5, 1) }],
+    ['request/result argument mismatch', f => { f.raw[3].value.payload.arguments = '{}' }],
+    ['wrong edit destination', f => { f.changeArgs(1, a => { a.chat_id = 'C0PEER78' }) }],
+    ['wrong edit target', f => { f.changeArgs(1, a => { a.message_id = f.turn.item.ts }) }],
+    ['wrong edit text', f => { f.changeArgs(1, a => { a.text = 'changed' }) }],
+    ['extra argument', f => { f.changeArgs(1, a => { a.extra = true }) }],
+    ['wrong reaction target', f => { f.changeArgs(2, a => { a.message_id = 'foreign' }) }],
+    ['wrong reaction emoji', f => { f.changeArgs(2, a => { a.emoji = 'other' }) }],
+    ['wrong history target', f => { f.changeArgs(3, a => { a.channel = 'C0PEER78' }) }],
+    ['unrequested history thread', f => { f.changeArgs(3, a => { a.thread_ts = f.turn.item.ts }) }],
+    ['wrong assignment', f => { f.changeArgs(4, a => { a.delivery = 'all' }) }],
+    ['missing assignment intent', f => { f.changeArgs(4, a => { delete a.intent }) }],
+    ['empty assignment id', f => { f.changeArgs(4, a => { a.attempt_id = ' ' }) }],
+    ['unrequested MCP call', f => { const r = structuredClone(f.raw[4]); r.value.payload.item!.tool = 'download_attachment'; f.raw.splice(5, 0, r) }],
+    ['unfinished extra router request', f => { const r = structuredClone(f.raw[3]); r.value.payload.call_id += '-extra'; r.value.payload.name = 'download_attachment'; f.raw.push(r) }],
+    ['extra foreign request', f => { const r = structuredClone(f.raw[3]); r.value.payload.call_id += '-foreign'; r.value.payload.namespace = 'foreign'; f.raw.push(r) }],
+    ['orphan output', f => { const r = structuredClone(f.raw[5]); r.value.payload.call_id += '-orphan'; f.raw.push(r) }],
+  ]
+  test.each(mutations)('rejects %s despite zero approval evidence', (_name, change) => {
+    const f = promptFreeTurn(); change(f); refuse(f.verify)
+  })
+  test.each(['restore', 'download'] as const)('%s requires its own exact operation arguments', phase => {
+    const f = promptFreeTurn(phase)
+    f.changeArgs(0, a => { if (phase === 'restore') a.delivery = 'mentions'; else a.message_id = f.turn.item.ts })
+    refuse(f.verify, 'native-tool-result-invalid')
+  })
+
+  test.each((['tools', 'upload', 'files'] as const).flatMap(command =>
+    ['none', 'request', 'unproven', 'prompt', 'click', 'hook', 'decision', 'wrong-operation', 'wrong-arguments', 'missing-output', 'no-completion',
+      'unfinished-nested-begin', 'unsupported-mcp-item-event', 'unsupported-mcp-item-envelope',
+      ...(command === 'tools' ? ['wrong-invocation-order', 'valid-invocation-order'] : [])]
+      .map(damage => [command, damage] as const)))('the actual %s observer connects zero-permission and complete-native checks: %s', async (command, damage) => {
+    const phase = command === 'tools' ? 'exercise' : command === 'files' ? 'download' : 'upload'
+    const source = observationBranch(command === 'tools' ? 'tools' : 'upload', command === 'tools' ? 'upload' : 'download-unavailable')
+      .replace(/await import\(['"]\.\/codex-bot-file-host\.ts['"]\)/, 'await fileHost()')
+    const f = promptFreeTurn(phase), complete = { seq: 1, session, turn: 'turn-1', receiptAt: 1000, at: 2000 }
+    const item = { ...f.turn.item, seq: 1 }
+    if (phase === 'exercise') {
+      f.turn.records[0].ts = new Date(1110).toISOString()
+      f.turn.records.push(
+        { event: 'api', method: 'chat.update', label: 'codex78', answer: 'ok', channel: item.channel,
+          message_ts: f.turn.records[0].response_ts, text: 'TOOLS78-EDITED', ts: new Date(1210).toISOString() },
+        { event: 'api', method: 'reactions.add', label: 'codex78', answer: 'ok', channel: item.channel,
+          name: 'white_check_mark', timestamp: item.ts, ts: new Date(1310).toISOString() },
+        { event: 'api', method: 'conversations.history', label: 'codex78', answer: 'ok', channel: item.channel, ts: new Date(1410).toISOString() },
+      )
+      f.raw[10].value.payload.item!.result = { content: [{ type: 'text', text: JSON.stringify([
+        { ts: f.turn.records[0].response_ts, text: 'TOOLS78-FIRST' },
+      ]) }] }
+    }
+    if (damage === 'request') f.row.permission_requests.push(f.rejected.before[0] ?? {})
+    if (damage === 'unproven') f.row.unproven_requests.push({})
+    if (damage === 'prompt') f.turn.records.push({ event: 'api', method: 'chat.postMessage', ts: new Date(1500).toISOString(), blocks: [{ elements: [{}] }] })
+    if (damage === 'click') f.turn.records.push({ event: 'push', event_type: 'block_actions', ts: new Date(1500).toISOString() })
+    if (damage === 'hook') f.trail.push({ ...f.trail[0], event_name: 'PermissionRequest' })
+    if (damage === 'decision') f.trail.push({ ...f.trail[0], event: 'ad.decide.called' })
+    if (damage === 'wrong-operation') f.raw[1].value.payload.item!.tool = 'fetch_messages'
+    if (damage === 'wrong-arguments') {
+      if (phase === 'upload') f.raw[1].value.payload.item!.arguments = {}
+      else f.changeArgs(phase === 'exercise' ? 1 : 0, a => { a.chat_id = 'C0PEER78' })
+    }
+    if (damage === 'missing-output') f.raw.pop()
+    if (damage === 'unfinished-nested-begin') extraNestedBegin(f)
+    if (damage === 'unsupported-mcp-item-event' || damage === 'unsupported-mcp-item-envelope') {
+      nestedLifecycle(f)
+      unsupportedNativeItem(f, damage === 'unsupported-mcp-item-event' ? 'event_msg' : 'unknown_envelope')
+    }
+    if (damage === 'wrong-invocation-order' || damage === 'valid-invocation-order') directLifecycle(f, damage === 'wrong-invocation-order')
+    let terminal = false
+    const context = {
+      proof: botProof, command, args: [item.ts, phase === 'exercise' ? 'exercise' : f.turn.attachmentTs],
+      observe: async () => ({ journal: [], bindings: [], result: { completions: damage === 'no-completion' ? [] : [complete] },
+        value: { state: 'waiting', ...f.row } }), target: () => item, slack: () => f.turn.records, ownNative: () => f.raw,
+      lines: (path: string) => path.endsWith('ad-trail.jsonl') ? f.trail : [], join, paths: { home: '/private' }, key: 'codex78',
+      expectReply() { terminal = true }, expectOutput() { terminal = true }, dir: '/private', state: '/private/state', Buffer,
+      fileHost: async () => ({ FILE_BYTES: 'synthetic fixture', digest: () => 'synthetic-digest',
+        verifyUpload: () => { terminal = true; return { file_ids: ['F78'] } }, verifyDownload: () => { terminal = true } }),
+      json: () => ({ path: '/fixture' }), existsSync: () => true,
+      readdirSync: () => [{ isDirectory: () => false, name: 'fixture' }], read: () => Buffer.from('synthetic fixture'),
+    }
+    const run = () => new Function(...Object.keys(context), `return (async()=>{${source}})()`)(...Object.values(context))
+    if (damage === 'none' || damage === 'valid-invocation-order') { await run(); expect(terminal).toBe(true) }
+    else {
+      if (damage.startsWith('unsupported-mcp-item-')) await expectRejectionToThrow(run(), 'native-tool-result-invalid')
+      else await expectRejectionToThrow(run())
+      expect(terminal).toBe(false)
+    }
   })
 })
 
@@ -1863,104 +2009,48 @@ bot_delivery "$2"
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
-test.each(['pass', 'request-refused', 'click-failed'])('tools scenario makes one acknowledged click per open request: %s', mode => {
-  const root = mkdtempSync(join(tmpdir(), 'cscb-bot-allow-'))
+test.each(['pass', 'exercise-failed', 'restore-failed'])('tools scenario preserves prompt-free operations and restoration: %s', mode => {
+  const root = mkdtempSync(join(tmpdir(), 'cscb-bot-tools-'))
   try {
     const child = spawnSync('bash', ['-c', `set -euo pipefail
-${scenarioFunction('bot_submit_click')}
-${scenarioFunction('bot_tool_turn')}
-${scenarioFunction('bot_tools_body')}
-${scenarioFunction('bot_tools')}
-SCENARIO_ROOT="$HOME" SCENARIO_SLACK_STUB_URL=http://stub BOT_CHANNEL=C0CODEX78 BOT_TS=0
+${['bot_tool_turn', 'bot_tools_body', 'bot_tools'].map(scenarioFunction).join('\n')}
+BOT_CHANNEL=C0CODEX78 BOT_TS=0
 bot_push() { BOT_TS=$((BOT_TS+1)); }
-bot_wait() { echo "$*"; if [[ "$1" == tool-open && "${mode}" == request-refused ]]; then return 17; fi; }
-bot_assert() { echo "$*"; }
+bot_wait() { echo "$*"; }
+bot_assert() { echo "$*"; if [[ "$1" == tools && "$3" == "${mode === 'exercise-failed' ? 'exercise' : mode === 'restore-failed' ? 'restore' : 'none'}" ]]; then return 17; fi; }
 bot_turn() { echo "$2"; }
-bot_apply() { [[ "$1" == '.personas[0].channels[0].delivery="all"' ]]; }
+bot_apply() { [[ "$1" == '.personas[0].channels[0].delivery="all"' ]]; echo restored-by-config; }
+bot_submit_click() { exit 99; }
 sleep() { :; }
-curl() {
-    [[ "$*" == *"--data-binary @$HOME/bot-tool-click.json http://stub/_push" ]] || exit 7
-    echo clicked >&2
-    if [[ "${mode}" == click-failed ]]; then return 18; fi
-    echo sent
-}
-jq() { read -r id; echo "$id"; }
-slack_wait_one_ack() { echo "ack $1"; }
 bot_tools
 `], { env: hostSafeChildEnv(root, { tools: ['bash'] }), encoding: 'utf8', timeout: 3000 })
     assertNoLeak({ stdout: child.stdout, stderr: child.stderr })
-    expect(child.status).toBe(mode === 'pass' ? 0 : mode === 'request-refused' ? 17 : 18)
-    expect(child.stderr).toBe('clicked\n'.repeat(mode === 'pass' ? 5 : mode === 'request-refused' ? 0 : 1))
+    expect(child.status).toBe(mode === 'pass' ? 0 : 17)
+    expect(child.stderr).toBe('')
     expect(child.stdout.trim().split('\n')).toEqual(mode === 'pass' ? [
-      'ready', ...[0, 1, 2, 3].flatMap(i => [`tool-open 1 exercise ${i}`, 'ack sent']),
-      'reply 1 TOOLS78-DONE', 'tools 1 exercise', 'routing', 'ready', 'tool-open 3 restore 0', 'ack sent',
+      'ready', 'reply 1 TOOLS78-DONE', 'tools 1 exercise', 'routing', 'ready',
       'reply 3 RESTORED78', 'tools 3 restore', 'ROUTING78-RESTORED', 'routing',
-    ] : ['ready', 'tool-open 1 exercise 0'])
+    ] : ['ready', 'reply 1 TOOLS78-DONE', 'tools 1 exercise', ...(mode === 'restore-failed' ? ['routing', 'ready', 'reply 3 RESTORED78', 'tools 3 restore'] : []), 'restored-by-config'])
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
-// Replay the observer's actions, exact click payload and recorded failure
-// through the real file-turn poll and submit path with an inert Slack endpoint.
-function checkUnexpectedUpload(root: string, actions: string[], click: unknown, reason: string) {
-  writeFileSync(join(root, 'bot-tool-click.json'), JSON.stringify(click), { mode: 0o600 })
-  const child = spawnSync('bash', ['-c', `set -euo pipefail
-${['bot_file_turn', 'bot_file_progress', 'bot_submit_click'].map(scenarioFunction).join('\n')}
-SCENARIO_ROOT="$HOME" SCENARIO_SLACK_STUB_URL=http://stub BOT_CHANNEL=C0CODEX78
-actions=("$@")
-bot_wait() { [[ "$1" == ready ]]; }
-bot_push() { BOT_TS=1700000000.000001; }
-bot_poll() { shift 2; for i in 1 2 3; do if "$@"; then return; fi; done; exit 17; }
-bot_assert() {
-    case "$1" in
-        tool-open) echo "\${actions[$4]}" ;;
-        upload) [[ "$3" == 1 ]] || exit 19; echo "$(< "$HOME/bot-reasons-files.log")" >&2; return 1 ;;
-        *) exit 20 ;;
-    esac
-}
-curl() {
-    [[ "$*" == *"--data-binary @$HOME/bot-tool-click.json http://stub/_push" ]] || exit 21
-    echo "$(< "$HOME/bot-tool-click.json")" >&2
-    echo sent
-}
-jq() { read -r id; echo "$id"; }
-slack_wait_one_ack() { echo "ack $1"; }
-bot_file_turn upload fixture UPLOAD78-DONE
-`, 'files', ...actions], { env: hostSafeChildEnv(root, { tools: ['bash'] }), encoding: 'utf8', timeout: 3000 })
-  assertNoLeak({ stdout: child.stdout, stderr: child.stderr })
-  expect(child.status).toBe(1)
-  expect(child.stdout).toBe('ack sent\n')
-  expect(child.stderr).toBe(JSON.stringify(click) + '\n' + reason + '\n')
-}
-
-test.each(['normal', 'extra', 'lost-ack', 'no-transport'])('files scenario services both turns without replaying a click: %s', mode => {
+test.each(['normal', 'upload-failed', 'download-failed', 'no-transport'])('files scenario checks both prompt-free turns independently: %s', mode => {
   const root = mkdtempSync(join(tmpdir(), 'cscb-file-turn-'))
   try {
     const child = spawnSync('bash', ['-c', `set -euo pipefail
-${['bot_files', 'bot_upload', 'bot_download', 'bot_file_turn', 'bot_file_progress'].map(scenarioFunction).join('\n')}
+${['bot_files', 'bot_upload', 'bot_download', 'bot_file_turn'].map(scenarioFunction).join('\n')}
 BOT_DIR="$HOME" SCENARIO_ROOT="$HOME" BOT_FILES_READY=${mode === 'no-transport' ? 0 : 1} BOT_CHANNEL=C0CODEX78
-fail() { echo "FAIL: $*" >&2; exit 1; }
 scenario_ts() { echo 1.000001; }
 jq() { echo /fixture; }
 mv() { :; }
-bot_wait() { [[ "$1" == ready ]]; }
+bot_wait() { if [[ "$1" == reply ]]; then echo "$3"; fi; }
 bot_push() { BOT_TS=2.000001; }
-bot_poll() { shift 2; for i in 1 2 3 4; do if "$@"; then return; fi; done; exit 17; }
-bot_submit_click() {
-    [[ "$1" == "$HOME/bot-tool-click.json" ]] || exit 19
-    echo click
-    if [[ "${mode}" == lost-ack ]]; then return 18; fi
-}
+bot_submit_click() { exit 99; }
 bot_assert() {
     case "$1" in
-        tool-open)
-            if [[ "$3" == download && "$4" == 0 ]]; then echo click
-            elif [[ "$3" == upload && "${mode}" == extra ]]; then
-                if [[ "$4" == 0 ]]; then echo click; else echo unexpected; fi
-            else echo reply; fi ;;
-        reply) echo "$3" ;;
-        upload) echo "upload $3"; [[ "${mode}" != extra ]] ;;
+        upload) echo upload; [[ "${mode}" != upload-failed ]] ;;
         download-unavailable) echo unavailable; return 1 ;;
-        files) echo "download $3 $4"; [[ "$3" == 1 && "$4" == 1.000001 ]] ;;
+        files) echo "download $3"; [[ "$3" == 1.000001 && "${mode}" != download-failed ]] ;;
         *) exit 21 ;;
     esac
 }
@@ -1969,10 +2059,9 @@ bot_files
     assertNoLeak({ stdout: child.stdout, stderr: child.stderr })
     expect(child.status).toBe(mode === 'normal' ? 0 : 1)
     expect(child.stderr).toBe('')
-    const upload = mode === 'extra' ? ['click', 'upload 1'] : ['UPLOAD78-DONE', 'upload 0']
-    const download = mode === 'no-transport' ? ['unavailable'] : mode === 'lost-ack' ? ['click'] : ['click', 'FILES78-DONE', 'download 1 1.000001']
-    expect(child.stdout.trim().split('\n')).toEqual([...upload, ...download,
-      `recorded: codex-bot files upload_exit=${mode === 'extra' ? 1 : 0} download_exit=${mode === 'no-transport' ? 1 : mode === 'lost-ack' ? 18 : 0}`])
+    expect(child.stdout.trim().split('\n')).toEqual(['UPLOAD78-DONE', 'upload',
+      ...(mode === 'no-transport' ? ['unavailable'] : ['FILES78-DONE', 'download 1.000001']),
+      `recorded: codex-bot files upload_exit=${mode === 'upload-failed' ? 1 : 0} download_exit=${mode === 'no-transport' || mode === 'download-failed' ? 1 : 0}`])
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 

@@ -360,7 +360,7 @@ describe('Agent Delivery floor comparison and messages', () => {
     expect(pinned).not.toBeNull()
     expect(pinned!.version).toBe(dependency)
     expect(pinned!.build).toEqual([])
-    expect(pinned!.prerelease).toEqual(['rc', 3])
+    expect(pinned!.prerelease).toEqual([])
     const core = `${pinned!.major}.${pinned!.minor}.${pinned!.patch}`
     for (const candidate of [dependency, `${core}-rc.2`]) {
       expect(adVersionGate.meetsPhase1Floor(candidate)).toBe(true)

@@ -1,8 +1,8 @@
 # agent-director
 
-CSCB requires agent-director CLI 0.20.0 or later (0.20.0-rc.N included) for server start and Bot Launches, even with only Claude Bots, and bundles `agent-director@0.22.0-rc.3`. This CSCB release and agent-director 0.22.0-rc.3 install together as described in [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery). The published Resume From Release candidate from npm `next` supplies readiness for the Supported Codex Version.
+CSCB requires agent-director CLI 0.20.0 or later (0.20.0-rc.N included) for server start and Bot Launches, even with only Claude Bots. The agent-director version in [README Prerequisites](../README.md#prerequisites) matches the bundled client and installs together with this CSCB release: [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery). The published stable Resume From Release supplies readiness for the Supported Codex Version.
 
-Resume From requires feature version `0.22.0`. Its version check reads this candidate as `0.22.0`.
+Resume From requires feature version `0.22.0`; the published stable release meets it.
 
 Covered busy-send instances have additional compatibility limits below. Claude workers require Claude Code 2.1.280 or later.
 
@@ -63,11 +63,7 @@ The script checks the system-installed binary against the installed client's own
 
 - **Pass** — when the binary meets the client minimum and all three CSCB floors, the check exits 0 and reports its path and version. The `floor:` line gives the client minimum, while the server requires 0.20.0.
 - **Pass with a note** — a client-admitted 0.19.1 binary passes earlier floors but falls below Codex Bots, so exit 0 adds a note with the version/path, required 0.20.0 (release candidates included), server refusal and upgrade-then-start remedy. Earlier floors take precedence, with an Agent Delivery note for 0.18.8 and Phase 1 for `0.0.0-dev`. Follow [the coordinated installation](migration.md#upgrading-to-per-bot-agent-delivery) before starting.
-- **Fail.** The script writes one of the class labels below, with its message, to stderr and exits non-zero:
-  - `ad-system-install-not-found` — no agent-director on PATH or at the standard install path. The message retains ["The publishing host"](migration.md#the-publishing-host) under "Switching over to agent-director Phase 1"; that block now routes to the current joint procedure, including the fresh-host versus existing-launcher checks. The stderr also points at the install-cscb skill.
-  - `ad-system-install-too-old` — the binary is below the agent-director client's own minimum. The message names both versions, the binary path and the retained "Switching over to agent-director Phase 1" title. Follow its onward [current-install route](migration.md#upgrading-to-per-bot-agent-delivery); the stderr points at the skill.
-  - `ad-system-install-unreachable` — AD found the binary but could not invoke it, parse its version (`unparseable-version`) or complete another probe (`other`). The message gives `.reason` (`unknown` unless the reason is a short lowercase word) or the error’s name or type. The error points to install-cscb and names “Switching over to agent-director Phase 1” in docs/migration.md or, for another failure, may ask you to file a bug.
-  - `ad-version-floor-unreadable` — `dist/version-floor.json` is missing or malformed, or its `min_binary_version` is missing or is not a version. The message says to check the `agent-director` npm package installed with CSCB and names the docs/migration.md section "Switching over to agent-director Phase 1". The install-cscb skill cannot fix the package, so this case does NOT append the skill instructions block.
+- **Fail** — the check exits non-zero with a class label and message on stderr. See [Install-check failures](../skills/debug-slack-channel-bots/SKILL.md#install-check-failures) for diagnosis and remedies.
 
 The check never prompts, installs or fetches the skill, and neither it nor postinstall checks [CSCB's Bun minimum](../README.md#prerequisites). A pass with a note permits installation, but the server refuses that binary at start and stops if a runtime check finds it. See [Startup errors](troubleshooting.md#startup-errors) for floor refusals, which have separate labels.
 
@@ -75,7 +71,7 @@ The check never prompts, installs or fetches the skill, and neither it nor posti
 
 ## Installing the install-cscb skill
 
-If `bun run install-check` passes with a note, or it or the startup gate reports an `ad-system-install-*` failure, the `install-cscb` Claude skill walks through the same shared check. Missing/too-old installs reach [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery); each of the eight `ErrSystemInstallUnreachable.reason` values has its own read-only diagnosis. A missing binary in a bot launcher's HOME/PATH does not prove a fresh host; locate the existing store and workers first.
+The `install-cscb` Claude skill walks through the shared install check and points to the [coordinated installation](migration.md#upgrading-to-per-bot-agent-delivery). For a note or failure, follow [Install-check failures](../skills/debug-slack-channel-bots/SKILL.md#install-check-failures).
 
 `bun install` does not install the skill automatically. To install it manually, follow these steps.
 
@@ -97,11 +93,7 @@ If `bun run install-check` passes with a note, or it or the startup gate reports
    /install-cscb
    ```
 
-The skill names the current joint installation, [downgrade procedure](migration.md#downgrading-to-an-earlier-release) and bundled `agent-director@0.22.0-rc.3` client. It repeats `bun run install-check` and relays its notes exactly; it installs or upgrades nothing. Read the [Handoff Binding precautions](migration.md#rolling-back-with-a-handoff-binding) before downgrading.
-
-The Codex Bots note for 0.19.1, the Agent Delivery note for 0.18.8 and the Phase 1 note for `0.0.0-dev` are successful diagnostic checks. None permits server start. Unknown note text stays visible for diagnosis.
-
-For missing or too-old installs, the skill ends with the coordinated procedure and its stopped-caller and store precautions. Unreadable client-floor metadata requires checking the bundled npm package. Only `chmod +x` for `not-executable` repeats the check, while other unreachable reasons end with a diagnosis and installation pointer or bug report.
+The skill names the current joint installation, [downgrade procedure](migration.md#downgrading-to-an-earlier-release) and bundled client matching [README Prerequisites](../README.md#prerequisites). It repeats `bun run install-check` and relays its notes exactly; it installs or upgrades nothing. Read the [Handoff Binding precautions](migration.md#rolling-back-with-a-handoff-binding) before downgrading.
 
 The npm package includes `skills/install-cscb/SKILL.md` in its `files` array. After `bun install`, you can skip the GitHub download and copy `node_modules/claude-slack-channel-bots/skills/install-cscb/SKILL.md`.
 
@@ -170,26 +162,6 @@ At agent-director's defaults, `pause` sets the need: its 9 s plus 30 s is 39 s, 
 
 `[pause] timeout_seconds` sets the `pause` wait in the same file, defaulting to 30 s when the file, table or key is missing. Positive whole numbers up to 2^63 − 1 apply as given. For any other value, including a `pause` entry that isn’t a table, the server reports the problem and counts `pause` without its wait.
 
-**The startup warning.** Once per start, right after the server reads agent-director's settings and before any persona is brought up, the server writes one line to `server.log` when the setting is at or below the need:
+At startup, the server warns in `server.log` if the timeout is too short or its need is unknown. The server still starts and no value changes; later settings changes are checked at the next start. See [The call timeout](../skills/debug-slack-channel-bots/SKILL.md#the-call-timeout) for warning lines and remedies.
 
-```text
-[slack] agent-director settings: agent_director_call_timeout_ms is <value>, at or below its need of <need> ms (the <verb> ceiling plus the 15000 ms margin): a call can time out while its verb still acts; see the switch-over runbook in docs/migration.md, section "Switching over to agent-director Phase 1"
-```
-
-`<verb>` names the row whose ceiling sets the need: its verb, or `resume/spawn-with-reuse/plain-spawn` for the launch row those three share. When `[pause] timeout_seconds` holds a value that is not used, the line is this one instead, whatever the setting is:
-
-```text
-[slack] agent-director settings: agent_director_call_timeout_ms is <value>; its need is unknown: [pause] timeout_seconds holds <found>, a value that is not used, so pause's wait is not counted and the need without it is <need> ms; see the switch-over runbook in docs/migration.md, section "Switching over to agent-director Phase 1"
-```
-
-`<found>` is the number (for example `0`) or the kind of value, never the file's text. At agent-director's defaults, the default `60000` writes no line; a setting of `54000` writes the first line, naming `pause`.
-
-Either way the server still starts, and no value changes. The check runs only at start: a later change to `config.toml` is checked at the next start.
-
-To fix it, raise `agent_director_call_timeout_ms` in `config.json` above the need and confirm the change (see [Reload](reload.md#reload)). `stop --stop-bots` and `clean_restart` use the new value at once; the server uses it from its next start.
-
-For the second line, give `[pause] timeout_seconds` a positive whole number, or remove it for the 30 s default; the next start checks the setting against the need that gives.
-
-AD 0.12 keeps archived sessions in `prior_sessions` across same-agent reuse for inspection, while a fresh spawn uses a new current session. With no recorded tmux server or pane, AD can report an abandoned session unavailable until the starting-session bound and then refuse it as an own-id conflict. CSCB latches that conflict for human review and retries only through the existing own-id recheck policy.
-
-An unmessaged conversation created by same-agent reuse can report `transcript_status: rotated` with no current transcript but inspectable earlier sessions. Missing current-session paths then give `ErrJsonlMissing` because `ErrJsonlNeverWritten` requires both an empty current recorded path and empty visible prior history. CSCB diagnoses missing transcripts before reusing the row, reports uncertainty when evidence is insufficient, and never resumes an archived session as a fallback.
+For conversation-history recovery, see [Bots come back with no memory](../skills/debug-slack-channel-bots/SKILL.md#symptom-bots-come-back-with-no-memory-of-the-prior-conversation-after-a-reboot).

@@ -1307,7 +1307,7 @@ describe('d1 r2 v6 owner site and operation boundaries', () => {
     expect(schema.projectCodexFailureSnapshot(legacy).version).toBe(5)
     assertNoLeak([schema.codexOwnerOperation(token), schema.codexOwnerOperation(null)])
   })
-  test('v6 operation vocabulary matches the actual fixed CLI and owner calls', () => {
+  test('v6 operation vocabulary covers current CLI calls and the retired tool-open diagnostic', () => {
     const source = readFileSync(join(import.meta.dir, 'integration/fixtures/codex-bot-assertions.ts'), 'utf8')
     const names = new Set([
       ...[...source.matchAll(/(?:command|op) === '([a-z-]+)'/g)].map(match => match[1]),
@@ -1316,7 +1316,10 @@ describe('d1 r2 v6 owner site and operation boundaries', () => {
       'finish', 'abort', 'server-stopped', 'retain',
     ])
     const actual: string[] = [...schema.CODEX_OWNER_OPERATIONS]
-    expect(actual.sort()).toEqual([...names].sort())
+    // Keep archived v6 failures readable after removing the router Allow path.
+    // The retired diagnostic is never an executable CLI operation.
+    expect(names.has('tool-open')).toBe(false)
+    expect(actual.sort()).toEqual([...names, 'tool-open'].sort())
   })
   test.each([['snapshot', 5, 6], ['snapshot', 6, 5], ['probe', 5, 6], ['probe', 6, 5]] as const)(
     'v6 reader rejects mixing %s versions %s and %s', (kind, firstVersion, secondVersion) => {

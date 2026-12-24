@@ -59,7 +59,7 @@ silent_worker() {
 }
 wait_until 20 "the silent stub worker never started" silent_worker
 wait_membership_complete "${KEY}"
-ad_capture status --instance-id "${INSTANCE}"
+ad_capture_retry status --instance-id "${INSTANCE}"
 (( AD_RC == 0 )) || fail "cannot read silent worker status"
 jq -e '.state == "pending" and (.launch_started_at | type == "string" and length > 0)' "${AD_OUT}" > /dev/null \
     || fail "the silent worker reported in or has no launch"

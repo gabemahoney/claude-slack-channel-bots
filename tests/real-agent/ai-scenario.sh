@@ -193,7 +193,7 @@ else
     if [[ "${AI_CRITERION}" == 15 ]]; then
         printf '\nFor the x input return JSON {case:"AC15",messages:the number of messages received,body:the text received}.\n' >> "${REAL_WORK}/CLAUDE.md"
         printf '%s\n' 'Give a visible JSON response on every turn. If you cannot yet provide the requested read-back, respond with {"status":"received"} and finish that turn. Do not guess missing content. Use only input already received in this conversation; do not retrieve other data. Use no tool except `reply` to send your response. For body, transcribe the reassembled BODY verbatim, preserving every character and whitespace, including leading and trailing spaces. Apply only JSON string escaping; do not trim. On the final part, send the read-back JSON {case,messages,body} exactly once using `reply`; it must be the only case-labelled output in that turn. After the reply, end your turn with {"status":"sent"} only, without a `case` key; do not use a placeholder body.' >> "${REAL_WORK}/CLAUDE.md"
-        real_write_config '{"resume_enabled":false}'
+        real_write_config '{"resume_enabled":false,"test_tag_max_bytes":880}'
     fi
     if [[ "${AI_CRITERION}" == 91 ]]; then
         rm "${REAL_WORK}/CLAUDE.md"
@@ -205,7 +205,7 @@ else
         BODY="$(python3 - "${EXPECTED}/1.json" <<'AC15_BODY'
 import json,sys
 # Decision 20: fixed ASCII words/punctuation, with natural spaces at the
-# original byte boundaries. The seed/recipe/hashes stay in the private audit.
+# small-cap byte boundaries. The seed/recipe/hashes stay in the private audit.
 state=20261017
 words='amber birch cedar dawn elm fern grove harbor iris jade kelp lake maple nest oak pine quartz reed shore thyme umber vale willow yarrow zephyr acorn brook coral dune ember field garden hazel island juniper kite linen meadow nutmeg olive pebble robin sage tulip violet walnut azure blossom clover drift feather ginger honey ivory jasmine lilac moss orchard petal ripple sorrel'.split()
 separators=[' ', ' ', ' ', ', ', '. ', '; ', ': ', ' - ', '! ', '? ']
@@ -214,7 +214,7 @@ def pick(values):
  state=(1664525*state+1013904223)&0xffffffff
  return values[(state>>16)%len(values)]
 body=''
-for width in (1700,1700,1600):
+for width in (680,680,540):
  span=''
  while len(span)<width:
   token=pick(words)+pick(separators)

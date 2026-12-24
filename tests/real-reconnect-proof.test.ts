@@ -98,7 +98,7 @@ const prove = (calls: Call[], log: string[], hold: number | null = HOLD, after =
   assertReconnectProof(ITEM, calls, log, key, after, hold ?? undefined)
 const reason = (f: () => unknown) => { try { f() } catch (e) { return (e as Error).message } return 'accepted' }
 
-// Covered verb-output snapshots, also supported by the pinned 0.22.0-rc.3 client.
+// Covered verb-output snapshots, also supported by the pinned final client.
 // The published package has no src/internal/argv.ts; use these snapshots unless
 // a candidate source tree supplies the pure argv builder (never run the binary).
 const INSTANCE = 'cscb_' + KEY

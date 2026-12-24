@@ -87,7 +87,9 @@ approval_policy = "on-request"
 sandbox_mode = "workspace-write"
 ```
 
-CSCB leaves approval and sandbox policy to that configuration. `approval_policy = "never"` gives Codex no permission prompts, as `--dangerously-skip-permissions` does for Claude. Codex chooses which Slack tools need approval; `reply` is preapproved and never asks. Questions go through Slack `reply`; see [Codex setup and question controls](../skills/debug-slack-channel-bots/SKILL.md#codex-executable-and-sign-in).
+CSCB leaves approval and sandbox policy to that configuration. Fresh and reuse Codex launches preapprove `reply`, `react`, `edit_message`, `fetch_messages`, `download_attachment` and `set_channel_delivery`; CSCB still checks the persona's channel access. Claude's explicit launch grant covers only `reply`; prompt-free access to its other Slack tools depends on operator settings.
+
+Codex resume retains saved permissions, so existing conversations need a fresh Conversation to receive the current grants. `approval_policy = "never"` suppresses approval prompts; tools without a grant can still be denied. Questions go through Slack `reply`; see [Codex setup and question controls](../skills/debug-slack-channel-bots/SKILL.md#codex-executable-and-sign-in).
 
 ### Instruction edits and resume
 

@@ -896,7 +896,7 @@ when no CI input is set.
 
 ### The base image
 
-`docker/Dockerfile.test` uses `cscb-ci-base:v21` for the new native Codex install.
+`docker/Dockerfile.test` uses `cscb-ci-base:v23` for the new native Codex install.
 CI and real-agent tests require Codex CLI `0.179.0` exactly. CSCB supports
 `0.179.0` or later at runtime without checking the Codex version.
 

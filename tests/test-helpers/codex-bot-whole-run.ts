@@ -234,7 +234,6 @@ export async function replayCodexBotRun(mode: 'success' | 'leg-failure' | 'early
     if (command === 'tools' && mode === 'leg-failure' && args[1] === 'exercise') throw new Error('injected-leg-failure')
     if (command === 'row' || command === 'transition-mark') save(args[0]!, { shimLines: 0, state: 'waiting', state_changed_at: '2026-01-01T00:00:00Z' })
     if (command === 'switch-checkpoint') save('queued-' + args[0], { shimLines: 0 })
-    if (command === 'tool-open' && ['upload', 'download'].includes(args[1]!)) return 'reply'
     return ''
   }
   let queue = Promise.resolve()

@@ -58,6 +58,7 @@ fail() { printf '%s\\n' "$*" >&2; exit 1; }
 require_ci_image() { :; }
 ${declaration(scenario, 'require_scenario_home')}
 ${declaration(scenario, 'check_ad_runtime')}
+${declaration(scenario, 'ad_capture_retry')}
 ${source('lib/historical-ad.sh')}
 ${source('lib/joint-ad-rollback.sh')}
 server_pid() { if [[ "$MODE" == live-server ]]; then printf '42\\n'; fi; }
@@ -104,6 +105,7 @@ cmp "$SCENARIO_AD_ROOT/state.db" "$SCENARIO_ROOT/candidate-state"
 `, 'fixture', root, mode], { encoding: 'utf8', timeout: 3000,
         env: hostSafeChildEnv(home, { tools: ['jq', 'cp', 'cmp', 'mv', 'mkdir', 'chmod', 'sha256sum', 'python3', 'cat', 'touch', 'realpath'] }) })
       expect(result.error).toBeUndefined()
+      expect(result.stderr).not.toMatch(/command not found|unbound variable/)
       expect(result.status).toBe(mode === 'roundtrip' ? 0 : 1)
       expect(existsSync(join(root, 'old-started'))).toBe(['roundtrip', 'restore-live-server'].includes(mode))
       if (mode === 'roundtrip') {

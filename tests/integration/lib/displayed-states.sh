@@ -40,7 +40,7 @@ displayed_exit_checks() {
 displayed_worker_ready() {
     require_ci_image "displayed-state waiting observation"
     require_scenario_home "displayed-state waiting observation"
-    ad_capture get --instance-id "$1"
+    ad_capture_retry get --instance-id "$1"
     (( AD_RC == 0 )) || fail "cannot read the actual scenario row"
     jq -e '.state == "waiting" and (.session_id | length > 0) and (.jsonl_path | length > 0)' "${AD_OUT}" > /dev/null
 }

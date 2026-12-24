@@ -390,7 +390,7 @@ expect_ad_error() {
 # shows <state>.
 expect_row_state() {
     local step="$1" id="$2" want="$3" got
-    ad_capture get --instance-id "${id}"
+    ad_capture_retry get --instance-id "${id}"
     (( AD_RC == 0 )) || fail "${step}: harness get of ${id} exited ${AD_RC}: $(head -c 300 "${AD_ERR}")"
     got="$(jq -r '.state // empty' "${AD_OUT}")"
     [[ "${got}" == "${want}" ]] || fail "${step}: row ${id} is '${got}', not ${want}"
@@ -796,7 +796,7 @@ hold_row() {
         [[ "${argv[i]}" == --settings ]] && HELD_SETTINGS="${argv[i + 1]:-}"
     done
     [[ -n "${HELD_SETTINGS}" ]] || fail "${step}: ${id}'s worker was given no --settings"
-    ad_capture status --instance-id "${id}"
+    ad_capture_retry status --instance-id "${id}"
     (( AD_RC == 0 )) || fail "${step}: harness status of ${id} exited ${AD_RC}: $(head -c 300 "${AD_ERR}")"
     [[ "$(jq -r '.state // empty' "${AD_OUT}")" == pending ]] \
         || fail "${step}: ${id} reads '$(jq -r '.state // empty' "${AD_OUT}")', not pending"
@@ -1072,7 +1072,7 @@ leg_tmux_and_store() {
         sed 's/^/  | /' "${AD_OUT}" "${AD_ERR}" >&2
         fail "${step}: harness spawn exited ${AD_RC}"
     fi
-    ad_capture get --instance-id "${T0_ROW_ID}"
+    ad_capture_retry get --instance-id "${T0_ROW_ID}"
     (( AD_RC == 0 )) || fail "${step}: harness get exited ${AD_RC}: $(head -c 300 "${AD_ERR}")"
     row_socket="$(jq -r '.tmux_socket // empty' "${AD_OUT}")"
     [[ "${row_socket}" == "${TMUX_TMPDIR}"/* && -S "${row_socket}" ]] \
@@ -1096,7 +1096,7 @@ leg_tmux_and_store() {
     [[ "${store_id}" =~ ^[0-9a-f]{16}$ ]] || fail "${step}: ad_store_id printed '${store_id}'"
     T0_STORE_ID="${store_id}"
     ad_store_edit "UPDATE spawns SET labels = '{\"t0\":\"edited\"}' WHERE instance_id = '${T0_ROW_ID}'"
-    ad_capture get --instance-id "${T0_ROW_ID}"
+    ad_capture_retry get --instance-id "${T0_ROW_ID}"
     (( AD_RC == 0 )) || fail "${step}: harness get after the edit exited ${AD_RC}"
     got="$(jq -r '.labels.t0 // empty' "${AD_OUT}")"
     [[ "${got}" == edited ]] || fail "${step}: harness get after ad_store_edit shows label t0 '${got}', not edited"
@@ -1116,7 +1116,7 @@ leg_swap() {
 
 leg_reinstall() {
     local step="reinstall" store_id work worker_pid terminal_state
-    ad_capture get "${SCENARIO_AD_ID_FLAG}" "${T0_ROW_ID}"
+    ad_capture_retry get "${SCENARIO_AD_ID_FLAG}" "${T0_ROW_ID}"
     (( AD_RC == 0 )) || fail "${step}: cannot read the fixture before quiescence"
     work="$(jq -er '.cwd' "${AD_OUT}")"
     worker_pid="$("${SCENARIO_REAL_TMUX}" display-message -p -t "=${T0_SESSION}:" '#{pane_pid}')"
@@ -1758,7 +1758,8 @@ EOF
     # The stub opened its session once it reported in, and the server
     # registered it as the persona's.
     wait_for_log "${connected}" "${MCP_CONNECT_WAIT_S}" "${step}: the server never registered the stub's session as ${ref}'s"
-    ad_capture get --instance-id "${MCP_INSTANCE_ID}"
+    ad_capture_retry get --instance-id "${MCP_INSTANCE_ID}"
+    (( AD_RC == 0 )) || fail "${step}: cannot read the MCP worker's row"
     session="$(jq -r '.tmux_session_name // empty' "${AD_OUT}")"
     [[ -n "${session}" ]] || fail "${step}: row ${MCP_INSTANCE_ID} names no tmux session"
     stub_pid="$("${SCENARIO_REAL_TMUX}" display-message -p -t "${session}" '#{pane_pid}')" \
@@ -2776,7 +2777,7 @@ stop_no_launch_start_marked() {
         [.instance_id, .tmux_session_name, (.session_id // ""), .cwd, .labels] ==
         ($seed | [.instance_id, .tmux_session_name, (.session_id // ""), .cwd, .labels])
     ' <<< "${STORE_STATE_ROW}" > /dev/null || fail "${step}: passive mark belongs to another no-launch episode"
-    ad_capture get --instance-id "${NOLS_ID}"
+    ad_capture_retry get --instance-id "${NOLS_ID}"
     (( AD_RC == 0 )) || fail "${step}: the verifier get failed"
     row="$(cat "${AD_OUT}")"
     jq -e --arg id "${NOLS_ID}" --argjson seed "${NOLS_SEED_ROW}" '
@@ -2902,7 +2903,7 @@ leg_refire_grace() {
     trail_read times "${TRAIL_IGNORED_FOR}" --arg id "${REFIRE_ID}"
     (( ${#fired[@]} == ${#times[@]} )) \
         || fail "${step}: ${#fired[@]} SessionStart fired for ${REFIRE_ID}, but ${#times[@]} ignored: one was applied"
-    ad_capture status --instance-id "${REFIRE_ID}"
+    ad_capture_retry status --instance-id "${REFIRE_ID}"
     [[ "$(jq -r '.state // empty' "${AD_OUT}")" == pending && "$(jq -r '.launch_started_at // empty' "${AD_OUT}")" == "${REFIRE_LAUNCH}" ]] \
         || fail "${step}: ${REFIRE_ID} reads $(tr '\n' ' ' < "${AD_OUT}"), not pending with launch start ${REFIRE_LAUNCH}"
     [[ -z "$(stop_lines_for "${REFIRE_ID}")" ]] || fail "${step}: a stop line names ${REFIRE_ID}: the stop past G wrote one"
@@ -3727,7 +3728,7 @@ leg_operator_actions() {
             state: "pending", launch_started_at: $ls, launch_token: $t, ended_at: null, pid: null, proc_starttime: null,
             tmux_server_pid: null, tmux_server_started: null, tmux_server_starttime: null,
             pane_id: null, pane_pid: null, pane_starttime: null, row_version: $rv}')"
-    ad_capture status --instance-id "${T4_KILL_ID}"
+    ad_capture_retry status --instance-id "${T4_KILL_ID}"
     (( AD_RC == 0 )) && jq -e '.state == "pending" and (.launch_started_at | type == "string")' "${AD_OUT}" > /dev/null \
         || fail "${step}: a harness status read of ${T4_KILL_ID} answered $(tr '\n' ' ' < "${AD_OUT}")"
 
@@ -3917,7 +3918,7 @@ nested_expect_refused() {
 # Deliberate pre-0.12 argv: this assertion runs before and after migration.
 nested_expect_row() {
     local id="$1" session="$2" labels="$3" state="${4:-}" cwd="${5:-}"
-    ad_capture get "${SCENARIO_AD_ID_FLAG}" "${id}"
+    ad_capture_retry get "${SCENARIO_AD_ID_FLAG}" "${id}"
     (( AD_RC == 0 )) || fail "harness get of ${id} exited ${AD_RC}: $(head -c 300 "${AD_ERR}")"
     jq -e --arg s "${session}" --argjson l "${labels}" --arg id "${id}" --arg key "${SCENARIO_AD_ID_COLUMN}" --arg state "${state}" --arg cwd "${cwd}" '.[$key] == $id and .tmux_session_name == $s and .labels == $l and ($state == "" or .state == $state) and ($cwd == "" or .cwd == $cwd)' "${AD_OUT}" > /dev/null \
         || fail "row ${id} reads $(tr '\n' ' ' < "${AD_OUT}" | head -c 600), not session ${session} with labels ${labels}"

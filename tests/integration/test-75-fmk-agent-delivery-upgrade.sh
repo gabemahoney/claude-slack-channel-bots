@@ -122,7 +122,7 @@ t75_ready() {
 }
 t75_save_identity() {
     local key="$1"
-    ad_capture get --instance-id "${ID[${key}]}"
+    ad_capture_retry get --instance-id "${ID[${key}]}"
     (( AD_RC == 0 )) || fail 'cannot retain historical identity'
     cp -- "${AD_OUT}" "${EVIDENCE}/${key}.bridge-row.json"
     SID[${key}]="$(jq -er '.session_id|strings|select(length>0)' "${AD_OUT}")"
@@ -252,7 +252,7 @@ t75_candidate_ready() {
 t75_same_session() {
     local key="$1" coverage="$2"
     wait_until 150 "${key}: resumed service/coverage/MCP missing" t75_candidate_ready "${key}" "${coverage}"
-    ad_capture get --instance-id "${ID[${key}]}"
+    ad_capture_retry get --instance-id "${ID[${key}]}"
     if (( AD_RC != 0 )) || ! jq -e --arg sid "${SID[${key}]}" --arg transcript "${TRANSCRIPT[${key}]}" \
         '.session_id==$sid and .jsonl_path==$transcript' "${AD_OUT}" > /dev/null; then fail "${key}: Conversation changed"; fi
     cp -- "${AD_OUT}" "${EVIDENCE}/${key}.candidate-row.json"
@@ -292,7 +292,7 @@ t75_refused() {
     slack_stub_records api method=chat.postMessage | jq -es --argjson mark "${SLACK_FROM}" --arg class "${REFUSED_CLASS}" --arg ref "${REF}" '
       all(.[]; .seq <= $mark or (.channel!="C0T75CHARLIE" and ((.text//"")|contains($class) or contains($ref) or contains("agent_delivery")|not)))' \
         > /dev/null || fail 'refusal was posted to Slack'
-    t75_stopped charlie || fail 'refused Charlie historical row/process changed'
+    with_ad_read_retry t75_stopped charlie || fail 'refused Charlie historical row/process changed'
     [[ "$(t75_facts)" == "$(cat "${EVIDENCE}/stable-facts.json")" ]] || fail 'refusal changed identities, incarnations or choices'
 }
 t75_peers_kept() {
@@ -301,7 +301,7 @@ t75_peers_kept() {
     for key in alpha bravo; do
         [[ "$(t75_mcp "${key}")" == "${MCP[${key}]}" ]] || fail 'Charlie restoration changed peer MCP'
         [[ "$(slack_stub_record_count ws-open "label=${key}")" == 2 && "$(slack_stub_record_count ws-close "label=${key}")" == 1 ]] || fail 'Charlie restoration disturbed peer Slack'
-        ad_capture get --instance-id "${ID[${key}]}"
+        ad_capture_retry get --instance-id "${ID[${key}]}"
         if (( AD_RC != 0 )) || ! jq -e --arg sid "${SID[${key}]}" '.session_id==$sid and .state=="waiting"' "${AD_OUT}" > /dev/null; then fail 'peer Conversation changed'; fi
         [[ "$(cscb_ad_count_between "${RESTORE_FROM}" - resume "${ID[${key}]}")" == 0 &&
            "$(cscb_ad_count_between "${RESTORE_FROM}" - spawn "${ID[${key}]}")" == 0 ]] || fail 'Charlie restoration relaunched peer'
@@ -428,7 +428,7 @@ fi
 cp -- "${CLIENT_RECORD}" "${EVIDENCE}/candidate-release.json"
 entry candidate-agent "${SLACK_STATE_DIR}" "${EVIDENCE}" > "${EVIDENCE}/candidate-agent.json"
 [[ "$(t75_facts)" == "$(cat "${EVIDENCE}/stable-facts.json")" ]] || fail 'joint install changed stable authority facts'
-for key in alpha bravo charlie; do t75_stopped "${key}" || fail 'joint installation launched a Bot'; done
+for key in alpha bravo charlie; do with_ad_read_retry t75_stopped "${key}" || fail 'joint installation launched a Bot'; done
 REF="personas[2] $(persona_ref charlie)"
 REFUSED_CLASS="$(printed PERSONA_AGENT_REFUSED)"
 REFUSED_HEAD="$(printed personaAgentRefusedLogLine "${REF}")"; REFUSED_HEAD="${REFUSED_HEAD%"${REF}"}"

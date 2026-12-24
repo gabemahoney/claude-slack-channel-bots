@@ -3759,6 +3759,8 @@ describe('Codex executable inventory and import safety', () => {
         "import.meta.resolve('agent-director', join(pkg, 'src/agent-director-startup.ts'))",
         "'../integration/fixtures/transcript-receipts.ts'", "join(pkg, 'src/ad-version-gate.ts')",
         "join(pkg, 'src/ad-error-class.ts')", "join(pkg, 'src/agent-director-errors.ts')",
+        // AC15's cap comes from the pure packed wrapper, loaded after prepare().
+        "join(pkg, 'src/tag-wrapper.ts')",
         "'./codex-ai.ts'", "'./codex-gate.ts'", "'./codex-ai.ts'", "'./codex-gate.ts'"],
       'codex-bot-assertions.ts': ["'./codex-bot-records.ts'", "'../../real-agent/codex-guards.ts'", "'../../real-agent/bot-failure-evidence.ts'", "'../../real-agent/codex-guards.ts'", "'../../real-agent/bot-failure-evidence.ts'",
         "'../../real-agent/codex-failure-snapshot.ts'", "'../../real-agent/ai-failure-diagnostics.ts'",

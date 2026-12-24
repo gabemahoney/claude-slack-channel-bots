@@ -346,7 +346,7 @@ test.each(['owned', 'missing-recorded-start', 'conflicting-recorded-pane', 'wron
         : 'covered_regression_release_worker'
       const child = spawnSync('bash', ['-c', `set -euo pipefail
 require_ci_image() { :; }; require_scenario_home() { :; }; _scenario_tmux_check() { :; }; _scenario_check_instance_id() { :; }
-fail() { exit 7; }
+fail() { printf '%s' "$*" > "$HOME/failure"; exit 7; }
 COV_DIR="$HOME"; COV_WORK="$HOME/work"; COV_ID=cscb_owned; COV_SESSION=native-session; COV_NATIVE_SESSION=private-worker
 PANE=%7; OWNER='ad1 1234567890abcdef $3 cscb_owned abcdef1234567890'; PROCESS_OWNED=1; AD_FAIL=0
 ad_store_id() { printf abcdef1234567890; }
@@ -357,6 +357,7 @@ _scenario_tmux() {
   elif [[ "\${*: -1}" == @ad_owner ]]; then printf '%s' "$OWNER"
   else printf '1234567890abcdef %%7'; fi
 }
+${scenarioSource.match(/^ad_capture_retry\(\) \{[\s\S]*?^\}/m)![0]}
 ad_capture() { AD_RC="$AD_FAIL"; AD_OUT="$HOME/row.json"; }
 on_before_cleanup() { HOOK="$1"; }
 kill() { printf '%s %s\\n' "$1" "$2"; [[ "$1" != -STOP || '${mutation}' != stop-error ]]; }
@@ -371,6 +372,22 @@ ${after}`], { encoding: 'utf8', timeout: 3000,
       const stopped = ['owned', 'stop-error', 'assertion-error', 'row-read-error', 'row-changed-after-stop', 'start-changed-after-stop'].includes(mutation)
       expect(child.error).toBeUndefined(); expect(child.stderr).toBe('')
       expect(child.status).toBe(mutation === 'owned' ? 0 : 7)
+      const failure: Record<string, string> = {
+        'missing-recorded-start': 'baseline', 'conflicting-recorded-pane': 'baseline', 'wrong-recorded-session': 'baseline',
+        'foreign-pid': 'covered fixture row names a foreign process',
+        'changed-start': 'covered fixture worker/pane ownership is not verified',
+        'missing-identity': 'covered fixture has no established launch identity',
+        'changed-record': 'covered fixture launch identity changed before suspension',
+        unverified: 'covered fixture refuses to suspend an unverified worker',
+        conflicting: 'covered fixture refuses to suspend an unverified worker',
+        'wrong-session': 'covered fixture refuses to suspend an unverified worker',
+        'wrong-pane': 'covered fixture worker/pane ownership is not verified',
+        'foreign-owner': 'covered fixture worker/pane ownership is not verified',
+        'foreign-process': 'covered fixture worker/pane ownership is not verified',
+        'stop-error': 'covered fixture could not suspend its own worker', 'assertion-error': 'later-assertion',
+        'row-read-error': 'later-read', 'row-changed-after-stop': 'changed-row', 'start-changed-after-stop': 'changed-process',
+      }
+      if (mutation !== 'owned') expect(readFileSync(join(root, 'failure'), 'utf8')).toBe(failure[mutation]!)
       expect(child.stdout.trim().split('\n').filter(Boolean)).toEqual(!stopped ? []
         : mutation === 'start-changed-after-stop' ? ['-STOP 420'] : ['-STOP 420', '-CONT 420'])
     } finally { rmSync(root, { recursive: true, force: true }) }

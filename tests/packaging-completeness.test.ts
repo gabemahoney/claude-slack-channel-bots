@@ -1713,7 +1713,7 @@ const AD_PACKAGE = 'agent-director'
  *     file, link, tarball, git or URL source);
  *   - `no-range`: it is the bare version text — no range operator (`^`, `~`,
  *     `>=`, `=`), `v` prefix, wildcard, x-range, space or `||` alternation;
- *   - `no-pre-release`: no unapproved `-<pre-release>` suffix;
+ *   - `no-pre-release`: no `-<pre-release>` suffix;
  *   - `no-build-metadata`: no `+<build>` suffix;
  *   - `equals-client-pin`: the version is the approved client pin.
  */
@@ -1723,7 +1723,7 @@ type PinVerdict = { ok: true } | { ok: false; broken: PinRule }
 
 /**
  * pin check: whether `spec` is one exact version equal to the approved client pin,
- * with no range operator, unapproved prerelease suffix or build metadata; otherwise the
+ * with no range operator, prerelease suffix or build metadata; otherwise the
  * first {@link PinRule} it breaks.
  */
 function clientPinVerdict(spec: string): PinVerdict {
@@ -1733,7 +1733,7 @@ function clientPinVerdict(spec: string): PinVerdict {
   }
   const bare = parsed.build.length > 0 ? `${parsed.version}+${parsed.build.join('.')}` : parsed.version
   if (spec !== bare) return { ok: false, broken: 'no-range' }
-  if (parsed.prerelease.length > 0 && parsed.version !== CI_AD_CLIENT_VERSION) return { ok: false, broken: 'no-pre-release' }
+  if (parsed.prerelease.length > 0) return { ok: false, broken: 'no-pre-release' }
   if (parsed.build.length > 0) return { ok: false, broken: 'no-build-metadata' }
   if (parsed.version !== CI_AD_CLIENT_VERSION) return { ok: false, broken: 'equals-client-pin' }
   return { ok: true }

@@ -16,7 +16,7 @@ export async function retryAdRead<T>(
     if (clock.now() >= deadline) return expired()
     try { return await read() }
     catch (error) {
-      if (!['get', 'list', 'status'].includes(verb) || !isBusy(error) || attempt >= 5) throw error
+      if (!['get', 'get-many', 'list', 'status'].includes(verb) || !isBusy(error) || attempt >= 5) throw error
       await clock.sleep(Math.min(250, Math.max(0, deadline - clock.now())))
     }
   }
