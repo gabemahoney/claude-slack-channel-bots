@@ -8,11 +8,30 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ---
 
+## 0.20.0 (2026-12-24)
+
+- Final release of the 0.20.0 release-candidate series, with the same runtime behavior and agent-director client as 0.20.0-rc.5. See the detailed changes in [rc.1](#0200-rc1-2026-12-17), [rc.2](#0200-rc2-2026-12-17), [rc.3](#0200-rc3-2026-12-22) and [rc.5](#0200-rc5-2026-12-23).
+
+- **Breaking:** `reply` requires an explicit `reply_in` choice; CSCB requires Bun >=1.4.1. [Handoff Restart](docs/cli.md#handoff-restart) can continue another agent's Conversation and introduces version 2 `retired-keys.json`. Before downgrading to an earlier format, follow [Rolling back with a Handoff Binding](docs/migration.md#rolling-back-with-a-handoff-binding) and [Downgrading to an earlier release](docs/migration.md#downgrading-to-an-earlier-release).
+
+- Install this release with agent-director 0.22.0-rc.6, matching the bundled client and the tested release candidate. The 0.19.0 serving floor and 0.12.0 client install-check minimum are unchanged. Follow [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery).
+
+### Fixed
+
+- Corrected the client-upgrade history in the rc.5 and rc.3 notes: rc.5 follows client 0.22.0-rc.3; rc.3 follows client 0.21.1 (GitHub #44).
+
+### Waived for this release
+
+- Two during-build model checks of the CSCB handoff model did not finish: `handoff_continuity` (safety) and `handoff_work` (liveness), covering queued-message order and delivery across a handoff. Neither found a violation, but neither explored its whole graph. The User (Gabe) approved shipping with both rows open on 2026-12-21 at 23:49 PT. A p1 follow-up makes the model small enough to finish both.
+- Busy-store error wording: when agent-director's store is busy during the launch-home or Source read, Resume From returns a detail-free `ErrInternal` instead of a retryable error, and CSCB reports the handoff outcome as unknown. The refusal happens before any write, so rerun the handoff. The User (Gabe) waived this wording for the release on 2026-12-21 at 18:48 PT. A p2 agent-director Bug fixes it after this release.
+
+---
+
 ## 0.20.0-rc.5 (2026-12-23)
 
 - Durable acceptances arriving across event-loop turns while an earlier commit is in flight now share subsequent group commits, preserving queue order and durability (b.1uo).
 
-- The bundled agent-director client moves from 0.19.1 to the published `agent-director@0.22.0-rc.6` (GitHub release `v0.22.0-rc.6`), for Resume From Release, and this CSCB release now installs together with agent-director 0.22.0-rc.6: [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery) stages and runs the `v0.22.0-rc.6` installer. The 0.12.0 Phase 1 and 0.19.0 Agent Delivery serving floors are unchanged, so 0.19.0 stays the minimum for server start and Bot Launches. The new client keeps its 0.12.0 install-check minimum, as [switch-over step 7](docs/migration.md#step-7-install-the-new-cscb-without-starting-it) says.
+- The bundled agent-director client moves from 0.22.0-rc.3 to the published `agent-director@0.22.0-rc.6` (GitHub release `v0.22.0-rc.6`), for Resume From Release, and this CSCB release now installs together with agent-director 0.22.0-rc.6: [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery) stages and runs the `v0.22.0-rc.6` installer. The 0.12.0 Phase 1 and 0.19.0 Agent Delivery serving floors are unchanged, so 0.19.0 stays the minimum for server start and Bot Launches. The new client keeps its 0.12.0 install-check minimum, as [switch-over step 7](docs/migration.md#step-7-install-the-new-cscb-without-starting-it) says.
 
   Development only: the `/ci` base is now `cscb-ci-base:v20` with agent-director runtime 0.22.0-rc.6 (commit `fa63abac`), so each host rebuilds the base on its next `/ci`; see [the pinned-release check](docker/README.md#pinned-agent-director-release-check).
 
@@ -65,7 +84,7 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 - Release operators: the collab1 operator now records `unlaunched` until launch is attempted and gives fixed recovery reasons for failed uploads, orphan `collab1-upload/` directories and missing `collab1-state.json`. Preserve those attempts and use a new empty sibling output directory, then `merge --collab1-dir`, following the [scheduler lanes procedure](docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run). An uncertain `starting` attempt remains collection-only with `--resume`; a never-started refusal advises checking remote `launch.log` only if present before using the same sibling-directory recipe (b.qms).
 
-- The bundled agent-director client moves from 0.19.1 to the published `agent-director@0.22.0-rc.3` (GitHub release `v0.22.0-rc.3`), for Resume From Release, and this CSCB release now installs together with agent-director 0.22.0-rc.3: [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery) stages and runs the `v0.22.0-rc.3` installer. The 0.12.0 Phase 1 and 0.19.0 Agent Delivery serving floors are unchanged, so 0.19.0 stays the minimum for server start and Bot Launches. The new client keeps its 0.12.0 install-check minimum, as [switch-over step 7](docs/migration.md#step-7-install-the-new-cscb-without-starting-it) says.
+- The bundled agent-director client moves from 0.21.1 to the published `agent-director@0.22.0-rc.3` (GitHub release `v0.22.0-rc.3`), for Resume From Release, and this CSCB release now installs together with agent-director 0.22.0-rc.3: [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery) stages and runs the `v0.22.0-rc.3` installer. The 0.12.0 Phase 1 and 0.19.0 Agent Delivery serving floors are unchanged, so 0.19.0 stays the minimum for server start and Bot Launches. The new client keeps its 0.12.0 install-check minimum, as [switch-over step 7](docs/migration.md#step-7-install-the-new-cscb-without-starting-it) says.
 
   Development only: the `/ci` base is now `cscb-ci-base:v19` with agent-director runtime 0.22.0-rc.3 (commit `e420dd8e`), so each host rebuilds the base on its next `/ci`; see [the pinned-release check](docker/README.md#pinned-agent-director-release-check).
 
