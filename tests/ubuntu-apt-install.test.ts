@@ -1117,7 +1117,7 @@ read() {
     return { BASH_ENV: hook }
   }
 
-  function livePhases() {
+  function livePhases(cleanupClock = true) {
     const env = controlledPhases()
     // Frozen virtual time does not make the real timeout fire. At a hard
     // virtual edge emulate only its TERM; its actual argv remains binding.
@@ -1136,6 +1136,10 @@ read() {
   fi
 }
 `)
+    if (cleanupClock) {
+      writeFileSync(env.BASH_ENV, readFileSync(env.BASH_ENV, 'utf8')
+        + readFileSync(resolve(import.meta.dir, 'fixtures/apt-failover/live-cleanup-clock.sh'), 'utf8'))
+    }
     const find = Bun.which('find')!, sleep = Bun.which('sleep')!
     rmSync(join(bin, 'find'))
     writeFileSync(join(bin, 'find'), `#!${join(bin, 'bash')}\n"${process.execPath}" "${resolve(import.meta.dir, 'fixtures/apt-failover/live-progress.ts')}" || exit $?\nexec "${find}" "$@"\n`, { mode: 0o700 })
@@ -1834,6 +1838,14 @@ fi
     expect(result.output).not.toContain('result=share-extended')
     expect(result.output).toContain('phase=setup result=share-ended share=270.00 elapsed=270.00')
     expect(calls().filter(call => call.kind === 'curl')).toHaveLength(2)
+    const samples = liveTrace().filter(sample => sample.phase === 'setup')
+    expect(samples.map(sample => sample.elapsed)).toEqual(Array.from({ length: 19 }, (_, index) => index * 15))
+    expect(new Set(samples.map(sample => sample.pid)).size).toBe(1)
+    for (let index = 0; index < samples.length; index++) {
+      expect(readFileSync(join(scratch, `live-request-${samples[index]!.pid}-${index}.ack`), 'utf8')).toBe('ack')
+    }
+    expect(completedActivities()).not.toContain(samples[0]!.pid)
+    expect(result.liveAtExit, result.output).toEqual([])
   }, TIMED_PRODUCTION_CASE_BACKSTOP_MS)
 
   test('b.ief one-package 80/20 weighting admits an 80-second download inside a 90-second hard allowance', async () => {
@@ -1978,7 +1990,9 @@ fi
   }, TIMED_PRODUCTION_CASE_BACKSTOP_MS)
 
   function controlledGrace() {
-    const env = livePhases()
+    // This fixture's TERM-acknowledged grace samples below already own the
+    // clock. Do not also charge livePhases' completed teardown sleeps.
+    const env = livePhases(false)
     // Real process groups/signals, controlled deadlines: neither GNU wall
     // timer may expire while a dispatcher or TERM acknowledgement is delayed.
     const timeoutPath = join(bin, 'timeout')
