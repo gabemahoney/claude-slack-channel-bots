@@ -1,5 +1,7 @@
 # Test Writing Guide
 
+For TLA+ checks, follow [the model-check rule](../CONTRIBUTING.md#tla-model-checks): edit with each behaviour change and run once per batch on the job scheduler before merge, at the Epic integration gate or for grouped Bug fixes. Release checks verdicts only.
+
 For lane 2b and the heavy run on the shared development box, follow
 [the scheduler lanes kit](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run).
 One exclusive 5-CPU batch runs test-1, the 17 bursts in ascending order and

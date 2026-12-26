@@ -48,6 +48,14 @@ With `SLACK_DRY_RUN=1`, `[slack] Running in dry-run mode — Slack disabled` fol
 
 ---
 
+## TLA+ model checks
+
+- Each model lists the behaviour it covers (actions, invariants and assumptions) and the source files that implement it.
+- Update the model during development whenever a change alters listed behaviour. Review records a verdict: model unaffected because X, or model updated with a passing run. Judge whether the change alters what the model claims; file byte identity is not the test.
+- For a bug that breaks a modeled property, fix the model first to reproduce the bug, then fix the code.
+- Edit the model with each change, but run it once per batch: at the Epic integration gate, or once for a group of Bug fixes merged together. Run on the job scheduler; split big runs by Init or constants rather than raising budgets. A change cannot merge to main until a passing run covers its model edit.
+- Release runs no model checks. It only confirms that every merged change since the last release has a verdict; handle a missing verdict then as a development miss.
+
 ## Release process
 
 Confirm release authority and host restrictions with the responsible operator before running release commands. On a switch-over host where promotion or restart is delegated, use prepare and the authorized remote steps; do not run promote or restart locally. The steps below describe the tooling, not permission to run it.

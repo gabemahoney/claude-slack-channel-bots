@@ -419,6 +419,7 @@ Prioritize security, logic, missing tests, architecture, touched code quality, t
 Work is complete when it is merged to main, checks pass and documentation is updated.
 
 - Complete the assigned scope, required reviews and the checks in [docs/build-commands.md](build-commands.md); report pass/fail/not applicable and evidence. Record declined or unaddressed findings with reasons.
+- Record the [model-check verdict](../CONTRIBUTING.md#tla-model-checks) for each change. Update affected models during development; a passing batch run must cover model edits before merge. Release checks verdicts only.
 - New server-side waiting, sequencing, settling or locking meets [Primitives over orchestration](#primitives-over-orchestration).
 - Update architecture, user docs, diagnostic catalogue and release notes when behavior requires them. Follow [docs/doc-writing-guide.md](doc-writing-guide.md), including shipped-text rules; keep `tests/shipped-docs.test.ts` and `tests/access-file-retired.test.ts` green. Manually check shipped texts outside their scan lists; never add an audit exemption to make text pass.
 - Commit in the working branch, include a work reference where applicable and record commit SHAs plus unresolved work. Have the changes independently reviewed and tested. Correct review findings and failed tests, then repeat the affected checks before merging. Resolve merge conflicts and verify the result.
