@@ -35,6 +35,10 @@ Programs beside this directory use it:
 | `R-test2-current-r68/` | `observe.py`: the same one-call test2 body plus public Docker client, package and socket metadata, for `prove`. |
 | `mutation-r66/`, `mutation-r64/` | The mutation controls and regeneration scripts for the kit. |
 | `check-map.json`, `check-map.md` | Every old check ID, its runner, asserted behaviour, old command and evidence, and the new test it runs as; plus the producer controls of `tests/test2-bootstrap.test.ts` and the RUNID-SRC-02..05 controls in `tests/sched-lanes.test.ts`. |
+| `bootstrap-regressions.test.ts` | R86 regressions for typed proof scanning, generation without a constructed kit derivative and bounded stage failure context. |
+| `stage-assertion.ts` | Pure assertion helper that adds bounded refusal-document context to an assertion failure. |
+| `bootstrap-regressions.r84-refusal.json` | Retained R84 refusal used by the failure-context regression. |
+| `bunfig.toml` | Loads the shared host-safety preload for tests started in this directory. |
 
 ## Running the checks
 
@@ -66,8 +70,13 @@ S=$(mktemp -d) && env -u SLACK_BOT_TOKEN -u SLACK_APP_TOKEN -u CSCB_PERSONA \
   committed `bootstrap.py` phases with the scheduler faked, the dev2 receipt route, observe, native
   qualification with stub tools, attach, admit and seal, plus every refusal. Its control-map test
   compares the controls the file declares with `check-map.json`, so it passes in a filtered run too.
+- `tests/release-acceptance/test2/bootstrap-regressions.test.ts` holds the R86 regressions. It runs the
+  real proof parser (`seal.py` `proof_record`) on fixture proofs and the real generator in throwaway Git
+  repositories, and checks that a stage assertion failure caught through `stage-assertion.ts` keeps Bun's
+  matcher output unchanged and adds the refusal code. Run it from the repository root with the same
+  scratch HOME and state fence as the other checks.
 
-All three are ordinary `bun test` files, so the Unit suite picks them up. They need `/usr/bin/python3`.
+All four are ordinary `bun test` files, so the Unit suite picks them up. They need `/usr/bin/python3`.
 Their Unit-lane run time and the host-safety audit are checked on the scheduler (the bootstrap precheck
 at P, `../MI-COMMANDS.md` section 2), not locally.
 
@@ -142,6 +151,12 @@ provenance (`PROOF_PROVENANCE_MISSING`).
 - `source.lane_plan`: when any Source file `M-qualification-a53d8130-r59/source-pins.json` pins
   differs at the commit, the lane plan is not carried; a new reviewed lane plan is needed, and no
   R identity, capsule or kit derivative is derived.
+- The frozen Source, when `generate` reads a commit that is not the checkout's HEAD:
+  `native_paths.source` is `null`. With unchanged pins the generation still writes both qualification
+  facts files (`qualification/lane-plan.json` and `qualification/source-pins.json`, bound to the commit),
+  but no `kit/`, no kit output and no capsule or kit derivative. Without the local release tag it derives
+  no release receipt and lists `source.identity` and `source.release_receipt` under `missing`. Every gate
+  stays UNESTABLISHED and `operational` stays `HELD`.
 - The seven proofs, until `prove` runs over the real test2-current receipt and the three decision files,
   and their `review-decisions.json`, until MI and Root review the produced proofs and write it.
 

@@ -50,6 +50,9 @@ DECISION_KEYS = ('reviewer', 'decision', 'proof_sha256', 'reference', 'decided_u
 FACTS_MAX_AGE = datetime.timedelta(hours=24)
 SEALED_LINE = "SEALED = {kind: {'status': UNESTABLISHED, 'record_sha256': None, 'value': None} for kind in KINDS}\n"
 KIT_DIR = 'kit'
+# admission.value.argv_sha256 is keyed by the preseal authority's OPERATOR_VERBS (VALUE_CHECKS['admission']),
+# so its keys are verb names fixed by code, not claims; every other position keeps the name scan.
+TYPED_KEY_POSITIONS = {'admission': ('argv_sha256', 'OPERATOR_VERBS')}
 
 
 class Refused(ValueError):
@@ -128,7 +131,14 @@ def proof_record(raw, kind, bound, authority, scan):
          'SELF_AUTHORIZED:proof.' + kind)
     need(type(doc['evidence']) is dict and doc['evidence'], 'MALFORMED:proof.%s.evidence' % kind)
     # A proof states facts; it never claims its own acceptance.
-    scan(doc, 'proof.' + kind)
+    value, typed = doc['value'], TYPED_KEY_POSITIONS.get(kind)
+    if (typed is not None and authority['VALUE_CHECKS'][kind](value)
+            and set(value[typed[0]]) == set(authority[typed[1]])):
+        for name, digest in value[typed[0]].items():
+            scan(digest, 'proof.%s.value.%s.%s' % (kind, typed[0], name))
+        scan(dict(doc, value={k: v for k, v in value.items() if k != typed[0]}), 'proof.' + kind)
+    else:
+        scan(doc, 'proof.' + kind)
     need(authority['VALUE_CHECKS'][kind](doc['value']), 'PREDICATE:' + kind)
     return doc
 

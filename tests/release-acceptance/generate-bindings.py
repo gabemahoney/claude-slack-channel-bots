@@ -1001,9 +1001,14 @@ def generate(repo, commit, out, decisions_path=None, dev2_path=None, test2_path=
         if lane is not None:
             for name, raw in lane.items():
                 files['qualification/' + name] = raw
-            need({n: sha(r) for n, r in sorted(final.items())} == result['r_derivative']['members'], 'KIT_DERIVATIVE_DRIFT')
+        if final is not None:
+            need('r_derivative' in result
+                 and {n: sha(r) for n, r in sorted(final.items())} == result['r_derivative']['members'],
+                 'KIT_DERIVATIVE_DRIFT')
             for name, raw in final.items():
                 files['kit/' + name] = raw
+        else:
+            need(result.get('r_derivative') is None, 'KIT_DERIVATIVE_DRIFT')
         summary = {
             'kind': GENERATION_KIND, 'mode': 'observe' if observe else 'generate',
             'commit': commit, 'tree': tree, 'source_map_file_count': count,

@@ -22,6 +22,7 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { hostSafeChildEnv, resolveToolDir } from './test-helpers/host-safe-env.ts'
+import { STAGE_DOC_BYTES as SETUP_DOC_BYTES, STAGE_DOC_KEYS as SETUP_DOC_KEYS, utf8Head, withStageDoc } from './release-acceptance/test2/stage-assertion.ts'
 import { runCollabPart } from '../scripts/sched-lanes/collab1-part.ts'
 import { treeDigest } from '../scripts/sched-lanes/context.ts'
 
@@ -362,22 +363,13 @@ function sealRun(generation: string, admission: string, proofs: string): Run {
 }
 
 // The producer prints one JSON document (a result, or a REFUSED status and code) and writes only usage
-// text or a Python traceback to stderr, so these keys and the output tails are its public diagnostic.
-const SETUP_DOC_KEYS = ['status', 'code', 'missing', 'gates', 'native_wrapper_state']
-const SETUP_DOC_BYTES = 1024
+// text or a Python traceback to stderr, so its diagnostic keys (SETUP_DOC_KEYS, shared with the stage
+// assertions) and the output tails are its public diagnostic.
 const SETUP_STDOUT_BYTES = 1024
 // A spawn error's public OS code, such as ETIMEDOUT or ENOBUFS.
 const SETUP_ERROR_CODE_BYTES = 64
 // The whole failure message, step, exit, signal, doc, labels and both output tails, in UTF-8 bytes.
 const SETUP_MESSAGE_BYTES = 4096
-
-function utf8Head(raw: string, max: number): string {
-  const bytes = Buffer.from(raw, 'utf8')
-  if (bytes.length <= max) return raw
-  let end = max
-  while (end > 0 && (bytes[end]! & 0xc0) === 0x80) end--
-  return bytes.subarray(0, end).toString('utf8')
-}
 
 function utf8Tail(raw: string, max: number): string {
   const bytes = Buffer.from(raw, 'utf8')
@@ -510,7 +502,7 @@ describe('complete valid inputs', () => {
     inodes.admitted = inode(smap)
     // A second generation, qualified but never attached, for the attach refusals.
     alt = fresh('out')
-    if (generate(alt, observe, 'observe').code !== 0) throw new Error('alternate observe failed')
+    setupOk('alternate observe', () => generate(alt, observe, 'observe'))
     altNative = fresh('native.json')
     setupOk('alternate qualify', () => qualify(alt, stub, evidenceFile(), altNative))
   }, 8 * RUN_TIMEOUT_MS + FIXTURE_TIMEOUT_MS)
@@ -518,7 +510,7 @@ describe('complete valid inputs', () => {
   control('BOOT-POS-01', 'the committed validator accepts the attempt and names its job and seals', () => {
     const authority = fresh('authority.json')
     const run = python([routeIn('bootstrap.py'), 'validate', '--repo', fx.repo, '--commit', C.release!, '--attempt', attempt.attempt, '--out', authority])
-    expect(run.code).toBe(0)
+    withStageDoc(run, () => expect(run.code).toBe(0))
     expect([run.doc.state, run.doc.job, run.doc.packet_seal, run.doc.context_seal])
       .toEqual(['VALIDATED_NOT_ADMISSION', FAKE_JOB, attempt.packet_seal, attempt.context_seal])
     expect(run.doc.unit_population_basis).toBe('FIXED_PINNED_ALL_TESTS_RUNNER_V5_TEMPLATES')
@@ -540,8 +532,10 @@ describe('complete valid inputs', () => {
   })
 
   control('NAT-POS-01', 'the committed producer binds the existing source map by inode; attach and admit keep that inode', () => {
-    expect(qualified.code).toBe(0)
-    expect(qualified.doc.status).toBe('NATIVE_QUALIFIED_NOT_ADMISSION')
+    withStageDoc(qualified, () => {
+      expect(qualified.code).toBe(0)
+      expect(qualified.doc.status).toBe('NATIVE_QUALIFIED_NOT_ADMISSION')
+    })
     const doc = readJson(native)
     expect(Object.keys(doc.bindings).sort()).toEqual([...NATIVE_TOOLS, 'source_map'].sort())
     // The stub bin is first on the producer's PATH, so every called tool resolves there.
@@ -577,7 +571,7 @@ describe('complete valid inputs', () => {
   })
 
   control('GEN-POS-01', 'the wrapper is CATALOGUE_COMPLETE with authority, expected, Source, native and window from evidence', () => {
-    expect(full.code).toBe(0)
+    withStageDoc(full, () => expect(full.code).toBe(0))
     const generation = readJson(join(out, 'generation.json'))
     expect(generation.native_wrapper_state).toBe('CATALOGUE_COMPLETE')
     const c8 = C.release!.slice(0, 8)
@@ -618,9 +612,11 @@ describe('complete valid inputs', () => {
   })
 
   control('ADM-POS-01', 'admit reproduces the selected generation and proposes admission with MI decisions alone', () => {
-    expect(admitted.code).toBe(0)
-    expect(admitted.doc.status).toBe('ADMISSION_PROPOSED_UNADMITTED')
-    expect(admitted.doc.gates).toEqual(['UNESTABLISHED'])
+    withStageDoc(admitted, () => {
+      expect(admitted.code).toBe(0)
+      expect(admitted.doc.status).toBe('ADMISSION_PROPOSED_UNADMITTED')
+      expect(admitted.doc.gates).toEqual(['UNESTABLISHED'])
+    })
     const doc = readJson(join(admission, 'admission.json'))
     expect(doc.generation_sha256).toBe(sha256(readFileSync(join(out, 'generation.json'))))
     expect(doc.binding_sha256).toBe(readJson(join(out, 'plan.json')).binding_sha256)
@@ -657,7 +653,8 @@ describe('complete valid inputs', () => {
 
   control('ADM-NEG-03', 'admit refuses a generation without a binding', () => {
     const partial = fresh('out')
-    expect(generate(partial, ['--bootstrap-attempt', attempt.attempt]).code).toBe(0)
+    const generated = generate(partial, ['--bootstrap-attempt', attempt.attempt])
+    withStageDoc(generated, () => expect(generated.code).toBe(0))
     const run = stage('admit', partial, ['--decisions', inputFile('mi3.json', { mi: MI }), '--out', fresh('admission')])
     expect(run.doc).toEqual({ status: 'REFUSED', code: 'GENERATION_NOT_BINDING_COMPLETE' })
   })
@@ -671,7 +668,7 @@ describe('complete valid inputs', () => {
       [{ decisions: false }, ['decisions']],
     ] as [ProofChange, string[]][]) {
       const run = sealRun(real, admission, proofsDir(real, admission, change))
-      expect([run.code, run.doc.status, run.doc.missing, run.doc.gates]).toEqual([0, 'SEAL_HELD', missing, ['UNESTABLISHED']])
+      withStageDoc(run, () => expect([run.code, run.doc.status, run.doc.missing, run.doc.gates]).toEqual([0, 'SEAL_HELD', missing, ['UNESTABLISHED']]))
       expect(run.doc.commands).toEqual({})
       sealAbsent()
     }
@@ -746,8 +743,9 @@ describe('complete valid inputs', () => {
     const first = fresh('proofs')
     const second = fresh('proofs')
     const run = proveRun(real, admission, args, first)
-    expect([run.code, run.doc.status]).toEqual([0, 'PROOFS_PRODUCED_UNREVIEWED'])
-    expect(proveRun(real, admission, args, second).code).toBe(0)
+    withStageDoc(run, () => expect([run.code, run.doc.status]).toEqual([0, 'PROOFS_PRODUCED_UNREVIEWED']))
+    const rerun = proveRun(real, admission, args, second)
+    withStageDoc(rerun, () => expect(rerun.code).toBe(0))
     const names = [...KINDS.map(kind => `${kind}.proof.json`), 'provenance.json'].sort()
     expect(readdirSync(first).sort()).toEqual(names)
     for (const name of names) expect(`${name}:${sha256(readFileSync(join(first, name)))}`).toBe(`${name}:${sha256(readFileSync(join(second, name)))}`)
@@ -1049,7 +1047,7 @@ describe('complete valid inputs', () => {
   control('SEAL-POS-01', 'reviewed proofs seal the kit; the populated gate and all four commands pass', () => {
     const proofs = proofsDir(real, admission)
     const run = sealRun(real, admission, proofs)
-    expect([run.code, run.doc.status, run.doc.missing, run.doc.gates]).toEqual([0, 'SEALED_REVIEWED', [], ['ESTABLISHED_REVIEWED']])
+    withStageDoc(run, () => expect([run.code, run.doc.status, run.doc.missing, run.doc.gates]).toEqual([0, 'SEALED_REVIEWED', [], ['ESTABLISHED_REVIEWED']]))
     const sealedRoot = `${real}.sealed`
     const result = readJson(join(sealedRoot, 'seal.json'))
     const plan = readJson(join(out, 'plan.json'))
@@ -1152,7 +1150,7 @@ describe('complete valid inputs', () => {
   control('GEN-NEG-01', 'without a window the evidence stays HELD: wrapper.window missing, no binding', () => {
     const o = fresh('out')
     const run = generate(o, ['--bootstrap-attempt', attempt.attempt, '--dev2-facts', dev2, '--test2-observation', test2], 'observe')
-    expect(run.code).toBe(0)
+    withStageDoc(run, () => expect(run.code).toBe(0))
     const generation = readJson(join(o, 'generation.json'))
     expect(generation.missing.map((m: { field: string }) => m.field)).toContain('wrapper.window')
     expect(generation.native_wrapper_state).toBe('PROVISIONAL_UNRESOLVED_FIELDS')
@@ -1162,7 +1160,7 @@ describe('complete valid inputs', () => {
   control('GEN-NEG-02', 'without bootstrap evidence authority and expected stay missing and decisions are withheld', () => {
     const o = fresh('out')
     const run = generate(o, ['--decisions', window])
-    expect(run.code).toBe(0)
+    withStageDoc(run, () => expect(run.code).toBe(0))
     const generation = readJson(join(o, 'generation.json'))
     const fields = generation.missing.map((m: { field: string }) => m.field)
     for (const f of ['wrapper.authority', 'wrapper.expected', 'wrapper.native']) expect(fields).toContain(f)
@@ -1214,7 +1212,8 @@ describe('complete valid inputs', () => {
 
   control('GEN-NEG-08', 'a commit without its annotated Release tag gets no release receipt', () => {
     const o = fresh('out')
-    expect(generate(o, [], 'generate', C.unreleased!).code).toBe(0)
+    const run = generate(o, [], 'generate', C.unreleased!)
+    withStageDoc(run, () => expect(run.code).toBe(0))
     const generation = readJson(join(o, 'generation.json'))
     expect(generation.release_receipt).toEqual({ state: 'ABSENT', reason: `local tag ${TAG} does not name R` })
     expect(generation.missing.map((m: { field: string }) => m.field)).toContain('source.release_receipt')

@@ -1,0 +1,10 @@
+{
+  "source": "R84 retained bootstrap run (r84-fix-bootstrap.stderr, r84-bootstrap-stop.json): SEAL-NEG-01 and SEAL-POS-01 failed on this seal refusal, and their projected assertions printed 3, REFUSED, undefined, undefined without its code",
+  "run": {
+    "code": 3,
+    "doc": {
+      "status": "REFUSED",
+      "code": "SELF_AUTHORIZED:AUTHORITY_PROMOTION:proof.admission.value.argv_sha256.status"
+    }
+  }
+}
