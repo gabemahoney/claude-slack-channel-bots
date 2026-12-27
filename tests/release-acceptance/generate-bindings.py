@@ -41,6 +41,10 @@ Modes (no other mode exists; no mode runs native, Docker, SSH, capture, staging 
       records and requires every proof byte for byte, and writes the sealed R kit and the accepted
       binding to DIR.sealed, the kit root and binding path the admitted vectors already name. Missing
       proofs or decisions leave it HELD and write nothing.
+  pin-observer-successor --repo REPO
+      Finite in-tree pin step for the test2 observer's root-bound successor (OBSERVE_SUCCESSOR_DIR): writes
+      its manifest.json and SHA256SUMS over the checked-in, unrendered members, and its case-map rows in
+      test2/check-map.json and check-map.md. Reads no Git object and runs no observer, render or check.
 
 The R wrapper's run-native.py fields come from evidence, never from typed values:
   AUTHORITY/AUTH_PIN  the record the committed bootstrap.py validator writes over the retained exact-R
@@ -57,7 +61,7 @@ directory, the generated kit and the dev2 observation.
 Nothing generate, observe or admit writes is acceptance: all seven sealed authority statuses stay
 UNESTABLISHED and every operational verb stays HELD until seal validates real proofs and actual review
 decisions. Outputs lie outside the repository work tree, so the commit never contains its own outputs
-(no hash cycle).
+(no hash cycle); pin-observer-successor alone writes in the tree, and only the successor pins and map rows.
 """
 import datetime
 import hashlib
@@ -79,6 +83,36 @@ M_SOURCE_DIR = 'M-native-a53d8130-v2'
 QUAL_DIR = 'M-qualification-a53d8130-r59'
 FACTS_DIR = 'M-recovery-facts-a53d8130-v3'
 OBSERVE_DIR = 'M-test2-current-a53d8130-v2'
+# The observer's versioned, root-bound successor (origin OBSERVE_DIR, which stays byte-identical). Its argv
+# templates name mi-qualify.py only as OBSERVE_SUCCESSOR_MEMBER; its render-argv.py binds that member to the
+# packet's physical folder at run time. pin-observer-successor writes its pins and its case-map rows.
+OBSERVE_SUCCESSOR_DIR = 'M-test2-current-a53d8130-v3-root-bound'
+OBSERVE_SUCCESSOR_TEMPLATES = ('mi-check.argv.json', 'mi-observe.argv.json')
+OBSERVE_SUCCESSOR_STEPS = ('mi-qualify.py', 'render-argv.py', 'check-fakes.py')
+OBSERVE_SUCCESSOR_MEMBER = '{PACKET_ROOT}/mi-qualify.py'
+OBSERVE_SUCCESSOR_PINS = ('manifest.json', 'SHA256SUMS')
+OBSERVE_SUCCESSOR_RUNNER = 'test2-observer-root-bound'
+OBSERVE_SUCCESSOR_RUNNERS = (('test2-observer-fakes', 'check-fakes.py'), ('test2-observer-static', 'mi-qualify.py'))
+# Each runs once in the successor's check-fakes.py over both templates (check and observe), against the argv
+# rendered for the packet's own physical folder; the receipt lists them as root_bound_controls.
+OBSERVE_SUCCESSOR_CONTROLS = (
+    ('wrong-full-path', 'the argv rendered for another full root, with the same flags and arguments, fails exact '
+                        'full-argv equality'),
+    ('same-basename-elsewhere', 'the argv rendered for a folder of the same name under another parent (same '
+                                'mi-qualify.py basename and suffix) fails exact full-argv equality'),
+    ('unrendered-argv', 'the checked-in template, with its {PACKET_ROOT} member, fails exact full-argv equality'),
+    ('partially-rendered-argv', 'a template with only the placeholder name replaced (braces kept) or with only the '
+                                'packet folder name rendered (a relative path) fails exact full-argv equality'),
+    ('wrong-flag', '-E in place of -I, and -S in place of -B, each fail exact full-argv equality'),
+    ('missing-flag', 'dropping -I, and dropping -B, each fail exact full-argv equality'),
+    ('extra-argument', 'an appended argument, and a repeated first argument, each fail exact full-argv equality'),
+    ('missing-argument', 'dropping the last argument, and dropping every argument, each fail exact full-argv equality'),
+    ('reordered-arguments', 'swapping -I and -B, and swapping the mi-qualify.py path with the first argument, each '
+                            'fail exact full-argv equality'),
+)
+CHECK_MAP_MAX = 1 << 20
+CHECK_MAP_MD_HEADING = '## test2 observer successor'
+CHECK_MAP_MD_BEFORE = '## Map integrity'
 HEX40 = re.compile(r'[0-9a-f]{40}')
 HEX64 = re.compile(r'[0-9a-f]{64}')
 HEX64_ANY = re.compile(r'[0-9a-f]{64}')
@@ -1371,6 +1405,105 @@ def seal(repo, commit, generation, admission_dir, proofs_dir, self_path=None):
     return result
 
 
+def successor_map_rows():
+    d, o = OBSERVE_SUCCESSOR_DIR, OBSERVE_DIR
+    return {
+        'packet': d, 'origin': o, 'render_step': d + '/render-argv.py',
+        'templates': [d + '/' + t for t in OBSERVE_SUCCESSOR_TEMPLATES], 'placeholder_member': OBSERVE_SUCCESSOR_MEMBER,
+        'pins': [d + '/' + p for p in OBSERVE_SUCCESSOR_PINS],
+        'generator': SELF[len(ROUTE) + 1:] + ' pin-observer-successor',
+        'old_to_new': [{'runner': r, 'old': o + '/' + f, 'new': d + '/' + f} for r, f in OBSERVE_SUCCESSOR_RUNNERS],
+        'runner': OBSERVE_SUCCESSOR_RUNNER, 'producer': d + '/check-fakes.py receipt root_bound_controls[]',
+        'test_names': 'tests/test2-acceptance.test.ts \u203a ' + OBSERVE_SUCCESSOR_RUNNER + ' <id>',
+        'controls': [{'id': i, 'behavior': b} for i, b in OBSERVE_SUCCESSOR_CONTROLS],
+    }
+
+
+def successor_map_md(rows):
+    lines = [CHECK_MAP_MD_HEADING, '',
+             'Written by `%s`. `%s` is the versioned, root-bound successor of `%s` (its origin, kept byte-identical). '
+             'Its argv templates %s name `mi-qualify.py` only as `%s`; `%s` is the one render step, binding that member '
+             'to the folder where `check-fakes.py` runs. `manifest.json` and `SHA256SUMS` pin the unrendered bytes; the '
+             'check-fakes receipt records each rendered argv and its sha256.' % (
+                 rows['generator'], rows['packet'], rows['origin'],
+                 ' and '.join('`%s`' % t.rsplit('/', 1)[1] for t in rows['templates']), rows['placeholder_member'],
+                 rows['render_step']), '',
+             '| Runner | Old | New |', '|---|---|---|']
+    lines += ['| %s | `%s` | `%s` |' % (m['runner'], m['old'], m['new']) for m in rows['old_to_new']]
+    lines += ['', 'The runners keep their IDs (105 and 1). The %d root-bound negatives below run in the same '
+              'check-fakes run (`%s`), each as one test named `%s <id>`. They are counted as `registry.successor_controls`, '
+              'outside the legacy and retained totals.' % (len(rows['controls']), rows['producer'], rows['runner']), '',
+              '| ID | Behaviour |', '|---|---|']
+    lines += ['| `%s` | %s |' % (c['id'], c['behavior']) for c in rows['controls']]
+    return '\n'.join(lines) + '\n\n'
+
+
+def replace_pinned(test2, path, raw):
+    temp = os.path.join(test2, '.pin-' + os.path.basename(path))
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    with os.fdopen(fd, 'wb') as handle:
+        handle.write(raw)
+    os.replace(temp, path)
+
+
+def bounded_file(path, limit, label):
+    need(os.path.isfile(path) and not os.path.islink(path) and os.path.getsize(path) <= limit, label)
+    with open(path, 'rb') as handle:
+        return handle.read()
+
+
+def pin_observer_successor(repo):
+    """Write the successor's manifest.json and SHA256SUMS over its checked-in, unrendered members and its case-map
+    rows (check-map.json `successor` and `registry.successor_controls`, and the check-map.md section). Nothing
+    else is read or written; no observer, render or check runs."""
+    need(type(repo) is str and os.path.isabs(repo), 'MALFORMED:repo')
+    need(os.path.samefile(os.path.join(repo, SELF), os.path.abspath(__file__)), 'SUCCESSOR_ROUTE_NOT_SELF')
+    test2 = os.path.join(repo, TEST2)
+    packet = os.path.join(test2, OBSERVE_SUCCESSOR_DIR)
+    need(os.path.isdir(packet) and not os.path.islink(packet), 'SUCCESSOR_PACKET')
+    members = sorted(n for n in os.listdir(packet) if n not in OBSERVE_SUCCESSOR_PINS)
+    need(set(OBSERVE_SUCCESSOR_TEMPLATES + OBSERVE_SUCCESSOR_STEPS) <= set(members), 'SUCCESSOR_POPULATION')
+    files = {n: bounded_file(os.path.join(packet, n), INPUT_MAX * 2, 'SUCCESSOR_MEMBER:' + n) for n in members}
+    for name in OBSERVE_SUCCESSOR_TEMPLATES:
+        argv = json.loads(files[name])
+        need(type(argv) is list and all(type(a) is str for a in argv) and argv.count(OBSERVE_SUCCESSOR_MEMBER) == 1
+             and not any(a != OBSERVE_SUCCESSOR_MEMBER and ('/' in a or '{' in a or '}' in a) for a in argv),
+             'SUCCESSOR_TEMPLATE:' + name)
+    manifest = {'version': 3, 'origin': OBSERVE_DIR, 'effect': 'DATA_ONLY_NOT_ADMISSION',
+                'files': {n: sha(files[n]) for n in members}}
+    manifest_raw = (json.dumps(manifest, indent=2) + '\n').encode()
+    pins = dict(manifest['files'], **{'manifest.json': sha(manifest_raw)})
+    sums_raw = ''.join('%s  %s\n' % (pins[n], n) for n in sorted(pins)).encode()
+
+    map_path = os.path.join(test2, 'check-map.json')
+    map_raw = bounded_file(map_path, CHECK_MAP_MAX, 'CHECK_MAP').decode()
+    cmap = json.loads(map_raw)
+    need(json.dumps(cmap, indent=1) + '\n' == map_raw, 'CHECK_MAP_NOT_CANONICAL')
+    need(all(r in cmap['runners'] for r, _ in OBSERVE_SUCCESSOR_RUNNERS) and OBSERVE_SUCCESSOR_RUNNER not in cmap['runners'],
+         'CHECK_MAP_RUNNERS')
+    rows = successor_map_rows()
+    cmap['successor'] = rows
+    cmap['registry']['successor_controls'] = len(rows['controls'])
+    md_path = os.path.join(test2, 'check-map.md')
+    md = bounded_file(md_path, CHECK_MAP_MAX, 'CHECK_MAP_MD').decode()
+    need(md.count('\n' + CHECK_MAP_MD_HEADING + '\n') <= 1 and md.count('\n' + CHECK_MAP_MD_BEFORE + '\n') == 1,
+         'CHECK_MAP_MD_SECTIONS')
+    if '\n' + CHECK_MAP_MD_HEADING + '\n' in md:
+        head, rest = md.split('\n' + CHECK_MAP_MD_HEADING + '\n')
+        tail = rest[rest.index('\n## ') + 1:]
+        md = head + '\n' + successor_map_md(rows) + tail
+    else:
+        head, tail = md.split('\n' + CHECK_MAP_MD_BEFORE + '\n')
+        md = head + '\n' + successor_map_md(rows) + CHECK_MAP_MD_BEFORE + '\n' + tail
+    writes = ((os.path.join(packet, 'manifest.json'), manifest_raw), (os.path.join(packet, 'SHA256SUMS'), sums_raw),
+              (map_path, (json.dumps(cmap, indent=1) + '\n').encode()), (md_path, md.encode()))
+    for path, raw in writes:
+        replace_pinned(test2, path, raw)
+    return {'status': 'OBSERVER_SUCCESSOR_PINNED_NOT_ADMISSION', 'packet': TEST2 + '/' + OBSERVE_SUCCESSOR_DIR,
+            'members': len(members), 'successor_controls': len(rows['controls']),
+            'written': {os.path.relpath(path, repo): sha(raw) for path, raw in writes}}
+
+
 USAGE = ('usage: generate-bindings.py generate --repo REPO --commit HEX40 --out NEW_DIR [--decisions FILE]'
          ' [--bootstrap-attempt DIR]\n'
          '       generate-bindings.py observe (generate flags) [--dev2-facts DIR] [--test2-observation FILE]\n'
@@ -1379,7 +1512,8 @@ USAGE = ('usage: generate-bindings.py generate --repo REPO --commit HEX40 --out 
          '       generate-bindings.py admit --repo REPO --commit HEX40 --generation DIR --decisions FILE --out NEW_DIR\n'
          '       generate-bindings.py prove --repo REPO --commit HEX40 --generation DIR --admission DIR'
          ' --test2-current DIR --semantic-review FILE --user-permission FILE --out NEW_DIR\n'
-         '       generate-bindings.py seal --repo REPO --commit HEX40 --generation DIR --admission DIR --proofs DIR\n')
+         '       generate-bindings.py seal --repo REPO --commit HEX40 --generation DIR --admission DIR --proofs DIR\n'
+         '       generate-bindings.py pin-observer-successor --repo REPO\n')
 FIXED_FLAGS = {
     'admit': {'--repo', '--commit', '--generation', '--decisions', '--out'},
     'qualify-native': {'--repo', '--commit', '--generation', '--evidence', '--out'},
@@ -1387,6 +1521,7 @@ FIXED_FLAGS = {
     'seal': {'--repo', '--commit', '--generation', '--admission', '--proofs'},
     'prove': {'--repo', '--commit', '--generation', '--admission', '--test2-current', '--semantic-review',
               '--user-permission', '--out'},
+    'pin-observer-successor': {'--repo'},
 }
 PROVE_INPUTS = {'test2_current': '--test2-current', 'semantic_review': '--semantic-review',
                 'user_permission': '--user-permission'}
@@ -1446,6 +1581,9 @@ def main(argv, write=sys.stdout.write):
                           'kit_root': result.get('kit_root'), 'kit_manifest_sha256': result.get('kit_manifest_sha256'),
                           'commands': {v: c['argv_sha256'] for v, c in (result.get('commands') or {}).items()},
                           'gates': sorted(set(result['gates'].values()))}, sort_keys=True) + '\n')
+        return 0
+    if mode == 'pin-observer-successor':
+        write(json.dumps(pin_observer_successor(opts['--repo']), sort_keys=True) + '\n')
         return 0
     if mode == 'admit':
         doc, admission_sha256 = admit(opts['--repo'], opts['--commit'], opts['--generation'], opts['--decisions'],

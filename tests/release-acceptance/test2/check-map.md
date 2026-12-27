@@ -6,7 +6,7 @@ Paths are relative to `tests/release-acceptance/test2/`. `B` is the retained scr
 
 ## r66-check-fakes
 
-- Behaviour: Connected fakes for the R66 kit: kind OWN_CONNECTED_FAKES_NOT_ADMISSION, every case ok, failed=0 and no audit violation, exit 0, empty stderr.
+- Behaviour: Connected fakes for the R66 kit: kind OWN_CONNECTED_FAKES_NOT_ADMISSION, every case ok, failed=0 and violations=0 (the audit violation count), exit 0, empty stderr.
 - New command: `python3 -I -S -B M-native-recovery-a53d8130-r66/check-fakes.py`
 - Old command: `/usr/bin/python3 -I -S -B B/M-native-recovery-a53d8130-r66/check-fakes.py`
 - Old evidence: `B/r66-root-repair-checks/python-fakes/stdout`
@@ -53,7 +53,7 @@ Paths are relative to `tests/release-acceptance/test2/`. `B` is the retained scr
 
 ## r66-check-adapter
 
-- Behaviour: TS adapter controls over native-api.ts and the sealed authority: every case ok, mirror_error null, no violation, exit 0, empty stderr.
+- Behaviour: TS adapter controls over native-api.ts and the sealed authority: every case ok, mirror_error null, violations=0 and violation_list=[], exit 0, empty stderr.
 - New command: `bun --no-env-file --config=/dev/null M-native-recovery-a53d8130-r66/check-adapter.ts <evidence-dir> <r66-check-fakes stdout file>`
 - Old command: `bun --no-env-file --config=/dev/null B/.../check-adapter.ts EVIDENCE FAKES_STDOUT`
 - Old evidence: `B/r66-root-repair-checks/ts-adapter/stdout`
@@ -85,7 +85,7 @@ Paths are relative to `tests/release-acceptance/test2/`. `B` is the retained scr
 
 ## r66-static
 
-- Behaviour: Static kit check: state STATIC_CHECK_OK, 7 authority kinds unestablished, operational HELD, host_calls 0, native_admission null.
+- Behaviour: Static kit check: state STATIC_CHECK_OK, authority_unestablished lists the 7 kinds in order (semantics, current_facts, admission, interpreter, socket, client, capsule_trust), operational HELD, host_calls 0, native_admission null.
 - New command: `python3 -I -S -B M-native-recovery-a53d8130-r66/native-launch.py check`
 - Old command: `/usr/bin/python3 -I -S -B B/.../native-launch.py check`
 - Old evidence: `B/r66-root-repair-checks/static/stdout`
@@ -304,7 +304,7 @@ Paths are relative to `tests/release-acceptance/test2/`. `B` is the retained scr
 
 ## r59-check-collector
 
-- Behaviour: Collector connected fakes: kind R59_CONNECTED_FAKE_ONLY, every case pass_expected, failures=[], ast_failures=[], every ast check true, 0 capture/host calls.
+- Behaviour: Collector connected fakes: kind R59_CONNECTED_FAKE_ONLY, every case pass_expected, failures=[], ast_failures=[], every ast check true except ast:changed_functions, which lists the changed functions (check, establish_private_group, main, parent_safe, parse_private_group), 0 capture/host calls.
 - New command: `python3 -I -S -B M-qualification-a53d8130-r59/check-collector.py`
 - Old command: `python3 -I -S -B B/M-qualification-a53d8130-r59/check-collector.py`
 - Old evidence: `B/r59-root-review-fix-checks/0-stdout.txt`
@@ -1135,11 +1135,11 @@ Paths are relative to `tests/release-acceptance/test2/`. `B` is the retained scr
 
 ## test2-observer-fakes
 
-- Behaviour: test2 observer fakes: stdout passed equals the control count, receipt effect DATA_ONLY_NOT_ADMISSION, 0 actual host/Source calls, exit 0.
-- New command: `python3 -I -S -B M-test2-current-a53d8130-v2/check-fakes.py`
+- Behaviour: test2 observer fakes, run from the root-bound successor M-test2-current-a53d8130-v3-root-bound: stdout passed equals controls[] plus root_bound_controls[], receipt effect FAKE_ONLY_NOT_ADMISSION, 0 actual host/Source calls, exit 0.
+- New command: `python3 -I -S -B M-test2-current-a53d8130-v3-root-bound/check-fakes.py`
 - Old command: `python3 -I -S -B B/M-test2-current-a53d8130-v2/check-fakes.py`
 - Old evidence: `B/r53-cw-receipts/observer/fake-results.json`
-- Paths: `M-test2-current-a53d8130-v2/check-fakes.py`, `M-test2-current-a53d8130-v2/remote-observe.py`, `M-test2-current-a53d8130-v2/mi-qualify.py`, `M-test2-current-a53d8130-v2/capture.py`
+- Paths: `M-test2-current-a53d8130-v3-root-bound/check-fakes.py`, `M-test2-current-a53d8130-v3-root-bound/remote-observe.py`, `M-test2-current-a53d8130-v3-root-bound/mi-qualify.py`, `M-test2-current-a53d8130-v3-root-bound/capture.py`, `M-test2-current-a53d8130-v3-root-bound/render-argv.py`, `M-test2-current-a53d8130-v3-root-bound/mi-check.argv.json`, `M-test2-current-a53d8130-v3-root-bound/mi-observe.argv.json`
 - IDs (105):
 
   - `connected-positive-actual-SSH-argv-and-remote-body`
@@ -1250,11 +1250,11 @@ Paths are relative to `tests/release-acceptance/test2/`. `B` is the retained scr
 
 ## test2-observer-static
 
-- Behaviour: Static observer check: state STATIC_CHECK_OK, host_calls 0, exit 0.
-- New command: `python3 -I -S -B M-test2-current-a53d8130-v2/mi-qualify.py check`
+- Behaviour: Static observer check of the root-bound successor M-test2-current-a53d8130-v3-root-bound (members equal manifest.json and SHA256SUMS): state STATIC_CHECK_OK, host_calls 0, exit 0.
+- New command: `python3 -I -S -B M-test2-current-a53d8130-v3-root-bound/mi-qualify.py check`
 - Old command: `mi-qualify.py check`
 - Old evidence: `B/M-test2-current-a53d8130-v2/mi-check.argv.json`
-- Paths: `M-test2-current-a53d8130-v2/mi-qualify.py`
+- Paths: `M-test2-current-a53d8130-v3-root-bound/mi-qualify.py`, `M-test2-current-a53d8130-v3-root-bound/manifest.json`, `M-test2-current-a53d8130-v3-root-bound/SHA256SUMS`
 - IDs (1):
 
   - `STATIC_CHECK_OK`
@@ -1423,6 +1423,29 @@ The R53 v1 kit (`M-native-recovery-a53d8130-v1`) has 60 own fake cases: 55 in ch
 | `check-adapter:second-launch-dispatch-refused` | none established | retained: v1-check-adapter |
 | `check-adapter:exact-original-launch-shape-model-path-no-extra-command` | none established | retained: v1-check-adapter |
 | `check-adapter:wrong-root-partial-EOF-ACK-loss-no-false-confirmation-no-retry` | none established | retained: v1-check-adapter |
+
+## test2 observer successor
+
+Written by `generate-bindings.py pin-observer-successor`. `M-test2-current-a53d8130-v3-root-bound` is the versioned, root-bound successor of `M-test2-current-a53d8130-v2` (its origin, kept byte-identical). Its argv templates `mi-check.argv.json` and `mi-observe.argv.json` name `mi-qualify.py` only as `{PACKET_ROOT}/mi-qualify.py`; `M-test2-current-a53d8130-v3-root-bound/render-argv.py` is the one render step, binding that member to the folder where `check-fakes.py` runs. `manifest.json` and `SHA256SUMS` pin the unrendered bytes; the check-fakes receipt records each rendered argv and its sha256.
+
+| Runner | Old | New |
+|---|---|---|
+| test2-observer-fakes | `M-test2-current-a53d8130-v2/check-fakes.py` | `M-test2-current-a53d8130-v3-root-bound/check-fakes.py` |
+| test2-observer-static | `M-test2-current-a53d8130-v2/mi-qualify.py` | `M-test2-current-a53d8130-v3-root-bound/mi-qualify.py` |
+
+The runners keep their IDs (105 and 1). The 9 root-bound negatives below run in the same check-fakes run (`M-test2-current-a53d8130-v3-root-bound/check-fakes.py receipt root_bound_controls[]`), each as one test named `test2-observer-root-bound <id>`. They are counted as `registry.successor_controls`, outside the legacy and retained totals.
+
+| ID | Behaviour |
+|---|---|
+| `wrong-full-path` | the argv rendered for another full root, with the same flags and arguments, fails exact full-argv equality |
+| `same-basename-elsewhere` | the argv rendered for a folder of the same name under another parent (same mi-qualify.py basename and suffix) fails exact full-argv equality |
+| `unrendered-argv` | the checked-in template, with its {PACKET_ROOT} member, fails exact full-argv equality |
+| `partially-rendered-argv` | a template with only the placeholder name replaced (braces kept) or with only the packet folder name rendered (a relative path) fails exact full-argv equality |
+| `wrong-flag` | -E in place of -I, and -S in place of -B, each fail exact full-argv equality |
+| `missing-flag` | dropping -I, and dropping -B, each fail exact full-argv equality |
+| `extra-argument` | an appended argument, and a repeated first argument, each fail exact full-argv equality |
+| `missing-argument` | dropping the last argument, and dropping every argument, each fail exact full-argv equality |
+| `reordered-arguments` | swapping -I and -B, and swapping the mi-qualify.py path with the first argument, each fail exact full-argv equality |
 
 ## Map integrity
 

@@ -1,0 +1,9 @@
+[
+  "python3",
+  "-I",
+  "-B",
+  "{PACKET_ROOT}/mi-qualify.py",
+  "observe",
+  "--mi-observe-once",
+  "gmahoney-test2"
+]

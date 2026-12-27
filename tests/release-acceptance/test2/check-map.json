@@ -176,7 +176,7 @@
    "test_names": "tests/test2-acceptance.test.ts \u203a closure-pins <id>"
   },
   "r59-check-collector": {
-   "behavior": "Collector connected fakes: kind R59_CONNECTED_FAKE_ONLY, every case pass_expected, failures=[], ast_failures=[], every ast check true, 0 capture/host calls.",
+   "behavior": "Collector connected fakes: kind R59_CONNECTED_FAKE_ONLY, every case pass_expected, failures=[], ast_failures=[], every ast check true except ast:changed_functions, which lists the changed functions (check, establish_private_group, main, parent_safe, parse_private_group), 0 capture/host calls.",
    "command": [
     "python3",
     "-I",
@@ -842,7 +842,7 @@
    "test_names": "tests/test2-acceptance.test.ts \u203a r60-diagnostic-static <id>"
   },
   "r66-check-adapter": {
-   "behavior": "TS adapter controls over native-api.ts and the sealed authority: every case ok, mirror_error null, no violation, exit 0, empty stderr.",
+   "behavior": "TS adapter controls over native-api.ts and the sealed authority: every case ok, mirror_error null, violations=0 and violation_list=[], exit 0, empty stderr.",
    "command": [
     "bun",
     "--no-env-file",
@@ -886,7 +886,7 @@
    "test_names": "tests/test2-acceptance.test.ts \u203a r66-check-adapter <id>"
   },
   "r66-check-fakes": {
-   "behavior": "Connected fakes for the R66 kit: kind OWN_CONNECTED_FAKES_NOT_ADMISSION, every case ok, failed=0 and no audit violation, exit 0, empty stderr.",
+   "behavior": "Connected fakes for the R66 kit: kind OWN_CONNECTED_FAKES_NOT_ADMISSION, every case ok, failed=0 and violations=0 (the audit violation count), exit 0, empty stderr.",
    "command": [
     "python3",
     "-I",
@@ -1008,7 +1008,7 @@
    "test_names": "tests/test2-acceptance.test.ts \u203a r66-mutation <id>"
   },
   "r66-static": {
-   "behavior": "Static kit check: state STATIC_CHECK_OK, 7 authority kinds unestablished, operational HELD, host_calls 0, native_admission null.",
+   "behavior": "Static kit check: state STATIC_CHECK_OK, authority_unestablished lists the 7 kinds in order (semantics, current_facts, admission, interpreter, socket, client, capsule_trust), operational HELD, host_calls 0, native_admission null.",
    "command": [
     "python3",
     "-I",
@@ -1188,13 +1188,13 @@
    "test_names": "tests/test2-acceptance.test.ts \u203a regeneration <id>"
   },
   "test2-observer-fakes": {
-   "behavior": "test2 observer fakes: stdout passed equals the control count, receipt effect DATA_ONLY_NOT_ADMISSION, 0 actual host/Source calls, exit 0.",
+   "behavior": "test2 observer fakes, run from the root-bound successor M-test2-current-a53d8130-v3-root-bound: stdout passed equals controls[] plus root_bound_controls[], receipt effect FAKE_ONLY_NOT_ADMISSION, 0 actual host/Source calls, exit 0.",
    "command": [
     "python3",
     "-I",
     "-S",
     "-B",
-    "M-test2-current-a53d8130-v2/check-fakes.py"
+    "M-test2-current-a53d8130-v3-root-bound/check-fakes.py"
    ],
    "id_field": "receipt controls[]",
    "ids": [
@@ -1307,21 +1307,24 @@
    "old_command": "python3 -I -S -B B/M-test2-current-a53d8130-v2/check-fakes.py",
    "old_evidence": "r53-cw-receipts/observer/fake-results.json",
    "paths": [
-    "M-test2-current-a53d8130-v2/check-fakes.py",
-    "M-test2-current-a53d8130-v2/remote-observe.py",
-    "M-test2-current-a53d8130-v2/mi-qualify.py",
-    "M-test2-current-a53d8130-v2/capture.py"
+    "M-test2-current-a53d8130-v3-root-bound/check-fakes.py",
+    "M-test2-current-a53d8130-v3-root-bound/remote-observe.py",
+    "M-test2-current-a53d8130-v3-root-bound/mi-qualify.py",
+    "M-test2-current-a53d8130-v3-root-bound/capture.py",
+    "M-test2-current-a53d8130-v3-root-bound/render-argv.py",
+    "M-test2-current-a53d8130-v3-root-bound/mi-check.argv.json",
+    "M-test2-current-a53d8130-v3-root-bound/mi-observe.argv.json"
    ],
    "test_names": "tests/test2-acceptance.test.ts \u203a test2-observer-fakes <id>"
   },
   "test2-observer-static": {
-   "behavior": "Static observer check: state STATIC_CHECK_OK, host_calls 0, exit 0.",
+   "behavior": "Static observer check of the root-bound successor M-test2-current-a53d8130-v3-root-bound (members equal manifest.json and SHA256SUMS): state STATIC_CHECK_OK, host_calls 0, exit 0.",
    "command": [
     "python3",
     "-I",
     "-S",
     "-B",
-    "M-test2-current-a53d8130-v2/mi-qualify.py",
+    "M-test2-current-a53d8130-v3-root-bound/mi-qualify.py",
     "check"
    ],
    "id_field": "state",
@@ -1331,7 +1334,9 @@
    "old_command": "mi-qualify.py check",
    "old_evidence": "M-test2-current-a53d8130-v2/mi-check.argv.json",
    "paths": [
-    "M-test2-current-a53d8130-v2/mi-qualify.py"
+    "M-test2-current-a53d8130-v3-root-bound/mi-qualify.py",
+    "M-test2-current-a53d8130-v3-root-bound/manifest.json",
+    "M-test2-current-a53d8130-v3-root-bound/SHA256SUMS"
    ],
    "test_names": "tests/test2-acceptance.test.ts \u203a test2-observer-static <id>"
   },
@@ -2250,6 +2255,75 @@
   ],
   "retained_v1_total": 60,
   "total": 1113,
-  "producer_controls": 88
+  "producer_controls": 88,
+  "successor_controls": 9
+ },
+ "successor": {
+  "packet": "M-test2-current-a53d8130-v3-root-bound",
+  "origin": "M-test2-current-a53d8130-v2",
+  "render_step": "M-test2-current-a53d8130-v3-root-bound/render-argv.py",
+  "templates": [
+   "M-test2-current-a53d8130-v3-root-bound/mi-check.argv.json",
+   "M-test2-current-a53d8130-v3-root-bound/mi-observe.argv.json"
+  ],
+  "placeholder_member": "{PACKET_ROOT}/mi-qualify.py",
+  "pins": [
+   "M-test2-current-a53d8130-v3-root-bound/manifest.json",
+   "M-test2-current-a53d8130-v3-root-bound/SHA256SUMS"
+  ],
+  "generator": "generate-bindings.py pin-observer-successor",
+  "old_to_new": [
+   {
+    "runner": "test2-observer-fakes",
+    "old": "M-test2-current-a53d8130-v2/check-fakes.py",
+    "new": "M-test2-current-a53d8130-v3-root-bound/check-fakes.py"
+   },
+   {
+    "runner": "test2-observer-static",
+    "old": "M-test2-current-a53d8130-v2/mi-qualify.py",
+    "new": "M-test2-current-a53d8130-v3-root-bound/mi-qualify.py"
+   }
+  ],
+  "runner": "test2-observer-root-bound",
+  "producer": "M-test2-current-a53d8130-v3-root-bound/check-fakes.py receipt root_bound_controls[]",
+  "test_names": "tests/test2-acceptance.test.ts \u203a test2-observer-root-bound <id>",
+  "controls": [
+   {
+    "id": "wrong-full-path",
+    "behavior": "the argv rendered for another full root, with the same flags and arguments, fails exact full-argv equality"
+   },
+   {
+    "id": "same-basename-elsewhere",
+    "behavior": "the argv rendered for a folder of the same name under another parent (same mi-qualify.py basename and suffix) fails exact full-argv equality"
+   },
+   {
+    "id": "unrendered-argv",
+    "behavior": "the checked-in template, with its {PACKET_ROOT} member, fails exact full-argv equality"
+   },
+   {
+    "id": "partially-rendered-argv",
+    "behavior": "a template with only the placeholder name replaced (braces kept) or with only the packet folder name rendered (a relative path) fails exact full-argv equality"
+   },
+   {
+    "id": "wrong-flag",
+    "behavior": "-E in place of -I, and -S in place of -B, each fail exact full-argv equality"
+   },
+   {
+    "id": "missing-flag",
+    "behavior": "dropping -I, and dropping -B, each fail exact full-argv equality"
+   },
+   {
+    "id": "extra-argument",
+    "behavior": "an appended argument, and a repeated first argument, each fail exact full-argv equality"
+   },
+   {
+    "id": "missing-argument",
+    "behavior": "dropping the last argument, and dropping every argument, each fail exact full-argv equality"
+   },
+   {
+    "id": "reordered-arguments",
+    "behavior": "swapping -I and -B, and swapping the mi-qualify.py path with the first argument, each fail exact full-argv equality"
+   }
+  ]
  }
 }

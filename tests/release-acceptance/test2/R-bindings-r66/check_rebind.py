@@ -23,12 +23,16 @@ FAKE_R = {'commit': 'f' * 39 + '1', 'tree': 'e' * 39 + '2', 'lane_plan_sha256': 
           'native_wrapper_sha256': 'c' * 63 + '4', 'source_map_sha256': 'b' * 63 + '5',
           'source_map_file_count': 1657, 'source_dir': 'FAKE-native-R-not-real-v1',
           'source': '/FAKE-not-real/source-R-v1', 'native_folder': '/FAKE-not-real/scratch/FAKE-native-R-not-real-v1',
-          'native_map_from_kit': '../FAKE-native-R-not-real-v1'}
+          'native_map_from_kit': '../FAKE-native-R-not-real-v1',
+          # A complete R identity carries the generation-derived run roles together; without them the builder
+          # withholds the binding, vectors and admission (source.run_identity missing).
+          'run_suffix': '2' * 15 + 'c', 'run_tree_hash': '3' * 63 + 'd'}
 FAKE_R2 = dict(FAKE_R, commit='a' * 39 + '6', tree='9' * 39 + '7', lane_plan_sha256='8' * 63 + '8',
                native_wrapper_sha256='7' * 63 + '9', source_map_sha256='6' * 63 + 'a', source_map_file_count=1655,
                source_dir='FAKE-native-R-not-real-v2', source='/FAKE-not-real/source-R-v2',
                native_folder='/FAKE-not-real/scratch/FAKE-native-R-not-real-v2',
-               native_map_from_kit='../FAKE-native-R-not-real-v2')
+               native_map_from_kit='../FAKE-native-R-not-real-v2',
+               run_suffix='4' * 15 + 'e', run_tree_hash='5' * 63 + 'f')
 FAKE_ROOT = '/FAKE-not-real/scratch'
 
 

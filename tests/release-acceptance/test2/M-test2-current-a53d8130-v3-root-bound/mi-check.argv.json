@@ -1,0 +1,7 @@
+[
+  "python3",
+  "-I",
+  "-B",
+  "{PACKET_ROOT}/mi-qualify.py",
+  "check"
+]

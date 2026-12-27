@@ -6,13 +6,15 @@
  * there unchanged (they write receipts and temporary directories beside themselves). Every old check
  * ID listed in test2/check-map.json is one test named `<runner> <id>`, and each runner also fails on
  * any failing case the map does not list, so no case can drop out silently. A map-integrity test fixes
- * the legacy population (1053) and the retained v1 fakes (60) so the map itself cannot shrink. Everything here is fake
+ * the legacy population (1053) and the retained v1 fakes (60) so the map itself cannot shrink. The test2 observer
+ * runners run from its root-bound successor packet, whose root-bound controls (check-map.json `successor`) are tests
+ * named `test2-observer-root-bound <id>`, counted apart from those totals. Everything here is fake
  * or static: no Docker, SSH, native, capture or network call, and no authority becomes established.
  */
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
@@ -37,12 +39,25 @@ const V1 = 'M-native-recovery-a53d8130-v1'
 // The mapped legacy population and the retained v1 fakes, fixed here so a map edit cannot shrink either silently.
 const LEGACY_TOTAL = 1053
 const RETAINED_V1 = { 'v1-check-adapter': 5, 'v1-check-fakes': 55 } as const
+// The functions check-collector.py reports as changed from the v3 collector (sorted).
+const COLLECTOR_CHANGED_FUNCTIONS = ['check', 'establish_private_group', 'main', 'parent_safe', 'parse_private_group']
+
+// The test2 observer's root-bound successor (check-map.json `successor`, written by generate-bindings.py
+// pin-observer-successor). Its root-bound controls run in the same check-fakes run as test2-observer-fakes but are
+// counted apart from the legacy and retained totals, as registry.successor_controls.
+const OBSERVER = 'M-test2-current-a53d8130-v3-root-bound'
+const OBSERVER_ROOT_BOUND = 'test2-observer-root-bound'
+const OBSERVER_TEMPLATES = ['mi-check.argv.json', 'mi-observe.argv.json']
 
 type Runner = { ids: string[]; expect?: Record<string, string[]> }
 const MAP = JSON.parse(readFileSync(join(SOURCE, 'check-map.json'), 'utf8')) as {
   runners: Record<string, Runner>
   counts: Record<string, number>
-  registry: { legacy_total: number; retained_v1_runners: string[]; retained_v1_total: number; total: number }
+  registry: { legacy_total: number; retained_v1_runners: string[]; retained_v1_total: number; total: number; successor_controls: number }
+  successor: {
+    packet: string; origin: string; runner: string; placeholder_member: string; templates: string[]
+    old_to_new: { runner: string; old: string; new: string }[]; controls: { id: string; behavior: string }[]
+  }
 }
 
 let root = ''
@@ -136,6 +151,11 @@ const fakes = memo(() => {
   return { run, path }
 })
 
+const observerFakes = memo(() => {
+  const run = python([`${OBSERVER}/check-fakes.py`])
+  const receipt = JSON.parse(readFileSync(join(work, 'r53-cw-receipts', 'observer-v3-root-bound', 'fake-results.json'), 'utf8'))
+  return { run, out: lastJsonLine(run), receipt }
+})
 function adapter(kitDir: string, name: string): Run {
   const out = join(evidence, name)
   mkdirSync(out)
@@ -158,14 +178,14 @@ function unittest(script: string) {
   }
 }
 
-function staticCheck(args: string[], verify: (doc: any) => void): Handler {
+function staticCheck(args: string[], verify: (doc: any) => void, parse: (run: Run) => any = lastJsonLine): Handler {
   const once = memo(() => python(args))
   return {
     timeoutMs: CHECK_TIMEOUT_MS,
     check: () => {
       const run = once()
       expect(run.code).toBe(0)
-      verify(lastJsonLine(run))
+      verify(parse(run))
     },
   }
 }
@@ -202,7 +222,8 @@ const HANDLERS: Record<string, Handler> = {
         expect(run.stderr).toBe('')
         expect(doc.kind).toBe('OWN_CONNECTED_FAKES_NOT_ADMISSION')
         expect(doc.failed).toEqual(0)
-        expect(doc.violations).toEqual([])
+        // check-fakes.py reports `violations` as the integer len(VIOLATIONS).
+        expect(doc.violations).toBe(0)
         expect(doc.cases).toBe(doc.results.length)
       },
     }
@@ -216,13 +237,16 @@ const HANDLERS: Record<string, Handler> = {
         expect(run.code).toBe(0)
         expect(run.stderr).toBe('')
         expect(doc.mirror_error).toBeNull()
-        expect(doc.violations).toEqual([])
+        // check-adapter.ts reports `violations` as a count and the violations themselves in `violation_list`.
+        expect(doc.violations).toBe(0)
+        expect(doc.violation_list).toEqual([])
       },
     }
   }),
   'r66-static': staticCheck([`${KIT}/native-launch.py`, 'check'], doc => {
     expect(doc.state).toBe('STATIC_CHECK_OK')
-    expect(doc.authority_unestablished).toBe(7)
+    // recovery.py lists the unestablished authority kinds, in KINDS order, rather than counting them.
+    expect(doc.authority_unestablished).toEqual(['semantics', 'current_facts', 'admission', 'interpreter', 'socket', 'client', 'capsule_trust'])
     expect(doc.operational).toBe('HELD')
     expect(doc.host_calls).toBe(0)
     expect(doc.native_admission).toBeNull()
@@ -251,13 +275,14 @@ const HANDLERS: Record<string, Handler> = {
       },
     }
   }),
+  // rebind_builder.py prints one indented JSON document, so the whole stdout must parse as exactly that document.
   'rebind-default-plan': staticCheck(['R-bindings-r66/rebind_builder.py', 'plan'], doc => {
     expect(doc.status).toBe('DRAFT_HELD_UNADMITTED')
     expect(Object.values(doc.gates)).toEqual(Array(7).fill('UNESTABLISHED'))
     expect(doc.operational).toBe('HELD')
     expect([doc.binding, doc.vectors, doc.admission_proposed]).toEqual([null, null, null])
     expect(doc.missing.map((m: { field: string }) => m.field)).toContain('source.identity')
-  }),
+  }, json),
   'r66-mutation': (() => {
     const once = memo(() => {
       const run = python(['mutation-r66/mutation-controls.py', join(evidence, 'r66-mutants'), join(work, KIT), work], MUTATION_TIMEOUT_MS)
@@ -337,7 +362,10 @@ const HANDLERS: Record<string, Handler> = {
     const run = python(['M-qualification-a53d8130-r59/check-collector.py'])
     const doc = lastJsonLine(run)
     const results = new Map<string, boolean>((doc.cases as { name: string; pass_expected: boolean }[]).map(c => [c.name, c.pass_expected === true]))
-    for (const [k, v] of Object.entries(doc.ast_checks as Record<string, unknown>)) results.set(`ast:${k}`, v === true)
+    // `changed_functions` is the informational list of changed function names, not a verdict; every other AST check is a boolean.
+    for (const [k, v] of Object.entries(doc.ast_checks as Record<string, unknown>)) {
+      results.set(`ast:${k}`, k === 'changed_functions' ? Bun.deepEquals(v, COLLECTOR_CHANGED_FUNCTIONS) : v === true)
+    }
     return {
       results,
       overall: () => {
@@ -397,20 +425,22 @@ const HANDLERS: Record<string, Handler> = {
     expect(doc.kind).toBe('STATIC_CHECK_ONLY')
   }),
   'test2-observer-fakes': cases(CHECK_TIMEOUT_MS, () => {
-    const run = python(['M-test2-current-a53d8130-v2/check-fakes.py'])
-    const out = lastJsonLine(run)
-    const receipt = JSON.parse(readFileSync(join(work, 'r53-cw-receipts', 'observer', 'fake-results.json'), 'utf8'))
+    const { run, out, receipt } = observerFakes()
     return {
       results: new Map((receipt.controls as string[]).map(c => [c, run.code === 0])),
       overall: () => {
         expect(run.code).toBe(0)
-        expect(out.passed).toBe(receipt.controls.length)
+        expect(receipt.packet).toBe(OBSERVER)
+        expect(receipt.origin).toBe(MAP.successor.origin)
+        // One run covers the legacy controls and the successor's root-bound controls (test2-observer-root-bound).
+        expect(out.passed).toBe(receipt.controls.length + receipt.root_bound_controls.length)
         expect(out.actual_host_or_Source_calls).toBe(0)
-        expect(receipt.effect).toBe('DATA_ONLY_NOT_ADMISSION')
+        // check-fakes.py writes its fake-only receipt effect; DATA_ONLY_NOT_ADMISSION is mi-qualify.py's output effect.
+        expect(receipt.effect).toBe('FAKE_ONLY_NOT_ADMISSION')
       },
     }
   }),
-  'test2-observer-static': staticCheck(['M-test2-current-a53d8130-v2/mi-qualify.py', 'check'], doc => {
+  'test2-observer-static': staticCheck([`${OBSERVER}/mi-qualify.py`, 'check'], doc => {
     expect(doc.state).toBe('STATIC_CHECK_OK')
     expect(doc.host_calls).toBe(0)
   }),
@@ -497,3 +527,53 @@ for (const [runnerId, handler] of Object.entries(HANDLERS)) {
     }
   })
 }
+
+test('the observer successor is mapped apart from the legacy runners and its pins hold', () => {
+  const successor = MAP.successor
+  expect(successor.packet).toBe(OBSERVER)
+  expect(successor.runner).toBe(OBSERVER_ROOT_BOUND)
+  expect(OBSERVER_ROOT_BOUND in MAP.runners).toBe(false)
+  expect(successor.templates).toEqual(OBSERVER_TEMPLATES.map(name => `${OBSERVER}/${name}`))
+  expect(successor.old_to_new).toEqual(['check-fakes.py', 'mi-qualify.py'].map((name, i) => ({
+    runner: ['test2-observer-fakes', 'test2-observer-static'][i], old: `${successor.origin}/${name}`, new: `${OBSERVER}/${name}`,
+  })))
+  const ids = successor.controls.map(c => c.id)
+  expect(new Set(ids).size).toBe(ids.length)
+  expect(MAP.registry.successor_controls).toBe(ids.length)
+  for (const id of ids) expect(MAP.runners['test2-observer-fakes']!.ids).not.toContain(id)
+  const rows = sumsRows(readFileSync(join(SOURCE, OBSERVER, 'SHA256SUMS'), 'utf8'))
+  const manifest = JSON.parse(readFileSync(join(SOURCE, OBSERVER, 'manifest.json'), 'utf8'))
+  expect(manifest).toMatchObject({ version: 3, origin: successor.origin, effect: 'DATA_ONLY_NOT_ADMISSION' })
+  expect(rows.map(([name]) => name).sort()).toEqual([...Object.keys(manifest.files), 'manifest.json'].sort())
+  for (const [name, pin] of rows) expect(`${name}:${sha256(readFileSync(join(SOURCE, OBSERVER, name)))}`).toBe(`${name}:${pin}`)
+  // The pins bind the unrendered templates: each names mi-qualify.py only by the placeholder member.
+  for (const name of OBSERVER_TEMPLATES) {
+    const argv = JSON.parse(readFileSync(join(SOURCE, OBSERVER, name), 'utf8')) as string[]
+    expect(argv.filter(a => a === successor.placeholder_member)).toHaveLength(1)
+    expect(argv.filter(a => a !== successor.placeholder_member && /[/{}]/.test(a))).toEqual([])
+  }
+})
+
+describe(OBSERVER_ROOT_BOUND, () => {
+  test(`${OBSERVER_ROOT_BOUND} run`, () => {
+    const { run, receipt } = observerFakes()
+    expect(run.code).toBe(0)
+    expect(receipt.root_bound_controls).toEqual(MAP.successor.controls.map(c => c.id))
+    const root = realpathSync(join(work, OBSERVER))
+    expect(Object.keys(receipt.rendered_argv).sort()).toEqual(OBSERVER_TEMPLATES)
+    for (const name of OBSERVER_TEMPLATES) {
+      const rendered = receipt.rendered_argv[name] as { root: string; argv: string[]; argv_sha256: string }
+      const template = JSON.parse(readFileSync(join(SOURCE, OBSERVER, name), 'utf8')) as string[]
+      expect(rendered.root).toBe(root)
+      expect(rendered.argv).toEqual(template.map(a => a === MAP.successor.placeholder_member ? join(root, 'mi-qualify.py') : a))
+      expect(rendered.argv_sha256).toBe(sha256(JSON.stringify(rendered.argv)))
+    }
+  }, CHECK_TIMEOUT_MS + TEST_MARGIN_MS)
+  for (const { id } of MAP.successor.controls) {
+    test(`${OBSERVER_ROOT_BOUND} ${id}`, () => {
+      const { run, receipt } = observerFakes()
+      const ok = run.code === 0 && (receipt.root_bound_controls as string[]).includes(id)
+      expect(ok ? 'ok' : `${id}: ${run.code === 0 ? 'missing from the run' : 'failed'}`).toBe('ok')
+    }, CHECK_TIMEOUT_MS + TEST_MARGIN_MS)
+  }
+})
