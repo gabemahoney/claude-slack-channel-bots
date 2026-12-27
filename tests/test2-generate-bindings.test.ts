@@ -1587,7 +1587,7 @@ describe('read-only, host-safety and caller-environment shape of the three progr
     const run = python(fx, ['-c', harness, GENERATOR, fx.repo, commit, work], GUARD_TIMEOUT_MS)
     expect(run.stderr).toBe('')
     expect(run.code).toBe(0)
-    const calls = lastLine(run) as { env: Record<string, string> }[]
+    const calls = lastLine(run) as { label: string; argv: string[]; cwd: string; env: Record<string, string>; stdin: number | null }[]
     const home = calls[0]?.env['HOME'] ?? ''
     const scratch = dirname(home)
     expect([dirname(scratch), basename(scratch).startsWith('run-archive-'), basename(home)]).toEqual([work, true, 'prepare-home'])
