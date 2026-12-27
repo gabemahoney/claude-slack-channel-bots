@@ -19,9 +19,12 @@ export function operatorTransport(): Transfer {
   } }
 }
 // Tests inject a small committed source; the CLI always uses this module's repo.
-export async function runCollabPart(argv: string[], transfer: Transfer = operatorTransport(), _sourceRepo = resolve(import.meta.dir, '../..')): Promise<number> {
+// A supplied suffix fixes the remote name so a caller can bind it before launch;
+// it is checked before any output, archive or transfer effect.
+export async function runCollabPart(argv: string[], transfer: Transfer = operatorTransport(), _sourceRepo = resolve(import.meta.dir, '../..'), suffix?: string): Promise<number> {
   let commit = '', output = '', reason = 'invalid arguments', outcome = 'FAIL'
   try {
+    if (suffix !== undefined && !/^[a-f0-9]{16}$/.test(suffix)) throw new Error('invalid arguments')
     commit = fullCommit(argv[0] ?? '')
     if (argv[1] !== '--output' || !argv[2] || argv.length > 4 || argv[3] && argv[3] !== '--resume') throw new Error('invalid arguments')
     output = resolve(argv[2])
@@ -38,7 +41,8 @@ export async function runCollabPart(argv: string[], transfer: Transfer = operato
       record = saved
       if (treeDigest(join(output, 'collab1-upload/tree')) !== record.treeHash) throw new Error('collab1 archived tree changed')
       if (record.commit !== commit || !/^cscb-sched-lanes\/[a-f0-9]{40}-[a-f0-9]{16}$/.test(record.remote) ||
-          !record.remote.startsWith(`cscb-sched-lanes/${commit}-`)) throw new Error('collab1 resume identity differs')
+          !record.remote.startsWith(`cscb-sched-lanes/${commit}-`) ||
+          suffix !== undefined && record.remote !== remoteDirectory(commit, suffix)) throw new Error('collab1 resume identity differs')
     } else {
       if (!existsSync(path) && existsSync(stage)) throw new Error(COLLAB_RECOVERY_REFUSALS.orphanUpload)
       if (existsSync(path) || existsSync(join(output, 'collab1'))) throw new Error('collab1 already started; use --resume, never rerun')
@@ -48,7 +52,7 @@ export async function runCollabPart(argv: string[], transfer: Transfer = operato
       const treeHash = treeDigest(tree)
       requireRefreshableCodex(await commitModules(tree))
       stageKit()
-      record = { commit, remote: remoteDirectory(commit, randomBytes(8).toString('hex')), phase: 'unlaunched', treeHash }
+      record = { commit, remote: remoteDirectory(commit, suffix ?? randomBytes(8).toString('hex')), phase: 'unlaunched', treeHash }
       saveJson(path, record)
       await startCollab(transfer, record.remote, readCheckedFile(join(stage, 'commit.tar')), kit, commit, () => {
         record.phase = 'starting'; saveJson(path, record)

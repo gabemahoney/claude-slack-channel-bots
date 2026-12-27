@@ -1,0 +1,47 @@
+{
+  "scope": "READ_ONLY_ARCHIVED_SOURCE_TEXT_NOT_RUNTIME_FACTS",
+  "archive": "/home/horde/projects/claude-slack-channel-bots-project/.scratch/c9-resume/de-ptr12/M-bootstrap-a53d8130-v5-attempt-01/context/repo",
+  "commit": "a53d81300e9abe77d594042b0950b1e81d79bd4f",
+  "tree": "19ec21dd7e68c73040abff79cfe7deb8958d5a51",
+  "pin_origin": "Q1-locality-a53d8130-r56/source-pins.json, rehashed byte-for-byte by the R59 writer with sha256sum (text hashing only, no Git). R59 review repair: dependency pins below rehashed by the repair writer with sha256sum; they equal r59-review/source-closure.json where it lists them.",
+  "files": {
+    "scripts/ci-base-build.sh": "c5f0bdcb36e52017dd15889c6055e5c294510707b262293d602b1c30c0fa57a4",
+    "scripts/ci-run.ts": "f7586f89b346eec86637608651430a7d133ae9721d7c87e577e6346a47ee19b6",
+    "scripts/real-agent-matrix.ts": "83ace7d8d3dc1ce95a968589f3978837e8176a51f9c6d3b559b88d38d34039ba",
+    "scripts/safe-docker-inspect.ts": "0cb77d9503bbdb939ad42eefd7a50f8151ba9739d51ba5ad04723df081fc8810",
+    "scripts/sched-lanes/collab1-part.ts": "2f076fdb0bd9fd1075550590e5d914d96149b142a3ad38e6c19c36be50c1989f",
+    "scripts/sched-lanes/collab1-remote.ts": "0b8b4ec2d3ba7208b496e98dfdc747f1849ee4f9354649270463a246fe425b8b",
+    "scripts/sched-lanes/collab1.ts": "a1957401ad205418d14bf72a0df61dcd6fbe12a216708c3b58ccff7e03541e49",
+    "scripts/sched-lanes/context.ts": "c0e8949fa80a4e96cc5d15ec85ca19b3e184930cf3202ad3455d9ab02bc05c7d",
+    "scripts/sched-lanes/settings.ts": "5695e0adef191ed19d0cc31784291fc47445a9a5a1c7dd086c69a08d14808cde"
+  },
+  "audited_dependency_files": {
+    "note": "The three formerly uncovered modules and the files through which their Docker-relevant paths run. Statically audited text only (reviewer sidecar, narrowly re-read by the repair writer). Not executed.",
+    "scripts/sched-lanes/plan.ts": "03e93e15c3379fd3fe8528d61e0d7cff30edfd77e63c48342a98e07195c94d98",
+    "scripts/codex-login.ts": "4a7ed4da584c7f3a67d71a500d0ebc532a5e2a31003ef32891bb2c79c7dcbe4a",
+    "scripts/ci-verdict.ts": "85174daffe41dfc2958410d3754ed2e8c1f3a606ffd50a46ee58e091f69227ff",
+    "scripts/codex-auth-evidence.ts": "310901e47f8c3fe55bee9d801e672663f4efe4c9b4e4f7f0aa5edc827a89e502",
+    "ci-live/lib/codex-auth.ts": "fb7f187a3326239096c1e89b62a3ff6adcc8117da6be0d844870bda60cad1d26",
+    "ci-live/lib/codex-login-bridge.ts": "14b782eb2f1b1baf20b80e980737c55445e2530af826d8afd5830a163b8e81b8"
+  },
+  "swept_helper_files": {
+    "note": "Imported helpers with no spawn/child_process/Bun.$/bun:ffi site by bounded text search (repair writer). ad-latest.ts holds one HTTP fetch (ad-latest.ts:346, reached from ci-run.ts:10491 checkLatestAd): a release-check network gateway, not a Docker endpoint class.",
+    "scripts/sched-lanes/collab-proof.ts": "ff3f0f48aaf85205fcf61e2a35f5426a74d453b08706ff1b38bc5f677d9fdd02",
+    "ci-live/lib/credential-text.ts": "fd529665fdcd3b6eb044cd0be16bbbd2f6070fdbfeeae3b7ef28032ccb6109f7",
+    "ci-live/lib/redact.ts": "8a784ad91cdf362c3ed1d9666f15964c1d9e2176ad835c0276a9d9e4b78161c2",
+    "ci-live/lib/strict-names.ts": "bd972e84ae61ff0e8e751ddc7a57032a8190be9c2eddaf56d5e89ca009252aef",
+    "src/codex-config-keys.ts": "68cf4c24c7655f23797ac26aa020a31e1a02f9ea84d55d98b52704b8ff0fafa3",
+    "scripts/lib/ad-latest.ts": "79c500fb39ef1360ca3ae291afd5e190be2d7968973161e532fe0d36503a0732",
+    "tests/real-agent/codex-failure-snapshot.ts": "1f9e8bf39d2543b5c9282d07a6c994423c88577bbd373660f4675ed3e34c2536"
+  },
+  "excluded_not_imported": {
+    "ci-live/lib/codex-login.ts": "d34fc0aad415c86cf56dbb83a4e592dbdabdc694c49b74766fad614f29a8f25d",
+    "why": "Holds a spawnSync flock (line 24) but no module on the run path imports it; scripts/codex-login.ts imports ci-live/lib/codex-auth.ts and codex-login-bridge.ts instead (codex-login.ts:3,7-10)."
+  },
+  "binding_status": "STATIC_TEXT_ONLY. Physical/runtime binding of these bytes to the code Bun loads on test2, Bun import/realpath/TMPDIR/undefined-env semantics, actual branches and installed-client equivalence are PENDING.",
+  "guide_citations": {
+    "AGENTS.md": "9623ca0cc60913df3b05b2ebc29a35323bcd3566231fb85c42b558d3a9134e04",
+    "docs/testing-guide.md": "9814f8129a060ddef6c580428b871b66016297143df978e6b8ac18c55e0d17bf",
+    "note": "Same bytes in the archive and the b.ptr worktree at session time."
+  }
+}

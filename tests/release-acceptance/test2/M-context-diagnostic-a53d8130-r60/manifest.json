@@ -1,0 +1,17 @@
+{
+  "admission": null,
+  "execution": "CLOSED",
+  "kind": "R60_CLOSED_DIAGNOSTIC_PACKET_NOT_RELEASE",
+  "lane_plan_sha256": "18c063cb50856904d68e038c1ef71ee0eac4036250155ec923b27de77bd0f5ed",
+  "members": {
+    "CONTRACT.md": "ada98a1e6e58310820f1ee751bb4df1b0ab201007ce34da2cd03f2076d83987b",
+    "SEMANTICS-PLAN.md": "8ffde86bd29ada9b3866362aba3f33b94a339e16bcb42d44bc089b29f74d250d",
+    "check-diagnostic.py": "d47e0a8636eac488370a5734daed68ac1da35ab81cbabc5feab6e88866abc020",
+    "diagnostic.py": "94a04ab1669047fc7c1d77533d312b98ed9de3bfb1cb5066de5d63ab56192f98"
+  },
+  "release": null,
+  "source_commit": "a53d81300e9abe77d594042b0950b1e81d79bd4f",
+  "source_tree": "19ec21dd7e68c73040abff79cfe7deb8958d5a51",
+  "temporal_scope_confirmed": null,
+  "temporal_scope_proposal": "QUALIFICATION_PASS_ONLY_BEFORE_NATIVE_NOT_WHOLE_RUN"
+}

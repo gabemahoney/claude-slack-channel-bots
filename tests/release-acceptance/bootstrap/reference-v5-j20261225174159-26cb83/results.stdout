@@ -1,0 +1,38 @@
+{
+  "id": "j20261225174159-26cb83",
+  "name": "ptr-M-a53d8130-bootstrap-v5-unit",
+  "state": "succeeded",
+  "terminal": true,
+  "results_dir": "/home/horde/.job-scheduler/jobs/j20261225174159-26cb83",
+  "paths": {
+    "build_log": "/home/horde/.job-scheduler/jobs/j20261225174159-26cb83/build.log",
+    "run_log": "/home/horde/.job-scheduler/jobs/j20261225174159-26cb83/run.log",
+    "result": "/home/horde/.job-scheduler/jobs/j20261225174159-26cb83/result.json",
+    "container_inspect": "/home/horde/.job-scheduler/jobs/j20261225174159-26cb83/container-inspect.json"
+  },
+  "present": {
+    "build_log": true,
+    "run_log": true,
+    "result": true,
+    "container_inspect": true
+  },
+  "out_dir": "/home/horde/.job-scheduler/jobs/j20261225174159-26cb83/out",
+  "out_files": [
+    {
+      "path": "m-bootstrap-provenance.json",
+      "size_bytes": 4725
+    }
+  ],
+  "artifacts": {
+    "kept_bytes": 4725,
+    "kept_files": 1,
+    "truncated": false,
+    "first_not_kept": null,
+    "skipped_unsafe": [],
+    "source_bytes": 4725,
+    "max_bytes": 104857600,
+    "max_files": 10000,
+    "skipped_unsafe_count": 0,
+    "incomplete_reason": null
+  }
+}

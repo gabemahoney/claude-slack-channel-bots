@@ -1,0 +1,11 @@
+{
+  "bootstrap-acceptance.template.json": "c9c9b8f1002bd7af080bbf3af6f2185c666b756802e0036338e6c666e1f63357",
+  "capture-bindings.py": "2bb197a1aeed977991951dde2103f552e701d28c881c5a33a8a0b6bb42ad7b56",
+  "capture-code.sha256": "36affdf4a53dd30376ea7f9371aaa809a13b3a46e02e98be979f887b1ad9cd1c",
+  "check-capture.py": "3ee139b87bbf0dd6345ea9e907fba0ed613f6d82b01757380ffb7260e9621104",
+  "check-native.py": "841de4d81369affa8264dc82aac91eb6cb204c7a28709e46e203553c6f836d3b",
+  "native-qualification.template.json": "1b1ed906da059bd24dfffd62c202e1cc18f09ffade40b2cc2d9dc836877ddd5e",
+  "operator-handoff.md": "da2ea918d4aa207267096b0bcbedf1ad697a1b330e8479227665ab321ed4d129",
+  "run-native.py": "43f990f27409b1ccc93af94e25f78724f40260575f377f4a53836a6d9da61148",
+  "source-inputs.json": "b4bd1f92cca3005df664cda5fb78d608afac4db360271313f7d642ebbbe501db"
+}

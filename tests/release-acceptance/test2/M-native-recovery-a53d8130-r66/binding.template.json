@@ -1,0 +1,38 @@
+{
+  "version": 2,
+  "accepted": false,
+  "role": "dev2",
+  "dev2": {
+    "hostname": null,
+    "account": "horde",
+    "uid": 1000,
+    "boot": null
+  },
+  "test2_boot": null,
+  "commit": "a53d81300e9abe77d594042b0950b1e81d79bd4f",
+  "tree": "19ec21dd7e68c73040abff79cfe7deb8958d5a51",
+  "native_wrapper_sha256": "43f990f27409b1ccc93af94e25f78724f40260575f377f4a53836a6d9da61148",
+  "source_map_sha256": "b4bd1f92cca3005df664cda5fb78d608afac4db360271313f7d642ebbbe501db",
+  "tools": {
+    "python": {
+      "path": null,
+      "sha256": null
+    },
+    "ssh": {
+      "path": null,
+      "sha256": null
+    },
+    "bash": {
+      "path": null,
+      "sha256": null
+    }
+  },
+  "authority": {
+    "path": "<UNRESOLVED: original accepted Source bootstrap authority input; independent of this kit's admission>",
+    "sha256": null
+  },
+  "native": {
+    "path": "<UNRESOLVED: original accepted Source native qualification input; must not pin this kit's manifest or sealed catalogue>",
+    "sha256": null
+  }
+}

@@ -1,0 +1,48 @@
+{
+  "accepted": false,
+  "commit": "a53d81300e9abe77d594042b0950b1e81d79bd4f",
+  "tree": "19ec21dd7e68c73040abff79cfe7deb8958d5a51",
+  "source": "/home/horde/projects/claude-slack-channel-bots-project/claude-slack-channel-bots-main",
+  "output": "/home/horde/projects/claude-slack-channel-bots-project/.scratch/c9-resume/de-ptr12/M-native-a53d8130-v2/collab1-full-M-a53d8130-attempt1",
+  "external_evidence": {
+    "source_exact_M": null,
+    "physical_host_separation": null,
+    "drain_and_residual_stop": null,
+    "operator_route": null,
+    "whole_run_window_and_cleanup_plan": null
+  },
+  "source_identity": null,
+  "bindings": {
+    "bun": {
+      "path": null,
+      "identity": null,
+      "sha256": null
+    },
+    "git": {
+      "path": null,
+      "identity": null,
+      "sha256": null
+    },
+    "tar": {
+      "path": null,
+      "identity": null,
+      "sha256": null
+    },
+    "ssh": {
+      "path": null,
+      "identity": null,
+      "sha256": null
+    },
+    "scp": {
+      "path": null,
+      "identity": null,
+      "sha256": null
+    },
+    "source_map": {
+      "path": null,
+      "identity": null,
+      "sha256": null
+    }
+  },
+  "notice": "INERT TEMPLATE. Root alone accepts actual EXTERNAL prerequisites and literal pins after independent review. external_evidence values name retained nonsecret evidence; see operator-handoff.md for each exact prerequisite and whole-run plan. Never certify future CLI fixture/login/model/base/image/resource/lease results here. bindings are exactly the physical local Bun, git, tar, ssh, scp and this packet source-inputs.json, each {path,identity:[dev,ino,uid,nlink,permission mode integer],sha256}. No global Git/config/environment inventory or auth-file paths/content/hashes/values. Tool owners may be current uid or uid0; Source/map/authority must be current uid, single link. Preserve existing qualified MI shell and pinned bastion route, with no startup loader injection; do not clear unknown inputs. Actual acceptance is still absent."
+}

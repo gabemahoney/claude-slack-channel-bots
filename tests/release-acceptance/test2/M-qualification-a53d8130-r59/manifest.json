@@ -1,0 +1,13 @@
+{
+  "members": {
+    "CONTRACT.md": "1be827de616418c635d9ae34147d4b6d9f17ed4ed66e3827957fdc6046bb3c41",
+    "USER-ASK.md": "d1d166bec31fed1747e7d000b597cce6dd3a295ff92e64c236e4f8a613076ac9",
+    "check-collector.py": "a9eeeb1b5b9f975b3c974d87bd63f9146777b3ad097fdec2796ce1a2bcd38f2b",
+    "collector.py": "72c31bdf7519485b0872c437677427e998df73575575f3c5b2a075e53b3074a8",
+    "lane-plan.json": "18c063cb50856904d68e038c1ef71ee0eac4036250155ec923b27de77bd0f5ed",
+    "qualification-records.py": "2a1a4d93bf05dc53c2bc6f990b9af2696c3319674cf02a9190433878e33aff91",
+    "source-pins.json": "5aabdfad115ea94476b0f08d1bba35bee19fc296008410dc237179b5a778b057",
+    "sysadmin-facts.md": "7a3281c09041bf3ca67c3b5683bd13d699f9fff0337638e79380eafd4e05d26b"
+  },
+  "policy": "trusted-admin-configured-v1"
+}

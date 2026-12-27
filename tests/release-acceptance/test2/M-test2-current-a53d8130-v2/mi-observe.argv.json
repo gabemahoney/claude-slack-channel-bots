@@ -1,0 +1,9 @@
+[
+  "python3",
+  "-I",
+  "-B",
+  "/home/horde/projects/claude-slack-channel-bots-project/.scratch/c9-resume/de-ptr12/M-test2-current-a53d8130-v2/mi-qualify.py",
+  "observe",
+  "--mi-observe-once",
+  "gmahoney-test2"
+]

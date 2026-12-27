@@ -6152,6 +6152,67 @@ describe('explicit merge from a sibling collab1 attempt', () => {
     assertNoLeak({ calls, state: writtenFile(join(sibling, 'collab1-state.json')), failure: writtenFile(join(sibling, 'collab1-failure.json')) })
   })
 
+  // Run identity (RUNID-SRC-02..05 in tests/release-acceptance/test2/check-map.json): runCollabPart's optional
+  // fourth argument fixes the remote suffix before launch; without it the CLI default stays random.
+  const SUPPLIED_SUFFIX = '0123456789abcdef', OTHER_SUFFIX = 'fedcba9876543210'
+  const REMOTE_NAME = /cscb-sched-lanes\/[a-f0-9]{40}-[a-f0-9]{16}/g
+  async function suffixRun(suffix?: string) {
+    const root = scratch(), output = join(scratch(), 'run'), { commit } = collabSource
+    const source = collabFixture(root, { ...plan(), commit }); source.m.commit = commit; source.write()
+    const calls: string[][] = []
+    const transfer = { async call(argv: string[]) {
+      calls.push(argv)
+      if (calls.length === 4 || calls.length === 6) return { code: 0, text: JSON.stringify(source.m) }
+      if (calls.length === 5) cpSync(source.files, argv.at(-1)!, { recursive: true })
+      return { code: 0, text: '' }
+    } }
+    const result = await capturedDriver(output, () => runCollabPart([commit, '--output', output], transfer, collabSource.repo, suffix))
+    const path = join(output, 'collab1-state.json')
+    return { commit, output, path, calls, transfer, result, record: JSON.parse(readFileSync(path, 'utf8')) }
+  }
+  function namedRemotes(calls: string[][]): string[][] {
+    return calls.map(argv => [...new Set(argv.join('\0').match(REMOTE_NAME) ?? [])])
+  }
+
+  test('RUNID-SRC-02 a supplied suffix names the saved remote and every transfer argv', async () => {
+    const run = await suffixRun(SUPPLIED_SUFFIX), remote = remoteDirectory(run.commit, SUPPLIED_SUFFIX)
+    expect(run.result).toEqual({ code: 0, stdout: `SCHED-LANES-COLLAB1 PASS ${run.commit} Codex evidence validated\n`, stderr: '' })
+    expect([run.record.commit, run.record.remote, run.record.phase]).toEqual([run.commit, remote, 'collected'])
+    expect(run.calls.map(argv => argv[0])).toEqual(['ssh', 'scp', 'ssh', 'ssh', 'scp'])
+    expect(namedRemotes(run.calls)).toEqual(Array(5).fill([remote]))
+    assertNoLeak({ calls: run.calls, state: writtenFile(run.path) })
+  })
+
+  test('RUNID-SRC-03 without a supplied suffix the remote stays a fresh random suffix used by every transfer argv', async () => {
+    const first = await suffixRun(), second = await suffixRun()
+    for (const run of [first, second]) {
+      expect(run.result.code).toBe(0)
+      expect(run.record.remote).toMatch(new RegExp(`^cscb-sched-lanes/${run.commit}-[a-f0-9]{16}$`))
+      expect(namedRemotes(run.calls)).toEqual(Array(5).fill([run.record.remote]))
+    }
+    expect(first.record.remote).not.toBe(second.record.remote)
+  })
+
+  test('RUNID-SRC-04 a resume with the same supplied suffix collects from the saved remote', async () => {
+    const run = await suffixRun(SUPPLIED_SUFFIX), remote = remoteDirectory(run.commit, SUPPLIED_SUFFIX)
+    const resumed = await capturedDriver(run.output, () => runCollabPart([run.commit, '--output', run.output, '--resume'], run.transfer, collabSource.repo, SUPPLIED_SUFFIX))
+    expect(resumed).toEqual({ code: 0, stdout: `SCHED-LANES-COLLAB1 PASS ${run.commit} Codex evidence validated\n`, stderr: '' })
+    expect(run.calls).toHaveLength(6)
+    expect(run.calls[5]![2]).not.toContain('nohup')
+    expect(namedRemotes(run.calls.slice(5))).toEqual([[remote]])
+    expect(JSON.parse(readFileSync(run.path, 'utf8'))).toEqual({ ...run.record, remote })
+  })
+
+  test('RUNID-SRC-05 a resume with another supplied suffix refuses before any transfer and keeps the saved state', async () => {
+    const run = await suffixRun(SUPPLIED_SUFFIX), saved = readFileSync(run.path)
+    const reason = 'collab1 resume identity differs'
+    const refused = await capturedDriver(run.output, () => runCollabPart([run.commit, '--output', run.output, '--resume'], run.transfer, collabSource.repo, OTHER_SUFFIX))
+    expect(refused).toEqual({ code: 1, stdout: `SCHED-LANES-COLLAB1 FAIL ${run.commit} ${reason}\n`, stderr: '' })
+    expect(run.calls).toHaveLength(5)
+    expect(readFileSync(run.path)).toEqual(saved)
+    expect(JSON.parse(readFileSync(join(run.output, 'collab1-failure.json'), 'utf8'))).toEqual({ commit: run.commit, outcome: 'FAIL', reason })
+  })
+
   test('merge uses only the selected attempt, preserves attempt one, and keeps all collab1 checks', async () => {
     const { root, commit, p, s, collab, calls, deps, archived, tree } = await completeDriverFixture(), parent = scratch()
     collab.m.outcome = 'FAIL'; collab.m.laneExit = 1; collab.write()

@@ -1,0 +1,10 @@
+{
+  "operation": "wait",
+  "jobs": [
+    {
+      "id": "j20261225174159-26cb83",
+      "state": "succeeded"
+    }
+  ],
+  "timed_out": false
+}

@@ -1,0 +1,37 @@
+{
+  "files": {
+    "HANDOFF.md": "b0ab0561069877045fef019aee75aafd11b744a1b56c592b7838f404220f402e",
+    "SOURCE-GAP.md": "940f2f0f424bba52c6feca00c23811998e95e098b478c2b34c3dc9ed3e09618b",
+    "assemble.py": "cc957b9f6dee6e2023e97465839e9a67217abf618f19a04bf9fefa210471e95e",
+    "authority.py": "9b3a55d93dc8fde436444491101f7b004edeba7c4ebb342c96bc40b47113a94b",
+    "binding.template.json": "6cede4ee502ebcc9ac31871af42a890ffb6a875c5ae7bd6d5ddd21e330951ab9",
+    "bridge.py": "1659aee555676ae97a1c3ebf5fa9f74447d0331de44b0099e1070f5f8b261965",
+    "check-adapter.ts": "d91810d7eb6ee95286b4dc781f2f3babd527397402da0dc2b59937ddb72aeeec",
+    "check-fakes.py": "131ad36981090e3d39ac95f98b14313577fb86712b5803a37a20a269a4133a01",
+    "exec-prologue.py": "57e9139a2317702e899ef939ba056c0919a51ac8afe712916d66ce13d7c53fdd",
+    "host.py": "cc8ed513e10d40f77334ec1524f6954c5e80aa05d9cc3b3d12a181eaa320212b",
+    "native-api.ts": "60604eec89063110cf5a40d11c22033669b0d7fce2f41425b0cce022a3df4644",
+    "native-launch.py": "1b7bf78c1176e00547cbb3cc28d93a4ef9d5edc1200653dc796e2f5833460b9c",
+    "native-status.py": "ee14796b8adcef3758b0e8e1e7e37fdefb4f45b93df45f4d464816e724a9a367",
+    "native-stop.py": "6d2a79777f8fb49f7093020da79ecaf6afdb5a1a84534d6c7316ac5612687007",
+    "prologue.assembled.py": "b5aa4bc1e9f88fba280e95841c75185e1515fceef883df25d2ec1e607be13aea",
+    "recovery.py": "ed9b64e7332b032d75f889c8877f63abc6a6460a9f0e171de94c0e370fdad11e",
+    "remote-read.py": "1ebd571d0bc2d15a73219cf1743c4587d5200a03be674b1f1a1d0f63fd0b97c2",
+    "sealed-authority.generated.ts": "22547f9c1b15a1526699a9873c4b8e0673b45e9e1d2eadcbddd232a8815ce2c2",
+    "trusted_admin_policy.py": "675d9f0303d6edba60865e749567f2a37d5c6c472643fa703f92d697daa00416"
+  },
+  "frozen": {
+    "capsule_diagnostic_sha256": "94a04ab1669047fc7c1d77533d312b98ed9de3bfb1cb5066de5d63ab56192f98",
+    "capture_bindings_sha256": "2bb197a1aeed977991951dde2103f552e701d28c881c5a33a8a0b6bb42ad7b56",
+    "owner_facts_assessment_sha256": "63b86a733b837e0dd3798d5a31175fc0035464eb96eaa9aab9fcfe3c38bc8e14",
+    "r59_collector_sha256": "72c31bdf7519485b0872c437677427e998df73575575f3c5b2a075e53b3074a8",
+    "r63_design_sha256": "37428991d481870be04c39208a86103e70790fa7c7d47243e72dddea0f097f0f",
+    "r63_final_sha256": "6b31ff611590055bce0a8660a2e092889aea399e2e4a120c2ad86b1bf4891b50",
+    "r63_recheck_sha256": "203ecd8b466ad52176ce53bc949a7c6ae9c8a8f9d144617e833740af7ae323df",
+    "run_native_sha256": "43f990f27409b1ccc93af94e25f78724f40260575f377f4a53836a6d9da61148",
+    "source_commit": "a53d81300e9abe77d594042b0950b1e81d79bd4f",
+    "source_inputs_sha256": "b4bd1f92cca3005df664cda5fb78d608afac4db360271313f7d642ebbbe501db",
+    "source_tree": "19ec21dd7e68c73040abff79cfe7deb8958d5a51"
+  },
+  "version": 2
+}

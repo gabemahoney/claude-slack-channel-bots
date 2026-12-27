@@ -1,0 +1,9 @@
+{
+  "argv": [
+    "/home/horde/projects/sysadmin-project/box_admin_dev/box_admin_horde/job-scheduler/bin/jobsched",
+    "results",
+    "--json",
+    "j20261225174159-26cb83"
+  ],
+  "at": "2026-12-25T18:07:40.289619+00:00"
+}

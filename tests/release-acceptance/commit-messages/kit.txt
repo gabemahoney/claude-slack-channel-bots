@@ -1,0 +1,12 @@
+Check in the exact-R release acceptance route (t3.1yd.7f.p3.de)
+
+Check in the test2 release-acceptance route with its 1053-case map and its 60
+retained v1 cases, the exact-R bootstrap producer and validator, the
+commit-derived generator with its native qualification, attach, admit and seal
+modes, the committed seven-proof producer, the R68 test2 current observer, the
+R59 dev2 receipt route, the two-candidate shipped-byte guard and the fixed MI
+phase driver. Every route in the tests is fake, static or data-only; the seven
+sealed authorities stay UNESTABLISHED until the real receipts and the MI, Root
+and User decisions exist.
+
+Co-authored-by: Codex <noreply@openai.com>

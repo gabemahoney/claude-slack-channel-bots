@@ -1,0 +1,10 @@
+{
+  "at": "2026-12-25T17:41:24.848242+00:00",
+  "attempt": "/home/horde/projects/claude-slack-channel-bots-project/.scratch/c9-resume/de-ptr12/M-bootstrap-a53d8130-v5-attempt-01",
+  "nonce": "c982b8797f7aa9a2e75f8a7c7d1a313bf899c295ee5c6d784f7ec1a1bca7e294",
+  "packet_seal": "3478c2a9e80e19d5f783b7493eabacbd278eb1531d4846b73b435cde51e3d9a4",
+  "source": {
+    "commit": "a53d81300e9abe77d594042b0950b1e81d79bd4f",
+    "tree": "19ec21dd7e68c73040abff79cfe7deb8958d5a51"
+  }
+}

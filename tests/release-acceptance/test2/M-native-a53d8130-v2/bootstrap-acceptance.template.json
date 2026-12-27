@@ -1,0 +1,11 @@
+{
+  "accepted": false,
+  "commit": "a53d81300e9abe77d594042b0950b1e81d79bd4f",
+  "tree": "19ec21dd7e68c73040abff79cfe7deb8958d5a51",
+  "job": "j20261225174159-26cb83",
+  "packet_seal": "3478c2a9e80e19d5f783b7493eabacbd278eb1531d4846b73b435cde51e3d9a4",
+  "context_seal": "74c6a1529bf5b88d2812940d2742588c487e0b40226c3a2df3d2318c1a3a4a2a",
+  "ordered_M_provenance_credit": false,
+  "full_unit_credit": false,
+  "notice": "INERT TEMPLATE ONLY. Root alone may create the actual common authority after reviewing complete actual evidence."
+}

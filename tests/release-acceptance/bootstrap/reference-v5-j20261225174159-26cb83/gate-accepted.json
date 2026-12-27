@@ -1,0 +1,57 @@
+{
+  "accepted": true,
+  "accepted_at": "2026-12-25T18:15:25.711538+00:00",
+  "applied_limits": {
+    "cgroups": "readonly",
+    "cpus": 4,
+    "disk": 10737418240,
+    "memory": 12884901888,
+    "network": "off"
+  },
+  "backend_context_sha256": "78d34976691da5b3181574e6cffa7be8f785872ffdc6bf86f6ef022da76f1f50",
+  "cleanup": {
+    "abandoned": false,
+    "retired_cleanup": [],
+    "state": "done"
+  },
+  "commit": "a53d81300e9abe77d594042b0950b1e81d79bd4f",
+  "context_seal": "74c6a1529bf5b88d2812940d2742588c487e0b40226c3a2df3d2318c1a3a4a2a",
+  "counts_as_flake_sweep_run": false,
+  "evidence_sha256": {
+    "provenance.json": "5ec75683fde1a4861d55b3ddd22b7e17b56bd09a5dc1b1fb1b9324b6f491b2f0",
+    "readout.json": "eb3efe0c74af19363a450457d7f5a3ba77b83fd83007c481938c3baed6c4fe08",
+    "safe-status-proof.json": "a404289df2fac5832e6a1cbfe8fa23a3380aaf15f1478f99260937ef6724f79a",
+    "skip-set.json": "91962d3a7cf42d0ad9cceca3601ad2b17ec37b8d92d8d4fb53494c8b68a87ed0",
+    "three-host-cases.json": "d0cd96fc04df0d44f1cba35f723cbc437e88853c6eea22b267c8a1fb6e76e866",
+    "unit-summary.log": "b7d4d88aed684c68ee34970e7bd883b52d9dd1cdd3e47e17eb2e3d388b31cfd6"
+  },
+  "full_integration_credit": false,
+  "full_unit_credit": true,
+  "image_id": "sha256:a0cfbebce730bbb881ec29333b8db998f8681ee2c0734fb5bf1a2f78c47de8fa",
+  "image_identity_basis": "MI direct terminal result relay; raw result/inspect/env not opened",
+  "job": "j20261225174159-26cb83",
+  "native_qualification_or_trial_credit": false,
+  "nonce": "c982b8797f7aa9a2e75f8a7c7d1a313bf899c295ee5c6d784f7ec1a1bca7e294",
+  "ordered_M_provenance_credit": true,
+  "packet_seal": "3478c2a9e80e19d5f783b7493eabacbd278eb1531d4846b73b435cde51e3d9a4",
+  "proof_completed": "2026-12-25T17:42:15.071Z",
+  "provenance_export_sha256": "dc0bc47d551a8e81d2e990a78eba0c57e6a4fa0c898a26251406a2ac03b5b152",
+  "public_finished": "2026-12-25T17:42:13.786Z",
+  "public_started": "2026-12-25T17:42:12.984Z",
+  "raw_result_inspect_or_env_opened": false,
+  "remote_host": "gmahoney-test.ov-agent-farm.svc.cluster.local",
+  "tree": "19ec21dd7e68c73040abff79cfe7deb8958d5a51",
+  "unit": {
+    "error": 0,
+    "exits": [
+      0,
+      0,
+      0
+    ],
+    "failure": 0,
+    "original_skip_set_identity": true,
+    "passed": 70195,
+    "skipped": 25,
+    "tests": 70220
+  }
+}

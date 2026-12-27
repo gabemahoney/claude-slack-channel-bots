@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "files": {
+    "HANDOFF.md": "1f03c8ab926afa1a3a72249e645e161a63d794ba8ef97d1ed1a111656697170e",
+    "SOURCE-GAP.md": "940f2f0f424bba52c6feca00c23811998e95e098b478c2b34c3dc9ed3e09618b",
+    "binding.template.json": "75c9a6d3b160cb948f4c820bf0840bb83883836a1fe0b1d22c62e0a06948b322",
+    "bridge.py": "9effd0df3eb1c9749ce7a7a98559752a92200a9f83700356b0de38dcbb557d09",
+    "check-adapter.ts": "f2d40b46e23483cee32f7063190379f79ba4668b69b85ffd3cb23ba3c1233cfa",
+    "check-fakes.py": "0964defe999f782410b8421f19f83aa1ab4a654e63cd76f2269dc48aec7fa5d3",
+    "exec-prologue.py": "2aba6cb883043819c5a7a82cf003e30c566cb1f26984449e30312c8db61268d2",
+    "host.py": "4302527c0e74c6c78e35a95861bc0fe578c5f2b2a795b6a8596f1eb0f6435293",
+    "native-api.ts": "d7271950fb671d216ba883de40ba8392468145bf7613a63cb4da87be11eef878",
+    "native-launch.py": "1b7bf78c1176e00547cbb3cc28d93a4ef9d5edc1200653dc796e2f5833460b9c",
+    "native-status.py": "ee14796b8adcef3758b0e8e1e7e37fdefb4f45b93df45f4d464816e724a9a367",
+    "native-stop.py": "6d2a79777f8fb49f7093020da79ecaf6afdb5a1a84534d6c7316ac5612687007",
+    "recovery.py": "a7d9d8fc04672d4010fc0481a3e4983d67fa83a85858b906fb3d1f8a3ea07576",
+    "remote-read.py": "f0a760b220ccc43f17d5561d0af4f09aa0e38db2d1c8ebedd10ecedd3e2c5a9c"
+  }
+}

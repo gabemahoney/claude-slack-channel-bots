@@ -1,0 +1,12 @@
+{
+  "argv": [
+    "/home/horde/projects/sysadmin-project/box_admin_dev/box_admin_horde/job-scheduler/bin/jobsched",
+    "wait",
+    "--json",
+    "--all",
+    "--timeout",
+    "60s",
+    "j20261225174159-26cb83"
+  ],
+  "at": "2026-12-25T18:07:35.364845+00:00"
+}
