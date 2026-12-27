@@ -674,12 +674,19 @@ def native_acceptance(raw, commit, tree, source_path, output_path, source_map_pa
 
 def preparation_env(home):
     """Source preparationEnv (scripts/sched-lanes/context.ts:172-174): the caller's PATH unchanged plus a private
-    pack HOME/TMPDIR with empty npm config. No other caller variable, configuration or credential reaches the child."""
+    pack HOME/TMPDIR with empty npm config. No other caller variable, configuration or credential reaches the child.
+    In this file's own code this is the one caller-environment read: the PATH value, here only, and the result is
+    passed only to the git rev-parse, git archive and tar -x children of archived_tree_digest. With PATH unset it
+    refuses with RUN_ARCHIVE_PATH_UNSET, so no archive child ever runs without the caller's PATH. Separately, the
+    standard tempfile module chooses the generator's own scratch directories from the caller's TMPDIR at the
+    tempfile sites that pass no dir=; that location is scratch only, never reaches an output, and appears in a
+    child env only as the prefix of a generator-owned work directory (the Git children's HOME and this
+    prepare-home)."""
+    caller_path = os.environ.get('PATH')
+    need(caller_path is not None, 'RUN_ARCHIVE_PATH_UNSET')
     env = {'HOME': home, 'TMPDIR': home, 'npm_config_cache': os.path.join(home, 'npm-cache'),
            'npm_config_userconfig': os.path.join(home, 'empty-user.npmrc'),
-           'npm_config_globalconfig': os.path.join(home, 'empty-global.npmrc')}
-    if 'PATH' in os.environ:
-        env['PATH'] = os.environ['PATH']
+           'npm_config_globalconfig': os.path.join(home, 'empty-global.npmrc'), 'PATH': caller_path}
     return env
 
 

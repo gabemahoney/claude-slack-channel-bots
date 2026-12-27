@@ -6,10 +6,19 @@ committed M wrapper) as the consumer, without running its main, and uses that co
 tool roles, HERE, SOURCE, COMMIT, TREE and OUTPUT. It binds the five called tools and the generation's
 existing source-inputs.json by [dev, ino, uid, nlink, mode] and sha256, plus the Source [dev, ino], then
 passes the consumer's own verify_inputs over the result before returning it. It reads only: no tool or
-Source execution, no writes, no environment or credential read. Nothing scratch is opened or executed.
+Source execution, no writes, no credential or configuration read. In this file's own code the one
+caller-environment read is the PATH value, at one site at the start of qualify(), used only as the search
+path for the five tool lookups. With PATH unset it refuses with PATH_UNSET before loading the consumer or
+looking up any tool, so no lookup ever runs without the caller's PATH. Through qualify-native an unset PATH is
+refused earlier, by the generator's RUN_ARCHIVE_PATH_UNSET while it re-derives the generation, before this file
+is loaded. That boundary covers this file's code
+only: the consumer's own verify_inputs resolves the called tools on the caller's PATH itself, which stays an
+open item to settle before any native admission. No other variable is read here. Nothing scratch is opened
+or executed.
 """
 from pathlib import Path
 import hashlib
+import os
 import shutil
 import stat
 from types import ModuleType
@@ -43,6 +52,8 @@ def source_identity(guard):
 
 
 def qualify(wrapper_path, wrapper_raw, external_evidence):
+    caller_path = os.environ.get('PATH')
+    need(caller_path is not None, 'PATH_UNSET')
     guard = consumer(wrapper_path, wrapper_raw)
     before = source_identity(guard)
     bindings = {}
@@ -50,7 +61,7 @@ def qualify(wrapper_path, wrapper_raw, external_evidence):
         if role == 'source_map':
             path = guard.HERE / 'source-inputs.json'
         else:
-            found = shutil.which(role)
+            found = shutil.which(role, path=caller_path)
             guard.require(found is not None, 'required tool missing')
             path = Path(found).resolve(strict=True)
         raw, info = guard.read_file(path, tool=role in guard.TOOL_ROLES)
