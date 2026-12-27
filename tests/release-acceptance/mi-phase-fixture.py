@@ -479,14 +479,14 @@ def head(repo, ref='HEAD'):
     return g(repo, 'rev-parse', '--verify', '--quiet', ref, ok=False)
 
 
-def successor_document(commit):
+def successor_document(commit, validate_patch=True):
     return {'kind': 'R_SUCCESSOR_ADOPTION_V1', 'approval_reference': 'fixture-reviewed-successor',
-            'guide_approval_reference': 'fixture-user-facts-ok', 'bindings': scope['successor_bindings'](commit)}
+            'guide_approval_reference': 'fixture-user-facts-ok', 'bindings': scope['successor_bindings'](commit, validate_patch=validate_patch)}
 
 
 def seed_successor():
     """Old scenarios keep testing the original P. This prerequisite is explicitly FIXTURE, not adoption credit."""
-    doc = successor_document(result('candidate-p')['derived']['P'])
+    doc = successor_document(result('candidate-p')['derived']['P'], validate_patch=False)
     put(scope['DECISIONS']['successor'], json.dumps(doc).encode())
     made = scope['decision']('successor')
     bindings = doc['bindings']
@@ -1280,6 +1280,170 @@ def successor_negative(case):
     return out
 
 
+def recovery_command(argv):
+    """Use the actual checked-in CLI parser/dispatcher; never a second consumer."""
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        code = scope['main'](argv)
+    return {'exit': code, 'doc': json.loads(output.getvalue())}
+
+
+def ordinary_reruns(case):
+    drive('guide-apply')
+    put(MAIN + '/unrelated-prestate.txt', b'fixture preflight obstruction\n')
+    first = phase('guide-apply')
+    failures = [first]
+    custody = {}
+    def retain():
+        for name in records():
+            if name.startswith('guide-apply.'):
+                custody.setdefault(name, open(scope['RECORDS'] + '/' + name, 'rb').read())
+    retain()
+    if case == 'generic-repeated':
+        failures += [phase('guide-apply'), phase('guide-apply')]
+        retain()
+    os.unlink(MAIN + '/unrelated-prestate.txt')
+    final = phase('guide-apply')
+    done = scope['phase_records'](scope['records'](), 'guide-apply')
+    return {'failures': failures, 'final': final,
+            'links': [result(name).get('retry_of') for name in done[1:]],
+            'failed_files_identical': all(open(scope['RECORDS'] + '/' + name, 'rb').read() == raw
+                                          for name, raw in custody.items()),
+            'latest_complete': scope['complete'](scope['records'](), 'guide-apply'),
+            'latest_intent': scope['intent_pre']('guide-apply', 'guide', 'FIXTURE')['path'] == 'docs/testing-guide.md'}
+
+
+def adoption_recovery(case):
+    if case.startswith('generic'):
+        return ordinary_reruns(case)
+    old, candidate, _doc = successor_setup()
+    plain = open(scope['SUCCESSOR_PATCH'], 'rb').read()
+    # Real standard Git output in disposable repos, the same argv contract Root uses; no renderer.
+    code, patch = scope['git_bytes'](WT, 'diff', '--binary', '--full-index', old, candidate,
+                                     '--', 'docs/testing-guide.md')
+    if code:
+        raise SystemExit('FIXTURE_GIT_DIFF_FAILED')
+    if case == 'plain':
+        patch = plain
+    metadata = {
+        'patch-rename': b'rename from docs/testing-guide.md\nrename to docs/testing-guide.md\n',
+        'patch-mode': b'old mode 100644\nnew mode 100755\n',
+        'patch-new-file': b'new file mode 100644\n',
+        'patch-deleted-file': b'deleted file mode 100644\n',
+        'patch-binary': b'GIT binary patch\nliteral 1\n',
+    }
+    if case == 'patch-prologue-a':
+        patch = patch.replace(b'diff --git a/docs/testing-guide.md', b'diff --git a/docs/other.md', 1)
+    elif case == 'patch-prologue-b':
+        patch = patch.replace(b' b/docs/testing-guide.md\n', b' b/docs/other.md\n', 1)
+    elif case == 'patch-header-a':
+        patch = patch.replace(b'--- a/docs/testing-guide.md', b'--- a/docs/other.md', 1)
+    elif case == 'patch-header-b':
+        patch = patch.replace(b'+++ b/docs/testing-guide.md', b'+++ b/docs/other.md', 1)
+    elif case == 'patch-two-files':
+        patch += patch
+    elif case in metadata:
+        patch = patch.replace(b'--- a/docs/testing-guide.md', metadata[case] + b'--- a/docs/testing-guide.md', 1)
+    elif case in ('patch-index-old', 'patch-index-new'):
+        lines = patch.splitlines(keepends=True)
+        before, after = lines[1][len(b'index '):].split(b'..', 1)
+        lines[1] = b'index ' + (b'0' * 40 if case == 'patch-index-old' else before) + b'..' + (
+            b'0' * 40 + after[40:] if case == 'patch-index-new' else after)
+        patch = b''.join(lines)
+    put(scope['SUCCESSOR_PATCH'], patch)
+    bad = {'kind': 'R_SUCCESSOR_ADOPTION_V1', 'approval_reference': 'fixture-prior-review',
+           'guide_approval_reference': 'fixture-prior-guide-ok',
+           'bindings': scope['successor_bindings'](candidate, validate_patch=False)}
+    put(scope['DECISIONS']['successor'], json.dumps(bad).encode())
+    # Historical evidence from the pre-amendment parser, which rejected Git prologues. Never invoke
+    # amended adoption to invent this old failure: the amended parser must accept Root's Git output.
+    failed_path = scope['RECORDS'] + '/successor-adopt.result.json'
+    prior_failure = {'phase': 'successor-adopt', 'record': 'successor-adopt', 'ok': False,
+                     'state': 'STOP_BEFORE_EFFECT', 'code': 'GUIDE_PATCH_SHAPE'}
+    put(failed_path, json.dumps(prior_failure).encode())
+    put(B + '/r68-mi-handoff-v3/provenance.json', b'{"kind":"FIXTURE_OLD_V3_NEVER_ADOPTED"}\n')
+    put(B + '/r68-mi-handoff-v3/frozen-files.sha256', b'FIXTURE_OLD_V3_MANIFEST\n')
+    if case == 'intent':
+        put(scope['RECORDS'] + '/successor-adopt.intent.json', b'{"phase":"successor-adopt"}\n')
+    elif case in ('post-effect', 'success'):
+        prior_failure.update(state='POST_CHECK_ERROR' if case == 'post-effect' else 'DERIVED', ok=case == 'success')
+        put(failed_path, json.dumps(prior_failure).encode())
+    elif case == 'record-phase':
+        prior_failure['phase'] = 'other-phase'
+        put(failed_path, json.dumps(prior_failure).encode())
+    immutable_paths = [scope['SUCCESSOR_PATCH'], scope['DECISIONS']['successor']]
+    immutable_paths += [scope['RECORDS'] + '/' + n for n in records()]
+    immutable_paths += [B + '/r68-mi-handoff-v3/' + n for n in ('provenance.json', 'frozen-files.sha256')]
+    before = {p: open(p, 'rb').read() for p in immutable_paths}
+    history, handoffs = scope['historical_bindings'](), scope['handoff_bindings']()
+    out = {'preview': recovery_command(['successor-bindings', candidate]),
+           'new_decision_absent_after_preview': not os.path.lexists(scope['attempt_paths'](2)['decision']),
+           'patch_is_original': scope['attempt_paths'](2)['patch'] == scope['SUCCESSOR_PATCH']}
+    if case.startswith('patch-'):
+        pass  # Invalid preview writes no decision, attempt or freeze.
+    elif case in ('intent', 'post-effect', 'success', 'record-phase'):
+        out['attempt'] = recovery_command(['successor-adopt'])
+    else:
+        frozen = recovery_command(['successor-freeze-v3', candidate])
+        out['freeze_exit'] = frozen['exit']
+        out['old_v3_retained'] = all(open(p, 'rb').read() == raw for p, raw in before.items()
+                                     if '/r68-mi-handoff-v3/' in p)
+        if frozen['exit'] != 0:
+            raise SystemExit('RECOVERY_FIXTURE_FREEZE_FAILED:' + json.dumps(frozen))
+        references = ['0' * 64, '0' * 64, 'fixture-approved-final'] if case == 'repeat-stops' else [
+            '0' * 64 if case == 'latest-stop' else 'fixture-review-attempt2']
+        attempts, links, decisions = [], [], []
+        for reference in references:
+            bindings = recovery_command(['successor-bindings', candidate, '--next-attempt'])
+            out['preview_exit'] = bindings['exit']
+            if bindings['exit'] != 0:
+                raise SystemExit('RECOVERY_FIXTURE_PREVIEW_FAILED:' + json.dumps(bindings))
+            inputs = bindings['doc']['inputs']
+            approved = {'kind': 'R_SUCCESSOR_ADOPTION_V1', 'approval_reference': reference,
+                        'guide_approval_reference': 'fixture-guide-ok', 'bindings': bindings['doc']}
+            with open(inputs['decision'], 'xb') as handle:
+                handle.write(json.dumps(approved).encode())
+            decisions.append(inputs['decision'])
+            if case == 'uncertain':
+                write_new = scope['write_new']
+                def lose_result(path, raw):
+                    if path.endswith('/successor-adopt.2.result.json'):
+                        raise OSError('FIXTURE_LOST_RESULT')
+                    write_new(path, raw)
+                scope['write_new'] = lose_result
+            attempts.append(recovery_command(['successor-adopt']))
+            current = scope['latest_record'](scope['records'](), 'successor-adopt')
+            doc = (result(current) if case != 'uncertain' else
+                   json.load(open(scope['RECORDS'] + '/' + current + '.intent.json')))
+            links.append(doc.get('retry_of'))
+            # Every failed record/decision is added to custody before the next rerun.
+            if doc.get('state') == 'STOP_BEFORE_EFFECT':
+                before[scope['RECORDS'] + '/' + current + '.result.json'] = open(
+                    scope['RECORDS'] + '/' + current + '.result.json', 'rb').read()
+                before[inputs['decision']] = open(inputs['decision'], 'rb').read()
+        out['attempts'], out['links'] = attempts, links
+        out['attempt'] = attempts[-1]
+        out['ordinary'] = phase('successor-adopt')
+        out['latest_complete'] = (scope['complete'](scope['records'](), 'successor-adopt')
+                                  if case != 'uncertain' else None)
+        selection = pure(scope['current_candidate']) if case != 'uncertain' else pure(scope['stopped'], scope['records']())
+        out['candidate'] = ['PASS', selection[1] == candidate] if selection[0] == 'PASS' else selection
+        out['pre_candidate'] = (scope['bootstrap']('pre', 'render')()['pre']['commit'] == candidate
+                                if case in ('pass', 'plain', 'repeat-stops') else None)
+        out['new_records'] = sorted(n for n in records() if n.startswith('successor-adopt.') and
+                                    not n.startswith('successor-adopt.result'))
+        out['new_paths_bound'] = all(path == scope['attempt_paths'](n)['decision']
+                                     for n, path in enumerate(decisions, 2))
+        out['freeze_again'] = recovery_command(['successor-freeze-v3', candidate])['exit']
+    out['failed_files_identical'] = all(open(p, 'rb').read() == raw for p, raw in before.items())
+    out['history_identical'] = history == scope['historical_bindings']()
+    out['handoffs_identical'] = handoffs == scope['handoff_bindings']()
+    out['failed_intent_absent'] = not os.path.exists(scope['RECORDS'] + '/successor-adopt.intent.json')
+    out['attempt2_intent'] = os.path.exists(scope['RECORDS'] + '/successor-adopt.2.intent.json')
+    out['new_attempt_present'] = any(n.startswith('successor-adopt.2.') for n in records())
+    return out
+
+
 SCENARIOS = {'happy': happy, 'npm-pure': npm_pure, 'npm-dispatch': npm_dispatch, 'no-replay': no_replay,
              'prior': prior_states, 'repeats': repeats, 'held-stop': held_stop, 'main-race': main_race,
              'push-race': push_race, 'local-main': local_main, 'kit-guide': kit_guide, 'helper-guard': helper_guard,
@@ -1289,5 +1453,6 @@ SCENARIOS = {'happy': happy, 'npm-pure': npm_pure, 'npm-dispatch': npm_dispatch,
              'successor-main': successor_main_transitions, 'successor-release-gates': successor_release_gates,
              'successor-release': successor_release_transitions}
 put(B + '/successor-patch-saved', open(scope['SUCCESSOR_PATCH'], 'rb').read())
-print(json.dumps(successor_negative(SCENARIO[len('successor-negative-'):])
+print(json.dumps(adoption_recovery(SCENARIO[len('successor-recovery-'):])
+                 if SCENARIO.startswith('successor-recovery-') else successor_negative(SCENARIO[len('successor-negative-'):])
                  if SCENARIO.startswith('successor-negative-') else SCENARIOS[SCENARIO](), sort_keys=True))

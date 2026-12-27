@@ -7,14 +7,16 @@ R, the exact-R bootstrap, the current observations and the bindings route (check
 
 Usage: mi-phase.py PHASE     run one phase of the fixed order below (MI only, after review)
        mi-phase.py list      print the fixed order with each phase's record state (read-only)
-       mi-phase.py successor-bindings FULL_COMMIT   print decision inputs only (read-only)
+       mi-phase.py successor-bindings FULL_COMMIT [--next-attempt]   validate/print bindings
+       mi-phase.py successor-freeze-v3 FULL_COMMIT
 
 Formation identities come from the receipt and earlier results. The successor's complete bindings come
 from its supplied full commit and owner decision; attempts, outputs and decisions use the fixed paths
 below. Each phase:
 
 - refuses unless every earlier phase in the order has a passing result, and refuses every phase once any
-  record holds an intent without a result (UNCERTAIN) or a failed result (STOP); nothing is ever retried;
+  record holds an intent without a result (UNCERTAIN) or a failed result (STOP). R113b permits a new linked
+  attempt only after the latest intent-free STOP_BEFORE_EFFECT;
 - writes ``R-phases/<phase>.intent.json`` with O_EXCL and fsync before its one effect (argv, cwd, the
   pre-state it checked and the derived inputs), then runs one fixed argv without a shell and writes
   ``<phase>.result.json`` (exit, output digests, post-check, derived values);
@@ -119,7 +121,7 @@ CHANGELOG_JS = '''
   '''
 HEX40 = re.compile(r'[0-9a-f]{40}')
 HEX64 = re.compile(r'[0-9a-f]{64}')
-RECORD = re.compile(r'([a-z0-9-]+?)(?:\.([1-9][0-9]{0,2}))?\.(intent\.json|result\.json|stdout|stderr)')
+RECORD = re.compile(r'([a-z0-9-]+?)(?:\.([1-9][0-9]*))?\.(intent\.json|result\.json|stdout|stderr)')
 WAIT_MAX = 128
 ZERO_OID = '0' * 40
 HUNK = re.compile(rb'@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@[^\n]*')
@@ -289,8 +291,62 @@ def result_of(record):
     return doc
 
 
-def stopped(found):
+def phase_records(found, phase):
+    """Contiguous attempts; ordinary phases retain their historical unnumbered first record."""
+    if PHASES[phase]['repeat']:
+        need(phase not in found, 'RECORD_GAP:' + phase)
+        return runs(found, phase)
+    numbered = sorted(int(r.split('.', 1)[1]) for r in found if r.startswith(phase + '.'))
+    need(not numbered or (phase in found and numbered == list(range(2, len(numbered) + 2))),
+         'RECORD_GAP:' + phase)
+    return ([phase] if phase in found else []) + ['%s.%d' % (phase, n) for n in numbered]
+
+
+def latest_record(found, phase):
+    done = phase_records(found, phase)
+    return done[-1] if done else phase
+
+
+def rerunnable(found, phase, record):
+    need('result.json' in found[record], 'UNCERTAIN_NEVER_REPLAY:' + record)
+    need('intent.json' not in found[record], 'INTENT_NEVER_REPLAY:' + record)
+    doc = result_of(record)
+    need(doc.get('phase') == phase and doc.get('record') == record, 'RETRY_RECORD_IDENTITY')
+    need(doc.get('ok') is False and doc.get('state') == 'STOP_BEFORE_EFFECT',
+         'POST_EFFECT_NEVER_REPLAY:' + record)
+    return record
+
+
+def retry_predecessors(found):
+    """Only immediate, proven pre-effect predecessors of recorded reruns cease blocking the route."""
+    skipped = set()
+    for phase in ORDER:
+        done = phase_records(found, phase)
+        for previous, record in zip(done, done[1:]):
+            need('result.json' in found[previous], 'UNCERTAIN_NEVER_REPLAY:' + previous)
+            retry = not result_of(previous)['ok']
+            if retry:
+                rerunnable(found, phase, previous)
+                skipped.add(previous)
+            else:
+                need(PHASES[phase]['repeat'], 'PHASE_ALREADY_RUN_NEVER_REPLAY')
+            need(found[record] & {'intent.json', 'result.json'}, 'UNCERTAIN_NEVER_REPLAY:' + record)
+            for kind in ('intent.json', 'result.json'):
+                if kind in found[record]:
+                    doc = read_json(RECORDS + '/' + record + '.' + kind, 'RETRY_LINK')
+                    need(doc.get('retry_of') == (previous if retry else None), 'RETRY_LINK')
+                    if retry:
+                        need(doc.get('phase') == phase and doc.get('record') == record, 'RETRY_LINK')
+    return skipped
+
+
+def stopped(found, pending_retry=None):
+    skipped = retry_predecessors(found)
+    if pending_retry is not None:
+        skipped.add(pending_retry)
     for record, kinds in sorted(found.items()):
+        if record in skipped:
+            continue
         need('result.json' in kinds, 'UNCERTAIN_NEVER_REPLAY:' + record)
         need(result_of(record)['ok'], 'STOPPED:' + record)
 
@@ -306,11 +362,12 @@ def complete(found, phase):
     if PHASES[phase].get('repeat'):
         done = runs(found, phase)
         return bool(done) and result_of(done[-1]).get('terminal') is True
-    return phase in found and result_of(phase)['ok']
+    record = latest_record(found, phase)
+    return record in found and result_of(record)['ok']
 
 
 def derived(phase, key, pattern=HEX40):
-    value = (result_of(phase).get('derived') or {}).get(key)
+    value = (result_of(latest_record(records(), phase)).get('derived') or {}).get(key)
     need(type(value) is str and pattern.fullmatch(value) is not None, 'DERIVED_MISSING:%s.%s' % (phase, key))
     return value
 
@@ -438,7 +495,9 @@ def p_readme_commit():
 
 
 def intent_pre(record, key, code):
-    """A value the named phase froze in its own intent before its effect."""
+    """A value the named phase froze in its latest intent before its effect."""
+    if record in PHASES and not PHASES[record]['repeat']:
+        record = latest_record(records(), record)
     doc = read_json(os.path.join(RECORDS, record + '.intent.json'), code)
     need(type(doc) is dict and type(doc.get('pre')) is dict and key in doc['pre'], code)
     return doc['pre'][key]
@@ -537,14 +596,32 @@ def p_kit_commit():
             'post': post}
 
 
+def git_blob_oid(raw):
+    """Git's blob identity for index metadata, independent of files or the index on disk."""
+    return hashlib.sha1(b'blob ' + str(len(raw)).encode('ascii') + b'\0' + raw).hexdigest().encode('ascii')
+
+
 def apply_unified(old, patch):
-    """Strict single-file unified-diff application, used only to freeze the expected post-apply bytes before
-    ``git apply --index`` runs: every context and removed line must match exactly, a file without a final
-    newline or a no-newline marker refuses, and hunk counts must agree."""
+    """Strict one-guide consumer shared by preview and adoption: Git full-index or plain unified.
+
+    Only the expected a/b guide paths are allowed. Optional Git index identities bind both images;
+    every hunk/context/count and final LF must agree. Other Git metadata and additional files refuse.
+    """
     lines = patch.split(b'\n')
     need(lines[-1] == b'', 'GUIDE_PATCH_SHAPE')
     lines = lines[:-1]
+    index_after = None
+    if lines and lines[0].startswith(b'diff --git '):
+        need(lines[0] == b'diff --git a/docs/testing-guide.md b/docs/testing-guide.md', 'GUIDE_PATCH_PATH')
+        lines = lines[1:]
+        if lines and lines[0].startswith(b'index '):
+            match = re.fullmatch(rb'index ([0-9a-f]{40})\.\.([0-9a-f]{40})(?: 100644)?', lines[0])
+            need(match is not None and match.group(1) == git_blob_oid(old), 'GUIDE_PATCH_INDEX')
+            index_after = match.group(2)
+            lines = lines[1:]
     need(len(lines) > 2 and lines[0].startswith(b'--- ') and lines[1].startswith(b'+++ '), 'GUIDE_PATCH_SHAPE')
+    need(lines[0] == b'--- a/docs/testing-guide.md' and lines[1] == b'+++ b/docs/testing-guide.md',
+         'GUIDE_PATCH_PATH')
     src = old.split(b'\n')
     need(src[-1] == b'', 'GUIDE_PATCH_SHAPE')
     src = src[:-1]
@@ -558,7 +635,8 @@ def apply_unified(old, patch):
         need(pos <= start <= len(src), 'GUIDE_PATCH_SHAPE')
         out += src[pos:start]
         pos, i, seen_old, seen_new = start, i + 1, 0, 0
-        while i < len(lines) and not lines[i].startswith(b'@@'):
+        # Stop at the declared hunk boundary so second-file headers can never be hunk data.
+        while i < len(lines) and (seen_old < old_count or seen_new < new_count):
             tag, body = lines[i][:1], lines[i][1:]
             if tag in (b' ', b'-'):
                 need(pos < len(src) and src[pos] == body, 'GUIDE_PATCH_CONTEXT')
@@ -567,9 +645,12 @@ def apply_unified(old, patch):
             if tag in (b' ', b'+'):
                 out.append(body)
                 seen_new += 1
+            need(seen_old <= old_count and seen_new <= new_count, 'GUIDE_PATCH_SHAPE')
             i += 1
         need(seen_old == old_count and seen_new == new_count, 'GUIDE_PATCH_SHAPE')
-    return b'\n'.join(out + src[pos:]) + b'\n'
+    result = b'\n'.join(out + src[pos:]) + b'\n'
+    need(index_after is None or index_after == git_blob_oid(result), 'GUIDE_PATCH_INDEX')
+    return result
 
 
 def guide_expected(paths, patch):
@@ -707,15 +788,17 @@ def historical_bindings():
     """The original population stays opaque evidence; never write, repair or replay it."""
     found = records()
     stopped({name: kinds for name, kinds in found.items() if name.split('.')[0] in HISTORICAL_PHASES})
-    expected = {phase + '.' + kind for phase in HISTORICAL_PHASES
+    selected = {latest_record(found, phase) for phase in HISTORICAL_PHASES}
+    expected = {latest_record(found, phase) + '.' + kind for phase in HISTORICAL_PHASES
                 for kind in (('intent.json', 'result.json') if phase == 'candidate-p'
                              else ('intent.json', 'result.json', 'stdout', 'stderr'))}
     actual = {name + '.' + kind for name, kinds in found.items()
-              if name.split('.')[0] in HISTORICAL_PHASES for kind in kinds}
+              if name in selected for kind in kinds}
     need(actual == expected and len(actual) == 38, 'SUCCESSOR_HISTORY_POPULATION')
-    npm = result_of('npm-unpublished')
-    raw = read_file(RECORDS + '/npm-unpublished.stdout', NPM_VIEW_MAX, 'SUCCESSOR_NPM_EVIDENCE')
-    err = read_file(RECORDS + '/npm-unpublished.stderr', DECISION_MAX, 'SUCCESSOR_NPM_EVIDENCE')
+    npm_record = latest_record(found, 'npm-unpublished')
+    npm = result_of(npm_record)
+    raw = read_file(RECORDS + '/' + npm_record + '.stdout', NPM_VIEW_MAX, 'SUCCESSOR_NPM_EVIDENCE')
+    err = read_file(RECORDS + '/' + npm_record + '.stderr', DECISION_MAX, 'SUCCESSOR_NPM_EVIDENCE')
     passed, why, values = npm_versions_absent(npm.get('exit'), raw)
     need(passed and npm.get('state') == 'EXITED' and npm.get('code') is None
          and npm.get('stdout') == digest_text(raw) and npm.get('stderr') == digest_text(err)
@@ -723,7 +806,8 @@ def historical_bindings():
     need(intent_pre('npm-unpublished', 'P', 'SUCCESSOR_NPM_EVIDENCE') == derived('candidate-p', 'P'),
          'SUCCESSOR_NPM_EVIDENCE')
     return {name: sha(read_file(RECORDS + '/' + name, 1 << 24, 'SUCCESSOR_HISTORY_UNREADABLE'))
-            for name in sorted(expected)}
+            for name in sorted(name + '.' + kind for name, kinds in found.items()
+                               if name.split('.')[0] in HISTORICAL_PHASES for kind in kinds)}
 
 
 def handoff_bindings():
@@ -764,18 +848,155 @@ def commit_bindings(commit):
     return {'commit': commit, 'tree': tree, 'entries': sorted(entries, key=lambda e: e[3])}
 
 
-def successor_bindings(commit):
-    """Read-only decision input. The approved guide patch is separate from the committed Source."""
-    return {'original': {'SEL': derived('select-main', 'SEL'), 'G': derived('guide-commit', 'G'),
-                         'README': derived('readme-commit', 'readme_commit'), 'P': derived('candidate-p', 'P')},
-            'successor': commit_bindings(commit), 'old_records': historical_bindings(),
-            'handoffs': handoff_bindings(),
-            'guide_patch_sha256': sha(read_file(SUCCESSOR_PATCH, 1 << 22, 'SUCCESSOR_GUIDE_PATCH'))}
+def attempt_paths(attempt):
+    need(type(attempt) is int and attempt >= 2, 'SUCCESSOR_ATTEMPT_PATHS')
+    return {'patch': SUCCESSOR_PATCH,
+            'decision': B + '/R-successor-decision.attempt-%d.json' % attempt}
 
 
-def successor_decision():
-    made = decision('successor')
-    doc = read_json(DECISIONS['successor'], 'SUCCESSOR_DECISION')
+def successor_paths(inputs=None):
+    if inputs is None:
+        return {'patch': SUCCESSOR_PATCH, 'decision': DECISIONS['successor']}
+    match = re.fullmatch(re.escape(B + '/R-successor-decision.attempt-') + r'([1-9][0-9]*)\.json',
+                         inputs.get('decision', ''))
+    need(match is not None and inputs == attempt_paths(int(match.group(1))), 'SUCCESSOR_ATTEMPT_PATHS')
+    return inputs
+
+
+def guide_bytes(old, candidate, patch):
+    code, before = git_bytes(WT, 'cat-file', 'blob', old + ':docs/testing-guide.md')
+    need(code == 0, 'SUCCESSOR_GUIDE_PATCH')
+    expected = apply_unified(before, patch)
+    code, after = git_bytes(WT, 'cat-file', 'blob', candidate + ':docs/testing-guide.md')
+    need(code == 0 and expected == after and expected != before, 'SUCCESSOR_GUIDE_PATCH')
+    return expected
+
+
+def folder_digests(folder):
+    need(os.path.isdir(folder) and not os.path.islink(folder), 'SUCCESSOR_FREEZE')
+    result = {}
+    def unreadable(_error):
+        raise Stop('SUCCESSOR_FREEZE')
+    for root, dirs, files in os.walk(folder, followlinks=False, onerror=unreadable):
+        need(all(not os.path.islink(root + '/' + d) for d in dirs), 'SUCCESSOR_FREEZE')
+        for name in files:
+            path = root + '/' + name
+            result[os.path.relpath(path, B)] = sha(read_file(path, 1 << 24, 'SUCCESSOR_FREEZE'))
+    need(result, 'SUCCESSOR_FREEZE')
+    return dict(sorted(result.items()))
+
+
+def retained_adoption_inputs():
+    paths = [SUCCESSOR_PATCH, DECISIONS['successor'], RECORDS + '/successor-adopt.result.json']
+    retained = {os.path.relpath(p, B): sha(read_file(p, 1 << 24, 'SUCCESSOR_RETAINED_INPUT')) for p in paths}
+    retained.update(folder_digests(B + '/r68-mi-handoff-v3'))
+    return dict(sorted(retained.items()))
+
+
+def committed_successor(commit):
+    bound = commit_bindings(commit)
+    old = derived('candidate-p', 'P')
+    need(commit != old and ancestor(WT, old, commit), 'SUCCESSOR_NOT_DESCENDANT')
+    on_bptr(commit)
+    need(porcelain(WT) == '', 'TREE_NOT_CLEAN')
+    code, driver = git_bytes(WT, 'cat-file', 'blob', commit + ':tests/release-acceptance/mi-phase.py')
+    need(code == 0 and driver == read_file(RA + '/mi-phase.py', 1 << 20, 'DRIVER_UNREADABLE'),
+         'SUCCESSOR_DRIVER_NOT_COMMITTED')
+    return bound
+
+
+def freeze_v3_attempt2(commit):
+    """Metadata custody from full committed blobs only; never execute/import the frozen Source."""
+    found = records()
+    previous = latest_record(found, 'successor-adopt')
+    need(previous in found, 'RETRY_FAILED_RESULT_MISSING')
+    rerunnable(found, 'successor-adopt', previous)
+    stopped(found, previous)
+    bound = committed_successor(commit)
+    history, handoffs, retained = historical_bindings(), handoff_bindings(), retained_adoption_inputs()
+    source = []
+    for mode, kind, oid, path in bound['entries']:
+        if not (KIT_PATH.fullmatch(path) or path in ('README.md', 'docs/testing-guide.md', HELPER, SCHED_TEST)):
+            continue
+        need(kind == 'blob' and mode in ('100644', '100755'), 'SUCCESSOR_FREEZE_SOURCE')
+        code, raw = git_bytes(WT, 'cat-file', 'blob', oid)
+        need(code == 0 and raw == read_file(WT + '/' + path, 1 << 24, 'SUCCESSOR_FREEZE_SOURCE'),
+             'SUCCESSOR_FREEZE_SOURCE')
+        source.append({'path': WT + '/' + path, 'git_mode': mode, 'git_blob': oid, 'sha256': sha(raw)})
+    need(source, 'SUCCESSOR_FREEZE_SOURCE')
+    provenance = {'kind': 'R113_V3_ATTEMPT_2_METADATA_ONLY', 'successor': bound,
+                  'source': source, 'old_records': history, 'handoffs': handoffs,
+                  'retained_inputs': retained, 'prior_failed_record': previous,
+                  'failed_result_sha256': sha(read_file(RECORDS + '/' + previous + '.result.json',
+                                                       DECISION_MAX, 'SUCCESSOR_FREEZE'))}
+    folder = B + '/r68-mi-handoff-v3-attempt-2'
+    need(not os.path.lexists(folder), 'SUCCESSOR_FREEZE_ALREADY_EXISTS')
+    os.mkdir(folder, 0o700)
+    fsync_dir(B)
+    raw = json_bytes(provenance)
+    write_new(folder + '/provenance.json', raw)
+    rows = {row['path']: row['sha256'] for row in source}
+    rows.update({RECORDS + '/' + p: h for p, h in history.items()})
+    rows.update({B + '/' + p: h for p, h in {**handoffs, **retained}.items()})
+    rows[folder + '/provenance.json'] = sha(raw)
+    manifest = ''.join(h + '  ' + p + '\n' for p, h in sorted(rows.items())).encode()
+    write_new(folder + '/frozen-files.sha256', manifest)
+    return {'folder': folder, 'manifest_sha256': sha(manifest), 'commit': commit, 'tree': bound['tree']}
+
+
+def attempt2_freeze(commit):
+    folder = B + '/r68-mi-handoff-v3-attempt-2'
+    doc = read_json(folder + '/provenance.json', 'SUCCESSOR_FREEZE')
+    previous = doc.get('prior_failed_record')
+    need(type(previous) is str and previous in phase_records(records(), 'successor-adopt'), 'SUCCESSOR_FREEZE')
+    rerunnable(records(), 'successor-adopt', previous)
+    need(doc.get('kind') == 'R113_V3_ATTEMPT_2_METADATA_ONLY'
+         and doc.get('successor') == commit_bindings(commit)
+         and doc.get('old_records') == historical_bindings() and doc.get('handoffs') == handoff_bindings()
+         and doc.get('retained_inputs') == retained_adoption_inputs()
+         and doc.get('failed_result_sha256') == sha(read_file(RECORDS + '/' + previous + '.result.json',
+                                                               DECISION_MAX, 'SUCCESSOR_FREEZE')), 'SUCCESSOR_FREEZE')
+    manifest = read_file(folder + '/frozen-files.sha256', 1 << 22, 'SUCCESSOR_FREEZE')
+    expected = {row['path']: row['sha256'] for row in doc['source']}
+    expected.update({RECORDS + '/' + p: h for p, h in doc['old_records'].items()})
+    expected.update({B + '/' + p: h for p, h in {**doc['handoffs'], **doc['retained_inputs']}.items()})
+    expected[folder + '/provenance.json'] = sha(read_file(folder + '/provenance.json', DECISION_MAX, 'SUCCESSOR_FREEZE'))
+    need(manifest == ''.join(h + '  ' + p + '\n' for p, h in sorted(expected.items())).encode(), 'SUCCESSOR_FREEZE')
+    # A later release commit may change WT. Recheck Source against the adopted commit, not a new HEAD.
+    selected = [entry for entry in doc['successor']['entries'] if KIT_PATH.fullmatch(entry[3])
+                or entry[3] in ('README.md', 'docs/testing-guide.md', HELPER, SCHED_TEST)]
+    need([[row['git_mode'], 'blob', row['git_blob'], os.path.relpath(row['path'], WT)]
+          for row in doc['source']] == selected, 'SUCCESSOR_FREEZE')
+    for row in doc['source']:
+        path = os.path.relpath(row['path'], WT)
+        need([row['git_mode'], 'blob', row['git_blob'], path] in doc['successor']['entries'], 'SUCCESSOR_FREEZE')
+        code, raw = git_bytes(WT, 'cat-file', 'blob', row['git_blob'])
+        need(code == 0 and sha(raw) == row['sha256'], 'SUCCESSOR_FREEZE')
+    return folder_digests(folder)
+
+
+def successor_bindings(commit, inputs=None, validate_patch=True):
+    """Preview validates exactly the patch adoption will use before emitting any bindings."""
+    paths = successor_paths(inputs)
+    result = {'original': {'SEL': derived('select-main', 'SEL'), 'G': derived('guide-commit', 'G'),
+                           'README': derived('readme-commit', 'readme_commit'), 'P': derived('candidate-p', 'P')},
+              'successor': commit_bindings(commit), 'old_records': historical_bindings(),
+              'handoffs': handoff_bindings(),
+              'guide_patch_sha256': sha(read_file(paths['patch'], 1 << 22, 'SUCCESSOR_GUIDE_PATCH'))}
+    if inputs is not None:
+        result.update(inputs=paths, retained_inputs=retained_adoption_inputs(), v3_attempt2=attempt2_freeze(commit))
+    if validate_patch:
+        guide_bytes(result['original']['P'], commit, read_file(paths['patch'], 1 << 22, 'SUCCESSOR_GUIDE_PATCH'))
+    return result
+
+
+def successor_decision(inputs=None):
+    paths = successor_paths(inputs)
+    def selected_decision():
+        need(regular(paths['decision']), 'DECISION_MISSING:successor', held=True)
+        return {'path': paths['decision'], 'sha256': sha(read_file(paths['decision'], DECISION_MAX, 'SUCCESSOR_DECISION'))}
+    made = selected_decision()
+    doc = read_json(paths['decision'], 'SUCCESSOR_DECISION')
     need(type(doc) is dict and set(doc) == {'kind', 'approval_reference', 'guide_approval_reference', 'bindings'}
          and doc['kind'] == 'R_SUCCESSOR_ADOPTION_V1', 'SUCCESSOR_DECISION')
     for key in ('approval_reference', 'guide_approval_reference'):
@@ -783,15 +1004,16 @@ def successor_decision():
         need(type(ref) is str and 0 < len(ref.strip()) <= 256 and HEX64.search(ref) is None, 'SUCCESSOR_DECISION')
     bindings = doc['bindings']
     need(type(bindings) is dict and type(bindings.get('successor')) is dict, 'SUCCESSOR_DECISION')
-    actual = successor_bindings(bindings['successor'].get('commit'))
+    actual = successor_bindings(bindings['successor'].get('commit'), inputs, validate_patch=False)
     need(bindings == actual, 'SUCCESSOR_BINDING_MISMATCH')
     # Detect a decision replacement while reading it; no approval or binding is synthesized here.
-    need(made == decision('successor'), 'SUCCESSOR_DECISION_CHANGED')
+    need(made == selected_decision(), 'SUCCESSOR_DECISION_CHANGED')
     return made, actual
 
 
-def p_successor_adopt():
-    made, bindings = successor_decision()
+def p_successor_adopt(inputs=None):
+    paths = successor_paths(inputs)
+    made, bindings = successor_decision(inputs)
     old, candidate = bindings['original']['P'], bindings['successor']['commit']
     need(candidate != old and ancestor(WT, old, candidate), 'SUCCESSOR_NOT_DESCENDANT')
     on_bptr(candidate)
@@ -805,7 +1027,7 @@ def p_successor_adopt():
                      for r in rows), 'SUCCESSOR_SCOPE_OR_MODE')
     code, old_guide = git_bytes(WT, 'cat-file', 'blob', old + ':docs/testing-guide.md')
     need(code == 0, 'SUCCESSOR_GUIDE_PATCH')
-    expected = apply_unified(old_guide, read_file(SUCCESSOR_PATCH, 1 << 22, 'SUCCESSOR_GUIDE_PATCH'))
+    expected = apply_unified(old_guide, read_file(paths['patch'], 1 << 22, 'SUCCESSOR_GUIDE_PATCH'))
     code, new_guide = git_bytes(WT, 'cat-file', 'blob', candidate + ':docs/testing-guide.md')
     need(code == 0 and expected == new_guide and expected != old_guide, 'SUCCESSOR_GUIDE_PATCH')
     code, driver = git_bytes(WT, 'cat-file', 'blob', candidate + ':tests/release-acceptance/mi-phase.py')
@@ -815,7 +1037,7 @@ def p_successor_adopt():
 
     def derive():
         # The dispatcher records the intent first. Only these new phase records may be written.
-        again, actual = successor_decision()
+        again, actual = successor_decision(inputs)
         need(again == made and actual == bindings, 'SUCCESSOR_DECISION_CHANGED')
         on_bptr(candidate)
         need(porcelain(WT) == '', 'TREE_NOT_CLEAN')
@@ -826,14 +1048,16 @@ def p_successor_adopt():
 
 def current_candidate():
     """The single C/D/release selection: the passing adoption, its unchanged decision and full bindings."""
-    doc = result_of('successor-adopt')
+    record = latest_record(records(), 'successor-adopt')
+    doc = result_of(record)
     need(doc.get('ok') is True and doc.get('exit') == 0 and doc.get('state') == 'DERIVED'
          and doc.get('code') is None, 'SUCCESSOR_NOT_ADOPTED')
-    made, bindings = successor_decision()
+    inputs = attempt_paths(int(record.split('.')[1])) if '.' in record else None
+    made, bindings = successor_decision(inputs)
     p = bindings['successor']['commit']
     need(doc.get('derived') == {'P': p, 'bindings_sha256': sha(json_bytes(bindings)), 'decision': made}
-         and intent_pre('successor-adopt', 'decision', 'SUCCESSOR_INTENT') == made
-         and intent_pre('successor-adopt', 'bindings', 'SUCCESSOR_INTENT') == bindings, 'SUCCESSOR_NOT_ADOPTED')
+         and intent_pre(record, 'decision', 'SUCCESSOR_INTENT') == made
+         and intent_pre(record, 'bindings', 'SUCCESSOR_INTENT') == bindings, 'SUCCESSOR_NOT_ADOPTED')
     return p
 
 
@@ -1235,37 +1459,45 @@ def run_child(plan, record):
 def run(name):
     need(name in PHASES, 'UNKNOWN_PHASE')
     need(os.path.realpath(__file__) == RA + '/mi-phase.py', 'DRIVER_NOT_IN_FROZEN_SOURCE')
+    found = records()
+    spec = PHASES[name]
+    done = phase_records(found, name)
+    previous = done[-1] if done else None
+    retry = None
+    if previous is not None:
+        need('result.json' in found[previous], 'UNCERTAIN_NEVER_REPLAY:' + previous)
+        if result_of(previous)['ok'] is False:
+            retry = rerunnable(found, name, previous)
+    stopped(found, retry)
+    for earlier in ORDER[:ORDER.index(name)]:
+        need(complete(found, earlier), 'PRIOR_INCOMPLETE:' + earlier)
+    if spec['repeat']:
+        need(not done or retry is not None or result_of(previous).get('terminal') is False, 'PHASE_COMPLETE')
+        # Preserve the effect/poll budget: proven pre-effect failures spend no poll.
+        need(sum(result_of(r)['ok'] for r in done) < WAIT_MAX, 'PHASE_RECORD_BOUND')
+        record = '%s.%d' % (name, len(done) + 1)
+    else:
+        need(not done or retry is not None, 'PHASE_ALREADY_RUN_NEVER_REPLAY')
+        record = '%s.%d' % (name, len(done) + 1) if done else name
+    inputs = attempt_paths(len(done) + 1) if name == 'successor-adopt' and done else None
     if not os.path.lexists(RECORDS):
         os.mkdir(RECORDS, 0o700)
         fsync_dir(B)
-    found = records()
-    stopped(found)
-    for earlier in ORDER[:ORDER.index(name)]:
-        need(complete(found, earlier), 'PRIOR_INCOMPLETE:' + earlier)
-    spec = PHASES[name]
-    if spec['repeat']:
-        done = runs(found, name)
-        need(not done or result_of(done[-1]).get('terminal') is False, 'PHASE_COMPLETE')
-        need(len(done) < WAIT_MAX, 'PHASE_RECORD_BOUND')
-        record = '%s.%d' % (name, len(done) + 1)
-    else:
-        need(name not in found, 'PHASE_ALREADY_RUN_NEVER_REPLAY')
-        record = name
     try:
-        plan = spec['build']()
+        plan = p_successor_adopt(inputs) if inputs is not None else spec['build']()
     except Stop as stop:
         if not stop.held:
             write_new(os.path.join(RECORDS, record + '.result.json'), json_bytes({
                 'phase': name, 'record': record, 'at': now(), 'ok': False, 'state': 'STOP_BEFORE_EFFECT',
-                'code': str(stop)}))
+                'code': str(stop), **({'retry_of': retry} if retry else {})}))
         raise
     with open(os.path.realpath(__file__), 'rb') as handle:
         driver = sha(handle.read())
     write_new(os.path.join(RECORDS, record + '.intent.json'), json_bytes({
         'phase': name, 'record': record, 'at': now(), 'argv': plan.get('argv'), 'cwd': plan.get('cwd', WT),
         'receipt': plan.get('receipt'), 'timeout_s': plan.get('timeout', 600), 'pre': plan.get('pre'),
-        'driver_sha256': driver}))
-    result = {'phase': name, 'record': record}
+        'driver_sha256': driver, **({'retry_of': retry} if retry else {})}))
+    result = {'phase': name, 'record': record, **({'retry_of': retry} if retry else {})}
     code = None
     try:
         if 'derive' in plan:
@@ -1294,17 +1526,27 @@ def listing():
             done = runs(found, name)
             state = 'NOT_RUN' if not done else 'TERMINAL' if result_of(done[-1]).get('terminal') else 'RUNNING'
         else:
-            kinds = found.get(name, set())
+            record = latest_record(found, name)
+            kinds = found.get(record, set())
             state = 'NOT_RUN' if not kinds else 'UNCERTAIN' if 'result.json' not in kinds else \
-                'PASSED' if result_of(name)['ok'] else 'STOPPED'
+                'PASSED' if result_of(record)['ok'] else 'STOPPED'
         rows.append({'phase': name, 'state': state})
     return rows
 
 
 def main(argv):
-    if len(argv) == 2 and argv[0] == 'successor-bindings':
+    if argv and argv[0] in ('successor-bindings', 'successor-freeze-v3'):
         try:
-            print(json.dumps(successor_bindings(argv[1]), sort_keys=True))
+            need(len(argv) >= 2, 'SUCCESSOR_ARGUMENTS')
+            command, commit = argv[:2]
+            if command == 'successor-bindings':
+                need(len(argv) == 2 or (len(argv) == 3 and argv[2] == '--next-attempt'), 'SUCCESSOR_ARGUMENTS')
+                inputs = attempt_paths(len(phase_records(records(), 'successor-adopt')) + 1) if len(argv) == 3 else None
+                output = successor_bindings(commit, inputs)
+            else:
+                need(len(argv) == 2, 'SUCCESSOR_ARGUMENTS')
+                output = freeze_v3_attempt2(commit)
+            print(json.dumps(output, sort_keys=True))
             return 0
         except (Stop, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
             print(json.dumps({'state': 'STOP', 'code': str(error) or type(error).__name__}))

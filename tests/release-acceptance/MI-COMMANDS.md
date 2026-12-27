@@ -15,9 +15,11 @@ the original P and npm evidence keep their original meanings.
 
 Rules the driver enforces for every phase:
 
-- It refuses unless every earlier phase has a passing result. Once any record holds an intent without a
-  result (UNCERTAIN) or a failed result (STOP), it refuses every phase. Nothing is retried, replaced or
-  reset by the driver; a STOP goes to Root review.
+- It refuses unless every earlier phase has a passing latest result. An intent without a result
+  (UNCERTAIN), or a failed result, blocks other phases. Under R113b, the same phase may simply be rerun
+  when its latest result is `STOP_BEFORE_EFFECT` and its intent is absent. The new numbered record names
+  its immediate predecessor in `retry_of`; every failed file stays unchanged. There is no one-use limit
+  or operator hash argument. Intent-present, post-effect or unknown/incomplete custody refuses rerun.
 - It writes `R-phases/<phase>.intent.json` (argv, cwd, the pre-state it checked, the driver's own sha256)
   with O_EXCL and fsync before the phase's one effect, runs one fixed argv with no shell, then writes
   `<phase>.result.json` (exit, stdout and stderr digests, post-check, derived values), with stdout and
@@ -26,7 +28,7 @@ Rules the driver enforces for every phase:
   `stderr` and `exit`. The driver exits with the child's own status.
 - A phase whose decision file does not exist yet is HELD: nothing is recorded and the same phase may be
   called again once the file exists. A failed pre-state check is STOP_BEFORE_EFFECT: its result is
-  recorded, no intent or effect follows, and every later phase refuses. Exit 3 is STOP or HELD, 4 a
+  recorded, no intent or effect follows, and later phases refuse until a passing safe rerun. Exit 3 is STOP or HELD, 4 a
   driver error, and any other non-zero exit is the child's own.
 - Children run with MI's existing environment and routing unchanged (`npm`, `node` and `bun` are resolved
   to absolute paths through it); the driver emits and records no environment value.
@@ -56,10 +58,66 @@ The successor's guide patch is the separate external file `R-successor-guide.pat
 User's fact-only authority and named by `guide_approval_reference`. It is never applied or written by
 adoption. To obtain the decision's `bindings`, the owner runs the committed driver with
 `successor-bindings FULL_COMMIT`. This read-only preview accepts only a complete 40-character commit ID
-and writes JSON to stdout. It derives the original SEL/G/README/P identities, the successor commit/tree
+and writes JSON to stdout. Before printing, it applies the selected patch with adoption's unchanged
+strict `apply_unified` parser and requires the exact resulting committed guide bytes. It accepts standard
+Git full-index and plain unified patches. Wrong paths, unsupported metadata, incorrect index identities,
+wrong context or a different resulting guide refuses before any new decision is created. It derives the original SEL/G/README/P identities, the successor
+commit/tree
 and every recursive entry's mode/type/object ID/path, all 38 original phase-file digests, every file in
 both frozen handoff folders and the separate patch digest. The owner supplies the two actual approval
 references; neither may be a digest. The driver never writes this decision.
+
+## R113a/b pre-effect reruns and adoption
+
+Every phase can be rerun after its latest intent-free `STOP_BEFORE_EFFECT`. Call the ordinary phase name:
+no recovery flag or hash is required. Nonrepeat phases retain their unnumbered first record and create
+`.2`, `.3`, and so on. Repeated polling phases retain `.1`, `.2`, and so on and the existing successful
+poll budget; pre-effect stops spend no poll. A new intent/result's `retry_of` names its immediately prior
+failed record. There is no once-only limit. A later STOP or UNCERTAIN supplies no fallback to an earlier
+success. Completion, derived values and intent consumers use the legitimate latest record.
+
+The existing `R-successor-guide.patch` stays byte-identical. Standard
+`git diff --binary --full-index` and plain unified inputs use the single `apply_unified` consumer in
+preview and adoption. Exactly one file is allowed: both the Git prologue's and unified headers' a/b
+paths must be `docs/testing-guide.md`. Optional full index hashes must match the Git pre-image and
+post-image blob identities. Rename, old/new mode, binary, new/deleted file metadata, additional files,
+wrong context/counts or missing final LF refuse. No patch renderer or manual stripping is needed.
+
+For the committed R113 descendant, after Root review and checks, use the committed driver with
+`/usr/bin/python3 -I -S -B` and this checkout's `tests/release-acceptance/mi-phase.py`:
+
+1. `successor-freeze-v3 FULL_COMMIT` creates
+   `r68-mi-handoff-v3-attempt-2/provenance.json` and `frozen-files.sha256` exclusively. It automatically
+   binds the latest pre-effect failure, full committed tree/entries, selected Source bytes, original
+   history, v1/v2 and all retained failed-input/old-v3 bytes. It reads Git modes only, never on-disk
+   permission/ownership values, and performs no build acceptance. Old `r68-mi-handoff-v3/` stays
+   never-adopted evidence; its old Source rows are not compared to the descendant's working tree.
+2. `successor-bindings FULL_COMMIT --next-attempt` validates the unchanged original Git patch and prints
+   complete bindings, including the next decision path, automatically derived by Source. For the first
+   rerun it is `/home/horde/projects/claude-slack-channel-bots-project/.scratch/c9-resume/de-ptr12/R-successor-decision.attempt-2.json`.
+   Later pre-effect failures advance that suffix. No old file is rebound or overwritten.
+3. MI writes a NEW owner decision at that generated path: `kind: R_SUCCESSOR_ADOPTION_V1`, the two actual
+   approval references and the complete unedited preview object as `bindings`. The driver creates no
+   approval or decision. Original failed patch, decision, result and absent intent keep their meanings.
+4. `successor-adopt` uses the next numbered record and decision automatically. Both new records name the
+   prior failed record. All old historical/npm/prior-phase, uncertainty and successful-replay guards
+   remain. The original 38-file historical population remains exact; when a historical phase legitimately
+   reruns, its selected population is checked with the same 38-file shape and all prior attempts are
+   retained in bindings rather than discarded.
+
+`list`, completion and `current_candidate()` use the latest attempt. C/D re-read its intent, decision,
+patch, complete bindings and new freeze. Follow the existing C through D route and stop; no new native
+or release authority is added.
+
+Writer checks are `bun run typecheck`, then
+`/usr/bin/python3 -I -S -B tests/release-acceptance/python-static.py` with every changed/new Python path
+(including itself), then `bun test tests/release-acceptance/test2/adoption-recovery.test.ts`, then
+`bun test tests/release-acceptance/test2/bootstrap-regressions.test.ts`. Python compiles bytes in memory
+without importing/executing inputs or writing pycache. Tests use scratch HOME/state and the unchanged
+process-group owner. These are development evidence. Under R113c, Root reviews directly and its local
+post-commit checks are typecheck, the new driver tests and bootstrap regressions only; the one C job
+supplies the full run. A qualifying infrastructure fix retains its failed receipts, adds a discriminating
+regression and receives a new numbered check namespace; product failures and possible live effects stop.
 
 ## 1. Formation and candidate P
 
@@ -75,7 +133,7 @@ references; neither may be a digest. The driver never writes this decision.
 | `kit-commit` | Requires the index to still equal the frozen set (kit, helper and test), commits with `kit.txt`, and requires the commit's diff from the README commit to equal it exactly and the tree to be clean. |
 | `candidate-p` | No effect. Records `P` = b.ptr (the kit commit) when the tree is clean, local main is still G with origin/main SEL, and the chain is exactly SEL → G → README → kit: kit's sole parent the README commit, README's G, G's SEL, three commits from SEL to P. P must also carry the guide patch's link target `tests/release-acceptance/test2/README.md` as an ordinary committed file (blob, mode 100644 or 100755); absent, a directory, a symlink or a gitlink is `GUIDE_LINK_TARGET_NOT_IN_P`. |
 | `npm-unpublished` | `npm view claude-slack-channel-bots versions --json --registry=https://registry.npmjs.org/` must exit 0 with an answer of at most 1 MiB of UTF-8 JSON (accepted bytes, checked after the whole answer is captured; the bound does not limit capture) that is a non-empty list of version strings (or npm's single string for one version) without 0.20.1. 0.20.1 present is `VERSION_ALREADY_PUBLISHED`; any non-zero exit (including E404, network, auth or registry errors), malformed JSON, a non-string or non-version entry, or oversize output is STOP. An error is never read as absence. |
-| `successor-adopt` | No operational effect or child. Runs once after the original npm PASS, through the same prior-result, STOP/UNCERTAIN and replay checks. Requires the decision to equal the complete computed bindings, b.ptr clean at a strict descendant of original P, main still clean at G and origin still SEL. The delta may contain only ordinary acceptance/test additions or same-mode modifications and the guide bytes obtained by strict application of the separately approved patch to original P. The running driver must be committed in the descendant and the guide link target must exist. Writes only its new intent/result; preserves all old records, the original npm PASS and v1/v2. Every C/D/release selection rechecks the adopted decision and full bindings. |
+| `successor-adopt` | No operational effect or child. Runs after the original npm PASS, with safe pre-effect reruns as above, through the same prior-result, STOP/UNCERTAIN and replay checks. Requires the decision to equal the complete computed bindings, b.ptr clean at a strict descendant of original P, main still clean at G and origin still SEL. The delta may contain only ordinary acceptance/test additions or same-mode modifications and the guide bytes obtained by strict application of the separately approved patch to original P. The running driver must be committed in the descendant and the guide link target must exist. Writes only its new intent/result; preserves all old records, the original npm PASS and v1/v2. Every C/D/release selection rechecks the adopted decision and full bindings. |
 
 The guide patch is never edited here. Without the User's OK, `guide-apply` stays HELD, so G, P, the kit
 landing and R are not formed.
