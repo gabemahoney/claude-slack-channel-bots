@@ -1383,7 +1383,7 @@ describe('MI phase driver', () => {
       if (child.error || child.status !== 0 || String(child.stderr) !== '' || doc?.owner?.complete !== true) {
         // No ordinary throw/afterAll cleanup while the supervisor's join/drain proof is unavailable.
         console.error('successor fixture owner did not establish settlement; refusing fixture cleanup')
-        console.error(JSON.stringify({ status: child.status, errorCode: child.error?.code, owner: doc?.owner,
+        console.error(JSON.stringify({ status: child.status, errorCode: child.error && 'code' in child.error ? child.error.code : undefined, owner: doc?.owner,
           supervisorStderr: String(child.stderr) }))
         process.exit(1)
       }
