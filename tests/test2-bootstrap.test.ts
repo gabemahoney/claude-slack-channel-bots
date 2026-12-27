@@ -103,8 +103,15 @@ function write(path: string, raw: string): void {
   writeFileSync(join(fx.repo, path), raw)
 }
 
+// The raw spawn result rides on parsed()'s errors for setupOk. It is not enumerable, so a runner that prints an
+// error's own properties still shows other callers only the existing message, never the unbounded output.
+function withRun<E extends Error>(error: E, child: ReturnType<typeof spawnSync>): E {
+  const run: Run = { code: child.status, signal: child.signal, stdout: String(child.stdout ?? ''), stderr: String(child.stderr ?? ''), doc: null }
+  return Object.defineProperty(error, 'run', { value: run, enumerable: false, configurable: true })
+}
+
 function parsed(child: ReturnType<typeof spawnSync>): Run {
-  if (child.error) throw child.error
+  if (child.error) throw withRun(child.error, child)
   const stdout = String(child.stdout)
   const stderr = String(child.stderr)
   const lines = stdout.trim().split('\n')
@@ -112,7 +119,7 @@ function parsed(child: ReturnType<typeof spawnSync>): Run {
   try {
     doc = JSON.parse(lines[lines.length - 1] ?? '')
   } catch {
-    throw new Error(`unparseable stdout (exit ${child.status}): ${stdout.slice(0, 400)} ${stderr.slice(0, 800)}`)
+    throw withRun(new Error(`unparseable stdout (exit ${child.status}): ${stdout.slice(0, 400)} ${stderr.slice(0, 800)}`), child)
   }
   return { code: child.status, signal: child.signal, stdout, stderr, doc }
 }
@@ -341,6 +348,62 @@ function sealRun(generation: string, admission: string, proofs: string): Run {
   return stage('seal', generation, ['--admission', admission, '--proofs', proofs])
 }
 
+// The producer prints one JSON document (a result, or a REFUSED status and code) and writes only usage
+// text or a Python traceback to stderr, so these keys and the output tails are its public diagnostic.
+const SETUP_DOC_KEYS = ['status', 'code', 'missing', 'gates', 'native_wrapper_state']
+const SETUP_DOC_BYTES = 1024
+const SETUP_STDOUT_BYTES = 1024
+// A spawn error's public OS code, such as ETIMEDOUT or ENOBUFS.
+const SETUP_ERROR_CODE_BYTES = 64
+// The whole failure message, step, exit, signal, doc, labels and both output tails, in UTF-8 bytes.
+const SETUP_MESSAGE_BYTES = 4096
+
+function utf8Head(raw: string, max: number): string {
+  const bytes = Buffer.from(raw, 'utf8')
+  if (bytes.length <= max) return raw
+  let end = max
+  while (end > 0 && (bytes[end]! & 0xc0) === 0x80) end--
+  return bytes.subarray(0, end).toString('utf8')
+}
+
+function utf8Tail(raw: string, max: number): string {
+  const bytes = Buffer.from(raw, 'utf8')
+  if (bytes.length <= max) return raw
+  let start = bytes.length - max
+  while (start < bytes.length && (bytes[start]! & 0xc0) === 0x80) start++
+  return bytes.subarray(start).toString('utf8')
+}
+
+/**
+ * A setup step later controls depend on: a nonzero exit, a spawn error or output parsed() refuses fails here,
+ * naming the step, before any dependent runs.
+ */
+function setupOk(step: string, start: () => Run): Run {
+  let run: Run
+  let failed = false
+  let errorCode: string | null = null
+  try {
+    run = start()
+  } catch (error: unknown) {
+    const attached: unknown = error !== null && typeof error === 'object' ? (error as { run?: unknown }).run : undefined
+    if (attached === null || typeof attached !== 'object') throw error
+    run = attached as Run
+    failed = true
+    const code = (error as { code?: unknown }).code
+    if (typeof code === 'string' || typeof code === 'number') errorCode = utf8Head(String(code), SETUP_ERROR_CODE_BYTES)
+  }
+  if (!failed && run.code === 0) return run
+  const doc = run.doc !== null && typeof run.doc === 'object' && !Array.isArray(run.doc)
+    ? Object.fromEntries(SETUP_DOC_KEYS.filter(key => key in run.doc).map(key => [key, run.doc[key]])) : null
+  const head = `setup ${step} failed: exit ${run.code} signal ${run.signal} error ${errorCode} doc ${utf8Head(JSON.stringify(doc), SETUP_DOC_BYTES)}\n` +
+    'stdout (last bytes): '
+  const stderrLabel = '\nstderr (last bytes): '
+  const room = Math.max(0, SETUP_MESSAGE_BYTES - Buffer.byteLength(head, 'utf8') - Buffer.byteLength(stderrLabel, 'utf8'))
+  const stdout = utf8Tail(run.stdout, Math.min(SETUP_STDOUT_BYTES, room))
+  const stderr = utf8Tail(run.stderr, room - Buffer.byteLength(stdout, 'utf8'))
+  throw new Error(utf8Head(`${head}${stdout}${stderrLabel}${stderr}`, SETUP_MESSAGE_BYTES))
+}
+
 beforeAll(() => {
   const root = mkdtempSync(join(tmpdir(), 'test2-bootstrap-'))
   fx = { root, home: join(root, 'home'), repo: join(root, 'repo') }
@@ -425,18 +488,18 @@ describe('complete valid inputs', () => {
     inodes.generated = inode(smap)
     stub = stubTools()
     native = fresh('native.json')
-    qualified = qualify(real, stub, evidenceFile(), native)
+    qualified = setupOk('primary qualify', () => qualify(real, stub, evidenceFile(), native))
     inodes.qualified = inode(smap)
-    full = stage('attach-native', real, ['--native-acceptance', native])
+    full = setupOk('attach', () => stage('attach-native', real, ['--native-acceptance', native]))
     inodes.attached = inode(smap)
     admission = fresh('admission')
-    admitted = stage('admit', real, ['--decisions', inputFile('mi.json', { mi: MI }), '--out', admission])
+    admitted = setupOk('admit', () => stage('admit', real, ['--decisions', inputFile('mi.json', { mi: MI }), '--out', admission]))
     inodes.admitted = inode(smap)
     // A second generation, qualified but never attached, for the attach refusals.
     alt = fresh('out')
     if (generate(alt, observe, 'observe').code !== 0) throw new Error('alternate observe failed')
     altNative = fresh('native.json')
-    if (qualify(alt, stub, evidenceFile(), altNative).code !== 0) throw new Error('alternate qualify failed')
+    setupOk('alternate qualify', () => qualify(alt, stub, evidenceFile(), altNative))
   }, 8 * RUN_TIMEOUT_MS + FIXTURE_TIMEOUT_MS)
 
   control('BOOT-POS-01', 'the committed validator accepts the attempt and names its job and seals', () => {
