@@ -285,6 +285,26 @@ def load_builder(closure):
     return scope, raw
 
 
+def stable_references(doc, closure, source_path):
+    """The builder runs from this invocation's scratch closure, so its m_references paths start with that scratch
+    copy of the test2 tree. Serialized plans must not depend on the scratch name, so that prefix is rebased onto the
+    same committed layout in the frozen Source, or the logical '/<test2>' root (as blob_scope gives) without one.
+    Only m_references changes; any reference outside the scratch tree is left as is."""
+    scratch = os.path.join(closure, TEST2)
+    stable = os.path.join(source_path, TEST2) if source_path is not None else '/' + TEST2
+
+    def rebase(value):
+        if type(value) is dict:
+            return {k: rebase(v) for k, v in value.items()}
+        if type(value) is list:
+            return [rebase(v) for v in value]
+        if type(value) is str and (value == scratch or value.startswith(scratch + '/')):
+            return stable + value[len(scratch):]
+        return value
+
+    return dict(doc, m_references=rebase(doc['m_references']))
+
+
 def read_input(path, label):
     need(type(path) is str and os.path.isabs(path), 'MALFORMED:' + label)
     with open(path, 'rb') as handle:
@@ -969,6 +989,7 @@ def generate(repo, commit, out, decisions_path=None, dev2_path=None, test2_path=
             result = builder['plan'](record, kit=os.path.join(closure, TEST2, KIT_DIR))
         except builder['Refused'] as refused:
             raise Refused('BUILDER:' + str(refused))
+        result = stable_references(result, closure, source_path)
         need(len(result['gates']) == 7 and set(result['gates'].values()) == {'UNESTABLISHED'}
              and result['operational'] == 'HELD', 'AUTHORITY_ESTABLISHED_DURING_GENERATION')
         files['record.json'] = (json.dumps(record, indent=1, sort_keys=True) + '\n').encode()
@@ -1036,6 +1057,7 @@ def generate(repo, commit, out, decisions_path=None, dev2_path=None, test2_path=
             proposal = builder['plan'](admitted, kit=os.path.join(closure, TEST2, KIT_DIR))
         except builder['Refused'] as refused:
             raise Refused('BUILDER:' + str(refused))
+        proposal = stable_references(proposal, closure, source_path)
         need(len(proposal['gates']) == 7 and set(proposal['gates'].values()) == {'UNESTABLISHED'}
              and proposal['operational'] == 'HELD', 'AUTHORITY_ESTABLISHED_DURING_GENERATION')
         need(proposal['binding_sha256'] == result['binding_sha256'] and proposal['vectors'] == result['vectors'],
