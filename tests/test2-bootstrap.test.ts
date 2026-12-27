@@ -21,7 +21,7 @@ import { appendFileSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync,
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
+import { hostSafeChildEnv, resolveToolDir } from './test-helpers/host-safe-env.ts'
 import { runCollabPart } from '../scripts/sched-lanes/collab1-part.ts'
 import { treeDigest } from '../scripts/sched-lanes/context.ts'
 
@@ -124,7 +124,8 @@ function parsed(child: ReturnType<typeof spawnSync>): Run {
   return { code: child.status, signal: child.signal, stdout, stderr, doc }
 }
 
-// The native producer looks its five tools up on PATH: fixture files that are bound, never run.
+// The native producer looks its five tools up on PATH: fixture files it binds. Qualification re-derives the
+// generation's treeHash with git and tar from that same PATH, so those two forward to the real tools (stubTools).
 function pythonWithTools(args: string[], stubBin: string): Run {
   return parsed(spawnSync(PYTHON, [...PY_FLAGS, ...args], {
     cwd: fx.root, encoding: 'utf8', maxBuffer: MAX_OUTPUT_BYTES, timeout: RUN_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'pipe'],
@@ -189,10 +190,22 @@ function dev2Receipt(change: { argv?: string[]; doc?: (doc: any) => void; exit?:
   return dir
 }
 
+// git and tar are run by qualify-native's archive re-derivation, so each is a fixture-owned file that execs the
+// real tool (never a link to it, which the producer would resolve and bind); bun, ssh and scp are never run.
+const FORWARDED_TOOLS = ['git', 'tar']
+
 function stubTools(): string {
   const dir = fresh('stub-bin')
   mkdirSync(dir)
-  for (const tool of NATIVE_TOOLS) writeFileSync(join(dir, tool), `#!/bin/sh\n# fixture ${tool}: bound by identity, never run\n`, { mode: 0o755 })
+  for (const tool of NATIVE_TOOLS) {
+    let body = `# fixture ${tool}: bound by identity, never run\n`
+    if (FORWARDED_TOOLS.includes(tool)) {
+      const real = resolveToolDir(tool)
+      if (real === undefined) throw new Error(`stub ${tool}: no real ${tool} on PATH`)
+      body = `exec '${join(real, tool).replaceAll("'", "'\\''")}' "$@"\n`
+    }
+    writeFileSync(join(dir, tool), `#!/bin/sh\n${body}`, { mode: 0o755 })
+  }
   return dir
 }
 
