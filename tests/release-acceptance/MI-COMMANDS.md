@@ -9,7 +9,9 @@ Every phase is one call of the committed driver, with nothing to substitute:
 
 `mi-phase.py list` prints the fixed order and each phase's record state, read-only. The driver derives
 every identity itself: SEL from the formation receipt, P and R from its own earlier results, and every
-attempt, receipt, output and decision from the fixed paths in its source. MI types no hash, ref or path.
+attempt, receipt, output and decision from the fixed paths in its source. After the original npm PASS,
+`successor-adopt` selects the reviewed descendant for C, D and release through `current_candidate()`;
+the original P and npm evidence keep their original meanings.
 
 Rules the driver enforces for every phase:
 
@@ -39,6 +41,7 @@ All under `/home/horde/projects/claude-slack-channel-bots-project/.scratch/c9-re
 
 | File | Owner | Holds | Needed by |
 |---|---|---|---|
+| `R-successor-decision.json` | MI | `kind: R_SUCCESSOR_ADOPTION_V1`, `approval_reference`, `guide_approval_reference` and `bindings` from the read-only preview below | `successor-adopt` |
 | `R-user-ok-guide-432ef932.json` | User, recorded by MI | `{"user_ok": {"patch_sha256": "432ef93214acda1d149dd34c3e39adbcc819a2a204d08a228ee7355c3508caba", "reference": "<the actual User OK record>"}}` | `guide-apply` |
 | `R-window-decision.json` | MI | `{"window": {"start_utc": "YYYY-MM-DDTHH:MM:SSZ", "end_utc": "YYYY-MM-DDTHH:MM:SSZ"}}`, start not before the bootstrap run ended | `generate` |
 | `R-native-evidence.json` | MI | `{"external_evidence": {...}}` with exactly `source_exact_M`, `physical_host_separation`, `drain_and_residual_stop`, `operator_route`, `whole_run_window_and_cleanup_plan`, each an actual review record identifier | `qualify-native` |
@@ -48,6 +51,15 @@ All under `/home/horde/projects/claude-slack-channel-bots-project/.scratch/c9-re
 | `R-proofs-01/review-decisions.json` | MI and Root | one review row per produced proof, naming its exact digest | `seal` |
 
 Running a command never creates approval, and no reference is a digest.
+
+The successor's guide patch is the separate external file `R-successor-guide.patch`, approved by the
+User's fact-only authority and named by `guide_approval_reference`. It is never applied or written by
+adoption. To obtain the decision's `bindings`, the owner runs the committed driver with
+`successor-bindings FULL_COMMIT`. This read-only preview accepts only a complete 40-character commit ID
+and writes JSON to stdout. It derives the original SEL/G/README/P identities, the successor commit/tree
+and every recursive entry's mode/type/object ID/path, all 38 original phase-file digests, every file in
+both frozen handoff folders and the separate patch digest. The owner supplies the two actual approval
+references; neither may be a digest. The driver never writes this decision.
 
 ## 1. Formation and candidate P
 
@@ -63,6 +75,7 @@ Running a command never creates approval, and no reference is a digest.
 | `kit-commit` | Requires the index to still equal the frozen set (kit, helper and test), commits with `kit.txt`, and requires the commit's diff from the README commit to equal it exactly and the tree to be clean. |
 | `candidate-p` | No effect. Records `P` = b.ptr (the kit commit) when the tree is clean, local main is still G with origin/main SEL, and the chain is exactly SEL → G → README → kit: kit's sole parent the README commit, README's G, G's SEL, three commits from SEL to P. P must also carry the guide patch's link target `tests/release-acceptance/test2/README.md` as an ordinary committed file (blob, mode 100644 or 100755); absent, a directory, a symlink or a gitlink is `GUIDE_LINK_TARGET_NOT_IN_P`. |
 | `npm-unpublished` | `npm view claude-slack-channel-bots versions --json --registry=https://registry.npmjs.org/` must exit 0 with an answer of at most 1 MiB of UTF-8 JSON (accepted bytes, checked after the whole answer is captured; the bound does not limit capture) that is a non-empty list of version strings (or npm's single string for one version) without 0.20.1. 0.20.1 present is `VERSION_ALREADY_PUBLISHED`; any non-zero exit (including E404, network, auth or registry errors), malformed JSON, a non-string or non-version entry, or oversize output is STOP. An error is never read as absence. |
+| `successor-adopt` | No operational effect or child. Runs once after the original npm PASS, through the same prior-result, STOP/UNCERTAIN and replay checks. Requires the decision to equal the complete computed bindings, b.ptr clean at a strict descendant of original P, main still clean at G and origin still SEL. The delta may contain only ordinary acceptance/test additions or same-mode modifications and the guide bytes obtained by strict application of the separately approved patch to original P. The running driver must be committed in the descendant and the guide link target must exist. Writes only its new intent/result; preserves all old records, the original npm PASS and v1/v2. Every C/D/release selection rechecks the adopted decision and full bindings. |
 
 The guide patch is never edited here. Without the User's OK, `guide-apply` stays HELD, so G, P, the kit
 landing and R are not formed.
@@ -76,7 +89,10 @@ sole parent SEL) or the fetched origin/main is not SEL; the driver never repairs
 
 ## 2. Commit-bound scheduler precheck at P
 
-The same committed `bootstrap.py` phases as the exact-R bootstrap, bound to P, attempt
+Here and below, P means the successor selected by the one `current_candidate()` function; original
+formation and npm records still name original P. No completed phase or npm query is replayed.
+
+The same committed `bootstrap.py` phases as the exact-R bootstrap, bound to this P, attempt
 `R-precheck-attempt-01` and authority `R-precheck-authority-01.json`:
 
 `pre-render`, `pre-prepare`, `pre-check-prepared`, `pre-submit`, `pre-wait` (repeat until its result is
@@ -117,7 +133,7 @@ and is never passed on.
 | `release-stage` | Requires the change set to be exactly ` M CHANGELOG.md` and ` M package.json`, then `git add -- package.json bun.lock CHANGELOG.md`; staged must be exactly those two files as modifications with mode 100644 unchanged, and nothing left unstaged. |
 | `release-commit` | Requires exactly those two staged modifications, commits with `release.txt`; its parent must be P and the tree clean. |
 | `release-tag` | `git tag -a v0.20.1 -m "Release v0.20.1"` (local only); records `R`. |
-| `shipped-guard` | `shipped-bytes.py` over the formation receipt and R, with the README digest and 0.20.1. Candidate A is SEL with R's README.md, CHANGELOG.md and package.json; candidate B is R. STOP on any shipped difference, a CHANGELOG that is not exactly publish step 1 of SEL's (`CHANGELOG_NOT_MECHANICAL`), or a selection producer that is not R's committed `shipped-bytes.py`. |
+| `shipped-guard` | Requires R's sole parent to be the same `current_candidate()` selected for C, D and release metadata. Then `shipped-bytes.py` over the original formation receipt and R, with the README digest and 0.20.1. Candidate A is SEL with R's README.md, CHANGELOG.md and package.json; candidate B is R. STOP on any shipped difference, a CHANGELOG that is not exactly publish step 1 of SEL's (`CHANGELOG_NOT_MECHANICAL`), or a selection producer that is not R's committed `shipped-bytes.py`. |
 
 R is not pushed or published, and nothing is restarted. bun.lock holds no root version, so it is
 unchanged.

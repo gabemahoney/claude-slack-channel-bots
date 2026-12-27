@@ -1336,12 +1336,12 @@ describe('MI phase driver', () => {
     const boot = (which: string) => ['render', 'prepare', 'check-prepared', 'submit', 'wait', 'status', 'results', 'retain', 'validate']
       .map(verb => `${which}-${verb}`)
     expect(run.doc.order).toEqual(['fetch-main', 'select-main', 'guide-apply', 'guide-commit', 'ff-bptr', 'readme-commit', 'kit-stage',
-      'kit-commit', 'candidate-p', 'npm-unpublished', ...boot('pre'), 'main-guard', 'local-main', 'push-main', 'main-verify',
+      'kit-commit', 'candidate-p', 'npm-unpublished', 'successor-adopt', ...boot('pre'), 'main-guard', 'local-main', 'push-main', 'main-verify',
       'npm-auth', 'npm-registry', 'bun-whoami', 'host-ad', 'release-version', 'release-changelog', 'release-stage', 'release-commit',
       'release-tag', 'shipped-guard', ...boot('r'),
       'dev2-capture', 'test2-capture', 'test2-observation', 'generate', 'qualify-native', 'attach-native', 'admit', 'prove', 'seal'])
     expect(run.doc.repeat).toEqual(['pre-wait', 'r-wait'])
-    expect(run.doc.decisions).toEqual(['mi', 'native_evidence', 'review_decisions', 'semantic_review', 'user_ok_guide',
+    expect(run.doc.decisions).toEqual(['mi', 'native_evidence', 'review_decisions', 'semantic_review', 'successor', 'user_ok_guide',
       'user_permission', 'window'])
     const source = readFileSync(routeIn('mi-phase.py'), 'utf8')
     for (const banned of ['shell=True', 'os.environ', 'getenv', '--force', '--no-verify', 'git config', 'npm publish', "'publish'",
@@ -1363,6 +1363,159 @@ describe('MI phase driver', () => {
     expect([run.stderr, run.code]).toEqual(['', 0])
     return run.doc
   }
+
+  describe('successor adoption', () => {
+    // The isolated supervisor owns a fresh fixture session: 3 s work + 150 ms TERM grace + 700 ms
+    // KILL/join/drain, leaving startup/response margin under Bun's default 5 s. No outer direct-child
+    // timeout may abandon that ownership. All legacy Python/MI-scenario bounds stay with their callers.
+    let successorSeed = ''
+
+    function ownedSuccessor(work: string, scenario: string, seed?: string): { child: ReturnType<typeof spawnSync>; doc: any } {
+      mkdirSync(work)
+      const child = spawnSync(PYTHON, [...PY_FLAGS, routeIn('mi-phase-fixture.py'), '--successor-owner', routeIn('mi-phase.py'), work,
+        scenario, ...(seed ? [seed] : [])], {
+        cwd: fx.root, encoding: 'utf8', maxBuffer: MAX_OUTPUT_BYTES * 6 + 65536,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: hostSafeChildEnv(fx.home, { tools: ['git'], extras: EXTRAS }),
+      })
+      let doc: any
+      try { doc = JSON.parse(String(child.stdout)) } catch { /* fail closed below */ }
+      if (child.error || child.status !== 0 || String(child.stderr) !== '' || doc?.owner?.complete !== true) {
+        // No ordinary throw/afterAll cleanup while the supervisor's join/drain proof is unavailable.
+        console.error('successor fixture owner did not establish settlement; refusing fixture cleanup')
+        console.error(JSON.stringify({ status: child.status, errorCode: child.error?.code, owner: doc?.owner,
+          supervisorStderr: String(child.stderr) }))
+        process.exit(1)
+      }
+      return { child, doc }
+    }
+
+    function successorRun(work: string, scenario: string, seed?: string): Run {
+      const { child, doc } = ownedSuccessor(work, scenario, seed)
+      if (doc.owner.failure !== null) throw new Error(doc.owner.failure)
+      return parsed({ ...child, status: doc.run.code, signal: doc.run.signal,
+        stdout: doc.run.stdout, stderr: doc.run.stderr })
+    }
+
+    function successorCase(scenario: string): any {
+      const run = successorRun(fresh(`miph-${scenario}`), scenario, successorSeed)
+      expect([run.stderr, run.code]).toEqual(['', 0])
+      return run.doc
+    }
+
+    beforeAll(() => {
+      successorSeed = fresh('miph-successor-seed')
+      const run = successorRun(successorSeed, 'successor-seed')
+      expect([run.stderr, run.code, run.doc]).toEqual(['', 0, { ready: true }])
+    })
+
+    test.each([
+      ['normal', null, 0, null, []],
+      ['term', 'OWNER_DEADLINE', 0, null, ['SIGTERM']],
+      ['kill', 'OWNER_DEADLINE', null, 'SIGKILL', ['SIGTERM', 'SIGKILL']],
+      ['parent-error', 'OWNER_DESCENDANTS_AFTER_EXIT', 23, null, ['SIGTERM', 'SIGKILL']],
+    ] as const)('owner control %s joins its group and drains output before cleanup', (mode, failure, code, signal, signals) => {
+      const work = fresh(`miph-owner-${mode}`)
+      const { child, doc } = ownedSuccessor(work, `owner-control-${mode}`)
+      const { owner, run } = doc
+      try {
+        const ready = readJson(join(work, 'owner-ready.json'))
+        expect([ready.parent, ready.pgid]).toEqual([owner.pid, owner.pgid])
+        expect(owner.pid).toBe(owner.pgid)
+        expect([owner.failure, run.code, run.signal, owner.signals]).toEqual([failure, code, signal, [...signals]])
+        expect(owner.events).toContain('child-exit-observed')
+        expect(owner.events).toContain('stdout-eof')
+        expect(owner.events).toContain('stderr-eof')
+        expect(owner.events.at(-1)).toBe('children-and-output-settled')
+        expect(owner.events.indexOf('child-joined')).toBeGreaterThan(owner.events.indexOf('spawned-session'))
+        expect(owner.reaped).toContainEqual([owner.pid, signal === 'SIGKILL' ? -9 : code])
+        // Actual pid probes cover both Python generations, plus the acknowledged descendant (zombies fail).
+        for (const pid of [child.pid, owner.pid, ...(ready.descendant ? [ready.descendant] : [])]) {
+          let errorCode: string | undefined
+          try { process.kill(pid, 0) } catch (error) { errorCode = (error as NodeJS.ErrnoException).code }
+          expect(errorCode).toBe('ESRCH')
+        }
+        if (mode === 'normal') {
+          expect([run.stdout, run.stderr]).toEqual(['NORMAL-STDOUT\n', 'NORMAL-STDERR\n'])
+        } else {
+          expect(run.stdout.startsWith('DESCENDANT-ACK\nPARENT-ACK\n')).toBe(true)
+          if (mode === 'term') {
+            expect(run.stdout).toBe(`DESCENDANT-ACK\nPARENT-ACK\nDESCENDANT-TERM-TAIL\nPARENT-JOINED:${ready.descendant}:0\n`)
+            expect(run.stderr).toBe('DESCENDANT-STDERR-TAIL\n')
+          } else {
+            expect(owner.reaped).toContainEqual([ready.descendant, -9])
+            expect([run.stdout, run.stderr]).toEqual(['DESCENDANT-ACK\nPARENT-ACK\n', ''])
+          }
+        }
+        // These checks run with the directory still present, after real waits/EOF and before any removal.
+        expect(existsSync(join(work, 'owner-ready.json'))).toBe(true)
+      } finally {
+        rmSync(work, { recursive: true, force: true })
+      }
+      expect(existsSync(work)).toBe(false)
+    })
+
+    test('has no child or ref effect, preserves all 38 original files and handoffs, and binds C to one descendant', () => {
+      expect(successorCase('successor-adoption')).toEqual({
+        adopt: { exit: 0, state: 'DERIVED', ok: true, code: null }, no_child: true,
+        new_records: ['successor-adopt.intent.json', 'successor-adopt.result.json'], refs_unchanged: true,
+        history_unchanged: true, handoffs_unchanged: true, distinct: true, tree: true, full_entries: true,
+        replay: STOP('PHASE_ALREADY_RUN_NEVER_REPLAY'), selections: { current_candidate: true, 'pre-render': true },
+      })
+    })
+
+    test('main transitions select the descendant in all four dispatched intents', () => {
+      const names = ['main-guard', 'local-main', 'push-main', 'main-verify']
+      expect(successorCase('successor-main')).toEqual({
+        phases: Object.fromEntries(names.map(name => [name, PASSED])),
+        selections: Object.fromEntries(names.map(name => [name, true])),
+      })
+    })
+
+    test('release gate builders select the same descendant for all six consumers', () => {
+      const names = ['npm-auth', 'npm-registry', 'bun-whoami', 'host-ad', 'release-version', 'release-changelog']
+      expect(successorCase('successor-release-gates')).toEqual({ selections: Object.fromEntries(names.map(name => [name, true])) })
+    })
+
+    test('release stage and commit intents select the descendant and the tagged child reaches the shipped guard', () => {
+      expect(successorCase('successor-release')).toEqual({
+        phases: Object.fromEntries(['release-stage', 'release-commit', 'release-tag'].map(name => [name, PASSED])),
+        selections: { 'release-stage': true, 'release-commit': true }, release_parent: true, shipped_candidate: true,
+        npm_still_original: true, changed_decision: ['STOP', 'SUCCESSOR_NOT_ADOPTED'],
+      })
+    })
+
+    const refusals = [
+      ['missing-npm', 'PRIOR_INCOMPLETE:npm-unpublished', 'STOP'],
+      ['failed-npm', 'STOPPED:npm-unpublished', 'STOP'],
+      ['uncertain-npm', 'UNCERTAIN_NEVER_REPLAY:npm-unpublished', 'STOP'],
+      ['missing-decision', 'DECISION_MISSING:successor', 'HELD'],
+      ['reference', 'SUCCESSOR_DECISION', 'STOP'],
+      ['commit', 'SUCCESSOR_FULL_COMMIT', 'STOP'],
+      ['tree', 'SUCCESSOR_BINDING_MISMATCH', 'STOP'],
+      ['blob', 'SUCCESSOR_BINDING_MISMATCH', 'STOP'],
+      ['mode', 'SUCCESSOR_BINDING_MISMATCH', 'STOP'],
+      ['history-binding', 'SUCCESSOR_BINDING_MISMATCH', 'STOP'],
+      ['handoff-binding', 'SUCCESSOR_BINDING_MISMATCH', 'STOP'],
+      ['patch-binding', 'SUCCESSOR_BINDING_MISMATCH', 'STOP'],
+      ['history-bytes', 'SUCCESSOR_BINDING_MISMATCH', 'STOP'],
+      ['patch-bytes', 'SUCCESSOR_BINDING_MISMATCH', 'STOP'],
+      ['same-commit', 'SUCCESSOR_NOT_DESCENDANT', 'STOP'],
+      ['unrelated-commit', 'SUCCESSOR_NOT_DESCENDANT', 'STOP'],
+      ['effective-mode', 'SUCCESSOR_SCOPE_OR_MODE', 'STOP'],
+      ['outside-scope', 'SUCCESSOR_SCOPE_OR_MODE', 'STOP'],
+      ['npm-bytes', 'SUCCESSOR_NPM_EVIDENCE', 'STOP'],
+      ['handoff-bytes', 'SUCCESSOR_BINDING_MISMATCH', 'STOP'],
+      ['entry-omitted', 'SUCCESSOR_BINDING_MISMATCH', 'STOP'],
+      ['commit-replaced', 'SUCCESSOR_BINDING_MISMATCH', 'STOP'],
+      ['guide-not-patch', 'SUCCESSOR_GUIDE_PATCH', 'STOP'],
+      ['driver-not-committed', 'SUCCESSOR_DRIVER_NOT_COMMITTED', 'STOP'],
+    ] as const
+    test.each(refusals)('refuses %s with exact %s / %s and no record effect', (cause, code, state) => {
+      expect(successorCase(`successor-negative-${cause}`)).toEqual({ exit: 3, state, ok: null, code,
+        old_unchanged: true, no_intent: true })
+    })
+  })
 
   control('MIPH-RUN-01', 'the real route commits G on main at SEL, then README and kit on b.ptr at G, fast-forwards local main G to P, pushes SEL to P once to a local bare origin and tags R, each intent before its effect', () => {
     const doc = miFixture('happy')

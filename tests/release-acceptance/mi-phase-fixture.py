@@ -17,10 +17,267 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 
+
+def successor_owner(driver, work, scenario, seed=None):
+    """Own only the new successor invocation, including its inherited-group descendants.
+
+    This dedicated supervisor is a Linux subreaper, not the Bun process. Keep the group leader
+    waitable (WNOWAIT) until the last signal, reserving its pid/pgid against reuse. The only child
+    inventory is our own kernel child list; no host process scan or signal after the leader's join.
+    """
+    import ctypes
+    import selectors
+    import signal
+    import time
+
+    WORK_SECONDS, TERM_GRACE_SECONDS, KILL_DRAIN_SECONDS = 3.0, 0.15, 0.7
+    OUTPUT_LIMIT = 64 * 1024 * 1024
+    started = time.monotonic()
+    owner = {'pid': None, 'pgid': None, 'signals': [], 'events': [], 'reaped': [],
+             'failure': None, 'error_type': None, 'error_errno': None, 'complete': False}
+    output = {'stdout': bytearray(), 'stderr': bytearray()}
+    child, selector = None, selectors.DefaultSelector()
+    live_descendants = False
+
+    def fail(code):
+        if owner['failure'] is None:
+            owner['failure'] = code
+
+    def children():
+        # Only this isolated supervisor's direct/adopted children. The fixture never creates a session.
+        # The proc mount can use an ancestor PID namespace; its thread-self link resolves correctly
+        # there, whereas interpolating Python's namespace-local getpid() into task/<pid> does not.
+        with open('/proc/thread-self/children') as handle:
+            proc_pids = handle.read().split()
+        local_pids = []
+        for pid in proc_pids:
+            try:
+                with open('/proc/' + pid + '/status') as handle:
+                    # This fixture creates no nested PID namespaces. Translate only our own children
+                    # from the proc mount's namespace to waitid/getpgid's current namespace.
+                    fields = next(line.split()[1:] for line in handle if line.startswith('NSpid:'))
+                local_pids.append(int(fields[-1]))
+            except FileNotFoundError:
+                continue  # An ordinary fixture parent has already reaped this child.
+        return local_pids
+
+    def quiet():
+        nonlocal live_descendants
+        live = False
+        reaped = False
+        live_descendants = False
+        for pid in children():
+            try:
+                if os.getpgid(pid) != child.pid:
+                    raise RuntimeError('OWNER_CHILD_LEFT_GROUP')
+                status = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            except (ChildProcessError, ProcessLookupError):
+                continue  # A fixture parent reaped its own child during the read.
+            if status is None:
+                live = True
+                live_descendants |= pid != child.pid
+            elif pid == child.pid:
+                if 'child-exit-observed' not in owner['events']:
+                    owner['events'].append('child-exit-observed')
+            else:
+                waited, status = os.waitpid(pid, os.WNOHANG)
+                if waited:
+                    owner['reaped'].append([waited, os.waitstatus_to_exitcode(status)])
+                    reaped = True
+        # Refresh after a reap before declaring quiescence, including any newly adopted children.
+        return not live and not reaped and not selector.get_map()
+
+    def pump(timeout):
+        for key, _mask in selector.select(timeout):
+            ending = '-eof'
+            try:
+                raw = os.read(key.fd, 65536)
+            except BlockingIOError:
+                continue
+            except OSError:
+                fail('OWNER_OUTPUT_READ')
+                raw = b''
+                ending = '-read-error'
+            if not raw:
+                selector.unregister(key.fileobj)
+                key.fileobj.close()
+                owner['events'].append(key.data + ending)
+                continue
+            room = OUTPUT_LIMIT - sum(map(len, output.values()))
+            output[key.data].extend(raw[:max(0, room)])
+            if len(raw) > room:
+                fail('OWNER_OUTPUT_LIMIT')  # Continue draining/discarding through shutdown.
+
+    def until(deadline):
+        while not quiet():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            pump(min(0.01, remaining))
+        return True
+
+    def send(sig):
+        # No poll()/wait() has reaped the direct child, even if it already exited.
+        try:
+            os.killpg(child.pid, sig)
+            owner['signals'].append(signal.Signals(sig).name)
+        except ProcessLookupError:
+            owner['events'].append('group-already-gone')
+        except OSError:
+            fail('OWNER_SIGNAL_FAILED')
+
+    def interrupted(_signum, _frame):
+        raise InterruptedError('OWNER_INTERRUPTED')
+
+    try:
+        # Fail before spawning if descendant adoption cannot be established; never assume orphan reaping.
+        if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+            raise RuntimeError('OWNER_SUBREAPER_UNAVAILABLE')
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(sig, interrupted)
+        if scenario.startswith('owner-control-'):
+            argv = [sys.executable, '-I', '-S', '-B', __file__, '--successor-lifecycle', work,
+                    scenario[len('owner-control-'):]]
+        else:
+            if not scenario.startswith('successor-'):
+                raise ValueError('OWNER_SCENARIO')
+            argv = [sys.executable, '-I', '-S', '-B', __file__, driver, work, scenario]
+            if seed:
+                argv.append(seed)
+        child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, start_new_session=True, close_fds=True)
+        owner.update(pid=child.pid, pgid=child.pid)
+        owner['events'].append('spawned-session')
+        for name in output:
+            stream = getattr(child, name)
+            os.set_blocking(stream.fileno(), False)
+            selector.register(stream, selectors.EVENT_READ, name)
+        while not quiet():
+            if owner['failure'] is not None:
+                break
+            if 'child-exit-observed' in owner['events'] and live_descendants:
+                fail('OWNER_DESCENDANTS_AFTER_EXIT')
+                break
+            remaining = started + WORK_SECONDS - time.monotonic()
+            if remaining <= 0:
+                fail('OWNER_DEADLINE')
+                break
+            pump(min(0.01, remaining))
+    except BaseException as error:
+        owner.update(error_type=type(error).__name__, error_errno=getattr(error, 'errno', None))
+        fail('OWNER_INTERRUPTED' if isinstance(error, (InterruptedError, KeyboardInterrupt)) else 'OWNER_ERROR')
+    finally:
+        # A repeated external TERM must not interrupt this invocation's settlement.
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(sig, signal.SIG_IGN)
+        if child is not None:
+            settled = False
+            try:
+                settled = quiet()
+            except BaseException:
+                fail('OWNER_CHILD_STATE')
+            if not settled:
+                send(signal.SIGTERM)
+                try:
+                    settled = until(time.monotonic() + TERM_GRACE_SECONDS)
+                except BaseException:
+                    fail('OWNER_GRACE_ERROR')
+                if not settled:
+                    send(signal.SIGKILL)
+            # All possible signals precede this join. Adopted children remain ours after leader exit.
+            deadline = time.monotonic() + KILL_DRAIN_SECONDS
+            try:
+                code = child.wait(timeout=max(0, deadline - time.monotonic()))
+                owner['reaped'].append([child.pid, code])
+                if 'child-exit-observed' not in owner['events']:
+                    owner['events'].append('child-exit-observed')
+                owner['events'].append('child-joined')
+                while True:
+                    try:
+                        pid, status = os.waitpid(-child.pid, os.WNOHANG)
+                    except ChildProcessError:
+                        pid = 0
+                    if pid:
+                        owner['reaped'].append([pid, os.waitstatus_to_exitcode(status)])
+                        continue
+                    if not children() and not selector.get_map():
+                        owner['events'].append('children-and-output-settled')
+                        owner['complete'] = True
+                        break
+                    if time.monotonic() >= deadline:
+                        break
+                    pump(min(0.01, max(0, deadline - time.monotonic())))
+            except BaseException:
+                fail('OWNER_JOIN_DRAIN_ERROR')
+        else:
+            owner['complete'] = not children()
+        selector.close()
+        for name in output:
+            if child is not None:
+                getattr(child, name).close()
+        if not owner['complete']:
+            fail('OWNER_SETTLEMENT_INCOMPLETE')
+    code = child.returncode if child is not None else None
+    return {'owner': owner, 'run': {'code': code if code is None or code >= 0 else None,
+            'signal': signal.Signals(-code).name if code is not None and code < 0 else None,
+            **{name: raw.decode('utf-8', 'replace') for name, raw in output.items()}}}
+
+
+def successor_lifecycle_control(work, mode):
+    """Inert real processes: ACK only after handlers are ready, then wait for the owner's signal."""
+    import signal
+    ready = {'parent': os.getpid(), 'pgid': os.getpgrp()}
+    if mode == 'normal':
+        with open(work + '/owner-ready.json', 'w') as handle:
+            json.dump(ready, handle)
+        print('NORMAL-STDOUT', flush=True)
+        print('NORMAL-STDERR', file=sys.stderr, flush=True)
+        return
+    read_fd, write_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(read_fd)
+
+        def finish(_sig, _frame):
+            print('DESCENDANT-TERM-TAIL', flush=True)
+            print('DESCENDANT-STDERR-TAIL', file=sys.stderr, flush=True)
+            os._exit(0)
+
+        signal.signal(signal.SIGTERM, finish if mode == 'term' else signal.SIG_IGN)
+        print('DESCENDANT-ACK', flush=True)
+        os.write(write_fd, b'READY')
+        os.close(write_fd)
+        while True:
+            signal.pause()
+    os.close(write_fd)
+    signal.signal(signal.SIGTERM, (lambda _sig, _frame: None) if mode == 'term' else signal.SIG_IGN)
+    with os.fdopen(read_fd, 'rb') as handle:
+        if handle.read() != b'READY':
+            raise RuntimeError('CONTROL_NO_ACK')
+    ready['descendant'] = pid
+    with open(work + '/owner-ready.json', 'w') as handle:
+        json.dump(ready, handle)
+    print('PARENT-ACK', flush=True)
+    if mode == 'parent-error':
+        os._exit(23)
+    # This is the stalled parent. A graceful TERM ends the child and completes this actual wait.
+    waited, status = os.waitpid(pid, 0)
+    print('PARENT-JOINED:%d:%d' % (waited, os.waitstatus_to_exitcode(status)), flush=True)
+
+
+if sys.argv[1] == '--successor-owner':
+    print(json.dumps(successor_owner(*sys.argv[2:]), sort_keys=True))
+    raise SystemExit(0)
+if sys.argv[1] == '--successor-lifecycle':
+    successor_lifecycle_control(*sys.argv[2:])
+    raise SystemExit(0)
+
 DRIVER, WORK, SCENARIO = sys.argv[1:4]
+SUCCESSOR_SEED = sys.argv[4] if len(sys.argv) == 5 else None
 GIT = '/usr/bin/git'
 TRAILER = 'Co-authored-by: Codex <noreply@openai.com>'
 ORIGIN, MAIN, WT, B = (os.path.join(WORK, n) for n in ('origin.git', 'main', 'wt', 'B'))
@@ -126,13 +383,34 @@ def sha(raw):
 
 scope = {'__name__': 'mi_phase_fixture', '__file__': DRIVER}
 exec(compile(open(DRIVER, 'rb').read(), DRIVER, 'exec'), scope)
-BASE = setup()
+
+
+def copy_successor_seed():
+    """Every case owns its Git metadata, records and mutations; the successful seed is read-only input.
+
+    Git's linked-worktree pointers and local origin URL are the only absolute paths to relocate. Historical
+    records stay opaque, byte-identical evidence, including the paths recorded by the original real dispatch.
+    """
+    shutil.copytree(SUCCESSOR_SEED, WORK, dirs_exist_ok=True)
+    for path in (WT + '/.git', MAIN + '/.git/worktrees/wt/gitdir', MAIN + '/.git/config'):
+        raw = open(path, 'rb').read()
+        with open(path, 'wb') as handle:
+            handle.write(raw.replace(SUCCESSOR_SEED.encode(), WORK.encode()))
+    return json.load(open(B + '/successor-seed.json'))['base']
+
+
+BASE = copy_successor_seed() if SUCCESSOR_SEED else setup()
 FAKE_NPM = B + '/fake-npm'
 scope.update(WT=WT, MAIN=MAIN, B=B, RA=os.path.dirname(os.path.realpath(DRIVER)), RECORDS=B + '/R-phases',
              FETCH=[GIT, '-C', WT, 'fetch', '--no-tags', 'origin', 'refs/heads/main:refs/remotes/origin/main'],
              FORMATION=B + '/R-formation-receipt.json', PATCH=B + '/guide.patch', README_SHA256=sha(README_NEW),
              PATCH_SHA256=sha(PATCH), HELPER_SHA256=sha(HELPER_NEW), SCHED_TEST_SHA256=sha(SCHED_TEST_NEW), DECISIONS=dict(scope['DECISIONS'], user_ok_guide=B + '/user-ok.json'),
              tool=lambda name: B + '/fake-' + name)
+scope['SUCCESSOR_PATCH'] = B + '/R-successor-guide.patch'
+scope['DECISIONS']['successor'] = B + '/R-successor-decision.json'
+for folder in scope['HANDOFFS']:
+    put(B + '/' + folder + '/inventory.json', b'{"seeded":"FIXTURE_IMMUTABLE"}\n')
+put(scope['SUCCESSOR_PATCH'], b'--- a/docs/testing-guide.md\n+++ b/docs/testing-guide.md\n@@ -1,3 +1,3 @@\n line one\n-line two changed\n+line two successor fact\n line three\n')
 scope['MESSAGES'] = scope['RA'] + '/commit-messages/'
 AD_LINE = b"SR-2.5 (preflight): host agent-director 0.9.0 at /fixture/agent-director meets the agent-director client's minimum 0.9.0.\n"
 
@@ -201,6 +479,26 @@ def head(repo, ref='HEAD'):
     return g(repo, 'rev-parse', '--verify', '--quiet', ref, ok=False)
 
 
+def successor_document(commit):
+    return {'kind': 'R_SUCCESSOR_ADOPTION_V1', 'approval_reference': 'fixture-reviewed-successor',
+            'guide_approval_reference': 'fixture-user-facts-ok', 'bindings': scope['successor_bindings'](commit)}
+
+
+def seed_successor():
+    """Old scenarios keep testing the original P. This prerequisite is explicitly FIXTURE, not adoption credit."""
+    doc = successor_document(result('candidate-p')['derived']['P'])
+    put(scope['DECISIONS']['successor'], json.dumps(doc).encode())
+    made = scope['decision']('successor')
+    bindings = doc['bindings']
+    seed('successor-adopt', {'P': bindings['successor']['commit'], 'bindings_sha256': sha(scope['json_bytes'](bindings)),
+                            'decision': made})
+    path = scope['RECORDS'] + '/successor-adopt'
+    put(path + '.intent.json', json.dumps({'seeded': 'FIXTURE', 'pre': {'decision': made, 'bindings': bindings}}).encode())
+    done = result('successor-adopt')
+    done.update(exit=0, state='DERIVED', code=None)
+    put(path + '.result.json', json.dumps(done).encode())
+
+
 ORIGIN_SEEN = {}
 
 
@@ -208,7 +506,7 @@ def drive(until):
     """Run the real happy route from the start up to (not including) phase ``until``."""
     sel = BASE
     steps = ['fetch-main', 'select-main', 'guide-apply', 'guide-commit', 'ff-bptr', 'readme-commit', 'kit-stage', 'kit-commit',
-             'candidate-p', 'npm-unpublished'] + PRE_BOOT + ['main-guard', 'local-main', 'push-main', 'main-verify', 'npm-auth',
+             'candidate-p', 'npm-unpublished', 'successor-adopt'] + PRE_BOOT + ['main-guard', 'local-main', 'push-main', 'main-verify', 'npm-auth',
                                                              'npm-registry', 'bun-whoami', 'host-ad', 'release-version',
                                                              'release-changelog', 'release-stage', 'release-commit', 'release-tag']
     seen = {}
@@ -217,6 +515,12 @@ def drive(until):
             break
         if name == 'select-main':
             seed(name, {'SEL': sel})
+            # The historical population includes the child's two output files, even when seeded here.
+            put(scope['RECORDS'] + '/select-main.stdout', b'')
+            put(scope['RECORDS'] + '/select-main.stderr', b'')
+            continue
+        if name == 'successor-adopt':
+            seed_successor()
             continue
         if name in PRE_BOOT:
             seed(name, None, True if name == 'pre-wait' else None)
@@ -805,9 +1109,185 @@ def helper_guard():
     return out
 
 
+def successor_setup():
+    if SUCCESSOR_SEED:
+        saved = json.load(open(B + '/successor-seed.json'))
+        return saved['old'], saved['candidate'], saved['decision']
+    drive('successor-adopt')
+    old = result('candidate-p')['derived']['P']
+    put(scope['FORMATION'], json.dumps({'selected_main': {'commit': BASE}}).encode())
+    put(WT + '/tests/release-acceptance/mi-phase.py', open(DRIVER, 'rb').read())
+    put(WT + '/docs/testing-guide.md', b'line one\nline two successor fact\nline three\n')
+    candidate = fixture_commit(WT, 'Fixture reviewed successor')
+    doc = successor_document(candidate)
+    put(scope['DECISIONS']['successor'], json.dumps(doc).encode())
+    return old, candidate, doc
+
+
+def successor_seed():
+    old, candidate, doc = successor_setup()
+    # The seed has a real npm PASS and a valid unadopted successor; no case can change this directory.
+    put(B + '/successor-seed.json', json.dumps({'base': BASE, 'old': old, 'candidate': candidate,
+                                               'decision': doc}).encode())
+    return {'ready': len(scope['historical_bindings']()) == 38 and candidate != old}
+
+
+def successor_adoption():
+    old, candidate, doc = successor_setup()
+    before = scope['historical_bindings']()
+    handoffs = scope['handoff_bindings']()
+    refs = [head(WT), head(MAIN), head(ORIGIN, 'refs/heads/main')]
+    first = phase('successor-adopt')
+    intent = json.load(open(scope['RECORDS'] + '/successor-adopt.intent.json'))
+    out = {'adopt': first, 'no_child': intent['argv'] is None,
+           'new_records': sorted(set(records()) - set(before)),
+           'refs_unchanged': refs == [head(WT), head(MAIN), head(ORIGIN, 'refs/heads/main')],
+           'history_unchanged': before == scope['historical_bindings'](),
+           'handoffs_unchanged': handoffs == scope['handoff_bindings'](),
+           'distinct': candidate != old, 'tree': doc['bindings']['successor']['tree'] == head(WT, 'HEAD^{tree}'),
+           'full_entries': doc['bindings']['successor']['entries'] == sorted(
+               [line.split('\t', 1)[0].split(' ') + [line.split('\t', 1)[1]]
+                for line in g(WT, 'ls-tree', '-r', '--full-tree', candidate).splitlines()], key=lambda e: e[3]),
+           'replay': phase('successor-adopt'),
+           'selections': {'current_candidate': scope['current_candidate']() == candidate,
+                          'pre-render': scope['bootstrap']('pre', 'render')()['pre']['commit'] == candidate}}
+    return out
+
+
+def successor_main_transitions():
+    _old, candidate, _doc = successor_setup()
+    adopted = phase('successor-adopt')
+    if adopted['ok'] is not True:
+        raise SystemExit('FIXTURE_ROUTE_FAILED successor-adopt')
+    for name in PRE_BOOT:
+        seed(name, None, True if name == 'pre-wait' else None)
+    seen, selections = {}, {}
+    for name in ('main-guard', 'local-main', 'push-main', 'main-verify'):
+        seen[name] = phase(name)
+        if seen[name]['ok'] is not True:
+            raise SystemExit('FIXTURE_ROUTE_FAILED ' + name)
+        # The dispatcher already built this plan. Observe its actual intent, without building it twice.
+        selections[name] = scope['intent_pre'](name, 'P', 'FIXTURE') == candidate
+    return {'phases': seen, 'selections': selections}
+
+
+def successor_release_gates():
+    successor_main_transitions()
+    candidate = json.load(open(B + '/successor-seed.json'))['candidate']
+    selections = {}
+    for name in ('npm-auth', 'npm-registry', 'bun-whoami', 'host-ad', 'release-version', 'release-changelog'):
+        selections[name] = scope['PHASES'][name]['build']()['pre']['P'] == candidate
+        seed(name)
+    return {'selections': selections}
+
+
+def successor_release_transitions():
+    successor_main_transitions()
+    candidate = json.load(open(B + '/successor-seed.json'))['candidate']
+    for name in ('npm-auth', 'npm-registry', 'bun-whoami', 'host-ad', 'release-version', 'release-changelog'):
+        seed(name)
+    put(WT + '/package.json', package_json('0.20.1'))
+    put(WT + '/CHANGELOG.md', b'## Unreleased\n\n---\n\n## 0.20.1 (2030-01-01)\n\n- note\n')
+    seen, selections = {}, {}
+    for name in ('release-stage', 'release-commit', 'release-tag'):
+        seen[name] = phase(name)
+        if seen[name]['ok'] is not True:
+            raise SystemExit('FIXTURE_ROUTE_FAILED ' + name)
+        if name != 'release-tag':
+            selections[name] = scope['intent_pre'](name, 'P', 'FIXTURE') == candidate
+    shipped = scope['p_shipped_guard']()
+    release = shipped['pre']['R']
+    old, _candidate, doc = successor_setup()
+    out = {'phases': seen, 'selections': selections, 'release_parent': head(WT, release + '^') == candidate,
+           'shipped_candidate': shipped['argv'][shipped['argv'].index('--candidate') + 1] == release,
+           'npm_still_original': scope['intent_pre']('npm-unpublished', 'P', 'FIXTURE') == old}
+    # Preserve the original post-release replacement check: the decision cannot retarget a consumer at R.
+    doc['approval_reference'] = 'fixture-replaced-decision'
+    put(scope['DECISIONS']['successor'], json.dumps(doc).encode())
+    out['changed_decision'] = pure(scope['current_candidate'])
+    return out
+
+
+def successor_negative(case):
+    _old, candidate, doc = successor_setup()
+    baseline = scope['RECORDS']
+    scope['RECORDS'] = B + '/negative-' + case
+    shutil.copytree(baseline, scope['RECORDS'])
+    changed = json.loads(json.dumps(doc))
+    binding = changed['bindings']
+    if case == 'missing-npm':
+        for name in records():
+            if name.startswith('npm-unpublished.'):
+                os.unlink(scope['RECORDS'] + '/' + name)
+    elif case == 'failed-npm':
+        done = result('npm-unpublished')
+        done['ok'] = False
+        put(scope['RECORDS'] + '/npm-unpublished.result.json', json.dumps(done).encode())
+    elif case == 'uncertain-npm':
+        os.unlink(scope['RECORDS'] + '/npm-unpublished.result.json')
+    elif case == 'missing-decision':
+        os.unlink(scope['DECISIONS']['successor'])
+    elif case == 'reference':
+        changed['approval_reference'] = 'a' * 64
+    elif case == 'commit':
+        binding['successor']['commit'] = candidate[:12]
+    elif case == 'tree':
+        binding['successor']['tree'] = '0' * 40
+    elif case in ('blob', 'mode'):
+        binding['successor']['entries'][0][2 if case == 'blob' else 0] = '0' * 40 if case == 'blob' else '100755'
+    elif case == 'history-binding':
+        binding['old_records']['candidate-p.result.json'] = '0' * 64
+    elif case == 'handoff-binding':
+        binding['handoffs'][next(iter(binding['handoffs']))] = '0' * 64
+    elif case == 'patch-binding':
+        binding['guide_patch_sha256'] = '0' * 64
+    elif case == 'history-bytes':
+        put(scope['RECORDS'] + '/fetch-main.stdout', b'changed historical evidence\n')
+    elif case == 'patch-bytes':
+        put(scope['SUCCESSOR_PATCH'], b'changed patch\n')
+    elif case == 'same-commit':
+        binding['successor'] = scope['commit_bindings'](_old)
+    elif case == 'unrelated-commit':
+        binding['successor'] = scope['commit_bindings'](fixture_commit_detached())
+    elif case in ('effective-mode', 'outside-scope'):
+        if case == 'effective-mode':
+            os.chmod(WT + '/tests/release-acceptance/a.py', 0o755)
+        else:
+            put(WT + '/outside-scope.txt', b'not an acceptance change\n')
+        binding['successor'] = scope['commit_bindings'](fixture_commit(WT, 'Fixture refused successor delta'))
+    elif case == 'npm-bytes':
+        put(scope['RECORDS'] + '/npm-unpublished.stdout', b'["0.20.1"]\n')
+    elif case == 'handoff-bytes':
+        put(B + '/' + scope['HANDOFFS'][0] + '/inventory.json', b'changed frozen handoff\n')
+    elif case == 'entry-omitted':
+        binding['successor']['entries'].pop()
+    elif case == 'commit-replaced':
+        binding['successor']['commit'] = _old
+    elif case == 'guide-not-patch':
+        put(scope['SUCCESSOR_PATCH'], open(B + '/successor-patch-saved', 'rb').read().replace(
+            b'+line two successor fact', b'+line two other fact'))
+        binding['guide_patch_sha256'] = sha(open(scope['SUCCESSOR_PATCH'], 'rb').read())
+    elif case == 'driver-not-committed':
+        put(WT + '/tests/release-acceptance/mi-phase.py', b'# other driver bytes\n')
+        binding['successor'] = scope['commit_bindings'](fixture_commit(WT, 'Fixture refused driver bytes'))
+    if case != 'missing-decision':
+        put(scope['DECISIONS']['successor'], json.dumps(changed).encode())
+    before = {name: sha(open(scope['RECORDS'] + '/' + name, 'rb').read()) for name in records()}
+    out = phase('successor-adopt')
+    out['old_unchanged'] = all(sha(open(scope['RECORDS'] + '/' + n, 'rb').read()) == h for n, h in before.items())
+    out['no_intent'] = 'successor-adopt.intent.json' not in records()
+    # No restoration/reset is needed: this case owns the whole copied WORK, removed by the Bun afterAll.
+    return out
+
+
 SCENARIOS = {'happy': happy, 'npm-pure': npm_pure, 'npm-dispatch': npm_dispatch, 'no-replay': no_replay,
              'prior': prior_states, 'repeats': repeats, 'held-stop': held_stop, 'main-race': main_race,
              'push-race': push_race, 'local-main': local_main, 'kit-guide': kit_guide, 'helper-guard': helper_guard,
              'guide-route': guide_route, 'release-gates': release_gates, 'ad-lock': ad_lock, 'identity-gates': identity_gates,
-             'select-main': select_main, 'select-refusals': select_refusals, 'link-target': link_target}
-print(json.dumps(SCENARIOS[SCENARIO](), sort_keys=True))
+             'select-main': select_main, 'select-refusals': select_refusals, 'link-target': link_target,
+             'successor-seed': successor_seed, 'successor-adoption': successor_adoption,
+             'successor-main': successor_main_transitions, 'successor-release-gates': successor_release_gates,
+             'successor-release': successor_release_transitions}
+put(B + '/successor-patch-saved', open(scope['SUCCESSOR_PATCH'], 'rb').read())
+print(json.dumps(successor_negative(SCENARIO[len('successor-negative-'):])
+                 if SCENARIO.startswith('successor-negative-') else SCENARIOS[SCENARIO](), sort_keys=True))

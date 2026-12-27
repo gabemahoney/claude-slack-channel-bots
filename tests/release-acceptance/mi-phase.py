@@ -7,9 +7,11 @@ R, the exact-R bootstrap, the current observations and the bindings route (check
 
 Usage: mi-phase.py PHASE     run one phase of the fixed order below (MI only, after review)
        mi-phase.py list      print the fixed order with each phase's record state (read-only)
+       mi-phase.py successor-bindings FULL_COMMIT   print decision inputs only (read-only)
 
-Every identity is derived, never typed: SEL from the formation receipt, P and R from this driver's own
-earlier results, attempts, outputs and decisions from the fixed paths below. Each phase:
+Formation identities come from the receipt and earlier results. The successor's complete bindings come
+from its supplied full commit and owner decision; attempts, outputs and decisions use the fixed paths
+below. Each phase:
 
 - refuses unless every earlier phase in the order has a passing result, and refuses every phase once any
   record holds an intent without a result (UNCERTAIN) or a failed result (STOP); nothing is ever retried;
@@ -19,8 +21,8 @@ earlier results, attempts, outputs and decisions from the fixed paths below. Eac
 - capture phases instead write their receipt directory (argv.json before the run, then stdout, stderr,
   exit) and the driver exits with the child's own status.
 
-The decisions MI, Root and the User make stay theirs: this driver only checks that each named decision
-file exists (HELD otherwise, nothing recorded) and never writes one. Exit: the child's own non-zero status;
+The decisions MI, Root and the User make stay theirs: this driver requires each named decision file
+(HELD otherwise, nothing recorded), validates its required bindings and never writes one. Exit: the child's own non-zero status;
 0 when the phase passed; 3 STOP or HELD; 4 driver error; 2 usage.
 """
 import datetime
@@ -94,6 +96,7 @@ ADMISSION = B + '/R-admission-01'
 PROOFS = B + '/R-proofs-01'
 # Decisions only their owners write; the driver checks presence and never creates them.
 DECISIONS = {
+    'successor': B + '/R-successor-decision.json',
     'user_ok_guide': B + '/R-user-ok-guide-432ef932.json',
     'window': B + '/R-window-decision.json',
     'native_evidence': B + '/R-native-evidence.json',
@@ -123,6 +126,10 @@ HUNK = re.compile(rb'@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@[^\n]
 RELEASE_UNSTAGED = ' M CHANGELOG.md\n M package.json\n'
 RELEASE_STAGED = 'M  CHANGELOG.md\nM  package.json\n'
 DECISION_MAX = 1 << 20
+SUCCESSOR_PATCH = B + '/R-successor-guide.patch'
+HISTORICAL_PHASES = ('fetch-main', 'select-main', 'guide-apply', 'guide-commit', 'ff-bptr', 'readme-commit',
+                     'kit-stage', 'kit-commit', 'candidate-p', 'npm-unpublished')
+HANDOFFS = ('r68-mi-handoff-v1', 'r68-mi-handoff-v2')
 
 
 class Stop(Exception):
@@ -696,12 +703,146 @@ def p_npm_unpublished():
             'post': lambda raw: npm_versions_absent(0, raw)}
 
 
+def historical_bindings():
+    """The original population stays opaque evidence; never write, repair or replay it."""
+    found = records()
+    stopped({name: kinds for name, kinds in found.items() if name.split('.')[0] in HISTORICAL_PHASES})
+    expected = {phase + '.' + kind for phase in HISTORICAL_PHASES
+                for kind in (('intent.json', 'result.json') if phase == 'candidate-p'
+                             else ('intent.json', 'result.json', 'stdout', 'stderr'))}
+    actual = {name + '.' + kind for name, kinds in found.items()
+              if name.split('.')[0] in HISTORICAL_PHASES for kind in kinds}
+    need(actual == expected and len(actual) == 38, 'SUCCESSOR_HISTORY_POPULATION')
+    npm = result_of('npm-unpublished')
+    raw = read_file(RECORDS + '/npm-unpublished.stdout', NPM_VIEW_MAX, 'SUCCESSOR_NPM_EVIDENCE')
+    err = read_file(RECORDS + '/npm-unpublished.stderr', DECISION_MAX, 'SUCCESSOR_NPM_EVIDENCE')
+    passed, why, values = npm_versions_absent(npm.get('exit'), raw)
+    need(passed and npm.get('state') == 'EXITED' and npm.get('code') is None
+         and npm.get('stdout') == digest_text(raw) and npm.get('stderr') == digest_text(err)
+         and npm.get('derived') == values, 'SUCCESSOR_NPM_EVIDENCE')
+    need(intent_pre('npm-unpublished', 'P', 'SUCCESSOR_NPM_EVIDENCE') == derived('candidate-p', 'P'),
+         'SUCCESSOR_NPM_EVIDENCE')
+    return {name: sha(read_file(RECORDS + '/' + name, 1 << 24, 'SUCCESSOR_HISTORY_UNREADABLE'))
+            for name in sorted(expected)}
+
+
+def handoff_bindings():
+    def unreadable(_error):
+        raise Stop('SUCCESSOR_HANDOFF')
+    bound = {}
+    for folder in HANDOFFS:
+        base = B + '/' + folder
+        need(os.path.isdir(base) and not os.path.islink(base), 'SUCCESSOR_HANDOFF')
+        for root, dirs, files in os.walk(base, followlinks=False, onerror=unreadable):
+            need(all(not os.path.islink(root + '/' + d) for d in dirs), 'SUCCESSOR_HANDOFF')
+            for name in sorted(files):
+                path = root + '/' + name
+                bound[os.path.relpath(path, B)] = sha(read_file(path, 1 << 24, 'SUCCESSOR_HANDOFF'))
+        need(any(p.startswith(folder + '/') for p in bound), 'SUCCESSOR_HANDOFF')
+    return dict(sorted(bound.items()))
+
+
+def commit_bindings(commit):
+    """A full commit, its tree and every recursive leaf's mode/type/object ID; no working-tree inference."""
+    need(type(commit) is str and HEX40.fullmatch(commit) is not None
+         and commit_of(WT, commit) == commit, 'SUCCESSOR_FULL_COMMIT')
+    code, tree = git(WT, 'rev-parse', '--verify', commit + '^{tree}')
+    tree = tree.strip()
+    need(code == 0 and HEX40.fullmatch(tree) is not None, 'SUCCESSOR_TREE')
+    code, raw = git_bytes(WT, 'ls-tree', '-r', '-z', '--full-tree', commit)
+    need(code == 0 and raw.endswith(b'\0'), 'SUCCESSOR_ENTRIES')
+    entries = []
+    try:
+        for row in raw[:-1].split(b'\0'):
+            meta, path = row.decode('utf-8').split('\t', 1)
+            mode, kind, oid = meta.split(' ')
+            need(mode in ('100644', '100755', '120000', '160000') and kind in ('blob', 'commit')
+                 and HEX40.fullmatch(oid) is not None, 'SUCCESSOR_ENTRIES')
+            entries.append([mode, kind, oid, path])
+    except (UnicodeDecodeError, ValueError):
+        raise Stop('SUCCESSOR_ENTRIES')
+    return {'commit': commit, 'tree': tree, 'entries': sorted(entries, key=lambda e: e[3])}
+
+
+def successor_bindings(commit):
+    """Read-only decision input. The approved guide patch is separate from the committed Source."""
+    return {'original': {'SEL': derived('select-main', 'SEL'), 'G': derived('guide-commit', 'G'),
+                         'README': derived('readme-commit', 'readme_commit'), 'P': derived('candidate-p', 'P')},
+            'successor': commit_bindings(commit), 'old_records': historical_bindings(),
+            'handoffs': handoff_bindings(),
+            'guide_patch_sha256': sha(read_file(SUCCESSOR_PATCH, 1 << 22, 'SUCCESSOR_GUIDE_PATCH'))}
+
+
+def successor_decision():
+    made = decision('successor')
+    doc = read_json(DECISIONS['successor'], 'SUCCESSOR_DECISION')
+    need(type(doc) is dict and set(doc) == {'kind', 'approval_reference', 'guide_approval_reference', 'bindings'}
+         and doc['kind'] == 'R_SUCCESSOR_ADOPTION_V1', 'SUCCESSOR_DECISION')
+    for key in ('approval_reference', 'guide_approval_reference'):
+        ref = doc[key]
+        need(type(ref) is str and 0 < len(ref.strip()) <= 256 and HEX64.search(ref) is None, 'SUCCESSOR_DECISION')
+    bindings = doc['bindings']
+    need(type(bindings) is dict and type(bindings.get('successor')) is dict, 'SUCCESSOR_DECISION')
+    actual = successor_bindings(bindings['successor'].get('commit'))
+    need(bindings == actual, 'SUCCESSOR_BINDING_MISMATCH')
+    # Detect a decision replacement while reading it; no approval or binding is synthesized here.
+    need(made == decision('successor'), 'SUCCESSOR_DECISION_CHANGED')
+    return made, actual
+
+
+def p_successor_adopt():
+    made, bindings = successor_decision()
+    old, candidate = bindings['original']['P'], bindings['successor']['commit']
+    need(candidate != old and ancestor(WT, old, candidate), 'SUCCESSOR_NOT_DESCENDANT')
+    on_bptr(candidate)
+    need(porcelain(WT) == '', 'TREE_NOT_CLEAN')
+    main_at_guide(bindings['original']['SEL'], bindings['original']['G'])
+    need(selected_main() == bindings['original']['SEL'], 'FORMATION_RECEIPT')
+    rows = raw_diff(old, candidate)
+    need(rows and all((KIT_PATH.fullmatch(r[5]) or r[5] == 'docs/testing-guide.md')
+                     and r[1] in ('100644', '100755')
+                     and ((r[4] == 'M' and r[0] == r[1]) or (r[4] == 'A' and r[0] == '000000'))
+                     for r in rows), 'SUCCESSOR_SCOPE_OR_MODE')
+    code, old_guide = git_bytes(WT, 'cat-file', 'blob', old + ':docs/testing-guide.md')
+    need(code == 0, 'SUCCESSOR_GUIDE_PATCH')
+    expected = apply_unified(old_guide, read_file(SUCCESSOR_PATCH, 1 << 22, 'SUCCESSOR_GUIDE_PATCH'))
+    code, new_guide = git_bytes(WT, 'cat-file', 'blob', candidate + ':docs/testing-guide.md')
+    need(code == 0 and expected == new_guide and expected != old_guide, 'SUCCESSOR_GUIDE_PATCH')
+    code, driver = git_bytes(WT, 'cat-file', 'blob', candidate + ':tests/release-acceptance/mi-phase.py')
+    need(code == 0 and driver == read_file(RA + '/mi-phase.py', 1 << 20, 'DRIVER_UNREADABLE'),
+         'SUCCESSOR_DRIVER_NOT_COMMITTED')
+    need(link_target_in(candidate), 'GUIDE_LINK_TARGET_NOT_IN_P')
+
+    def derive():
+        # The dispatcher records the intent first. Only these new phase records may be written.
+        again, actual = successor_decision()
+        need(again == made and actual == bindings, 'SUCCESSOR_DECISION_CHANGED')
+        on_bptr(candidate)
+        need(porcelain(WT) == '', 'TREE_NOT_CLEAN')
+        main_at_guide(bindings['original']['SEL'], bindings['original']['G'])
+        return ok({'P': candidate, 'bindings_sha256': sha(json_bytes(bindings)), 'decision': made})
+    return {'derive': derive, 'pre': {'decision': made, 'bindings': bindings}}
+
+
+def current_candidate():
+    """The single C/D/release selection: the passing adoption, its unchanged decision and full bindings."""
+    doc = result_of('successor-adopt')
+    need(doc.get('ok') is True and doc.get('exit') == 0 and doc.get('state') == 'DERIVED'
+         and doc.get('code') is None, 'SUCCESSOR_NOT_ADOPTED')
+    made, bindings = successor_decision()
+    p = bindings['successor']['commit']
+    need(doc.get('derived') == {'P': p, 'bindings_sha256': sha(json_bytes(bindings)), 'decision': made}
+         and intent_pre('successor-adopt', 'decision', 'SUCCESSOR_INTENT') == made
+         and intent_pre('successor-adopt', 'bindings', 'SUCCESSOR_INTENT') == bindings, 'SUCCESSOR_NOT_ADOPTED')
+    return p
+
+
 def bootstrap(which, verb):
     """One committed bootstrap.py phase for the precheck at P ('pre') or for R ('r')."""
     attempt, authority = ATTEMPTS[which]
 
     def build():
-        commit = derived('candidate-p', 'P') if which == 'pre' else derived('release-tag', 'R')
+        commit = current_candidate() if which == 'pre' else derived('release-tag', 'R')
         if verb in ('render', 'prepare', 'check-prepared', 'submit'):
             on_bptr(commit)
         if verb == 'prepare':
@@ -746,7 +887,7 @@ def bootstrap(which, verb):
 def p_main_guard():
     sel = derived('select-main', 'SEL')
     guide = derived('guide-commit', 'G')
-    p = derived('candidate-p', 'P')
+    p = current_candidate()
     on_bptr(p)
     main_at_guide(sel, guide)
 
@@ -762,7 +903,7 @@ def p_local_main():
     """Local main moves G -> P (fast-forward only); it was G, never SEL, since guide-commit."""
     sel = derived('select-main', 'SEL')
     guide = derived('guide-commit', 'G')
-    p = derived('candidate-p', 'P')
+    p = current_candidate()
     on_bptr(p)
     main_at_guide(sel, guide)
     need(ancestor(MAIN, guide, p), 'LOCAL_MAIN_NOT_ANCESTOR_OF_P')
@@ -774,7 +915,7 @@ def p_local_main():
 def p_push_main():
     """The one publication of main: a normal (non-forced) push SEL -> P; G reaches origin only inside P."""
     sel = derived('select-main', 'SEL')
-    p = derived('candidate-p', 'P')
+    p = current_candidate()
     on_bptr(p)
     on_main(p, 'LOCAL_MAIN_NOT_P')
     origin_still(sel)
@@ -783,7 +924,7 @@ def p_push_main():
 
 
 def p_main_verify():
-    p = derived('candidate-p', 'P')
+    p = current_candidate()
     return {'argv': FETCH, 'pre': {'P': p},
             'post': lambda _o: ok() if commit_of(WT, ORIGIN_MAIN) == p == commit_of(WT, BPTR)
             == commit_of(MAIN, 'refs/heads/main') else fail('MAIN_NOT_P')}
@@ -791,7 +932,7 @@ def p_main_verify():
 
 def at_published_p():
     """The release gates run at P only while b.ptr, local main and origin/main (main-verify's fetch) all equal P."""
-    p = derived('candidate-p', 'P')
+    p = current_candidate()
     on_bptr(p)
     on_main(p, 'LOCAL_MAIN_NOT_P')
     need(commit_of(WT, ORIGIN_MAIN) == p, 'MAIN_NOT_P')
@@ -888,7 +1029,7 @@ def p_host_ad():
 
 
 def p_release_version():
-    p = derived('candidate-p', 'P')
+    p = current_candidate()
     on_bptr(p)
     need(porcelain(WT) == '', 'TREE_NOT_CLEAN')
 
@@ -899,7 +1040,7 @@ def p_release_version():
 
 
 def p_release_changelog():
-    p = derived('candidate-p', 'P')
+    p = current_candidate()
     on_bptr(p)
     date = now()[:10]
     return {'argv': [tool('node'), '-e', CHANGELOG_JS, VERSION, date], 'cwd': WT, 'pre': {'P': p, 'release_date': date},
@@ -907,7 +1048,7 @@ def p_release_changelog():
 
 
 def p_release_stage():
-    p = derived('candidate-p', 'P')
+    p = current_candidate()
     on_bptr(p)
     need(porcelain(WT) == RELEASE_UNSTAGED, 'RELEASE_CHANGE_SET')
 
@@ -921,7 +1062,7 @@ def p_release_stage():
 
 
 def p_release_commit():
-    p = derived('candidate-p', 'P')
+    p = current_candidate()
     on_bptr(p)
     need(porcelain(WT) == RELEASE_STAGED, 'RELEASE_STAGE')
 
@@ -935,6 +1076,7 @@ def p_release_commit():
 def p_release_tag():
     release = derived('release-commit', 'release_commit')
     on_bptr(release)
+    need(parents(WT, release) == [release, current_candidate()], 'RELEASE_PARENT_NOT_CURRENT')
     need(commit_of(WT, 'refs/tags/' + TAG) is None, 'TAG_EXISTS')
 
     def post(_out):
@@ -949,6 +1091,7 @@ def p_release_tag():
 def p_shipped_guard():
     r = derived('release-tag', 'R')
     on_bptr(r)
+    need(parents(WT, r) == [r, current_candidate()], 'RELEASE_PARENT_NOT_CURRENT')
     return {'argv': GUARD + ['--repo', WT, '--formation-receipt', FORMATION, '--candidate', r,
                              '--expect-readme-sha256', README_SHA256, '--expect-version', VERSION],
             'pre': {'R': r}, 'post': lambda out: ok() if child_json(out, 'GUARD_OUTPUT').get('state') == 'PASS'
@@ -1018,6 +1161,7 @@ phase('kit-stage', p_kit_stage)
 phase('kit-commit', p_kit_commit)
 phase('candidate-p', p_candidate_p)
 phase('npm-unpublished', p_npm_unpublished)
+phase('successor-adopt', p_successor_adopt)
 for _which in ('pre', 'r'):
     if _which == 'r':
         phase('main-guard', p_main_guard)
@@ -1158,6 +1302,13 @@ def listing():
 
 
 def main(argv):
+    if len(argv) == 2 and argv[0] == 'successor-bindings':
+        try:
+            print(json.dumps(successor_bindings(argv[1]), sort_keys=True))
+            return 0
+        except (Stop, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            print(json.dumps({'state': 'STOP', 'code': str(error) or type(error).__name__}))
+            return 3
     if argv == ['list']:
         print(json.dumps({'phases': listing()}, sort_keys=True))
         return 0
