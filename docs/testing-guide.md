@@ -1721,7 +1721,7 @@ The full inventory and invocation are in [tests/README.md](../tests/README.md#re
 
 For the full check, run the Claude heavy invocations through the scheduler kit. The explicit local Docker matrix remains the reference runner.
 
-Frozen-RC qualification uses the contained scratch scheduler kit below and must retain each invocation's identity, verdict and evidence. No real bot, agent-director or tmux may run on the host or in the unit suite.
+Frozen-RC qualification uses the checked-in [test2 release-acceptance route](../tests/release-acceptance/test2/README.md) with commit-derived bindings and must retain each invocation's identity, verdict and evidence. No real bot, agent-director or tmux may run on the host or in the unit suite.
 
 [Test 78](../tests/README.md#serving-codex-bot-test-78) checks three first deliveries within its 21 serving legs. Require the first strict channel input after plain spawn (`delivery-strict`), the memory question after resume (`restart-clean`) and the queued Slack input after finished-ID reuse (`switch-codex`). The server-only restart keeps the native process and supplies the separate same-port MCP recovery evidence.
 
@@ -1755,7 +1755,7 @@ never request Agent or Task. This scope does not claim equivalence for every
 tool implementation. Existing allow lists, reminder delivery, exact assertions
 and bounds remain required.
 
-For the RC, the Main Agent's scratch scheduler kit runs the maintained
+For the RC, the checked-in [test2 release-acceptance route](../tests/release-acceptance/test2/README.md) runs the maintained
 `docker/real-agent-job.sh` and scenario scripts with `docker/ad-candidate-overlay.sh`,
 matching both private and hoisted package client resolution sites to the RC
 before the existing client check. The kit retains the ordinary admission and evidence rules.
