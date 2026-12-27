@@ -172,11 +172,12 @@ RUN printf '%s\\n' ${checks.map(([digest, path]) => `'${digest}  ${path}'`).join
 export function preparationEnv(home: string): NodeJS.ProcessEnv {
   return { PATH: process.env.PATH, HOME: home, TMPDIR: home, npm_config_cache: join(home, 'npm-cache'), npm_config_userconfig: join(home, 'empty-user.npmrc'), npm_config_globalconfig: join(home, 'empty-global.npmrc') }
 }
-export function command(argv: string[], cwd: string, env: NodeJS.ProcessEnv, input?: Buffer): Buffer {
-  const result = spawnSync(argv[0]!, argv.slice(1), { cwd, env, input, maxBuffer: 128 * 1024 ** 2, timeout: 120_000 })
+export function command(argv: string[], cwd: string, env: NodeJS.ProcessEnv, input?: Buffer, output?: number): Buffer {
+  const result = spawnSync(argv[0]!, argv.slice(1), { cwd, env, input, maxBuffer: 128 * 1024 ** 2, timeout: 120_000,
+    stdio: ['pipe', output ?? 'pipe', 'pipe'] })
   // Do not echo a child's output or argv: this includes npm and scheduler diagnostics.
   if (result.error || result.status !== 0) throw new Error(`${argv[0]} ${argv[1] ?? ''} failed (exit ${result.status ?? 'unknown'})`)
-  return result.stdout
+  return result.stdout ?? Buffer.alloc(0)
 }
 export function archiveCommit(repo: string, commit: string, output: string): string {
   requireSeparateInputs(process.env, repo, output)
@@ -185,9 +186,14 @@ export function archiveCommit(repo: string, commit: string, output: string): str
   const env = preparationEnv(home)
   const actual = command(['git', '-C', repo, 'rev-parse', '--verify', `${commit}^{commit}`], repo, env).toString().trim()
   if (actual !== commit) throw new Error('COMMIT does not identify the requested commit')
-  const archive = command(['git', '-C', repo, 'archive', '--format=tar', commit], repo, env)
-  writeFileSync(join(output, 'commit.tar'), archive, { mode: 0o600 })
-  command(['tar', '-x', '-C', tree], repo, env, archive)
+  // Source archives can exceed the diagnostic capture bound. Stream identical
+  // Git bytes into our exclusive scratch file; keep the command's stderr and
+  // timeout bounds, and never buffer the archive in the test/driver process.
+  const archive = join(output, 'commit.tar')
+  const fd = openSync(archive, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600)
+  try { command(['git', '-C', repo, 'archive', '--format=tar', commit], repo, env, undefined, fd) }
+  finally { closeSync(fd) }
+  command(['tar', '-x', '-f', archive, '-C', tree], repo, env)
   return tree
 }
 function once(text: string, pattern: RegExp, replacement: string): string {

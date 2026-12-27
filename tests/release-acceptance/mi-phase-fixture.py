@@ -412,6 +412,9 @@ for folder in scope['HANDOFFS']:
     put(B + '/' + folder + '/inventory.json', b'{"seeded":"FIXTURE_IMMUTABLE"}\n')
 put(scope['SUCCESSOR_PATCH'], b'--- a/docs/testing-guide.md\n+++ b/docs/testing-guide.md\n@@ -1,3 +1,3 @@\n line one\n-line two changed\n+line two successor fact\n line three\n')
 scope['MESSAGES'] = scope['RA'] + '/commit-messages/'
+# GUARD is derived when the real driver is loaded. Rebind its argv too, so
+# this fixture always executes the committed copy beside DRIVER, never dev2.
+scope['GUARD'] = [scope['PY'], '-I', '-S', '-B', scope['RA'] + '/shipped-bytes.py']
 AD_LINE = b"SR-2.5 (preflight): host agent-director 0.9.0 at /fixture/agent-director meets the agent-director client's minimum 0.9.0.\n"
 
 
@@ -954,6 +957,8 @@ def select_main():
     the formation receipt once and derives SEL, which the next real phase consumes."""
     fetched = phase('fetch-main')
     seen = phase('select-main')
+    if seen != {'exit': 0, 'state': 'EXITED', 'ok': True, 'code': None}:
+        raise RuntimeError('FIXTURE_SELECT_MAIN_FAILED:' + json.dumps(seen, sort_keys=True))
     with open(scope['FORMATION'], 'rb') as handle:
         receipt = json.loads(handle.read())
     with open(os.path.join(scope['RA'], 'shipped-bytes.py'), 'rb') as handle:

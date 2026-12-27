@@ -2,6 +2,11 @@ import importlib.util, json, os, pwd, subprocess, sys, tempfile
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
+# The existing image recipe makes /out unit-owned and non-world-writable.
+# TemporaryDirectory creates a private child and removes it before publishing
+# final artifacts. Keep positive guard fixtures outside /repo and account HOME.
+SCRATCH_BASE = Path('/out')
+
 def child_environment(root):
     for name in ['home','tmp','cache']: (root/name).mkdir(mode=0o700)
     return {'HOME':str(root/'home'),'SLACK_STATE_DIR':str(root/'home/state'),'TMPDIR':str(root/'tmp'),
@@ -22,7 +27,7 @@ def main():
         if actual!=expected[key]: raise SystemExit('UNIT SELF-CHECK FAIL: immutable source identity')
     if git.read(Path('/repo'),'status','--porcelain=v1','--untracked-files=all'):
         raise SystemExit('UNIT SELF-CHECK FAIL: source dirty')
-    with tempfile.TemporaryDirectory(prefix='cscb-unit-',dir='/tmp') as directory:
+    with tempfile.TemporaryDirectory(prefix='cscb-unit-',dir=SCRATCH_BASE) as directory:
         root=Path(directory); env=child_environment(root)
         if sys.argv[1:]==['--install']:
             raise SystemExit(subprocess.run(['bun','--no-env-file','install','--frozen-lockfile','--ignore-scripts'],env=env).returncode)

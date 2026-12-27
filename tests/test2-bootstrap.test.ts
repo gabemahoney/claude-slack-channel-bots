@@ -24,6 +24,7 @@ import { pathToFileURL } from 'node:url'
 import { hostSafeChildEnv, resolveToolDir } from './test-helpers/host-safe-env.ts'
 import { STAGE_DOC_BYTES as SETUP_DOC_BYTES, STAGE_DOC_KEYS as SETUP_DOC_KEYS, utf8Head, withStageDoc } from './release-acceptance/test2/stage-assertion.ts'
 import { runCollabPart } from '../scripts/sched-lanes/collab1-part.ts'
+import { assertNoLeak } from './test-helpers/credentials.ts'
 import { treeDigest } from '../scripts/sched-lanes/context.ts'
 
 const ROUTE = join(import.meta.dir, 'release-acceptance')
@@ -1712,6 +1713,7 @@ describe('run identity', () => {
       } finally {
         process.stdout.write = write
       }
+      assertNoLeak({ code, stdout, calls })
       expect([code, stdout, calls, existsSync(output)]).toEqual([1, 'SCHED-LANES-COLLAB1 FAIL invalid invalid arguments\n', [], false])
     }
   })

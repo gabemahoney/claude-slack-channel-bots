@@ -357,7 +357,7 @@ const HANDLERS: Record<string, Handler> = {
     },
   },
   'v2-check-native': cases(CHECK_TIMEOUT_MS, unittest('M-native-a53d8130-v2/check-native.py')),
-  'v2-check-capture': cases(CHECK_TIMEOUT_MS, unittest('M-native-a53d8130-v2/check-capture.py')),
+  'v2-check-capture': cases(CHECK_TIMEOUT_MS, unittest('capture-controls-fixture.py')),
   'r59-check-collector': cases(CHECK_TIMEOUT_MS, () => {
     const run = python(['M-qualification-a53d8130-r59/check-collector.py'])
     const doc = lastJsonLine(run)

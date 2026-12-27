@@ -21,10 +21,11 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { hostSafeChildEnv } from '../../test-helpers/host-safe-env.ts'
+import { assertNoLeak } from '../../test-helpers/credentials.ts'
 import { STAGE_DOC_BYTES, STAGE_DOC_LABEL, stageDocContext, withStageDoc } from './stage-assertion.ts'
 
 const ROUTE = join(import.meta.dir, '..')
@@ -447,4 +448,162 @@ describe('stage-assertion.ts withStageDoc', () => {
   ] as [string, unknown][])('a document that is %s is shown as null', (_label, doc) => {
     expect(stageDocContext(doc)).toBe('null')
   })
+})
+
+describe('C1 isolated Unit fixture regressions', () => {
+  function ownCase(run: (root: string, home: string) => void) {
+    const root = mkdtempSync(join(tmpdir(), 'c1-unit-regression-'))
+    const home = join(root, 'home')
+    mkdirSync(home, { mode: 0o700 })
+    try { run(root, home) } finally { rmSync(root, { recursive: true, force: true }) }
+  }
+
+  test('the CI scratch profile satisfies the real ancestor guard; an other-writable ancestor still refuses', () => ownCase((root, home) => {
+    const script = `import hashlib, json, os, stat, sys
+from pathlib import Path
+from types import SimpleNamespace as NS
+def load(path):
+    ns={'__name__':'fixture_only','__file__':path}
+    exec(compile(Path(path).read_bytes(),path,'exec'),ns)
+    return ns
+route=Path(sys.argv[1]); entry=load(str(route/'bootstrap/templates/unit-entry.py'))
+guard=load(str(route/'test2/M-native-recovery-a53d8130-v1/recovery.py'))
+policy=json.loads((route/'bootstrap/policy.json').read_bytes())
+assert policy['v5_template_sha256']['unit-entry.py']==hashlib.sha256((route/'bootstrap/templates/unit-entry.py').read_bytes()).hexdigest()
+base=entry['SCRATCH_BASE']; recipe=load(str(route/'bootstrap.py'))['suffix']('a'*64)
+assert str(base) not in ('/tmp','/repo','/home/unit')
+create='RUN install -d -o unit -g unit -m 0755 '+str(base)
+assert recipe.count(create)==1 and recipe.index(create)<recipe.index('USER unit')
+class Files:
+    O_RDONLY=0; O_DIRECTORY=65536; O_NOFOLLOW=131072
+    def __init__(self,bad=False): self.fds={}; self.next=50; self.bad=bad
+    def getuid(self): return 1000
+    def open(self,name,flags,dir_fd=None):
+        path=Path(name) if dir_fd is None else self.fds[dir_fd]/name
+        self.next+=1; self.fds[self.next]=path; return self.next
+    def info(self,path):
+        other=path==Path('/tmp') or (self.bad and path==base)
+        return NS(st_mode=stat.S_IFDIR|(0o777 if other else 0o755 if path==base else 0o700),st_uid=1000,st_dev=1,st_ino=len(path.parts))
+    def stat(self,name,dir_fd,follow_symlinks):
+        assert follow_symlinks is False
+        return self.info(self.fds[dir_fd]/name)
+    def fstat(self,fd): return self.info(self.fds[fd])
+    def close(self,fd): del self.fds[fd]
+def checked(path,bad=False):
+    files=Files(bad); guard['os']=files
+    try:
+        fd=guard['physical_dir'](path,private=True); files.close(fd); answer='PASS'
+    except ValueError as error: answer=str(error)
+    assert not files.fds
+    return answer
+answers=[checked(Path('/tmp/cscb-unit-old')),checked(base/'cscb-unit-new'),checked(base/'cscb-unit-bad',True)]
+assert answers==['unsafe-ancestor','PASS','unsafe-ancestor']
+env=entry['child_environment'](Path(sys.argv[2]))
+assert Path(env['TMPDIR'])==Path(sys.argv[2])/'tmp'
+print(json.dumps({'ancestry':answers,'private_image_root':True,'guard_unchanged':True}))
+`
+    const envRoot = join(root, 'environment'); mkdirSync(envRoot)
+    const run = spawnSync(PYTHON, [...PY_FLAGS, '-c', script, ROUTE, envRoot], {
+      env: hostSafeChildEnv(home, { tools: [] }), encoding: 'utf8', timeout: HARNESS_TIMEOUT_MS,
+    })
+    assertNoLeak({ stdout: run.stdout, stderr: run.stderr })
+    expect([run.status, run.stderr]).toEqual([0, ''])
+    expect(JSON.parse(run.stdout).ancestry).toEqual(['unsafe-ancestor', 'PASS', 'unsafe-ancestor'])
+  }))
+
+  test('copied select-main uses its adjacent committed guard and reports a failed guard before reading a receipt', () => ownCase((root, home) => {
+    const route = join(root, 'copied-route'); mkdirSync(route)
+    for (const file of ['mi-phase.py', 'mi-phase-fixture.py', 'shipped-bytes.py']) cpSync(join(ROUTE, file), join(route, file))
+    const work = join(root, 'positive'); mkdirSync(work)
+    const run = spawnSync(PYTHON, [...PY_FLAGS, join(route, 'mi-phase-fixture.py'), join(route, 'mi-phase.py'), work, 'select-main'], {
+      env: hostSafeChildEnv(home, { tools: ['git'] }), encoding: 'utf8', timeout: HARNESS_TIMEOUT_MS,
+    })
+    assertNoLeak({ stdout: run.stdout, stderr: run.stderr })
+    expect([run.status, run.stderr]).toEqual([0, ''])
+    expect(JSON.parse(run.stdout).select).toEqual({ exit: 0, state: 'EXITED', ok: true, code: null })
+    const intent = readJson(join(work, 'B', 'R-phases', 'select-main.intent.json'))
+    expect(intent.argv[4]).toBe(join(route, 'shipped-bytes.py'))
+    writeFileSync(join(route, 'shipped-bytes.py'), 'raise SystemExit(23)\n')
+    const bad = join(root, 'negative'); mkdirSync(bad)
+    const refused = spawnSync(PYTHON, [...PY_FLAGS, join(route, 'mi-phase-fixture.py'), join(route, 'mi-phase.py'), bad, 'select-main'], {
+      env: hostSafeChildEnv(home, { tools: ['git'] }), encoding: 'utf8', timeout: HARNESS_TIMEOUT_MS,
+    })
+    assertNoLeak({ stdout: refused.stdout, stderr: refused.stderr })
+    expect(refused.status).not.toBe(0)
+    expect(refused.stderr).toContain('FIXTURE_SELECT_MAIN_FAILED:')
+    expect(refused.stderr).not.toContain('FileNotFoundError')
+    expect(existsSync(join(bad, 'B', 'R-formation-receipt.json'))).toBe(false)
+  }))
+
+  test('all eight retained capture controls run using only the copied packet, whose files remain byte-identical', () => ownCase((root, home) => {
+    const packet = join(root, 'M-native-a53d8130-v2')
+    cpSync(join(import.meta.dir, 'M-native-a53d8130-v2'), packet, { recursive: true })
+    const wrapper = join(root, 'capture-controls-fixture.py')
+    cpSync(join(import.meta.dir, 'capture-controls-fixture.py'), wrapper)
+    const snapshot = () => listFiles(packet).map(path => [path, sha256(readFileSync(join(packet, path)))])
+    const before = snapshot()
+    const run = spawnSync(PYTHON, [...PY_FLAGS, wrapper], {
+      env: hostSafeChildEnv(home, { tools: [] }), encoding: 'utf8', timeout: HARNESS_TIMEOUT_MS,
+    })
+    assertNoLeak({ stdout: run.stdout, stderr: run.stderr })
+    expect([run.status, run.stdout]).toEqual([0, ''])
+    expect(run.stderr).toMatch(/Ran 8 tests in /)
+    expect(run.stderr.trimEnd().endsWith('\nOK')).toBe(true)
+    expect(snapshot()).toEqual(before)
+    // Wrong fixture input shape fails closed, rather than silently substituting
+    // a different source or loading the historical host path.
+    writeFileSync(join(packet, 'capture-bindings.py'), 'HERE = "wrong shape"\n')
+    const bad = spawnSync(PYTHON, [...PY_FLAGS, wrapper], {
+      env: hostSafeChildEnv(home, { tools: [] }), encoding: 'utf8', timeout: HARNESS_TIMEOUT_MS,
+    })
+    assertNoLeak({ stdout: bad.stdout, stderr: bad.stderr })
+    expect(bad.status).not.toBe(0)
+    expect(bad.stderr).toContain('CAPTURE_FIXTURE_HERE_SHAPE')
+  }))
+
+  test('the scheduler archive goes to a regular descriptor, extracts unchanged bytes, and never extracts a failed archive', () => ownCase((root, home) => {
+    const bin = join(root, 'bin'); mkdirSync(bin)
+    const repo = join(root, 'repo'); mkdirSync(repo)
+    const fixture = join(root, 'archive.tar')
+    const make = spawnSync(PYTHON, [...PY_FLAGS, '-c', 'import io,sys,tarfile\nwith tarfile.open(sys.argv[1],"w") as t:\n i=tarfile.TarInfo("payload"); i.size=7; t.addfile(i,io.BytesIO(b"content"))', fixture], {
+      env: hostSafeChildEnv(home, { tools: [] }), encoding: 'utf8', timeout: HARNESS_TIMEOUT_MS,
+    })
+    expect([make.status, make.stderr]).toEqual([0, ''])
+    const fakeGit = join(bin, 'git')
+    writeFileSync(fakeGit, `#!/usr/bin/python3 -I
+import json,os,stat,sys
+from pathlib import Path
+root=Path(__file__).parent.parent
+if 'rev-parse' in sys.argv: print('a'*40)
+elif 'archive' in sys.argv:
+ regular=stat.S_ISREG(os.fstat(1).st_mode)
+ (root/'transport.json').write_text(json.dumps({'regular':regular}))
+ if not regular: raise SystemExit(24)
+ if (root/'fail').exists(): raise SystemExit(23)
+ sys.stdout.buffer.write((root/'archive.tar').read_bytes())
+else: raise SystemExit(25)
+`)
+    chmodSync(fakeGit, 0o755)
+    const helper = join(root, 'archive-fixture.ts')
+    writeFileSync(helper, `import { archiveCommit } from ${JSON.stringify(join(ROUTE, '../../scripts/sched-lanes/context.ts'))};\narchiveCommit(process.argv[2]!, 'a'.repeat(40), process.argv[3]!);\n`)
+    const output = join(root, 'output'); mkdirSync(output)
+    const run = spawnSync(process.execPath, ['--no-env-file', '--config=/dev/null', helper, repo, output], {
+      env: hostSafeChildEnv(home, { pathDirs: [bin], tools: ['tar'] }), encoding: 'utf8', timeout: HARNESS_TIMEOUT_MS,
+    })
+    assertNoLeak({ stdout: run.stdout, stderr: run.stderr })
+    expect([run.status, run.stderr]).toEqual([0, ''])
+    expect(readJson(join(root, 'transport.json'))).toEqual({ regular: true })
+    expect(readFileSync(join(output, 'commit.tar'))).toEqual(readFileSync(fixture))
+    expect(readFileSync(join(output, 'tree', 'payload'), 'utf8')).toBe('content')
+    writeFileSync(join(root, 'fail'), '')
+    const failed = join(root, 'failed'); mkdirSync(failed)
+    const bad = spawnSync(process.execPath, ['--no-env-file', '--config=/dev/null', helper, repo, failed], {
+      env: hostSafeChildEnv(home, { pathDirs: [bin], tools: ['tar'] }), encoding: 'utf8', timeout: HARNESS_TIMEOUT_MS,
+    })
+    assertNoLeak({ stdout: bad.stdout, stderr: bad.stderr })
+    expect(bad.status).not.toBe(0)
+    expect(bad.stderr).toContain('git -C failed (exit 23)')
+    expect(existsSync(join(failed, 'tree', 'payload'))).toBe(false)
+    expect(existsSync(join(failed, 'commit.tar'))).toBe(true)
+  }))
 })

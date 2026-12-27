@@ -160,7 +160,11 @@ function fixtureSeed(key: string, build: (root: string) => void): string {
     fixtureSeeds.set(key, root)
     return root
   } catch (cause) {
-    let failure = new Error(`fixture seed failed: ${key}`, { cause })
+    // Bun's hook reporter omits Error.cause. Preserve a bounded diagnostic from
+    // this inert, credential-free fixture, checking it before it can be printed.
+    const detail = cause instanceof Error ? cause.message : String(cause)
+    assertNoLeak({ detail })
+    let failure = new Error(`fixture seed failed: ${key}: ${detail.slice(0, 2000)}`, { cause })
     try { if (root) rmSync(root, { recursive: true, force: true }) }
     catch (cleanup) {
       failure = new AggregateError([cause, cleanup], `fixture seed failed: ${key}; partial root cleanup failed`, { cause })
