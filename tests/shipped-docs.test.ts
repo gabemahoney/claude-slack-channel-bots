@@ -5602,10 +5602,14 @@ const GUIDED_SETUP_RELEASE_ITEMS: readonly DocItem[] = [
   /never[^.]*tokens?|tokens?[^.]*never/i,
 ]
 const GUIDED_SETUP_RELEASE_EXAMPLE = '# Changelog\n\n## Unreleased\n\n' +
-  'Guided Setup configures the selected Agent from ' + INSTRUCTION_PROFILES.map(p => p.displayName).join(', ') +
+  '- **Guided Setup from either Agent.** Guided Setup configures the selected Agent from ' + INSTRUCTION_PROFILES.map(p => p.displayName).join(', ') +
   '. Both setup-slack-channel-bots and debug-slack-channel-bots are linked into ' +
   [...new Set(INSTRUCTION_PROFILES.map(p => p.userSkillsSubdir))].join(', ') + '. Tokens never enter the chat.\n'
-const guidedSetupReleaseEntry = (text: string) => flat(requiredSection(text, /^## Unreleased\b/, CHANGELOG_FILE))
+function guidedSetupReleaseEntry(text: string): string {
+  const notes = textUnits(text).filter(unit => unit.startsWith('- **Guided Setup from either Agent.**'))
+  if (notes.length !== 1) throw new Error(`expected one Guided Setup release note, found ${notes.length}`)
+  return flat(notes[0]!.slice('- **Guided Setup from either Agent.**'.length))
+}
 
 // Product support only: independent of CI/native provenance and AD's release pins.
 const CODEX_PRODUCT_MINIMUM_TEXT = 'Codex 0.179.0 or later'
@@ -6039,6 +6043,18 @@ describe('the CHANGELOG release entry, read through OPERATOR_TEXTS (list)', () =
       [ROW_DELETION_ELEMENT, '`agent-director-admin` dropped', (text) =>
         text.replace('its separate `agent-director-admin` binary', 'a separate binary')],
     ]
+
+    test('Guided Setup follows its unique feature note after publication leaves Unreleased empty', () => {
+      const published = GUIDED_SETUP_RELEASE_EXAMPLE.replace('## Unreleased\n\n', '## Unreleased\n\n---\n\n## 0.20.1 (2026-12-28)\n\n')
+      expect(releaseCheck(GUIDED_SETUP_RELEASE_ELEMENT)(GUIDED_SETUP_RELEASE_EXAMPLE)).toEqual([])
+      expect(releaseCheck(GUIDED_SETUP_RELEASE_ELEMENT)(published)).toEqual([])
+      expect(guidedSetupReleaseEntry(published)).toBe(guidedSetupReleaseEntry(GUIDED_SETUP_RELEASE_EXAMPLE))
+      expect(releaseCheck(GUIDED_SETUP_RELEASE_ELEMENT)('# Changelog\n\n## Unreleased\n\n')).not.toEqual([])
+      const missing = published.replace('- **Guided Setup from either Agent.**', '- **Another feature.**')
+      expect(releaseCheck(GUIDED_SETUP_RELEASE_ELEMENT)(missing)).not.toEqual([])
+      const duplicate = published + '\n\n## 0.19.0 (2026-01-01)\n\n- **Guided Setup from either Agent.** ' + guidedSetupReleaseEntry(published) + '\n'
+      expect(releaseCheck(GUIDED_SETUP_RELEASE_ELEMENT)(duplicate)).not.toEqual([])
+    })
 
     test.each(REVERTS)('self-check: "%s" fails with %s', (element, _how, edit) => {
       const text = element === GUIDED_SETUP_RELEASE_ELEMENT ? GUIDED_SETUP_RELEASE_EXAMPLE : changelog()
