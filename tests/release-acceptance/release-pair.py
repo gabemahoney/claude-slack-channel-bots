@@ -159,7 +159,13 @@ def vectors(p, admission, collect_out=None):
 
 
 def gate(p, path, verb, actual=None):
-    return validate_gate(p, doc(path), verb, actual, datetime.now(timezone.utc))
+    authority = validate_gate(p, doc(path), verb, actual, datetime.now(timezone.utc))
+    endpoint = load('r118_operator_gate', 'test2/release-endpoint.py')
+    try:
+        endpoint.guard_operator(dict(p['binding'], admission=authority))
+    except Exception:
+        raise bs.Refused('PAIR_OPERATOR_INTERPRETER_PIN') from None
+    return authority
 
 
 def validate_gate(p, a, verb, actual, moment):
@@ -186,7 +192,8 @@ def validate_gate(p, a, verb, actual, moment):
     if actual is not None:
         bs.need(bs.sha(('\0'.join(actual) + '\0').encode()) == a['argvSha256'][verb], 'PAIR_ARGV')
     start, end = bs.dt(a.get('windowStart')), bs.dt(a.get('windowEnd'))
-    bs.need(start < end and moment >= start and (moment < end or (verb in ('collect', 'stop') and a['recoveryAfterWindowEnd'])), 'PAIR_WINDOW')
+    bs.need(start < end and (verb == 'prepare' or moment >= start)
+            and (moment < end or (verb in ('collect', 'stop') and a['recoveryAfterWindowEnd'])), 'PAIR_WINDOW')
     return a
 
 
@@ -253,6 +260,74 @@ def validate_formation_decision(decision, source, actual):
     return decision
 
 
+# Closed public diagnostic vocabulary; no backend fields or values are retained.
+PUBLIC_AD_CODES = frozenset('''PINS_UNREADABLE PINS_INVALID PACKAGE_PIN_MISMATCH LOCK_PIN_MISMATCH
+HTTP_FAILED HTTP_STATUS HTTP_TIMEOUT HTTP_BODY_TOO_LARGE METADATA_INVALID RUNTIME_NOT_PUBLISHED
+CLIENT_NOT_PUBLISHED COMMIT_MISMATCH RELEASE_DIGEST_MISMATCH INSTALLER_DIGEST_MISMATCH
+CLIENT_INTEGRITY_MISMATCH CLIENT_DIGEST_MISMATCH GITHUB_CREDENTIAL_MISSING
+GITHUB_CREDENTIAL_INVALID GITHUB_CREDENTIAL_REJECTED PUBLIC_CHECK_INTERNAL'''.split())
+STDERR_LINE_LIMIT = 256
+
+
+def formation_stderr(name, raw):
+    if not raw:
+        return None, None
+    # Validate the entire public response, not a line extracted from arbitrary text.
+    if len(raw) <= STDERR_LINE_LIMIT:
+        if name == 'ad-pinned-recheck':
+            for code in PUBLIC_AD_CODES:
+                line = 'AD_PUBLIC_CHECK: ' + code
+                if raw == (line + '\n').encode():
+                    return code, line
+        elif name.startswith('npm-'):
+            # A closed npm error vocabulary excludes usernames and token-shaped codes.
+            for code in ('E401', 'E403', 'E404', 'ENEEDAUTH', 'EOTP', 'ENOTFOUND', 'ECONNRESET'):
+                for prefix in ('npm error code ', 'npm ERR! code '):
+                    line = prefix + code
+                    if raw == (line + '\n').encode():
+                        return code, line
+    return None, 'UNVALIDATED_STDERR_WITHHELD bytes=%d sha256=%s' % (len(raw), bs.sha(raw))
+
+
+def formation_step(out, source, top, name, argv, check=None, timeout=300,
+                   runner=None, resolve=lambda tool: tool, post_check=None):
+    bs.need(re.fullmatch(r'[a-z][a-z0-9-]{0,63}', name or ''), 'PAIR_STEP_NAME')
+    bs.write_new(out + '/' + name + '.intent.json', bs.json_bytes({
+        'argv': argv, 'source': source, 'at': bs.now(), 'automaticRetry': False}))
+    code, passed, failure, stderr = None, False, None, b''
+    try:
+        command = [resolve(argv[0]) if not os.path.isabs(argv[0]) else argv[0], *argv[1:]]
+        result = (runner or subprocess.run)(command, cwd=top, capture_output=True, timeout=timeout)
+        code, stderr = result.returncode, result.stderr
+        if code != 0:
+            failure = 'STEP_NONZERO_EXIT'
+        else:
+            try:
+                passed = bool(check(result.stdout)) if check else True
+                if passed and post_check is not None:
+                    post_check()
+                if not passed:
+                    failure = 'STEP_CHECK_REJECTED'
+            except Exception:
+                passed, failure = False, 'STEP_CHECK_EXCEPTION'
+    except subprocess.TimeoutExpired as error:
+        failure, stderr = 'STEP_TIMEOUT_UNCERTAIN_NO_RETRY', error.stderr or b''
+    except Exception:
+        failure = 'STEP_LAUNCH_EXCEPTION_NO_RETRY'
+    except BaseException:
+        # Preserve uncertainty even for interruption; do not convert it to success/retry.
+        bs.write_new(out + '/' + name + '.result.json', bs.json_bytes({
+            'exit': code, 'passed': False, 'failure_code': 'STEP_INTERRUPTED_UNCERTAIN_NO_RETRY',
+            'stderr_line': formation_stderr(name, stderr)[1], 'automaticRetry': False, 'at': bs.now()}))
+        raise
+    public_code, line = formation_stderr(name, stderr)
+    receipt = {'exit': code, 'passed': passed, 'failure_code': public_code if failure == 'STEP_NONZERO_EXIT' and public_code else failure,
+               'stderr_line': line, 'automaticRetry': False, 'at': bs.now()}
+    bs.write_new(out + '/' + name + '.result.json', bs.json_bytes(receipt))
+    bs.need(passed, 'PAIR_FORMATION_STEP:' + name)
+    return receipt
+
+
 def form(repo, source, lineage, decision_path, out, actual):
     """MI-only metadata formation from F. Uses the existing scripts' checks and rewrite;
     no main push, scheduler/native launch, publish, live install or old phase selector.
@@ -273,44 +348,42 @@ def form(repo, source, lineage, decision_path, out, actual):
         bs.durable_mkdir(out)
         bs.write_new(out + '/decision.json', bs.json_bytes(decision))
         phase = load('r116_formation_literals', 'mi-phase.py')
-        def step(name, argv, check=None, timeout=300):
-            argv = [phase.tool(argv[0]) if not os.path.isabs(argv[0]) else argv[0], *argv[1:]]
-            bs.write_new(out + '/' + name + '.intent.json', bs.json_bytes({'argv': argv, 'source': source, 'at': bs.now()}))
-            # The existing MI formation route preserves its environment/routing.
-            # No value is serialized; tool() resolves the same installed command.
-            result = subprocess.run(argv, cwd=top, capture_output=True, timeout=timeout)
-            passed = result.returncode == 0 and (check(result.stdout) if check else True)
-            # Authentication output and diagnostics stay private to the process; receipts contain no
-            # user names, credential bytes, environment values or unvalidated backend text.
-            bs.write_new(out + '/' + name + '.result.json', bs.json_bytes({'exit': result.returncode, 'passed': passed, 'at': bs.now()}))
-            bs.need(passed, 'PAIR_FORMATION_STEP:' + name)
-        step('fetch-main', ['/usr/bin/git', '-C', top, 'fetch', '--no-tags', 'origin', 'refs/heads/main:refs/remotes/origin/main'])
-        bs.need(git.ref('refs/remotes/origin/main') == source and git.ref('refs/heads/main') == source,
-                'PAIR_FORMATION_MAIN_NOT_AT_F')
-        step('ad-pinned-recheck', ['bun', '--no-env-file', 'scripts/ad-latest-check.ts'])
+        def step(name, argv, check=None, timeout=300, post_check=None):
+            return formation_step(out, source, top, name, argv, check, timeout,
+                                  resolve=phase.tool, post_check=post_check)
+        step('fetch-main', ['/usr/bin/git', '-C', top, 'fetch', '--no-tags', 'origin', 'refs/heads/main:refs/remotes/origin/main'],
+             post_check=lambda: bs.need(git.ref('refs/remotes/origin/main') == source and git.ref('refs/heads/main') == source,
+                                        'PAIR_FORMATION_MAIN_NOT_AT_F'))
+        step('ad-pinned-recheck', ['bun', '--no-env-file', 'tests/release-acceptance/ad-public-check.ts'])
         step('npm-auth', ['npm', 'whoami'])
         step('npm-registry', ['npm', 'config', 'get', 'registry'], lambda raw: raw.strip() in (b'https://registry.npmjs.org', b'https://registry.npmjs.org/'))
         step('bun-auth', ['bun', 'pm', 'whoami'])
         step('npm-unpublished', ['npm', 'view', 'claude-slack-channel-bots', 'versions', '--json'],
              lambda raw: type(bs.parse_json(raw, 'PAIR_NPM_VERSIONS')) is list and '0.20.1' not in json.loads(raw))
-        step('host-ad', ['bun', '--no-env-file', 'scripts/ad-version-check.ts', 'patch'])
         # SR-2.2 consistency remains; full Unit/integration at R are the explicit R116
         # deferred gates above, never silently skipped or represented as already passed.
-        step('dependencies', ['bun', '--no-env-file', 'install', '--frozen-lockfile', '--ignore-scripts'])
-        bs.need(git.run(['status', '--porcelain=v1', '--untracked-files=all']) == b'' and git.ref('HEAD') == source, 'PAIR_FORMATION_SOURCE_CHANGED')
+        step('dependencies', ['bun', '--no-env-file', 'install', '--frozen-lockfile', '--ignore-scripts'],
+             post_check=lambda: bs.need(git.run(['status', '--porcelain=v1', '--untracked-files=all']) == b''
+                                        and git.ref('HEAD') == source, 'PAIR_FORMATION_SOURCE_CHANGED'))
         step('version', ['npm', 'version', 'patch', '--no-git-tag-version'])
-        step('changelog', ['node', '-e', phase.CHANGELOG_JS, '0.20.1', bs.now()[:10]])
-        bs.need(git.run(['status', '--porcelain=v1']).decode() == ' M CHANGELOG.md\n M package.json\n', 'PAIR_FORMATION_CHANGESET')
+        step('changelog', ['node', '-e', phase.CHANGELOG_JS, '0.20.1', bs.now()[:10]],
+             post_check=lambda: bs.need(git.run(['status', '--porcelain=v1']).decode()
+                                        == ' M CHANGELOG.md\n M package.json\n', 'PAIR_FORMATION_CHANGESET'))
         message = out + '/release-message.txt'
         bs.write_new(message, b'Release v0.20.1\n\nCo-authored-by: Codex <noreply@openai.com>\n')
         step('stage', ['/usr/bin/git', '-C', top, 'add', '--', 'package.json', 'CHANGELOG.md'])
-        step('commit', ['/usr/bin/git', '-C', top, 'commit', '-F', message])
+        def commit_parent():
+            release = git.ref('HEAD')
+            bs.need(git.run(['rev-list', '--parents', '-n', '1', release]).decode().strip().split()
+                    == [release, source], 'PAIR_FORMATION_PARENT')
+        step('commit', ['/usr/bin/git', '-C', top, 'commit', '-F', message], post_check=commit_parent)
         release = git.ref('HEAD')
-        bs.need(git.run(['rev-list', '--parents', '-n', '1', release]).decode().strip().split() == [release, source], 'PAIR_FORMATION_PARENT')
-        step('tag', ['/usr/bin/git', '-C', top, 'tag', '-a', 'v0.20.1', '-m', 'Release v0.20.1'])
-        raw, gap = gb.release_receipt(git, release, git.commit(release), {'package.json': git.run(['show', release + ':package.json'])})
-        bs.need(raw is not None and git.run(['status', '--porcelain=v1', '--untracked-files=all']) == b'', 'PAIR_FORMATION_RECEIPT:' + str(gap))
-        bs.write_new(out + '/release-receipt.json', raw)
+        def retain_release():
+            raw, gap = gb.release_receipt(git, release, git.commit(release), {'package.json': git.run(['show', release + ':package.json'])})
+            bs.need(raw is not None and git.run(['status', '--porcelain=v1', '--untracked-files=all']) == b'',
+                    'PAIR_FORMATION_RECEIPT:' + str(gap))
+            bs.write_new(out + '/release-receipt.json', raw)
+        step('tag', ['/usr/bin/git', '-C', top, 'tag', '-a', 'v0.20.1', '-m', 'Release v0.20.1'], post_check=retain_release)
         return {'state': 'R_FORMED_LOCAL_NOT_RELEASE_ACCEPTED', 'source': source, 'release': release, 'receipt': out + '/release-receipt.json'}
 
 

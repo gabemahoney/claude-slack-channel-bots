@@ -2932,6 +2932,7 @@ const KIT_COPY = [
   APT_HELPER, 'scripts/ad-gate/ad-gate.ts', 'scripts/ad-gate/template', 'scripts/ci-run.ts', 'scripts/lib/ad-latest.ts',
   'scripts/codex-login.ts', 'scripts/codex-auth-evidence.ts', 'scripts/non-reclaimable-memory.ts', 'scripts/safe-docker-inspect.ts',
   'src/codex-config-keys.ts', 'ci-live/lib/codex-auth.ts', 'ci-live/lib/codex-login-bridge.ts', 'ci-live/lib/redact.ts', 'ci-live/lib/strict-names.ts',
+  'ci-live/lib/release-pair.ts', 'ci-live/lib/retained-pack.ts', 'ci-live/lib/guided-files.ts',
 ]
 
 /**
@@ -3328,6 +3329,7 @@ describe('the command line over a fake scheduler', () => {
       const scenario = { ...networkScenario, fail: { cand: failed, ref: failed } }
       const dir = scenarioDir(name, { ...scenario, ...(!submitted ? { stopBeforeRoleSubmit: role === 'candidate' ? 'cand' : 'ref' } : {}) }, tagCommit)
       runs[name] = await runGate(dir, ['--shards', '4'])
+      expect(existsSync(statePath(name)), `initial ${name}: ${JSON.stringify(runs[name])}`).toBe(true)
       const state = JSON.parse(readFileSync(statePath(name), 'utf8'))
       const recorded = state.versions[CSCB_VERSION][role]
       expect(Object.keys(recorded.jobs).length > 0).toBe(submitted)

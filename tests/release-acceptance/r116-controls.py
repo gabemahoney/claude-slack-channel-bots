@@ -243,6 +243,104 @@ class Controls(unittest.TestCase):
                 with self.assertRaises(Exception): endpoint.guard_bun(str(run), record, '/fake/path')
         finally: endpoint.scope, endpoint.shutil.which = scope, which
 
+        # The original authority is dev2's Python (prove.py:7,205); test2's
+        # interpreter is independent observed runtime data, not that authority.
+        (run / 'context-capsule.py').write_bytes(capsule)
+        authorities = {k: {'value': {}} for k in pair.KINDS}
+        authorities['interpreter']['value'] = {'path': '/operator/python', 'sha256': bs.sha(b'operator')}
+        authorities['socket']['value'] = {'path': '/fake/socket'}
+        binding = {'release': {'commit': 'a' * 40, 'tree': 'b' * 40},
+                   'endpoint': {'capsuleSha256': bs.sha(capsule), 'profileSha256': bs.sha(plan)},
+                   'admission': {'authorities': authorities}}
+        runtime = {'interpreter': {'path': '/remote/python', 'sha256': bs.sha(b'remote')}}
+        class RemoteOS:
+            def policy(self, raw): return {}
+            def walk(self, path, leaf): pass
+            def identity(self, *args): return runtime
+        def fake_scope(raw, name):
+            if name == 'r116_r66_prologue':
+                return {'OS': RemoteOS, 'CLASSES': ('native_base',), 'qualify': lambda *args: {
+                    'outcome': 'CONSISTENT_LOCAL_MATCH_UNADMITTED', 'wrapper_code': None,
+                    'calls_made': 16, 'cleanup': 'COMPLETE'}}
+            return scope(raw, name)
+        validate = endpoint.validate_authorities
+        endpoint.scope, endpoint.shutil.which = fake_scope, lambda *args, **kwargs: '/usr/bin/docker'
+        endpoint.validate_authorities = lambda b: None
+        try:
+            self.assertEqual(endpoint.qualify(str(run), binding, '/fake/path', '/fake/home')['runtime'], runtime)
+        finally:
+            endpoint.scope, endpoint.shutil.which, endpoint.validate_authorities = scope, which, validate
+
+    def test_09b_operator_interpreter_pin_is_local_and_refuses_before_transport(self):
+        endpoint = load('controls_operator_endpoint', SOURCE / 'test2/release-endpoint.py')
+        calls = []
+        pin = {'path': '/operator/python', 'sha256': bs.sha(b'operator')}
+        authority = {'authorities': {'interpreter': {'value': pin}}}
+        binding = {'admission': authority}
+        policy = {'mark': lambda *a: calls.append(('mark', a)),
+                  'read_public': lambda path, **kw: (calls.append(('read', str(path), kw)) or (b'operator', None))}
+        self.assertEqual(endpoint.validate_operator(binding, policy, '/operator/python'), pin)
+        self.assertEqual(calls, [('mark', ('tool', 'python')), ('read', '/operator/python', {'tool': True})])
+        original = pair.prepared, pair.doc, pair.validate_gate, pair.load, pair.transport
+        scope, realpath = endpoint.scope, endpoint.os.path.realpath
+        pair.prepared = lambda p: {'binding': binding}
+        pair.doc = lambda p: authority
+        pair.validate_gate = lambda *a: authority
+        pair.load = lambda *a: endpoint
+        pair.transport = lambda *a: calls.append('TRANSPORT')
+        endpoint.scope = lambda raw, name: policy
+        endpoint.os.path.realpath = lambda path: '/operator/python'
+        try:
+            self.assertEqual(pair.gate({'binding': binding}, '/fake/decision', 'start'), authority)
+            pin['sha256'] = bs.sha(b'changed operator pin')
+            with self.assertRaisesRegex(pair.bs.Refused, 'PAIR_OPERATOR_INTERPRETER_PIN'):
+                pair.start('/fake/prepared', '/fake/decision', [])
+            self.assertNotIn('TRANSPORT', calls)
+            pin['sha256'] = bs.sha(b'operator')
+            pin['path'] = '/other/python'
+            with self.assertRaisesRegex(pair.bs.Refused, 'PAIR_OPERATOR_INTERPRETER_PIN'):
+                pair.start('/fake/prepared', '/fake/decision', [])
+            self.assertNotIn('TRANSPORT', calls)
+        finally:
+            pair.prepared, pair.doc, pair.validate_gate, pair.load, pair.transport = original
+            endpoint.scope, endpoint.os.path.realpath = scope, realpath
+
+    def test_09c_formation_uses_public_ad_only_and_retains_typed_failure(self):
+        from unittest.mock import patch
+        calls = []
+        class Git:
+            argv0 = ['/fake/git']; env = {}
+            def ref(self, name): return F
+        output = self.fresh('formation')
+        actual = ['fake-form']
+        decision = {'approved': True, 'source': F, 'version': '0.20.1',
+                    'reference': 'OFFLINE FIXTURE MI formation approval',
+                    'argv_sha256': bs.sha(('\0'.join(actual) + '\0').encode()),
+                    'c_and_test2_concurrent': True,
+                    'deferred_gates': ['FULL_UNIT_ON_EXACT_R_TEST2', 'FULL_CI_AND_ONCE_HEAVY_ON_EXACT_R_TEST2']}
+        def runner(argv, **kwargs):
+            calls.append(argv)
+            if 'show-ref' in argv: return subprocess.CompletedProcess(argv, 1)
+            if 'fetch' in argv: return subprocess.CompletedProcess(argv, 0, b'', b'')
+            self.assertEqual(argv, ['/fake/bun', '--no-env-file', 'tests/release-acceptance/ad-public-check.ts'])
+            return subprocess.CompletedProcess(argv, 1, b'PRIVATE stdout', b'AD_PUBLIC_CHECK: HTTP_TIMEOUT\n')
+        def document(path):
+            return {'state': 'CONFIRMED', 'automatic_retry': False} if path.endswith('submit-result.json') else decision
+        with patch.object(pair.pc, 'selected', return_value={'attempt': '/fake/attempt'}), \
+             patch.object(pair, 'doc', side_effect=document), \
+             patch.object(pair.bs, 'open_source', return_value=(Git(), '/fake/source', {'files': {'package.json': ('100644', b'{"version":"0.20.0"}')}}, {})), \
+             patch.object(pair.bs, 'check_prepared'), patch.object(pair, 'load', return_value=type('Phase', (), {'tool': staticmethod(lambda tool: '/fake/' + tool)})), \
+             patch.object(pair.subprocess, 'run', side_effect=runner):
+            with self.assertRaisesRegex(pair.bs.Refused, 'PAIR_FORMATION_STEP:ad-pinned-recheck'):
+                pair.form('/fake/source', F, '/fake/lineage', '/fake/decision', output, actual)
+        self.assertEqual(len(calls), 3)
+        result = json.loads(pathlib.Path(output, 'ad-pinned-recheck.result.json').read_bytes())
+        self.assertEqual((result['exit'], result['passed'], result['failure_code'], result['stderr_line']),
+                         (1, False, 'HTTP_TIMEOUT', 'AD_PUBLIC_CHECK: HTTP_TIMEOUT'))
+        self.assertEqual(sorted(p.name for p in pathlib.Path(output).iterdir()),
+                         ['ad-pinned-recheck.intent.json', 'ad-pinned-recheck.result.json', 'decision.json',
+                          'fetch-main.intent.json', 'fetch-main.result.json'])
+
     def test_10_canonical_public_store_is_checked_before_path_read(self):
         original = bs.physical
         reads = []
@@ -585,6 +683,50 @@ class Controls(unittest.TestCase):
             self.assertEqual(pair.validate_gate({'binding': b}, admission, 'start', vector, moment), admission)
             remote.admit(dict(b, admission=admission), 'start')
         reseal(a); check(a)
+        future = copy.deepcopy(a)
+        future['windowStart'] = (moment + timedelta(minutes=1)).isoformat()
+        reseal(future)
+        # Exercise the actual data-only dispatch, not a synthetic preparation PASS.
+        from unittest.mock import patch
+        from contextlib import redirect_stdout
+        from io import StringIO
+        actual = sys.orig_argv
+        for verb in ('prepare', 'start'):
+            future['argvSha256'][verb] = bs.sha(('\0'.join(actual) + '\0').encode())
+        reseal(future)
+        with patch.object(pair, 'prepared', return_value={'binding': b}), \
+             patch.object(pair, 'doc', return_value=future), \
+             patch.object(pair, 'load', return_value=endpoint), \
+             patch.object(endpoint, 'guard_operator'), patch.object(pair, 'transport') as transport_call:
+            output = StringIO()
+            with redirect_stdout(output):
+                pair.main(['prepare', '--prepared', '/fake/prepared', '--admission', '/fake/admission'])
+            self.assertEqual(json.loads(output.getvalue()), {'state': 'PREPARED_CHECKED_NO_NATIVE_EFFECT'})
+            with self.assertRaisesRegex(pair.bs.Refused, 'PAIR_WINDOW'):
+                pair.start('/fake/prepared', '/fake/admission', actual)
+            transport_call.assert_not_called()
+        # The direct validator controls below use the original explicit vector.
+        future['argvSha256'] = dict(a['argvSha256'])
+        reseal(future)
+        transport = pair.transport
+        effects = []
+        pair.transport = lambda *args: effects.append(args)
+        try:
+            self.assertEqual(pair.validate_gate({'binding': b}, future, 'prepare', vector, moment), future)
+            with self.assertRaisesRegex(pair.bs.Refused, 'PAIR_WINDOW'):
+                pair.validate_gate({'binding': b}, future, 'start', vector, moment)
+            self.assertEqual(effects, [])
+            expired = copy.deepcopy(a)
+            expired['windowStart'] = (moment - timedelta(minutes=2)).isoformat()
+            expired['windowEnd'] = moment.isoformat()
+            expired['recoveryAfterWindowEnd'] = True
+            reseal(expired)
+            with self.assertRaisesRegex(pair.bs.Refused, 'PAIR_WINDOW'):
+                pair.validate_gate({'binding': b}, expired, 'prepare', vector, moment)
+            for verb in ('collect', 'stop'):
+                self.assertEqual(pair.validate_gate({'binding': b}, expired, verb, vector, moment), expired)
+        finally:
+            pair.transport = transport
         self.assertEqual(a['authorities']['admission']['value']['reference'], a['reference'])
         decision = {'approved': True, 'source': F, 'version': '0.20.1', 'reference': a['reference'],
                     'argv_sha256': fingerprint, 'c_and_test2_concurrent': True,

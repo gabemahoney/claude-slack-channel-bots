@@ -104,11 +104,34 @@ def qualify(root, binding, path_value, home_value):
     result = prologue['qualify'](['bun', 'r116-release-suite', root], public, capsule, sealed, ops, path_value, home_value)
     need(result['outcome'] == 'CONSISTENT_LOCAL_MATCH_UNADMITTED' and result['wrapper_code'] is None
          and result['calls_made'] <= 16 and result['cleanup'] == 'COMPLETE', 'PAIR_CONTEXT_REFUSED')
-    interpreter = a['interpreter']['value']
-    need(os.path.realpath(os.sys.executable) == interpreter['path']
-         and ops.hash_path(interpreter['path'], __import__('stat')) == interpreter['sha256'], 'PAIR_INTERPRETER_PIN')
+    # prove.py's interpreter authority names the dev2/operator Python, not this
+    # test2 process. Its own interpreter remains observed in runtime provenance.
     result['runtime'] = runtime
     return result
+
+
+def guard_operator(binding):
+    """Recheck prove.py's R59 operator pin locally, before any transport.
+
+    Use the original public-file policy (held ancestors, no-follow bounded read),
+    never a remote Python equality or an alternate interpreter selection.
+    """
+    kit = Path(__file__).parent / 'M-native-recovery-a53d8130-r66'
+    manifest = json.loads((kit / 'manifest.json').read_bytes())
+    raw = (kit / 'trusted_admin_policy.py').read_bytes()
+    need(sha(raw) == manifest['files']['trusted_admin_policy.py'], 'PAIR_POLICY_PIN')
+    policy = scope(raw, 'r118_operator_policy')
+    return validate_operator(binding, policy, os.path.realpath(os.sys.executable))
+
+
+def validate_operator(binding, policy, executable):
+    pin = binding['admission']['authorities']['interpreter']['value']
+    need(type(pin) is dict and set(pin) == {'path', 'sha256'}
+         and executable == pin['path'], 'PAIR_OPERATOR_INTERPRETER_PIN')
+    policy['mark']('tool', 'python')
+    raw, _info = policy['read_public'](Path(executable), tool=True)
+    need(sha(raw) == pin['sha256'], 'PAIR_OPERATOR_INTERPRETER_PIN')
+    return {'path': executable, 'sha256': sha(raw)}
 
 
 def guard_bun(root, recorded, path_value):

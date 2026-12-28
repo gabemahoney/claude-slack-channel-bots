@@ -86,7 +86,7 @@ export function admitPair(binding: PairBinding, now: number, verb: 'prepare' | '
     && Object.values(a.argvSha256).every(hex64), 'PAIR_ARGV')
   if (argv) requirePair(digest(argv.join('\0') + '\0') === a.argvSha256[verb], 'PAIR_ARGV')
   const start = Date.parse(a.windowStart), end = Date.parse(a.windowEnd)
-  requirePair(Number.isFinite(start) && Number.isFinite(end) && start < end && now >= start
+  requirePair(Number.isFinite(start) && Number.isFinite(end) && start < end && (verb === 'prepare' || now >= start)
     && (now < end || (a.recoveryAfterWindowEnd && (verb === 'collect' || verb === 'stop'))), 'PAIR_WINDOW')
 }
 

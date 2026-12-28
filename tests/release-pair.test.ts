@@ -19,6 +19,7 @@ import { nativePairFacts } from '../ci-live/lib/release-pair-native-facts.ts'
 import { agentProfileFor } from '../src/agent-profiles.ts'
 import { releasePairBuildRecipe, buildPairImageArgs } from '../ci-live/lib/docker.ts'
 import { parseArgs } from '../ci-live/lib/args.ts'
+import { expectRejectionToThrow } from './test-helpers/promise-assertions.ts'
 
 const scratch: string[] = []
 function own() { const p = mkdtempSync(join(tmpdir(), 'r116-driver-')); scratch.push(p); return p }
@@ -74,6 +75,25 @@ test('admission binds release, submitted C, provider, window, exact argv and end
   ]) { const x = structuredClone(b); change(x); expect(() => admitPair(x, Date.now())).toThrow() }
   expect(() => admitPair(b, Date.now(), 'start', ['wrong', 'argv'])).toThrow('PAIR_ARGV')
   assertNoLeak(b)
+})
+
+test('prepare validates future permission without admitting early start or expired prepare', () => {
+  const b = binding(), now = Date.now()
+  function window(start: number, end: number) {
+    b.admission.windowStart = new Date(start).toISOString()
+    b.admission.windowEnd = new Date(end).toISOString()
+    const record = b.admission.authorities.admission
+    Object.assign(record.value as object, { windowStart: b.admission.windowStart, windowEnd: b.admission.windowEnd,
+      recoveryAfterWindowEnd: b.admission.recoveryAfterWindowEnd })
+    record.recordSha256 = digest(canonical(record.value))
+  }
+  window(now + 60_000, now + 120_000)
+  expect(() => admitPair(b, now, 'prepare')).not.toThrow()
+  expect(() => admitPair(b, now, 'start')).toThrow('PAIR_WINDOW')
+  window(now - 60_000, now)
+  expect(() => admitPair(b, now, 'prepare')).toThrow('PAIR_WINDOW')
+  expect(() => admitPair(b, now, 'start')).toThrow('PAIR_WINDOW')
+  for (const verb of ['collect', 'stop'] as const) expect(() => admitPair(b, now, verb)).not.toThrow()
 })
 
 test('actual admission preserves named approval/monitor records and keeps fingerprints separate', () => {
@@ -264,7 +284,7 @@ test('window budget ends long phases; owned TERM/KILL grace joins detached child
         } else members = members.filter(m => m.pid !== pid)
       },
     })
-    if (planted) { await expect(end).rejects.toThrow('PAIR_GROUP_CHILD_IDENTITY'); expect(signals).toEqual([[-1001, 'SIGTERM']]) }
+    if (planted) { await expectRejectionToThrow(end, 'PAIR_GROUP_CHILD_IDENTITY'); expect(signals).toEqual([[-1001, 'SIGTERM']]) }
     else { await end; expect(now).toBe(30_000); expect(signals).toEqual([[-1001, 'SIGTERM'], [1002, 'SIGKILL']]); expect(members).toEqual([]) }
     assertNoLeak({ record, signals, members })
   }
@@ -321,7 +341,7 @@ test('HOST invariant gets the exact verified base core as a temporary contained 
       writeFileSync(core.path, 'changed')
       expect(() => core.check()).toThrow('PAIR_BASE_CORE_CHANGED')
       run.removeProbe()
-    } else await expect(run.pairHostReader()).rejects.toThrow(fault === 'wrong-core' ? 'PAIR_BASE_CORE_CHANGED' : 'PAIR_BASE_CORE_EXPORT')
+    } else await expectRejectionToThrow(run.pairHostReader(), fault === 'wrong-core' ? 'PAIR_BASE_CORE_CHANGED' : 'PAIR_BASE_CORE_EXPORT')
     expect(calls.length).toBe(1)
     expect(calls[0]).toContain('/opt/agent-director/bin/agent-director')
     expect(calls[0]).toContain('/usr/bin/base64')

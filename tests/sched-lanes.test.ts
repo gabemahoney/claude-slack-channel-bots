@@ -66,6 +66,7 @@ const DEFERRED_APT_DOCKERFILE = 'spec/tla/jobs/lib/Dockerfile'
 const roots: string[] = []
 
 const loginHelpers = ['ci-live/lib/codex-auth.ts', 'ci-live/lib/codex-login-bridge.ts', 'ci-live/lib/credential-text.ts'] as const
+const releaseHelpers = ['ci-live/lib/release-pair.ts', 'ci-live/lib/retained-pack.ts', 'ci-live/lib/guided-files.ts'] as const
 const strictNames = 'ci-live/lib/strict-names.ts'
 const kitLibraries = [loginHelpers[0], strictNames, loginHelpers[2]]
 const kitModules = [...kitLibraries,
@@ -3573,7 +3574,7 @@ const diagnosticImports = [
 // before their first commit. Keep all fixed historical archives unmodified.
 const RUNNER_INPUTS = ['scripts/ci-run.ts', 'scripts/codex-login.ts', 'scripts/real-agent-matrix.ts',
   botRecordsFile, 'tests/real-agent/codex-evidence.ts', 'tests/real-agent/codex-guards.ts',
-  ...loginHelpers, 'ci-live/lib/redact.ts', strictNames, authProof, diagnosticReader, ...diagnosticImports, 'scripts/codex-trial-frame.ts', 'tests/runner.sh', 'docker/entrypoint.sh',
+  ...loginHelpers, ...releaseHelpers, 'ci-live/lib/redact.ts', strictNames, authProof, diagnosticReader, ...diagnosticImports, 'scripts/codex-trial-frame.ts', 'tests/runner.sh', 'docker/entrypoint.sh',
   ...['context', 'collab-proof', 'settings', 'plan', 'collab1', 'collab1-remote', 'collab1-scan'].map(file => `scripts/sched-lanes/${file}.ts`),
   'docker/Dockerfile.test.candidate', ...['test.base', 'test', 'test.candidate', 'real-agent'].map(name => `docker/Dockerfile.${name}.dockerignore`),
   'docker/Dockerfile.test.base', 'docker/Dockerfile.test', 'docker/Dockerfile.real-agent', CODEX_INSTALLER, CODEX_JOB]

@@ -1855,7 +1855,7 @@ describe('registered Guided Setup checks', () => {
       expect(GUIDED_DRIVER_FILES.filter(file => file === required)).toHaveLength(1)
     }
     for (const file of GUIDED_DRIVER_FILES) {
-      const path = join(import.meta.dir, '..', file === 'guided-native.ts' ? 'docker/live' : 'ci-live/lib', file)
+      const path = join(import.meta.dir, '..', file === 'guided-native.ts' || file === 'release-pair-native.ts' ? 'docker/live' : 'ci-live/lib', file)
       const source = readFileSync(path, 'utf8').replaceAll('../../ci-live/lib/', './')
       for (const match of source.matchAll(/(?:from\s+|import\s*)['"]\.\/([^'"]+)['"]/g)) {
         expect(GUIDED_DRIVER_FILES as readonly string[]).toContain(match[1]!)
