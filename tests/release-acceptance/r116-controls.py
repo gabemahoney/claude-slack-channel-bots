@@ -341,6 +341,48 @@ class Controls(unittest.TestCase):
                          ['ad-pinned-recheck.intent.json', 'ad-pinned-recheck.result.json', 'decision.json',
                           'fetch-main.intent.json', 'fetch-main.result.json'])
 
+    def test_09d_actual_formation_public_preflight_order_without_login(self):
+        from unittest.mock import patch
+        calls = []
+        class Git:
+            argv0 = ['/fake/git']; env = {}
+            def ref(self, name): return F
+        output = self.fresh('formation-public')
+        actual = ['fake-form']
+        decision = {'approved': True, 'source': F, 'version': '0.20.1',
+                    'reference': 'OFFLINE FIXTURE MI formation approval',
+                    'argv_sha256': bs.sha(('\0'.join(actual) + '\0').encode()),
+                    'c_and_test2_concurrent': True,
+                    'deferred_gates': ['FULL_UNIT_ON_EXACT_R_TEST2', 'FULL_CI_AND_ONCE_HEAVY_ON_EXACT_R_TEST2']}
+        def runner(argv, **kwargs):
+            calls.append(argv)
+            self.assertNotIn('whoami', argv)
+            if 'show-ref' in argv: return subprocess.CompletedProcess(argv, 1)
+            if argv == ['/fake/npm', 'config', 'get', 'registry']:
+                return subprocess.CompletedProcess(argv, 0, b'https://registry.npmjs.org/\n', b'')
+            if argv == ['/fake/npm', 'view', 'claude-slack-channel-bots', 'versions', '--json']:
+                return subprocess.CompletedProcess(argv, 0, b'["0.20.0"]', b'')
+            # Stop at the first later step; no install or metadata mutation occurs.
+            return subprocess.CompletedProcess(argv, 1 if 'install' in argv else 0, b'', b'')
+        def document(path):
+            return {'state': 'CONFIRMED', 'automatic_retry': False} if path.endswith('submit-result.json') else decision
+        with patch.object(pair.pc, 'selected', return_value={'attempt': '/fake/attempt'}), \
+             patch.object(pair, 'doc', side_effect=document), \
+             patch.object(pair.bs, 'open_source', return_value=(Git(), '/fake/source', {'files': {'package.json': ('100644', b'{"version":"0.20.0"}')}}, {})), \
+             patch.object(pair.bs, 'check_prepared'), patch.object(pair, 'load', return_value=type('Phase', (), {'tool': staticmethod(lambda tool: '/fake/' + tool)})), \
+             patch.object(pair.subprocess, 'run', side_effect=runner):
+            with self.assertRaisesRegex(pair.bs.Refused, 'PAIR_FORMATION_STEP:dependencies'):
+                pair.form('/fake/source', F, '/fake/lineage', '/fake/decision', output, actual)
+        self.assertEqual(calls, [
+            ['/fake/git', 'show-ref', '--verify', '--quiet', 'refs/tags/v0.20.1'],
+            ['/usr/bin/git', '-C', '/fake/source', 'fetch', '--no-tags', 'origin', 'refs/heads/main:refs/remotes/origin/main'],
+            ['/fake/bun', '--no-env-file', 'tests/release-acceptance/ad-public-check.ts'],
+            ['/fake/npm', 'config', 'get', 'registry'],
+            ['/fake/npm', 'view', 'claude-slack-channel-bots', 'versions', '--json'],
+            ['/fake/bun', '--no-env-file', 'install', '--frozen-lockfile', '--ignore-scripts']])
+        for name in ('fetch-main', 'ad-pinned-recheck', 'npm-registry', 'npm-unpublished'):
+            self.assertTrue(json.loads(pathlib.Path(output, name + '.result.json').read_bytes())['passed'])
+
     def test_10_canonical_public_store_is_checked_before_path_read(self):
         original = bs.physical
         reads = []

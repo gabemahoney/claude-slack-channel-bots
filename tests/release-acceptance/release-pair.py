@@ -355,9 +355,7 @@ def form(repo, source, lineage, decision_path, out, actual):
              post_check=lambda: bs.need(git.ref('refs/remotes/origin/main') == source and git.ref('refs/heads/main') == source,
                                         'PAIR_FORMATION_MAIN_NOT_AT_F'))
         step('ad-pinned-recheck', ['bun', '--no-env-file', 'tests/release-acceptance/ad-public-check.ts'])
-        step('npm-auth', ['npm', 'whoami'])
         step('npm-registry', ['npm', 'config', 'get', 'registry'], lambda raw: raw.strip() in (b'https://registry.npmjs.org', b'https://registry.npmjs.org/'))
-        step('bun-auth', ['bun', 'pm', 'whoami'])
         step('npm-unpublished', ['npm', 'view', 'claude-slack-channel-bots', 'versions', '--json'],
              lambda raw: type(bs.parse_json(raw, 'PAIR_NPM_VERSIONS')) is list and '0.20.1' not in json.loads(raw))
         # SR-2.2 consistency remains; full Unit/integration at R are the explicit R116
