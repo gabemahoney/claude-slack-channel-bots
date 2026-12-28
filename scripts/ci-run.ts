@@ -59,6 +59,10 @@ import { nonReclaimableMemoryBytes, type NonReclaimableMemoryReading } from './n
 export { nonReclaimableMemoryBytes } from './non-reclaimable-memory.ts'
 import { randomBytes as cryptoRandomBytes } from 'node:crypto'
 import { readFileSync, readlinkSync, realpathSync, statfsSync, writeSync } from 'node:fs'
+import { retainedPack } from '../ci-live/lib/retained-pack.ts'
+import { admitPair, requirePair, type PairBinding } from '../ci-live/lib/release-pair.ts'
+import { privateText } from '../ci-live/lib/guided-files.ts'
+import { fsyncSync as syncReleaseRecord } from 'node:fs'
 import { constants as osConstants } from 'node:os'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 // file writes: whole-file replacement and the runner log.
@@ -231,6 +235,8 @@ export type SignalOutcome = 'delivered' | 'no-such-process' | 'not-permitted'
  * line. Only `createRealRunnerDeps` binds the real ones.
  */
 export interface RunnerDeps {
+  /** R116's exact retained pack; absent for every ordinary /ci invocation. */
+  readonly retainedPackage?: { path: string; sha256: string }
   readonly fetchAd: AdFetch
   readonly readAdBaseRecord: (imageId: string) => Promise<AdBaseRecordRead>
   readonly codexLogin?: CodexLoginDeps
@@ -10570,7 +10576,7 @@ export type PackageStage =
     }
 
 /** What step 5 acts through. */
-export type PackageDeps = Pick<RunnerDeps, 'spawn' | 'env' | 'worktreeRoot' | 'clock'>
+export type PackageDeps = Pick<RunnerDeps, 'spawn' | 'env' | 'worktreeRoot' | 'clock' | 'retainedPackage'>
 
 /** The run-state fields step 5 records. */
 export type PackageRunState = Pick<RunState, 'packingStartedAtMs' | 'tarballPath' | 'packageSha256' | 'checkTarball'>
@@ -10601,7 +10607,16 @@ export async function packPackage(deps: PackageDeps, runDir: string, state: Pack
 
   let packed: SpawnResult
   try {
-    packed = await deps.spawn({ argv: npmPackArgs(packageDir), env: childEnvironment(deps.env), cwd: deps.worktreeRoot, ownProcessGroup: false }).result
+    if (deps.retainedPackage) {
+      const retained = retainedPack(deps.retainedPackage.path, deps.retainedPackage.sha256)
+      const name = basename(retained.path)
+      retained.check()
+      writeFileSync(join(packageDir, name), readFileSync(retained.path), { flag: 'wx', mode: PACKAGE_TARBALL_MODE })
+      retained.check()
+      const copied = retainedPack(join(packageDir, name), retained.sha256)
+      copied.check()
+      packed = { exitCode: 0, stdout: new TextEncoder().encode(name + '\n'), stderr: '' }
+    } else packed = await deps.spawn({ argv: npmPackArgs(packageDir), env: childEnvironment(deps.env), cwd: deps.worktreeRoot, ownProcessGroup: false }).result
   } catch (err) {
     packed = { exitCode: SPAWN_FAILED_EXIT_STATUS, stdout: new Uint8Array(0), stderr: `could not start ${NPM_PROGRAM}: ${dependencyErrorText(err)}` }
   }
@@ -18385,6 +18400,47 @@ export interface MainOptions {
   readonly onRunLog?: (log: RunnerLogWriter) => void
 }
 
+/** Internal fixed R116 entry. Keep RUN_ID immediately after ci-run.ts so the existing
+ * liveness/reservation/verdict reader sees the ordinary runner identity. */
+export function releasePairCiInput(argv: readonly string[], deps: RunnerDeps): { argv: readonly string[]; deps: RunnerDeps } {
+  if (argv[1] !== '--release-pair-retained') return { argv, deps }
+  const path = argv[2]
+  requirePair(typeof path === 'string' && isAbsolute(path), 'PAIR_CI_BINDING')
+  const b = JSON.parse(privateText(dirname(path), path)) as PairBinding
+  admitPair(b, deps.clock.now())
+  retainedPack(b.pack.path, b.pack.sha256).check()
+  requirePair(argv.length === 4 && (argv[3] === 'full' || argv[3] === 'codex-bot'), 'PAIR_CI_PROFILE')
+  const selected = argv[3] === 'full' ? [] : ['test-78-fmk-real-codex-bot.sh']
+  const population = readdirSync(join(deps.worktreeRoot, 'tests/integration')).filter(isScriptFileName)
+  requirePair(population.includes('test-78-fmk-real-codex-bot.sh') && isRunId(argv[0] ?? ''), 'PAIR_CI_COMPLETE_POPULATION')
+  const evidence = dirname(b.suite.path), recorded = new Set<string>()
+  function record(name: string, value: unknown) {
+    const fd = openSync(join(evidence, name), 'wx', 0o600)
+    try { writeFileSync(fd, JSON.stringify(value) + '\n'); syncReleaseRecord(fd) } finally { closeSync(fd) }
+    const parent = openSync(evidence, 'r')
+    try { syncReleaseRecord(parent) } finally { closeSync(parent) }
+  }
+  const spawn: SpawnFn = request => {
+    const args = request.argv
+    const nameAt = args.indexOf('--name'), labelAt = args.indexOf(ownerLabel({ runId: argv[0]!, pid: deps.pid }))
+    if (args[0] === 'docker' && args.includes('run') && nameAt >= 0 && labelAt >= 0) {
+      const name = args[nameAt + 1]!
+      requirePair(/^cscb-ci-[a-z0-9-]+$/.test(name), 'PAIR_CI_CONTAINER_NAME')
+      if (!recorded.has(name)) {
+        record(`recovery-container-${name}.json`, { run: b.run, kind: 'ci', name, ownerPid: deps.pid,
+          label: ownerLabel({ runId: argv[0]!, pid: deps.pid }), runId: argv[0], at: new Date().toISOString() })
+        recorded.add(name)
+      }
+    }
+    return deps.spawn(request)
+  }
+  record(`recovery-ci-${argv[3]}.json`, { run: b.run, runId: argv[0], pid: deps.pid, runDir: runDirPath(deps.env, argv[0]!),
+    root: deps.worktreeRoot, at: new Date().toISOString(),
+    wait: ['bun', join(deps.worktreeRoot, 'scripts/ci-verdict.ts'), 'wait', argv[0], String(deps.pid)],
+    stop: ['bun', join(deps.worktreeRoot, 'scripts/ci-verdict.ts'), 'stop', argv[0], String(deps.pid)] })
+  return { argv: [argv[0]!, ...selected], deps: { ...deps, spawn, retainedPackage: b.pack } }
+}
+
 /**
  * The runner, driven in process through its
  * dependencies. `argv` is the RUN_ID, then the `/ci` arguments as given.
@@ -18505,7 +18561,10 @@ if (import.meta.main) {
   } catch (err) {
     fail(err, 'binding the dependencies')
   }
-  main(process.argv.slice(2), deps, {
+  let input: ReturnType<typeof releasePairCiInput>
+  try { input = releasePairCiInput(process.argv.slice(2), deps) }
+  catch (err) { fail(err, 'release pair admission') }
+  main(input.argv, input.deps, {
     onRunLog: (log) => {
       runLog = log
     },

@@ -1,5 +1,177 @@
 # MI phase sequence: R formation, kit landing, release gates, exact-R bootstrap, bindings, admission and sealing
 
+## R116: fresh Source F, concurrent C-F and complete test2-R
+
+For R116, use `precheck.py` and `release-pair.py` below. The historical `mi-phase.py`
+sequence in the remaining sections stays compatible with its original records; its
+`current_candidate()` selects the old candidate and is **not** the R116 next step.
+All commands below remain HELD for MI. Writing this route authorizes no execution.
+The proposal starts at package 0.20.0. Root's reviewed Source commit **F** is not the
+mechanically formed, tagged metadata descendant **R** at 0.20.1.
+
+Use full commit IDs from Git/receipts, and fresh absolute directories outside the checkout.
+`REPO` below means the recorded b.ptr checkout; `C`, `FORMATION`, `PAIR`, `ADMISSION`
+and `COLLECT` denote new run-specific absolute paths. These are argv slots, not shell
+assignments or instructions to copy old successful evidence.
+
+1. Root reviews and commits the complete Source proposal, obtaining F. With clean
+   b.ptr/HEAD at F, run each of these fixed CLI verbs with
+   `--repo REPO --commit F --lineage C`:
+
+   ```text
+   /usr/bin/python3 -I -S -B REPO/tests/release-acceptance/precheck.py select --repo REPO --commit F --lineage C
+   /usr/bin/python3 -I -S -B REPO/tests/release-acceptance/precheck.py render --repo REPO --commit F --lineage C
+   /usr/bin/python3 -I -S -B REPO/tests/release-acceptance/precheck.py prepare --repo REPO --commit F --lineage C
+   /usr/bin/python3 -I -S -B REPO/tests/release-acceptance/precheck.py check-prepared --repo REPO --commit F --lineage C
+   /usr/bin/python3 -I -S -B REPO/tests/release-acceptance/precheck.py submit --repo REPO --commit F --lineage C
+   ```
+
+   Selection/prepare/check/submit require clean intended F. Submission seals the
+   actual C job ID, original context/packet and selection; a lost response is never
+   resubmitted. **C need only be submitted to begin test2; C green is a final gate.**
+
+2. MI mechanically forms R using the checked-in `release-pair.py form` phase,
+   rather than hand-editing metadata or invoking the stale candidate driver.
+   Read-only `formation-command` prints the exact argv and its decision template:
+
+   ```text
+   /usr/bin/python3 -I -S -B REPO/tests/release-acceptance/release-pair.py formation-command --repo REPO --source F --c-lineage C --decision FORMATION_DECISION --out FORMATION
+   ```
+
+   MI's decision records its actual reference, `approved:true`, the printed argv
+   digest, concurrent C/test2 sequencing and the explicit deferred full Unit/full
+   integration gates on exact R. The executable `form` command uses those same
+   options. Its existing-guide preflights fetch/verify main at F, check AD release
+   pins and host compatibility, npm/Bun authentication, canonical npm registry,
+   unpublished 0.20.1 and frozen dependencies. It runs `npm version patch
+   --no-git-tag-version`, the existing changelog rewrite, verifies exactly the two
+   metadata files, commits `Release v0.20.1` with the Codex trailer, creates the
+   annotated local tag, and derives `release-receipt.json` through the existing
+   `generate-bindings.py release_receipt` algorithm. It neither publishes nor
+   installs/releases anything. Main landing/synchronization at F and the exact
+   MI formation decision are still prerequisites; no such action ran in the writer.
+
+3. Using R from that receipt, derive the retained pack, source bundle, receipt and
+   fresh finite R66 capsule/profile rebind. No C terminal-success dependency:
+
+   ```text
+   /usr/bin/python3 -I -S -B REPO/tests/release-acceptance/release-pair.py prepare --repo REPO --source F --release R --c-lineage C --run RUN --out PAIR
+   /usr/bin/python3 -I -S -B REPO/tests/release-acceptance/release-pair.py commands --prepared PAIR --admission ADMISSION
+   ```
+
+   `commands` returns complete prepare/start/collect/stop argv and their hashes.
+   The admission binds the submitted C lineage/job/F, R receipt, exact retained
+   pack, new endpoint profile and all four vectors. Existing reviewed semantics,
+   actual client/package/socket/interpreter facts and five capsule trust maps must
+   qualify through the unchanged R60/R66 held-FD validator. Seven arbitrary
+   `SEALED` booleans or hashes cannot replace that qualification. The new profile
+   still needs its real Root/MI proofs, window/recovery choice and pgm monitor
+   reference; the writer creates none. pgm owns the 30-minute account totals and
+   $30/hour stop; MI monitors C notices and owns stop/recovery.
+
+   `admission.reference`, formation `decision.reference` and pgm's
+   `monitorReference` retain the literal actual record identifiers: nonempty,
+   trimmed, one-line strings of at most 1024 UTF-8 bytes. Bare 40/64-hex values
+   refuse. `recordSha256` and argv fingerprints remain separate strict hashes;
+   running a command creates no approval or monitoring record.
+
+4. With the exact admission and the required API key in MI's environment only,
+   run the vectors printed above. The common concrete forms are:
+
+   ```text
+   /usr/bin/python3 -I -S -B REPO/tests/release-acceptance/release-pair.py prepare --prepared PAIR --admission ADMISSION
+   /usr/bin/python3 -I -S -B REPO/tests/release-acceptance/release-pair.py start --prepared PAIR --admission ADMISSION
+   /usr/bin/python3 -I -S -B REPO/tests/release-acceptance/release-pair.py collect --prepared PAIR --admission ADMISSION --out COLLECT
+   /usr/bin/python3 -I -S -B REPO/tests/release-acceptance/release-pair.py stop --prepared PAIR --admission ADMISSION
+   ```
+
+   The admitted collect `--out` is a **snapshot root**, not a one-use leaf. Reuse
+   that exact full argv for monitoring: each call creates the next fresh
+   `snapshot-0001` ... `snapshot-0128`, preserves every earlier byte, and returns
+   the actual snapshot path. Responses carry observed time, current phase, error,
+   owner and newly known process/container identities. MI follows the accepted
+   monitoring plan with no more than 30 minutes between observations, observes
+   C notices, and stops on failure. Acceptance checks the bound observation
+   history and every start/interior/stop coverage gap (maximum 30 minutes), without extra context
+   calls. A working snapshot never consumes the next collect opportunity.
+   Successful short runs need no minimum-duration wait; terminal collection may
+   happen after the recorded stop, with no post-stop coverage requirement.
+
+   Transport is the recorded `horde@gmahoney-test2.ov-agent-farm.svc.cluster.local:22`
+   route **via ad-test-bastion**, host-key checks on, no agent forwarding and one
+   connection attempt. Key presence/shape is checked before start intent; thereafter
+   a lost response is collect-only. The key crosses private stdin/environment, never
+   argv or files. No OAuth/Enterprise fallback exists. This profile uses the AD core
+   already verified in the /ci base; no host AD installation or override is required.
+   The unchanged HOST invariant's read-only AD list probe receives a temporary
+   public core exported by a recorded, capped base container, verified against
+   Source's `AD_SHA256` and rechecked before use. Its directory is removed during
+   cleanup; no host AD configuration or PATH is installed or changed.
+
+   Original scheduler stdout stays byte-identical. C collection remains supported
+   after metadata-only R advances HEAD: use `precheck.py collect` with the original
+   F/C and `--phase status`, `wait`, then `results`, followed by `retain` and
+   `validate`. Those evidence verbs bind immutable F, original selection and seals;
+   they do not demand that HEAD still be F or import C2.
+
+   Test2 executes the **unfiltered full Unit suite**, ordinary full `/ci` (reader
+   `full-pass`), its separately required Test 78 (`selective-pass` retained), every
+   heavy version/script/model/runtime-latest variant with only repeat trials 2/3
+   removed, then the actual Codex/API-Claude live pair. No product timeout is
+   shortened. Unit's raw JUnit population must match every committed test file;
+   documented environment-dependent skip identities retain their actual counts.
+   The new combined classification is `FULL_POPULATION_PASS`, not an old
+   `SCHED-LANES PASS` or repeated-heavy matrix credit. All legs install/carry the
+   same retained pack SHA256, and the live installed-member inventory checks bytes.
+
+   Unit runs physically on test2 in an owned local Docker container from the
+   committed canonical bootstrap recipe. A fresh derived context exports the
+   actual three command receipts, logs and JUnit before private `/out` scratch
+   cleanup. Canonical input and its seal remain intact; the derived context has
+   a separate seal. Its proof is `LOCAL_TEST2` with no scheduler authority.
+   Docker uses the qualified host tuple; Unit receives no secret mounts or env.
+   The fixed container name and run labels are recorded before create, with
+   4 CPUs, 12 GiB memory/swap, the canonical 4096-PID Unit budget and networking
+   disabled. An uncertain create/start is recovery-only. Recovery verifies ownership, stops with the 30-second
+   grace, joins and confirms removal. Acceptance checks exact-R Source, both
+   context seals, derived entry bytes and image/container custody. Both Dockerfiles
+   are retained, checked against their inventories and compared for the exact
+   binding COPY addition. Raw `unit.log`
+   and `unit.xml` use the existing 1-GiB artifact bound; JSON receipts retain
+   their 16-MiB bound.
+
+   Native/model work starts only within the admitted window. Expiry stops and joins
+   owned in-flight children (Unit included), applies the 30-second TERM/KILL grace,
+   and retires recorded containers. The 16-call OTEL override remains confined to
+   the approved context show/inspect diagnostics. No other Docker/native child
+   receives it or a new endpoint selector. Selector-bearing ambient environments
+   refuse before qualification; Source/recovery use the same qualified tuple.
+
+5. Revalidate both branches of evidence together; a test2-only verdict is not release PASS:
+
+   ```text
+   /usr/bin/python3 -I -S -B REPO/tests/release-acceptance/release-pair.py accept --prepared PAIR --collected TERMINAL_SNAPSHOT --c-authority C/authority.json --out NEW_AUTHORITY
+   ```
+
+   Acceptance recalculates C-F, verifies start/admission binding, exact pair IDs,
+   raw full Unit/integration and all-once heavy evidence, pack/native identity,
+   correlation, provider, retained sessions and mandatory cleanup. Only
+   `C_AND_TEST2_PASS` meets this combined gate. It performs no publish/install action.
+
+Recovery is independently usable by sysadmin from the durable dev2 start/stdout,
+`dev2-identity.json` and collected `status.json` identities. The remote fixed stop
+invokes the checked-in `release-recovery.ts stop BINDING` with the provenance-bound
+Bun leaf, existing `ci-verdict` stop/grace, full kernel argv/PID/start/boot checks,
+and safe inspection plus stops of recorded names/labels only. Its read-only `status`
+verb exposes liveness, not acceptance. Recovery never treats wrapper exit as proof
+of child/container cleanup. Preserve failed runs for recovery; do not relaunch.
+
+Full-suite duration is unmeasured until the authorized real test2 run. The actual
+Unit/integration/heavy population can require hours; admission must cover it.
+The writer ran only bounded offline controls and made no C/test2/model/release call.
+
+## Historical fixed phase route
+
 MI runs these after review, one phase per command, in the order below. No Child Agent or Root runs them.
 Every phase is one call of the committed driver, with nothing to substitute:
 

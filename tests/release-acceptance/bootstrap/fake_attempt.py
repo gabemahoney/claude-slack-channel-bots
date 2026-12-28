@@ -32,6 +32,8 @@ MUTATIONS = (
     'nonce_proof', 'job_mismatch', 'proof_pins', 'wrong_source_proof', 'stale_packet', 'context_extra',
     'retained_changed', 'cancelled', 'unit_summary_missing', 'image_malformed', 'image_mismatch', 'phase_records',
     'image_absent',
+    'public_image', 'public_absent_key', 'public_null', 'public_wrong_job', 'public_wrong_context',
+    'public_malformed_image', 'public_conflicting_image',
 )
 
 
@@ -59,7 +61,9 @@ def attempt(opts):
     policy = json.load(open(os.path.join(HERE, 'policy.json')))
     ad = policy['agent_director']
     base = 'FROM fixture/base:fake\nARG AD_VERSION=%s\nARG AD_COMMIT=%s\nENV FIXTURE=1\n' % (ad['version'], ad['commit'])
-    repo, commit, target, results = opts['--repo'], opts['--commit'], opts['--attempt'], opts['--results']
+    repo, commit, target, store = opts['--repo'], opts['--commit'], opts['--attempt'], opts['--results']
+    os.mkdir(store, 0o700)
+    results = os.path.join(store, JOB)
     prepared = bs['prepare'](repo, commit, target, base_runner=lambda _attempt, _repo: base)
     target = prepared['attempt']
     bs['submit'](repo, commit, target, runner=lambda argv, **_kw: Done(json.dumps({'id': JOB}).encode()))
@@ -140,12 +144,23 @@ def attempt(opts):
              'image_mismatch': (status, {'image_id': 'sha256:' + 'b' * 64})}
     if mutation in edits:
         edits[mutation][0].update(edits[mutation][1])
-    if mutation == 'image_absent':
+    if mutation == 'image_absent' or mutation.startswith('public_'):
         del res['image_id']
+    if mutation.startswith('public_'):
+        public = {'job_id': JOB, 'name': status['name'], 'status': 'succeeded', 'context_sha256': status['context_sha256'],
+                  'image_id': 'sha256:' + 'a' * 64}
+        if mutation == 'public_absent_key': del public['image_id']
+        if mutation == 'public_null': public['image_id'] = None
+        if mutation == 'public_wrong_job': public['job_id'] = 'j20300101000000-000000'
+        if mutation == 'public_wrong_context': public['context_sha256'] = '0' * 64
+        if mutation == 'public_malformed_image': public['image_id'] = 'invalid'
+        if mutation == 'public_conflicting_image': status['image_id'] = 'sha256:' + 'b' * 64
+        with open(os.path.join(results, 'result.json'), 'x') as handle:
+            json.dump(public, handle)
     docs = {'status': status, 'wait': wait, 'results': res}
     for phase in bs['PHASES']:
         bs['collect'](target, phase, runner=lambda argv, **_kw: Done(json.dumps(docs[argv[1]]).encode()))
-    bs['retain'](target)
+    bs['retain'](target, job_store_root=store)
     if mutation == 'stale_packet':
         with open(os.path.join(target, 'packet.json'), 'ab') as handle:
             handle.write(b'\n')

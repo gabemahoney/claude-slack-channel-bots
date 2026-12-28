@@ -6,12 +6,13 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { GUIDED_NATIVE_ROOT } from './guided-setup.ts'
 import { GUIDED_PHASES, nativeFailureSite } from './guided-diagnostics.ts'
+import { PAIR_PHASES } from './release-pair.ts'
 
 const sessionSocket = join(GUIDED_NATIVE_ROOT, '.cscb-login', 'guided.sock')
 const refused = () => new Error('Guided Setup contained operation unavailable')
 
 const LIMIT = 2 * 1024 * 1024
-const PHASES = new Set<string>([...GUIDED_PHASES, 'diagnostics', 'seal'])
+const PHASES = new Set<string>([...GUIDED_PHASES, ...PAIR_PHASES, 'diagnostics', 'seal'])
 
 function statusCode(value: string | null): number | undefined {
   if (value?.length !== 2 || !/^[0-9]{2}$/.test(value)) return
@@ -65,7 +66,7 @@ export function serveGuidedSession(run: (phase: string, input: unknown) => Promi
 
 export async function callGuidedSession(phase: string, input: string, socket = sessionSocket) {
   if (!PHASES.has(phase)) throw refused()
-  if (phase === 'prepare' || phase === 'seal') {
+  if (phase === 'prepare' || phase === 'pair-prepare' || phase === 'seal') {
     const until = Date.now() + 10_000
     while (!existsSync(socket) && Date.now() < until) await Bun.sleep(25)
   }

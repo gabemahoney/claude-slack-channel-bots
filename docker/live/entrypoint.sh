@@ -69,11 +69,15 @@ for p in [home, live] + [os.path.join(live, x) for x in ('a', 'b', 'c', 'd', 'wi
 d['projects'] = projects
 key = os.environ.get('ANTHROPIC_API_KEY', '')
 if key:
-    d['apiKey'] = key
-    d['customApiKeyResponses'] = {'approved': [key[-20:]], 'rejected': []}
+    # The release pair uses only the API environment transport. Never persist its key.
+    if os.environ.get('CSCB_LIVE_RELEASE_PAIR') != '1':
+        d['apiKey'] = key
+        d['customApiKeyResponses'] = {'approved': [key[-20:]], 'rejected': []}
 with open(os.path.join(home, '.claude.json'), 'w') as f:
     json.dump(d, f, indent=2)
 settings = {'permissions': {'allow': ['mcp__slack-channel-router__*'], 'defaultMode': 'default'}}
+if os.environ.get('CSCB_LIVE_RELEASE_PAIR') == '1':
+    settings['apiKeyHelper'] = '/opt/cscb-live/release-api-key-helper.sh'
 with open(os.path.join(home, '.claude', 'settings.json'), 'w') as f:
     json.dump(settings, f, indent=2)
 PY

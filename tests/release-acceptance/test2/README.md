@@ -1,5 +1,70 @@
 # test2 release acceptance
 
+## R116 executable route (HELD for MI)
+
+The current proposal adds `../precheck.py` for a fresh explicit full-commit C-F
+lineage and `../release-pair.py` for metadata formation, exact-R/retained-pack
+preparation, once-only remote start, collection, owned recovery and combined
+acceptance. Follow [R116 in MI-COMMANDS](../MI-COMMANDS.md#r116-fresh-source-f-concurrent-c-f-and-complete-test2-r).
+The historical candidate driver below is not the next R116 command.
+
+`release-suite.ts` is the actual fixed test2 entry: full unfiltered Unit on R;
+ordinary full `/ci`; separately required Test 78; all heavy variants once; then
+`ci-live --release-pair` with one real Codex and one API-only Claude. It preserves
+ordinary `full-pass`/`selective-pass` reader results and issues its own complete
+population receipt. It never claims the old repeated-heavy or sched-lanes matrix
+passed. New tests and fake receipts establish no REAL credit.
+
+`release-unit.py` reuses canonical bootstrap preparation, then seals a distinct
+local context whose derived entry retains actual receipts, logs and JUnit for
+all three unchanged Unit commands. It preserves the canonical role and private
+`/out` scratch, keeping HOME outside the account's passwd HOME and positive
+fixtures outside world-writable ancestry. `release-unit.ts` runs this context
+in a fixed-name, run-labelled container on test2, capped at 4 CPUs, 12 GiB
+memory/swap and the canonical 4096-PID Unit budget with networking disabled.
+It registers ownership before create, starts
+once, exports evidence and joins/removes the owned container. Recorded recovery
+supports lost create/start responses. The resulting `LOCAL_TEST2` provenance
+binds complete exact-R Source, fresh and canonical seals, image and container;
+it grants no scheduler authority. Both Dockerfile exports must match their sealed
+inventories and the shared helper's exact one-COPY derivation. Canonical C
+packet/template bytes remain intact.
+
+`release-endpoint.py` reuses the unchanged reviewed R66 prologue/policy and R60
+capsule; it only rebinds the existing three Source/tree/profile pins in fresh
+outputs. The scoped OTEL override remains on the <=16 approved context probes
+alone. Bun is resolved through the same policy/leaf machinery, recorded before
+spawn, executed by that exact path and rechecked for recovery. No host AD is
+assumed: the pair image retains and checks the verified /ci base AD core. The
+mandatory read-only HOST invariant probe uses a temporary public core exported
+from that base and checked against Source's AD digest before every use; cleanup
+removes it. No host AD installation, configuration or PATH change is required.
+
+`release-recovery.ts` provides status and stop for recorded run identities. PID,
+complete kernel argv, start ticks, boot ID and exact container names/labels stay
+available in durable dev2/remote records. Window expiry terminates and joins the
+owned active child, including detached Unit children; stop reuses `ci-verdict`'s
+grace and only recorded-name Docker stops. Wrapper exit grants no cleanup credit.
+The same admitted collect argv writes bounded fresh numbered snapshots beneath
+its fixed output root. MI monitors phase/error at intervals of at most 30 minutes
+under the accepted plan; `accept` takes the returned terminal snapshot and checks
+coverage from actual start to stop, including both boundary gaps. Short successful
+runs need no wait; terminal collection may follow stop. Earlier bytes are retained.
+
+C-F and test2-R may start concurrently. Evidence-only C collection/retention/
+validation remains bound to immutable F after HEAD moves to metadata descendant
+R. Final acceptance independently requires both green. Source F at 0.20.0 is
+not already R at 0.20.1; MI must run the documented mechanical formation phase
+and guide preflights before exact-R pack preparation. No formation, tag, model,
+Docker, SSH or job action ran as part of implementing this proposal.
+
+The full-suite elapsed time remains unmeasured; all product assertions/timeouts
+remain. Repeated heavy trials are the sole population reduction. Unit evidence
+checks actual Bun JUnit file/case population and documented skip identities,
+with a tiny actual-reporter regression in `../../release-pair.test.ts`.
+
+## Historical closure and controls
+
 This directory holds the test2 release-acceptance closure: the R66 native recovery kit, its R rebind
 builder and every packet whose checks the kit relies on, as reviewed. Nothing the tests run here runs
 native, Docker, SSH, capture, staging or a job, and nothing here establishes any of the seven sealed

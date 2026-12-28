@@ -46,6 +46,7 @@ ARG CLAUDE_CODE_VERSION=2.1.296
 
 COPY docker/live/entrypoint.sh /usr/local/bin/cscb-live-entrypoint.sh
 COPY docker/live/cscb-live-helpers.sh docker/live/cscb-live-preflight.sh /opt/cscb-live/
+COPY --chmod=0755 docker/live/release-api-key-helper.sh /opt/cscb-live/release-api-key-helper.sh
 # Replaces the base image's binary at the same path, first on PATH, in a
 # directory that holds nothing else.
 COPY --from=agent-director-bin agent-director /opt/agent-director/bin/agent-director

@@ -282,15 +282,16 @@ export function assertLiveBuildInputs(loginHome: string, inputs: readonly string
 }
 
 const LIVE_IMAGE_FILES = ['docker/Dockerfile.live', 'docker/install-real-codex.sh', 'docker/live/entrypoint.sh',
-  'docker/live/cscb-live-helpers.sh', 'docker/live/cscb-live-preflight.sh']
+  'docker/live/cscb-live-helpers.sh', 'docker/live/cscb-live-preflight.sh', 'docker/live/release-api-key-helper.sh']
 export const GUIDED_DRIVER_FILES = ['guided-native.ts', 'guided-login.ts', 'guided-session.ts', 'codex-auth.ts', 'codex-login-bridge.ts',
   'guided-setup.ts', 'guided-agent.ts', 'guided-files.ts', 'strict-names.ts', 'guided-diagnostics.ts', 'codex-scratch.ts',
-  'codex-config-keys.ts', 'redact.ts', 'live-config.ts', 'personas.ts'] as const
+  'codex-config-keys.ts', 'redact.ts', 'live-config.ts', 'personas.ts', 'release-pair-native.ts',
+  'release-pair.ts', 'release-pair-native-facts.ts'] as const
 type GuidedSource = typeof GUIDED_DRIVER_FILES[number] | 'install-real-codex.sh'
 
 function driverPath(file: GuidedSource) {
   if (file === 'install-real-codex.sh') return join('docker', file)
-  return join(file === 'guided-native.ts' ? 'docker/live' : 'ci-live/lib', file)
+  return join(file === 'guided-native.ts' || file === 'release-pair-native.ts' ? 'docker/live' : 'ci-live/lib', file)
 }
 
 // Check the entire inventory before either operation reads its first file.
@@ -316,7 +317,7 @@ export function readGuidedSources(repo: string, loginHome: string) {
   return (file: GuidedSource) => sources.get(file)!
 }
 
-// BuildKit sees just the five image files. Finish every checked read before
+// BuildKit sees just the explicit image files. Finish every checked read before
 // creating the context so a refused source leaves nothing staged.
 export function stageLiveBuildContext(repo: string, stage: string, loginHome: string) {
   const context = join(stage, 'context')
@@ -359,6 +360,22 @@ export function buildImageArgs(spec: ImageBuildSpec): string[] {
     spec.tag ?? LIVE_IMAGE,
     spec.repoRoot,
   ]
+}
+
+/** R116 inherits the full /ci base's already verified AD core. Keep the original
+ * image's client/core checks and all other build instructions byte-identical.
+ * No host AD binary, named directory, download or alternate runtime is selected.
+ */
+export function releasePairBuildRecipe(raw: string) {
+  const copy = 'COPY --from=agent-director-bin agent-director /opt/agent-director/bin/agent-director\n'
+  if (raw.split(copy).length !== 2 || !raw.includes(`FROM ${BASE_IMAGE}\n`)
+    || !raw.includes('/opt/agent-director/check/ad-client-check.sh --client')) throw new Error('PAIR_BASE_RECIPE')
+  return raw.replace(copy, '# R116: keep the verified AD core inherited from the /ci base.\n')
+}
+export function buildPairImageArgs(spec: Omit<ImageBuildSpec, 'agentDirectorDir'>): string[] {
+  if (spec.loginHome) assertLiveBuildInputs(spec.loginHome, [spec.repoRoot])
+  return ['build', '-f', join(spec.repoRoot, 'docker', 'Dockerfile.live'), '--build-arg', `HOST_UID=${spec.uid}`,
+    '--build-arg', `HOST_GID=${spec.gid}`, '-t', spec.tag ?? LIVE_IMAGE, spec.repoRoot]
 }
 
 /** A BuildKit plain-progress prefix on a build output line: `#12 0.345 ` (or `#12 ` alone). */

@@ -25,7 +25,7 @@
  * `cscb-live-owner` label is this runner's PID, by the ID inspected.
  */
 
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -41,6 +41,8 @@ import {
   assertLiveBuildInputs,
   stageLiveBuildContext,
   buildImageArgs,
+  buildPairImageArgs,
+  releasePairBuildRecipe,
   buildRunArgs,
   assertSafeRunArgs,
   claudeChildEnv,
@@ -54,7 +56,6 @@ import {
   containerName,
   DockerCli,
   type ContainerEnd,
-  INSPECT_OWNER_FORMAT,
   assertGuidedContainer,
   GuidedContainerError,
   type Mount,
@@ -74,6 +75,9 @@ import { waitFor, realClock } from '../lib/wait.ts'
 import { assertLiveCodexMounts, assertNoCodexLoginContainers, codexLoginContainerListArgs, CODEX_LOGIN_CONTAINER_LABEL, CODEX_LOGIN_TARGET,
   CODEX_LOGIN_RECOVERY, codexLoginPids, serveCodexLogin, type CodexLoginLease } from '../lib/codex-login.ts'
 import { GUIDED_NATIVE_ROOT } from '../lib/guided-setup.ts'
+import { retainedPack } from '../lib/retained-pack.ts'
+import { digest } from '../lib/release-pair.ts'
+import { privateBytes, privateText } from '../lib/guided-files.ts'
 
 export interface Packed {
   tarball: string
@@ -102,12 +106,14 @@ export class ContainerRun {
   readonly docker: DockerCli
   readonly name: string
   container: TestContainer | null = null
+  ownedIdentity() { return { name: this.name, probeName: this.name + '-uid', hostProbeName: this.name + '-host-probe', id: this.guided?.id, ownerPid: process.pid, kind: 'live' } }
   private readonly starting = new ContainerStart()
   private checkTarball?: (path: string) => void
   private checkRestart?: () => void
   private guided?: { id: string; mounts: Mount[]; login: CodexLoginLease }
   /** The temp dir holding the staged agent-director binary while `buildImage` runs; null once removed. */
   private stageDir: string | null = null
+  private probeDir: string | null = null
 
   constructor(
     private readonly spawn: SpawnFn,
@@ -129,8 +135,8 @@ export class ContainerRun {
   async assertDocker(): Promise<void> {
     const info = await this.docker.run(['info', '--format', '{{.ServerVersion}}'], { timeoutMs: 30_000 })
     if (info.code !== 0) throw new NotRunnableError('docker is not running (docker info failed): start docker and rerun')
-    const base = await this.docker.run(['image', 'inspect', BASE_IMAGE], { timeoutMs: 30_000 })
-    if (base.code !== 0) throw new NotRunnableError(`the /ci base image ${BASE_IMAGE} is missing: run /ci once to build it, then rerun`)
+    const base = await this.host(['bun', 'scripts/safe-docker-inspect.ts', 'docker', 'image', 'inspect', BASE_IMAGE, '--format', '{{.Id}}'], 30_000, this.repoRoot)
+    if (base.code !== 0 || base.timedOut || base.stderr || !/^sha256:[a-f0-9]{64}$/.test(base.stdout.trim())) throw new NotRunnableError(`the /ci base image ${BASE_IMAGE} is missing: run /ci once to build it, then rerun`)
   }
 
   /**
@@ -213,6 +219,15 @@ export class ContainerRun {
     }
   }
 
+  /** Adopt the full-suite producer's retained bytes. Never repack or delete its evidence. */
+  adoptPack(input: { path: string; sha256: string; version: string; commit: string }): Packed {
+    assertSeparateLiveInputs(this.loginHome, [input.path])
+    const pack = retainedPack(input.path, input.sha256)
+    if (!/^[a-f0-9]{40}$/.test(input.commit) || input.version !== '0.20.1') throw new NotRunnableError('RELEASE_PACK_BINDING')
+    this.checkTarball = pack.check
+    return { tarball: pack.path, version: input.version, commit: input.commit, remove() { pack.check() } }
+  }
+
   /**
    * Build the live image. The selected agent-director binary
    * (`agentDirectorBinary()`) is copied, read only, into a fresh temp dir
@@ -251,6 +266,52 @@ export class ContainerRun {
     }
   }
 
+  /** Dedicated profile: all native AD bytes come from the verified /ci base. */
+  async buildPairImage(): Promise<void> {
+    const staged = mkdtempSync(join(tmpdir(), `cscb-ci-live-pair-${this.runId}-`))
+    this.stageDir = staged
+    try {
+      const context = stageLiveBuildContext(this.repoRoot, staged, this.loginHome)
+      const recipe = join(context, 'docker/Dockerfile.live')
+      writeFileSync(recipe, releasePairBuildRecipe(readFileSync(recipe, 'utf8')), { mode: 0o600 })
+      const result = await this.docker.run(buildPairImageArgs({ repoRoot: context, uid: process.getuid?.() ?? 1000,
+        gid: process.getgid?.() ?? 1000, loginHome: this.loginHome }), { timeoutMs: 600_000, cwd: this.repoRoot })
+      if (result.code !== 0 || result.timedOut) throw new Error('PAIR_BASE_IMAGE_BUILD_FAILED')
+    } finally { this.removeStage() }
+  }
+
+  /** The existing mandatory HOST reader still needs a core. Export only the
+   * public core from the verified base, hash it against Source's actual pin,
+   * and execute this disposable input for the same read-only list operation.
+   * No host install/config/PATH change or host-binary discovery occurs.
+   */
+  async pairHostReader(): Promise<{ path: string; sha256: string; check(): void }> {
+    if (this.probeDir) throw new Error('PAIR_HOST_READER_ONCE')
+    const base = privateText(this.repoRoot, join(this.repoRoot, 'docker/Dockerfile.test.base'))
+    const pins = [...base.matchAll(/^ARG AD_SHA256=([a-f0-9]{64})$/gm)]
+    if (pins.length !== 1) throw new Error('PAIR_BASE_CORE_PIN')
+    const result = await this.docker.run(['run', '--rm', '--name', this.name + '-host-probe',
+      '--label', CONTAINER_LABEL, '--label', `${CONTAINER_OWNER_LABEL_KEY}=${process.pid}`,
+      '--memory', CONTAINER_MEMORY, '--memory-swap', CONTAINER_MEMORY, '--pids-limit', String(CONTAINER_PIDS_LIMIT),
+      '--entrypoint', '/usr/bin/base64', BASE_IMAGE, '/opt/agent-director/bin/agent-director'], { timeoutMs: 60_000 })
+    if (result.code !== 0 || result.timedOut || result.stderr || result.stdout.length > 128 * 1024 ** 2
+      || !/^[A-Za-z0-9+/=\n]+$/.test(result.stdout)) throw new Error('PAIR_BASE_CORE_EXPORT')
+    const bytes = Buffer.from(result.stdout, 'base64')
+    if (bytes.length === 0 || digest(bytes) !== pins[0]![1]) throw new Error('PAIR_BASE_CORE_CHANGED')
+    this.probeDir = mkdtempSync(join(tmpdir(), `cscb-ci-live-probe-${this.runId}-`))
+    assertLiveBuildInputs(this.loginHome, [this.probeDir])
+    const path = join(this.probeDir, 'agent-director')
+    writeFileSync(path, bytes, { flag: 'wx', mode: 0o700 })
+    const root = this.probeDir, sha256 = pins[0]![1]!
+    return { path, sha256, check() {
+      if (digest(privateBytes(root, path, 128 * 1024 ** 2)) !== sha256) throw new Error('PAIR_BASE_CORE_CHANGED')
+    } }
+  }
+  removeProbe(): void {
+    if (!this.probeDir) return
+    rmSync(this.probeDir, { recursive: true, force: true }); this.probeDir = null
+  }
+
   /**
    * Remove the staged agent-director binary's temp dir, if one is left:
    * `buildImage`'s end and the run's cleanup (a stop during the build) both
@@ -263,8 +324,16 @@ export class ContainerRun {
   }
 
   /** Start the container; the Claude credentials go by name only, their values in the child env. */
-  async start(options: { tarball: string; credentialsDir: string; withClaude: boolean; codex?: CodexLoginLease }): Promise<TestContainer> {
+  async start(options: { tarball: string; credentialsDir: string; withClaude: boolean; codex?: CodexLoginLease; releasePair?: boolean }): Promise<TestContainer> {
     const claude = options.withClaude ? claudeChildEnv(process.env) : { childEnv: {}, names: [] }
+    if (options.releasePair) {
+      if (!claude.childEnv.ANTHROPIC_API_KEY || claude.childEnv.ANTHROPIC_AUTH_TOKEN || claude.childEnv.CLAUDE_CODE_OAUTH_TOKEN) throw new NotRunnableError('PAIR_API_ONLY')
+      // The native supported apiKeyHelper reads this private environment value. No key
+      // or approval suffix enters .claude.json, settings, argv, transcripts or logs.
+      claude.childEnv.CSCB_RELEASE_API_KEY = claude.childEnv.ANTHROPIC_API_KEY
+      delete claude.childEnv.ANTHROPIC_API_KEY
+      claude.names = claude.names.map(name => name === 'ANTHROPIC_API_KEY' ? 'CSCB_RELEASE_API_KEY' : name)
+    }
     const { tarball, credentialsDir } = options
     const mounts = [
         { source: options.tarball, target: CONTAINER_TARBALL, readOnly: true },
@@ -274,7 +343,8 @@ export class ContainerRun {
     assertSeparateLiveInputs(this.loginHome, mounts.filter(m => m.target !== CODEX_LOGIN_TARGET).map(m => m.source))
     if (options.codex) assertLiveCodexMounts(mounts, options.codex.source)
     const preflight = options.codex ? [() => this.assertCodexRetired(), async () => {
-      const uid = await this.docker.run(['run', '--rm', '--memory', CONTAINER_MEMORY, '--memory-swap', CONTAINER_MEMORY,
+      const uid = await this.docker.run(['run', '--rm', ...(options.releasePair ? ['--name', this.name + '-uid', '--label', CONTAINER_LABEL,
+        '--label', `${CONTAINER_OWNER_LABEL_KEY}=${process.pid}`] : []), '--memory', CONTAINER_MEMORY, '--memory-swap', CONTAINER_MEMORY,
         '--pids-limit', String(CONTAINER_PIDS_LIMIT), '--entrypoint', 'id', LIVE_IMAGE, '-u', 'testuser'], { timeoutMs: 30_000 })
       if (uid.code !== 0 || uid.stdout.trim() !== String(process.getuid?.())) throw new Error('Codex image testuser UID does not match the runner UID')
     }] : []
@@ -293,7 +363,7 @@ export class ContainerRun {
       codex: options.codex !== undefined,
       mounts,
       secretEnvNames: claude.names,
-      plainEnv: { CSCB_LIVE_TEST_HOST: this.name, ...(options.codex ? { CODEX_TEST_MODEL: options.codex.model, CODEX_HOST_CONFIG_KEYS: options.codex.hostConfigKeys } : {}) },
+      plainEnv: { CSCB_LIVE_TEST_HOST: this.name, ...(options.releasePair ? { CSCB_LIVE_RELEASE_PAIR: '1' } : {}), ...(options.codex ? { CODEX_TEST_MODEL: options.codex.model, CODEX_HOST_CONFIG_KEYS: options.codex.hostConfigKeys } : {}) },
       labels: { [CONTAINER_OWNER_LABEL_KEY]: String(process.pid), ...(options.codex ? { 'cscb.codex-login': 'true' } : {}) },
     })
     assertSafeRunArgs(args, homedir())
@@ -405,9 +475,19 @@ export class ContainerRun {
 
   /** Who owns the container of this run's name (its ID and labels only). */
   private async ownership(): Promise<ContainerOwnership> {
-    const r = await this.docker.run(['inspect', '--type', 'container', '--format', INSPECT_OWNER_FORMAT, this.name], { timeoutMs: 30_000 })
-    if (r.timedOut) return { kind: 'unknown' }
-    return parseContainerOwnership(r, process.pid)
+    const listed = await this.docker.run(['ps', '-a', '--no-trunc', '--filter', `name=^/${this.name}$`, '--format', '{{.ID}}'], { timeoutMs: 30_000 })
+    if (listed.code !== 0 || listed.timedOut || listed.stderr) return { kind: 'unknown' }
+    if (listed.stdout.trim() === '') return { kind: 'absent' }
+    if (!/^[a-f0-9]{64}$/.test(listed.stdout.trim())) return { kind: 'unknown' }
+    const r = await this.host(['bun', 'scripts/safe-docker-inspect.ts', 'docker', 'container', 'inspect', this.name], 30_000, this.repoRoot)
+    if (r.timedOut || r.code !== 0 || r.stderr) return { kind: 'unknown' }
+    try {
+      const rows = JSON.parse(r.stdout)
+      if (!Array.isArray(rows) || rows.length !== 1) return { kind: 'unknown' }
+      const row = rows[0]
+      if (row.Id !== listed.stdout.trim()) return { kind: 'unknown' }
+      return parseContainerOwnership({ code: 0, stdout: `${row.Id}\t${JSON.stringify(row.Config?.Labels)}`, stderr: '' }, process.pid)
+    } catch { return { kind: 'unknown' } }
   }
 
   /**
@@ -420,9 +500,9 @@ export class ContainerRun {
     if (owner.kind !== 'ours') return owner.kind
     if (this.guided && owner.id !== this.guided.id) return 'foreign'
     const r = await this.docker.run(['rm', '-f', owner.id], { timeoutMs: 120_000 })
-    const gone = await this.docker.run(['inspect', '--type', 'container', '--format', '{{.Id}}', owner.id], { timeoutMs: 30_000 })
-    if (this.guided && (r.timedOut || gone.timedOut || !/No such (container|object)/i.test(gone.stderr))) return 'failed'
-    return r.code === 0 && gone.code !== 0 ? 'removed' : 'failed'
+    if (r.code !== 0 || r.timedOut) return 'failed'
+    const gone = await this.docker.run(['ps', '-a', '--no-trunc', '--filter', `id=${owner.id}`, '--format', '{{.ID}}'], { timeoutMs: 30_000 })
+    return gone.code === 0 && !gone.timedOut && !gone.stderr && gone.stdout.trim() === '' ? 'removed' : 'failed'
   }
 
   /** Remove this runner's container; true when none of its is left. */

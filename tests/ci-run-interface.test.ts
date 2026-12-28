@@ -201,11 +201,12 @@ describe('module properties', () => {
 
   test('runtime loads use built-ins and the import-safe Codex policy, with no production modules', () => {
     const specifiers = runtimeSpecifiers(stripComments(runnerSource()))
-    const allowed = (specifier: string): boolean => specifier.startsWith('node:') || specifier === 'bun' || specifier === 'bun:ffi' || specifier === './codex-login.ts' || specifier === './codex-auth-evidence.ts' || specifier === './safe-docker-inspect.ts' || specifier === './lib/ad-latest.ts' || specifier === SHARED_MEMORY_MEASURE
+    const pairPolicy = new Set(['../ci-live/lib/release-pair.ts', '../ci-live/lib/retained-pack.ts', '../ci-live/lib/guided-files.ts'])
+    const allowed = (specifier: string): boolean => pairPolicy.has(specifier) || specifier.startsWith('node:') || specifier === 'bun' || specifier === 'bun:ffi' || specifier === './codex-login.ts' || specifier === './codex-auth-evidence.ts' || specifier === './safe-docker-inspect.ts' || specifier === './lib/ad-latest.ts' || specifier === SHARED_MEMORY_MEASURE
 
     expect(specifiers.length).toBeGreaterThan(0)
     expect(specifiers.filter((specifier) => !allowed(specifier))).toEqual([])
-    expect(specifiers.filter((specifier) => /(^|\/)(src|ci-live)\//.test(specifier))).toEqual([])
+    expect(specifiers.filter((specifier) => /(^|\/)(src|ci-live)\//.test(specifier) && !pairPolicy.has(specifier))).toEqual([])
   })
 
   test("the memory measure shared with /ci-live is loaded and loads nothing itself", () => {

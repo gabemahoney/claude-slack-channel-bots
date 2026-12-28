@@ -4,7 +4,7 @@
  * this reference runner deliberately submits no scheduler work. It can extend the
  * manifest with a local-only agent leg without changing Claude's contract.
  */
-import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { createHash } from 'node:crypto'
@@ -22,6 +22,9 @@ import { CODEX_LOGIN_FAILURE_SITES } from '../ci-live/lib/codex-auth.ts'
 import { codexCredentialName, containsCredential } from '../ci-live/lib/credential-text.ts'
 import { AI_FAILURE_PREFIX, retainFailureLine } from '../tests/real-agent/ai-failure-diagnostics.ts'
 import { debugEvidenceIncomplete } from '../tests/real-agent/real-debug-log.ts'
+import { admitPair, requirePair, type PairBinding } from '../ci-live/lib/release-pair.ts'
+import { retainedPack, writePairReceipt } from '../ci-live/lib/retained-pack.ts'
+import { privateText } from '../ci-live/lib/guided-files.ts'
 
 export const MATRIX_VERSIONS = ['2.1.280', '2.1.296'] as const
 export const GATE_SLUGS = ['order', 'keys', 'compact', 'restarts', 'crash', 'mcp', 'cron', 'fidelity', 'downgrade', 'memory'] as const
@@ -57,8 +60,15 @@ export function codexMatrixDockerArgs(name: string, image: string, extension: Lo
     ...extension.invocations.map(item => `${item.script}:${item.trial}`)]
 }
 export function assertCodexJobComplete(extension: LocalAgentExtension, results: readonly MatrixResult[], model: string, imageId = results[0]?.codexNative?.imageId): void {
-  if (extension.agent !== 'codex' || extension.invocations.length !== 15 || results.length !== 15) throw new Error('Codex job omitted required scenarios/trials')
-  const expected = new Set(CODEX_AI_CRITERIA.flatMap(ac => [1, 2, 3].map(trial => `${codexScript(ac)}:${trial}`)))
+  assertCodexExpectedComplete(extension, results, model, imageId, [1, 2, 3])
+}
+export function assertCodexOnceJobComplete(extension: LocalAgentExtension, results: readonly MatrixResult[], model: string, imageId = results[0]?.codexNative?.imageId): void {
+  assertCodexExpectedComplete(extension, results, model, imageId, [1])
+}
+function assertCodexExpectedComplete(extension: LocalAgentExtension, results: readonly MatrixResult[], model: string, imageId: string | undefined, trials: readonly number[]) {
+  const count = CODEX_AI_CRITERIA.length * trials.length
+  if (extension.agent !== 'codex' || extension.invocations.length !== count || results.length !== count) throw new Error('Codex job omitted required scenarios/trials')
+  const expected = new Set(CODEX_AI_CRITERIA.flatMap(ac => trials.map(trial => `${codexScript(ac)}:${trial}`)))
   for (const [index, result] of results.entries()) {
     const planned = extension.invocations[index]!
     const key =  `${result.script}:${result.trial}`
@@ -71,6 +81,12 @@ export function assertCodexJobComplete(extension: LocalAgentExtension, results: 
 
 /** The entrypoint verifies once, then each of the 15 trials verifies its selection. */
 export function assertCodexJobLog(log: string, proof: CodexImageProof): void {
+  assertCodexLogCount(log, proof, 15)
+}
+export function assertCodexOnceJobLog(log: string, proof: CodexImageProof): void {
+  assertCodexLogCount(log, proof, CODEX_AI_CRITERIA.length)
+}
+function assertCodexLogCount(log: string, proof: CodexImageProof, required: number) {
   const invalid = 'Codex job or trial install evidence differs'
   if (!isCodexImageProof(proof)) throw new Error(invalid)
   const install = JSON.stringify(proof.install)
@@ -96,7 +112,7 @@ export function assertCodexJobLog(log: string, proof: CodexImageProof): void {
       count++
     }
   }
-  if (trial || auth.length || count !== 15) throw new Error(invalid)
+  if (trial || auth.length || count !== required) throw new Error(invalid)
 }
 // Local and scheduler jobs obey the committed /ci shard CPU/memory caps.
 export const MATRIX_MEMORY = String(SHARD_MEMORY_CAP_BYTES)
@@ -194,7 +210,14 @@ export function matrixDockerArgs(name: string, image: string, job: MatrixJob, ke
     ...CLAUDE_INPUTS.flatMap(key => ['--env', key]),
     image, job.version, job.runtimeLatest ? '1' : '0', ...(keepGoing ? ['--keep-going'] : []), ...job.invocations.map(i => `${i.script}:${i.trial}:${i.model}`)]
 }
-export interface MatrixOptions { output: string; repo: string; planOnly: boolean; codexOnly?: boolean; claudeVersions?: string[]; aiOnly?: boolean; aiCriteria?: number[]; heavyScripts?: string[]; keepGoing?: boolean }
+export interface MatrixOptions { output: string; repo: string; planOnly: boolean; codexOnly?: boolean; claudeVersions?: string[]; aiOnly?: boolean; aiCriteria?: number[]; heavyScripts?: string[]; keepGoing?: boolean; releasePairBinding?: string }
+
+/** The R116 risk cut removes only repeat trials. Every version, script and model
+ * variant remains in its original job and order, with ordinary assertions/timeouts. */
+export function onceHeavyPlan(jobs: readonly MatrixJob[], extensions: readonly LocalAgentExtension[]) {
+  return { jobs: jobs.map(job => ({ ...job, invocations: job.invocations.filter(i => i.trial === 1) })),
+    localAgents: extensions.map(extension => ({ ...extension, invocations: extension.invocations.filter(i => i.trial === 1) })) }
+}
 const MATRIX_USAGE = 'bun scripts/real-agent-matrix.ts [--output DIR] [--plan] [--codex-only | --claude-versions V1,V2 [--ai-only [--ai-criteria 15,...] | --heavy-scripts FILE,...]] [--keep-going]'
 
 function validHeavyScripts(scripts: readonly string[]): boolean {
@@ -355,11 +378,13 @@ export function matrixOptions(args: readonly string[], repo = resolve(dirname(im
   let claudeVersions: string[] | undefined
   let aiCriteria: number[] | undefined
   let heavyScripts: string[] | undefined
+  let releasePairBinding: string | undefined
   for (let i = 0; i < args.length; i++) {
     const option = args[i]!
     if (seen.has(option)) throw new Error(`Usage: ${MATRIX_USAGE}`)
     seen.add(option)
-    if (option === '--plan') planOnly = true
+    if (option === '--release-pair-once' && args[i + 1]?.startsWith('/')) releasePairBinding = args[++i]
+    else if (option === '--plan') planOnly = true
     else if (option === '--codex-only') codexOnly = true
     else if (option === '--keep-going') keepGoing = true
     else if (option === '--ai-only') aiOnly = true
@@ -389,7 +414,8 @@ export function matrixOptions(args: readonly string[], repo = resolve(dirname(im
   outputDirectory(output, repo)
   if (codexOnly && claudeVersions || aiOnly && !claudeVersions || aiCriteria && !aiOnly
     || heavyScripts && (!claudeVersions || codexOnly || aiOnly || aiCriteria)) throw new Error(`Usage: ${MATRIX_USAGE}`)
-  return { output, repo, planOnly, ...(codexOnly ? { codexOnly: true } : {}), ...(claudeVersions ? { claudeVersions } : {}), ...(aiOnly ? { aiOnly: true } : {}), ...(aiCriteria ? { aiCriteria } : {}), ...(heavyScripts ? { heavyScripts } : {}), ...(keepGoing ? { keepGoing: true } : {}) }
+  if (releasePairBinding && (codexOnly || claudeVersions || aiOnly || aiCriteria || heavyScripts || keepGoing || planOnly)) throw new Error(`Usage: ${MATRIX_USAGE}`)
+  return { output, repo, planOnly, ...(releasePairBinding ? { releasePairBinding } : {}), ...(codexOnly ? { codexOnly: true } : {}), ...(claudeVersions ? { claudeVersions } : {}), ...(aiOnly ? { aiOnly: true } : {}), ...(aiCriteria ? { aiCriteria } : {}), ...(heavyScripts ? { heavyScripts } : {}), ...(keepGoing ? { keepGoing: true } : {}) }
 }
 export interface MatrixLoginIO {
   serve?: typeof serveCodexLogin
@@ -557,12 +583,15 @@ async function executeMatrix(options: MatrixOptions, io: MatrixLoginIO, failure:
   // focused acceptance uses the same local Codex lifecycle.
   // Its distinct verdict must never certify the unexecuted Claude matrix.
   const codexOnly = options.codexOnly === true
+  const pairBinding = options.releasePairBinding ? JSON.parse(privateText(dirname(options.releasePairBinding), options.releasePairBinding)) as PairBinding : undefined
+  if (pairBinding) admitPair(pairBinding, Date.now())
+  const adopted = pairBinding ? retainedPack(pairBinding.pack.path, pairBinding.pack.sha256) : undefined
   const claudeOnly = options.claudeVersions !== undefined
   if (claudeOnly && codexOnly || options.aiOnly && !claudeOnly) throw new Error('Conflicting matrix selections')
   if (options.aiCriteria && (!options.aiOnly || !validAICriteria(options.aiCriteria))) throw new Error('Invalid AI criteria selection')
   if (options.heavyScripts && (!claudeOnly || codexOnly || options.aiOnly || options.aiCriteria || !validHeavyScripts(options.heavyScripts))) throw new Error('Invalid heavy script selection')
-  const selection = codexOnly ? 'codex-only' : options.heavyScripts ? 'claude-heavy-selected' : options.aiCriteria ? 'claude-ai-selected' : options.aiOnly ? 'claude-ai-only' : claudeOnly ? 'claude-only' : 'full'
-  const recordPrefix = codexOnly ? 'REAL-AGENT-CODEX' : options.heavyScripts ? 'REAL-AGENT-CLAUDE-HEAVY-SELECTED' : options.aiCriteria ? 'REAL-AGENT-CLAUDE-AI-SELECTED' : options.aiOnly ? 'REAL-AGENT-CLAUDE-AI' : claudeOnly ? 'REAL-AGENT-CLAUDE' : 'REAL-AGENT'
+  const selection = pairBinding ? 'release-pair-once' : codexOnly ? 'codex-only' : options.heavyScripts ? 'claude-heavy-selected' : options.aiCriteria ? 'claude-ai-selected' : options.aiOnly ? 'claude-ai-only' : claudeOnly ? 'claude-only' : 'full'
+  const recordPrefix = pairBinding ? 'R116-HEAVY' : codexOnly ? 'REAL-AGENT-CODEX' : options.heavyScripts ? 'REAL-AGENT-CLAUDE-HEAVY-SELECTED' : options.aiCriteria ? 'REAL-AGENT-CLAUDE-AI-SELECTED' : options.aiOnly ? 'REAL-AGENT-CLAUDE-AI' : claudeOnly ? 'REAL-AGENT-CLAUDE' : 'REAL-AGENT'
   const key = codexOnly ? '' : env.CI_ANTHROPIC_API_KEY ?? '', model = codexOnly ? '' : env.CI_ANTHROPIC_MODEL ?? ''
   // an owner-selected available model can run the AI trials.
   // This is explicit routing, never a refusal-triggered or hidden fallback.
@@ -630,6 +659,16 @@ async function executeMatrix(options: MatrixOptions, io: MatrixLoginIO, failure:
   }
   const run = async (argv: string[], timeoutMs: number, collect = false, cleanup = false, privateOutput = false, trials?: TrialControl): Promise<{ code: number; text: string }> => {
     if (stopped && !cleanup) throw new Error('Matrix interrupted')
+    if (pairBinding && !cleanup) { admitPair(pairBinding, Date.now()); adopted!.check() }
+    if (pairBinding && argv[0] === 'docker' && ['run', 'create'].includes(argv[1]!) && argv.includes('--name')) {
+      const name = argv[argv.indexOf('--name') + 1]!
+      requirePair(/^real-[0-9-]+-(?:[0-9]+|codex(?:-uid)?)$/.test(name), 'PAIR_HEAVY_CONTAINER_NAME')
+      const receipt = join(dirname(pairBinding.suite.path), `recovery-container-${name}.json`)
+      if (!existsSync(receipt)) writePairReceipt(receipt, { run: pairBinding.run, kind: 'heavy', name,
+        label: `cscb-release-pair=${pairBinding.run}`, ownerPid: process.pid, matrixId: runId,
+        bootId: readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(), at: new Date().toISOString() })
+      argv = [...argv.slice(0, 2), '--label', `cscb-release-pair=${pairBinding.run}`, ...argv.slice(2)]
+    }
     let launchEnv: NodeJS.ProcessEnv
     try {
       if (!checkShardRunList(argv, secrets).ok) throw new Error('Matrix child argument list contains a secret')
@@ -817,8 +856,9 @@ async function executeMatrix(options: MatrixOptions, io: MatrixLoginIO, failure:
     const gates = codexOnly ? [] : discoverGateScripts(strictNames(join(options.repo, 'tests/integration')))
     const heavyDir = join(options.repo, 'tests/real-agent')
     const heavyNames = existsSync(heavyDir) ? strictNames(heavyDir) : []
-    const jobs = codexOnly ? [] : claudeOnly ? selectedClaudePlan(options.claudeVersions!, gates, heavyNames, options.aiOnly, options.aiCriteria, options.heavyScripts) : matrixPlan(latest!, gates, heavyNames)
-    const localAgents = claudeOnly ? [] : [localCodexExtension(heavyNames)]
+    let jobs = codexOnly ? [] : claudeOnly ? selectedClaudePlan(options.claudeVersions!, gates, heavyNames, options.aiOnly, options.aiCriteria, options.heavyScripts) : matrixPlan(latest!, gates, heavyNames)
+    let localAgents = claudeOnly ? [] : [localCodexExtension(heavyNames)]
+    if (pairBinding) ({ jobs, localAgents } = onceHeavyPlan(jobs, localAgents))
     const totalInvocations = jobs.reduce((count, job) => count + job.invocations.length, 0) + localAgents.reduce((count, agent) => count + agent.invocations.length, 0)
     say(`recorded: matrix ${JSON.stringify({ runId, selection, totalInvocations, latest, model: codexOnly ? null : model, aiModel: codexOnly ? null : aiModel, jobs: jobs.map(j => ({ version: j.version, runtimeLatest: j.runtimeLatest, scenarios: j.invocations.length })) })}`)
     writePrivate(join(output, 'plan.json'), JSON.stringify({ runId, selection, totalInvocations, keepGoing: options.keepGoing === true, model: codexOnly ? null : model, aiModel: codexOnly ? null : aiModel, codexModel: codexLogin?.model ?? null, jobs, localAgents, scheduler: codexOnly ? null : SCHEDULER_JOB_CONTRACT }, null, 2) + '\n', secrets)
@@ -834,10 +874,15 @@ async function executeMatrix(options: MatrixOptions, io: MatrixLoginIO, failure:
     }
     checkStage()
     failure.step = 'pack'
-    if ((await run(['bun', 'pm', 'pack', '--ignore-scripts', '--filename', join(stage, 'package.tgz'), '--quiet'], 120_000)).code !== 0) throw new Error('Packing production failed')
+    if (adopted) {
+      adopted.check()
+      writeFileSync(join(stage, 'package.tgz'), readCheckedFile(adopted.path), { mode: 0o444, flag: 'wx' })
+      adopted.check()
+    } else if ((await run(['bun', 'pm', 'pack', '--ignore-scripts', '--filename', join(stage, 'package.tgz'), '--quiet'], 120_000)).code !== 0) throw new Error('Packing production failed')
     checkStage()
     failure.step = 'pack'
     const packageSha256 = createHash('sha256').update(readCheckedFile(join(stage, 'package.tgz'))).digest('hex')
+    if (adopted) requirePair(packageSha256 === adopted.sha256, 'PAIR_HEAVY_PACK')
     say(`recorded: packed production sha256=${packageSha256}`)
     failure.step = 'stage-changed'
     if (!ownsStage()) throw new Error('Matrix staging directory changed')
@@ -1027,8 +1072,8 @@ async function executeMatrix(options: MatrixOptions, io: MatrixLoginIO, failure:
         if (result.tokens) for (const field of ['input', 'output', 'cache_read', 'cache_creation'] as const) totals[field] += result.tokens[field]
       }
       if (answer.code !== 0 || stopped) throw new Error(`Codex job failed (exit ${answer.code})`)
-      assertCodexJobComplete(extension, results, codexLogin.model, imageId)
-      assertCodexJobLog(answer.text, codexNative)
+      if (pairBinding) { assertCodexOnceJobComplete(extension, results, codexLogin.model, imageId); assertCodexOnceJobLog(answer.text, codexNative) }
+      else { assertCodexJobComplete(extension, results, codexLogin.model, imageId); assertCodexJobLog(answer.text, codexNative) }
       writePrivate(join(output, 'job-codex.json'), JSON.stringify({ selection, version: codexNative.install.version, codexNative, codexModel: codexLogin.model, packageSha256, results }, null, 2) + '\n', secrets)
       passed = !jobFailed
     } catch (error) {

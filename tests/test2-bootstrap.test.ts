@@ -1276,10 +1276,21 @@ const MUTATION_CODES: [string, string, string][] = [
   ['BOOT-NEG-24', 'image_malformed', 'IMAGE_ID'],
   ['BOOT-NEG-25', 'image_mismatch', 'IMAGE_ID'],
   ['BOOT-NEG-26', 'phase_records', 'PHASE_RECORD_BOUND:wait'],
-  ['BOOT-NEG-27', 'image_absent', 'IMAGE_ID_MISSING'],
 ]
 
 describe('broken bootstrap evidence', () => {
+  control('BOOT-NEG-27', 'absent image with exact seals accepts; a wrong seal still refuses (R116)', () => {
+    const built = buildAttempt('image_absent')
+    const out = fresh('image-absent-positive')
+    const run = generate(out, ['--bootstrap-attempt', built.attempt, '--decisions', inputFile('w.json', { window: WINDOW })])
+    expect(run.code).toBe(0)
+    const generation = readJson(join(out, 'generation.json'))
+    expect(generation.bootstrap.image_id).toBeNull()
+    expect(generation.bootstrap.image_identity_basis).toBe('SEALED_CANONICAL_CONTEXT_AND_EXACT_SOURCE_TREE_BUILD_PROOF')
+    appendFileSync(join(built.attempt, 'context-seal.json'), '\n')
+    refused('BOOTSTRAP:CONTEXT_SEAL', ['--bootstrap-attempt', built.attempt, '--decisions', inputFile('w.json', { window: WINDOW })])
+    assertNoLeak(run)
+  }, 4 * RUN_TIMEOUT_MS + TEST_MARGIN_MS)
   for (const [id, mutation, code] of MUTATION_CODES) {
     control(id, `${mutation} is refused as BOOTSTRAP:${code}`, () => {
       const built = buildAttempt(mutation)

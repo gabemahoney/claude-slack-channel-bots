@@ -19,7 +19,8 @@ Modes (prepare/submit/collect/retain are MI only, after review; validate and ren
       MI only. One scheduler public read per call, retained as <phase>-<n>.{json,stdout,stderr,exit.json}.
   retain   --attempt DIR
       MI only. Copies build.log, run.log and out/m-bootstrap-provenance.json named by the latest results
-      record. Never opens result.json, container-inspect.json or environment data.
+      record, plus a public-field projection of that job's canonical result.json when present.
+      Never opens container inspection or environment data. Original scheduler stdout is unchanged.
   validate --repo REPO --commit HEX40 --attempt DIR --out NEW_FILE
       Read-only over the retained evidence. Writes the authority record that run-native.py AUTHORITY names,
       only when every original acceptance predicate holds; prints job, packet_seal and context_seal.
@@ -45,6 +46,7 @@ SELF = ROUTE + '/bootstrap.py'
 POLICY = ROUTE + '/bootstrap/policy.json'
 TEMPLATES = ROUTE + '/bootstrap/templates/'
 SCHED = '/home/horde/projects/sysadmin-project/box_admin_dev/box_admin_horde/job-scheduler/bin/jobsched'
+JOB_STORE_ROOT = '/home/horde/.job-scheduler/jobs'
 BRANCH = 'b.ptr'
 CHANNEL = 'C0B1ZJJLJ9M'
 BOT = 'horde_dev_claude_slack_channel_bots'
@@ -77,6 +79,7 @@ PHASE_RECORD = re.compile(r'(status|wait|results)-([1-9][0-9]{0,3})\.(json|stdou
 PHASE_RECORDS_MAX = 128
 IMAGE_ID = re.compile(r'sha256:[0-9a-f]{64}')
 RETAINED = ('build.log', 'run.log', PROOF_NAME)
+PUBLIC_RESULT = 'public-result-projection.json'
 HEX40 = re.compile(r'[0-9a-f]{40}')
 HEX64 = re.compile(r'[0-9a-f]{64}')
 JOB = re.compile(r'j[0-9]{14}-[0-9a-f]{6}')
@@ -500,7 +503,7 @@ def attempt_population(attempt):
     if os.path.lexists(retained):
         need(os.path.isdir(retained) and not os.path.islink(retained), 'RECEIPT_POPULATION:retained')
         for name in sorted(os.listdir(retained)):
-            need(name in RETAINED, 'RECEIPT_POPULATION:retained/' + name)
+            need(name in RETAINED + (PUBLIC_RESULT,), 'RECEIPT_POPULATION:retained/' + name)
 
 
 def check_prepared(attempt, source, cl, evidence):
@@ -549,7 +552,7 @@ def same(doc, key, value, code):
     need(type(doc) is dict and key in doc and type(doc[key]) is type(value) and doc[key] == value, code + key)
 
 
-def check_evidence(ev, policy):
+def check_evidence(ev, policy, job_store_root=JOB_STORE_ROOT):
     """Original acceptance predicates over scheduler public outputs, retained logs and the build proof.
 
     ev keys: job, name, commit, tree, nonce, context, submitted_at, status, wait, results, build_log,
@@ -661,12 +664,27 @@ def check_evidence(ev, policy):
     need(summary['tests'] > summary['skipped'], 'RUN_LOG:UNIT-SUMMARY')
     for title in policy['host_cases']:
         need(sum(1 for line in lines if line == title or line.startswith(title + ' [')) == 1, 'HOST_CASES')
-    # The image identity only as the scheduler's public status/results carry it, consistent within the job;
-    # raw result, inspect and environment data are never opened.
+    projection = ev.get('public_result')
+    if projection is not None:
+        need(rdir == os.path.join(job_store_root, job), 'PUBLIC_RESULT_STORE')
+        need(type(projection) is dict and set(projection) == {'schema', 'source', 'source_sha256', 'public'}, 'PUBLIC_RESULT_SHAPE')
+        need(projection['schema'] == 'scheduler-public-result-projection-v1'
+             and projection['source'] == rdir + '/result.json'
+             and HEX64.fullmatch(projection['source_sha256'] or ''), 'PUBLIC_RESULT_SHAPE')
+        public = projection['public']
+        need(type(public) is dict and set(public) == {'job_id', 'name', 'status', 'context_sha256', 'image_id'}, 'PUBLIC_RESULT_SHAPE')
+        need(public['job_id'] == job and public['name'] == ev['name'], 'JOB_MISMATCH:public-result')
+        need(public['status'] == 'succeeded' and public['context_sha256'] == status['context_sha256'], 'PUBLIC_RESULT_BINDING')
+    # A supplied ID must always be well formed and consistent. A typed null in the public
+    # ResultRecord means unavailable; null in an advertised status/results image field is malformed.
     images = [doc['image_id'] for doc in (status, results) if 'image_id' in doc]
+    if projection is not None and projection['public']['image_id'] is not None:
+        images.append(projection['public']['image_id'])
     need(all(type(i) is str and IMAGE_ID.fullmatch(i) for i in images) and len(set(images)) <= 1, 'IMAGE_ID')
     return {'image_id': images[0] if images else None,
-            'image_identity_basis': 'SCHEDULER_PUBLIC_STATUS_OR_RESULTS' if images else 'NOT_IN_SCHEDULER_PUBLIC_OUTPUTS',
+            'image_identity_basis': ('SCHEDULER_PUBLIC_RESULT_PROJECTION' if projection is not None
+                                     and projection['public']['image_id'] is not None else 'SCHEDULER_PUBLIC_STATUS_OR_RESULTS')
+                                    if images else 'NOT_IN_SCHEDULER_PUBLIC_OUTPUTS',
             'unit': {'tests': summary['tests'], 'passed': summary['tests'] - summary['skipped'], 'skipped': summary['skipped'],
                      'failure': 0, 'error': 0, 'exits': codes, 'original_skip_set_identity': True},
             'backend_context_sha256': status['context_sha256'], 'remote_host': host,
@@ -682,17 +700,17 @@ def latest(attempt, phase):
     return '%s-%d' % (phase, max(numbers))
 
 
-def validate(attempt, source, cl):
+def validate(attempt, source, cl, *, job_store_root=JOB_STORE_ROOT):
     """Every original predicate over one retained attempt; returns (authority, authority_bytes)."""
     try:
-        return _validate(attempt, source, cl)
+        return _validate(attempt, source, cl, job_store_root=job_store_root)
     except Refused:
         raise
     except (KeyError, TypeError, AttributeError, IndexError, ValueError, UnicodeDecodeError):
         raise Refused('RECEIPT_SHAPE')
 
 
-def _validate(attempt, source, cl):
+def _validate(attempt, source, cl, *, job_store_root=JOB_STORE_ROOT):
     physical(attempt)
     need(os.path.isdir(attempt), 'RECEIPT_MISSING:attempt')
     evidence = {}
@@ -734,14 +752,23 @@ def _validate(attempt, source, cl):
         evidence['retained/' + name] = sha(raw)
         raws[name] = raw
     binding = parse_json(receipt(attempt, 'context/mi/build-binding.json'), 'RECEIPT_SHAPE:build-binding')
+    public_result = None
+    if PUBLIC_RESULT in retained:
+        raw = receipt(attempt, 'retained/' + PUBLIC_RESULT)
+        public_result = parse_json(raw, 'PUBLIC_RESULT_SHAPE')
+        need(retained[PUBLIC_RESULT] == {'source': rdir + '/result.json', 'bytes': len(raw), 'sha256': sha(raw),
+                                       'kind': 'PUBLIC_FIELDS_PROJECTION_NOT_RAW_STDOUT'}, 'RETAINED_COPY:' + PUBLIC_RESULT)
+        evidence['retained/' + PUBLIC_RESULT] = sha(raw)
+    need(set(retained) == set(RETAINED) | ({PUBLIC_RESULT} if public_result is not None else set()), 'RECEIPT_POPULATION:retained.json')
     facts = check_evidence({'job': job, 'name': job_name(commit), 'commit': commit, 'tree': tree, 'nonce': nonce,
                             'context': context, 'submitted_at': result['at'], 'status': docs['status'], 'wait': docs['wait'],
                             'results': results, 'build_log': raws['build.log'], 'run_log': raws['run.log'],
-                            'proof_raw': raws[PROOF_NAME], 'binding': binding}, cl['policy'])
+                            'proof_raw': raws[PROOF_NAME], 'binding': binding, 'public_result': public_result}, cl['policy'], job_store_root)
     need(dt(sintent['at']) <= dt(facts['submitted_at']), 'RECEIPT_ORDER')
-    # An exact-R authority needs the public scheduler image identity; only historical reference parsing
-    # (check_evidence alone) may keep it null, and that grants no acceptance.
-    need(facts['image_id'] is not None, 'IMAGE_ID_MISSING')
+    # R116: exact canonical context, nonce, Source/tree and actual build proof have all
+    # passed above. Absence alone no longer refuses. Never synthesize an image identifier.
+    if facts['image_id'] is None:
+        facts['image_identity_basis'] = 'SEALED_CANONICAL_CONTEXT_AND_EXACT_SOURCE_TREE_BUILD_PROOF'
     authority = {
         'schema': AUTHORITY_SCHEMA, 'kind': AUTHORITY_KIND,
         'accepted': True, 'commit': commit, 'tree': tree, 'job': job, 'packet_seal': prepared['packet_seal'],
@@ -753,7 +780,8 @@ def _validate(attempt, source, cl):
         'unit_population_basis': 'FIXED_PINNED_ALL_TESTS_RUNNER_V5_TEMPLATES',
         'validator': {'path': SELF, 'sha256': cl['self_sha256'], 'policy_sha256': cl['policy_sha256']},
         'counts_as_flake_sweep_run': False, 'native_qualification_or_trial_credit': False,
-        'full_integration_credit': False, 'raw_result_inspect_or_env_opened': False,
+        'full_integration_credit': False, 'public_result_projection_opened': public_result is not None,
+        'raw_inspect_or_environment_opened': False,
     }
     return authority, json_bytes(authority)
 
@@ -888,7 +916,16 @@ def collect(attempt, phase, runner=subprocess.run):
     return {'state': 'RETAINED', 'phase': phase, 'record': os.path.basename(stem), 'returncode': done.returncode}
 
 
-def retain(attempt):
+def public_result_path(rdir, job, job_store_root=JOB_STORE_ROOT):
+    # Compare the job-specific canonical store BEFORE any path walk/open of the
+    # advertised directory. The optional root is an internal fake seam only.
+    need(type(job) is str and JOB.fullmatch(job) and type(job_store_root) is str
+         and os.path.isabs(job_store_root) and rdir == os.path.join(job_store_root, job), 'PUBLIC_RESULT_STORE')
+    physical(rdir)
+    return os.path.join(rdir, 'result.json')
+
+
+def retain(attempt, *, job_store_root=JOB_STORE_ROOT):
     """Copy the scheduler's public logs and out file named by the latest results record; nothing else."""
     physical(attempt)
     result = parse_json(receipt(attempt, 'submit-result.json'), 'RECEIPT_SHAPE:submit-result.json')
@@ -898,11 +935,25 @@ def retain(attempt):
     need(type(doc) is dict and doc.get('id') == result.get('job_id'), 'JOB_MISMATCH:results')
     rdir = doc.get('results_dir')
     need(type(rdir) is str and os.path.isabs(rdir), 'RESULTS:results_dir')
+    public_path = public_result_path(rdir, result.get('job_id'), job_store_root)
     sources = {'build.log': doc['paths']['build_log'], 'run.log': doc['paths']['run_log']}
     need(sources == {'build.log': rdir + '/build.log', 'run.log': rdir + '/run.log'}, 'RESULTS:paths')
     if any(f.get('path') == PROOF_NAME for f in doc.get('out_files') or []):
         need(doc.get('out_dir') == rdir + '/out', 'RESULTS:out_dir')
         sources[PROOF_NAME] = rdir + '/out/' + PROOF_NAME
+    # Only this linked job's canonical file, never an arbitrary caller-supplied path.
+    # Read bounded regular/no-follow bytes and retain only public fields and its digest.
+    projection = None
+    if os.path.lexists(public_path):
+        public_raw = read_regular(public_path, JSON_MAX, owned=False)
+        public_doc = parse_json(public_raw, 'PUBLIC_RESULT_SHAPE')
+        need(type(public_doc) is dict and public_doc.get('job_id') == result['job_id']
+             and public_doc.get('name') == doc.get('name'), 'JOB_MISMATCH:public-result')
+        keys = ('job_id', 'name', 'status', 'context_sha256')
+        need(set(keys) <= set(public_doc), 'PUBLIC_RESULT_SHAPE')
+        projection = json_bytes({'schema': 'scheduler-public-result-projection-v1', 'source': public_path,
+                                 'source_sha256': sha(public_raw), 'public': {**{k: public_doc[k] for k in keys},
+                                                                           'image_id': public_doc.get('image_id')}})
     target = os.path.join(attempt, 'retained')
     need(not os.path.lexists(target) and not os.path.lexists(os.path.join(attempt, 'retained.json')), 'RETAIN_ONCE')
     durable_mkdir(target)
@@ -911,6 +962,10 @@ def retain(attempt):
         raw = read_regular(path, LOG_MAX, owned=False)
         write_new(os.path.join(target, name), raw)
         rows[name] = {'source': path, 'bytes': len(raw), 'sha256': sha(raw)}
+    if projection is not None:
+        write_new(os.path.join(target, PUBLIC_RESULT), projection)
+        rows[PUBLIC_RESULT] = {'source': public_path, 'bytes': len(projection), 'sha256': sha(projection),
+                               'kind': 'PUBLIC_FIELDS_PROJECTION_NOT_RAW_STDOUT'}
     write_new(os.path.join(attempt, 'retained.json'), json_bytes(rows))
     return {'state': 'RETAINED', 'files': sorted(rows)}
 

@@ -68,6 +68,8 @@ import type { CheckContext, HostCredentials, LiveIds, SecondUser } from './check
 import { DRY_RUN_IDS, liveIdsFrom } from './checks/context.ts'
 import { fail, pass, runChecks, verdictOf, type CheckRef, type Need, type RecordedResult } from './checks/framework.ts'
 import { FINAL_CHECKS, PLAN_CHECKS } from './checks/list.ts'
+import { createReleasePairService, loadPairBinding, releasePairChecks, writePairFinal } from './checks/release-pair-checks.ts'
+import { writePairReceipt } from './lib/retained-pack.ts'
 import { containerPromptGuardDeps, PromptGuard, type PromptGuardTarget } from './checks/prompt-guard.ts'
 import { personaEntry } from './lib/apps-state.ts'
 import { parseArgs, UsageError, USAGE, type RunOptions } from './lib/args.ts'
@@ -1247,10 +1249,13 @@ async function openSessions(ws: Workspace, log: RunLog): Promise<{ human: HumanS
 
 async function runFull(env: RunEnv, signals: SignalControl): Promise<number> {
   const dry = env.options.dryRun
-  const withGuided = needsGuidedSetup(dry, env.options.only)
+  const pairBinding = env.options.releasePair ? loadPairBinding(env.options.releasePair) : undefined
+  const withGuided = !!pairBinding || needsGuidedSetup(dry, env.options.only)
+  if (pairBinding && process.env.CI_ANTHROPIC_API_KEY) env.redactor.addSecret(process.env.CI_ANTHROPIC_API_KEY.slice(-20))
   if (withGuided && env.options.keepContainer) throw new NotRunnableError('Guided Setup refuses --keep-container: a kept container still holds the Codex login mount')
   let codex: LiveCodexLease | undefined
   let guided: GuidedService | undefined
+  let pairService: ReturnType<typeof createReleasePairService> | undefined
   let guidedScanComplete = false
   let guidedDockerLog = ''
   let admission: Promise<CodexLoginLease> | undefined
@@ -1279,7 +1284,7 @@ async function runFull(env: RunEnv, signals: SignalControl): Promise<number> {
   }
 
   // Preconditions (exit 2 on any).
-  container.agentDirectorBinary()
+  if (!pairBinding) container.agentDirectorBinary()
   await container.assertDocker()
   if (!dry) {
     const problem = claudeEnvProblem(process.env)
@@ -1299,7 +1304,7 @@ async function runFull(env: RunEnv, signals: SignalControl): Promise<number> {
   })
   state.containerLogs = containerLogs
   const guidedLogs = new GuidedClose({
-    close: signal => guided ? guided.close(signal) : Promise.resolve(true),
+    close: signal => pairService ? pairService.close() : guided ? guided.close(signal) : Promise.resolve(true),
     refresh: () => codex!.refreshScanInputs(),
     collect: async (certified, waitMs) => {
       registerStubTokens(env, ws)
@@ -1378,6 +1383,7 @@ async function runFull(env: RunEnv, signals: SignalControl): Promise<number> {
         ended.browserClosed = true
         state.packed?.remove()
         container.removeStage()
+        container.removeProbe()
         if (codexFailure) throw codexFailure
       } finally {
         await watchdogStopped
@@ -1404,13 +1410,25 @@ async function runFull(env: RunEnv, signals: SignalControl): Promise<number> {
     if (!dry && !ws.store.hasPassword() && !ws.store.storageState('human').exists()) {
       throw new NotRunnableError(`no way to sign the test human in: write ${ws.store.paths.passwordFile} (mode 600) or set env CSCB_LIVE_TEST_PASSWORD`)
     }
-    const hostBefore: HostSnapshot = await snapshotHost(hostProbe(), homedir())
+    const systemProbe = hostProbe()
+    let hostReader = systemProbe
+    if (pairBinding) {
+      writePairReceipt(join(env.resultsDir, 'release-pair-owner-probe.json'), { run: pairBinding.run, ...container.ownedIdentity(), at: new Date().toISOString() })
+      const core = await container.pairHostReader()
+      writePairReceipt(join(env.resultsDir, 'release-pair-host-reader.json'), { source: 'VERIFIED_CI_BASE_CORE', sha256: core.sha256,
+        purpose: 'UNCHANGED_READ_ONLY_HOST_INVARIANT_PROBE' })
+      hostReader = { ...systemProbe, run: argv => {
+        if (argv[0] === 'agent-director') { core.check(); return systemProbe.run([core.path, ...argv.slice(1)]) }
+        return systemProbe.run(argv)
+      } }
+    }
+    const hostBefore: HostSnapshot = await snapshotHost(hostReader, homedir())
     env.log.info(`host before: ${describeSnapshot(hostBefore)}`)
-    const hostNow = () => snapshotHost(hostProbe(), homedir())
+    const hostNow = () => snapshotHost(hostReader, homedir())
     // An owner-less leftover (an older runner's) goes only when no run of the other mode is in progress
     // (a dry run reads only the real lock's PID, no secret or state file).
     const otherLockFile = dry ? realRunLockFile(resolveConfigDir(process.env, homedir())) : dryRunLockFile(tmpdir(), process.getuid?.() ?? 0)
-    await container.removeLeftovers((pid) => isLiveRunnerPid(pid), lockHolder(otherLockFile) === null)
+    if (!pairBinding) await container.removeLeftovers((pid) => isLiveRunnerPid(pid), lockHolder(otherLockFile) === null)
     if (!dry) restoreD(ws, env.log)
 
     // Provisioning.
@@ -1468,9 +1486,10 @@ async function runFull(env: RunEnv, signals: SignalControl): Promise<number> {
       try {
         // Recheck after provisioning, before npm can read packaged trees.
         assertLiveBuildInputs(loginHome, [REPO_ROOT, ...['src', 'scripts', 'docs', 'skills'].map(dir => join(REPO_ROOT, dir))])
-        state.packed = await container.pack()
+        state.packed = pairBinding ? container.adoptPack({ ...pairBinding.pack, version: pairBinding.release.version, commit: pairBinding.release.commit }) : await container.pack()
         env.log.info(`package: ${state.packed.version} (${state.packed.commit})`)
-        await container.buildImage()
+        if (pairBinding) await container.buildPairImage()
+        else await container.buildImage()
         if (withGuided) {
           const retainSecrets = (values: readonly string[]) => { for (const value of values) env.redactor.addSecret(value) }
           admission = acquireCodexLogin({ env: { CODEX_HOME: loginHome }, retainSecrets, onFailure: failures.login,
@@ -1479,8 +1498,11 @@ async function runFull(env: RunEnv, signals: SignalControl): Promise<number> {
               return login
             })
           await admission
+          if (pairBinding && codex!.login.model !== pairBinding.models.codex) throw new NotRunnableError('PAIR_CODEX_MODEL')
         }
-        started = await container.start({ tarball: state.packed.tarball, credentialsDir: ws.store.paths.credentialsDir, withClaude: !dry, codex: codex?.login })
+        if (pairBinding) writePairReceipt(join(env.resultsDir, 'release-pair-owner.json'), { run: pairBinding.run, ...container.ownedIdentity(), at: new Date().toISOString() })
+        started = await container.start({ tarball: state.packed.tarball, credentialsDir: ws.store.paths.credentialsDir, withClaude: !dry, codex: codex?.login, releasePair: !!pairBinding })
+        if (pairBinding) writePairReceipt(join(env.resultsDir, 'release-pair-owner-started.json'), { run: pairBinding.run, ...container.ownedIdentity(), at: new Date().toISOString() })
         // The container's first reading, at once.
         await watchdog.sample()
       } catch (err) {
@@ -1505,7 +1527,14 @@ async function runFull(env: RunEnv, signals: SignalControl): Promise<number> {
         containerPromptGuardDeps(guardTarget, { redact: (text) => env.redactor.redact(text), log: (line) => env.log.info(line), note: (line) => state.runNotes.push(line) }),
       )
       state.promptGuard = promptGuard
-      guided = codex ? createGuidedService({ model: codex.login.model, secrets: () => env.redactor.knownSecrets(), failures,
+      const retainPair = (name: string, value: unknown) => {
+        if (!/^release-pair-[a-z0-9-]+\.json$/.test(name)) throw new Error('PAIR_OUTPUT_NAME')
+        writePairReceipt(join(env.resultsDir, name), value)
+      }
+      if (pairBinding) pairService = createReleasePairService({ binding: pairBinding, source: guidedSource!,
+        connect: (cancelled, allow) => container.connectGuided(cancelled, allow), refresh: () => codex!.refreshScanInputs(),
+        secrets: () => env.redactor.knownSecrets(), retain: retainPair })
+      guided = codex && !pairBinding ? createGuidedService({ model: codex.login.model, secrets: () => env.redactor.knownSecrets(), failures,
           login: {
             connect: (cancelled, allowActivation) => container.connectGuided(cancelled, allowActivation),
             refresh: () => codex!.refreshScanInputs(),
@@ -1557,7 +1586,7 @@ async function runFull(env: RunEnv, signals: SignalControl): Promise<number> {
       // The guard knows which check runs, and sweeps what each left open when it ends.
       const guardHooks = { beforeCheck: (c: CheckRef) => promptGuard.beforeCheck(c.id), afterCheck: (c: CheckRef) => promptGuard.afterCheck(c.id) }
       promptGuard.start()
-      await runChecks(PLAN_CHECKS, ctx, { ...options, ...guardHooks, only: env.options.only })
+      await runChecks(pairBinding ? releasePairChecks(pairBinding, pairService!, retainPair) : PLAN_CHECKS, ctx, { ...options, ...guardHooks, only: env.options.only })
       // Dry run only: the guard denies a stub prompt no check expects (before the fixture logs replace the trail).
       if (dry) record(await dryRunPromptGuardSelfTest(env, ws, tc, ids, promptGuard, state.runNotes))
       await promptGuard.stop()
@@ -1578,6 +1607,10 @@ async function runFull(env: RunEnv, signals: SignalControl): Promise<number> {
     await watchdog.stop()
     if (withGuided) {
       try { await cleanup() } catch { record(runnerRow('codex-cleanup', 'Codex retirement and closing scan', CODEX_LOGIN_RECOVERY, Date.now())) }
+    }
+    if (pairBinding && pairService && state.results.every(r => r.status === 'PASS')) {
+      try { writePairFinal(pairBinding, pairService, state.results, env.resultsDir) }
+      catch { record(runnerRow('release-pair-final', 'R116 complete evidence', 'PAIR_FINAL_EVIDENCE', Date.now())) }
     }
     return finish(env, ws, state)
   } finally {
@@ -1691,7 +1724,9 @@ export async function main(argv: string[]): Promise<number> {
   if (options.command === 'config-token' || options.command === 'apps') return runMaintenance(options, redactor, REPO_ROOT)
   const log = createProcessRunLog(redactor)
   const runId = String(Math.floor(Date.now() / 1000))
-  const resultsDir = makeResultsDir(runId)
+  const pairResultsDir = options.pairResultsDir
+  if (pairResultsDir) mkdirSync(pairResultsDir, { mode: 0o700 })
+  const resultsDir = pairResultsDir ?? makeResultsDir(runId)
   log.attachFile(join(resultsDir, 'run.log'))
   // The first line: where verdict.txt will appear (an agent polling a detached run reads it from here).
   log.info(`RESULTS_DIR=${resultsDir}`)

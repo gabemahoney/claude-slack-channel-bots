@@ -43,6 +43,9 @@ export interface RunOptions {
    * image. Set only when given: without it the runner searches the host.
    */
   agentDirectorBinary?: string
+  /** Exact R116 release/pack/suite/admission binding; the dedicated real paired profile. */
+  releasePair?: string
+  pairResultsDir?: string
   /** `login --second`: sign the second workspace user in instead of the test human. Set only when given. */
   second?: boolean
   /**
@@ -219,6 +222,18 @@ export function parseArgs(argv: readonly string[]): RunOptions {
         options.only.push(...ids)
         break
       }
+      case '--release-pair': {
+        const value = next()
+        if (options.releasePair || !value || !value.startsWith('/')) throw new UsageError('--release-pair requires one absolute binding path')
+        options.releasePair = value
+        break
+      }
+      case '--pair-results': {
+        const value = next()
+        if (options.pairResultsDir || !value || !value.startsWith('/')) throw new UsageError('--pair-results requires one absolute path')
+        options.pairResultsDir = value
+        break
+      }
       default:
         throw new UsageError(`unknown argument ${argumentRef(arg, at)}`)
     }
@@ -232,5 +247,8 @@ export function parseArgs(argv: readonly string[]): RunOptions {
         `${options.stage !== null ? '--stage' : '--provision-only'} builds no image, so they do not combine`,
     )
   }
+  if (options.releasePair && (options.command !== 'run' || options.dryRun || options.provisionOnly || options.stage
+    || options.only.length || options.keepContainer || options.clean || options.agentDirectorBinary)) throw new UsageError('--release-pair requires the complete real retained-evidence profile')
+  if (options.pairResultsDir && !options.releasePair) throw new UsageError('--pair-results requires --release-pair')
   return options
 }

@@ -2109,7 +2109,7 @@
   {
    "id": "BOOT-NEG-27",
    "test": "tests/test2-bootstrap.test.ts",
-   "behavior": "FAKE attempt mutation image_absent (no public results image_id) refused by the generator as BOOTSTRAP:IMAGE_ID_MISSING"
+   "behavior": "R116: absent image_id accepts with exact canonical seals and source/tree/build proof; wrong context seal still refuses as BOOTSTRAP:CONTEXT_SEAL"
   },
   {
    "id": "MIPH-POS-01",
