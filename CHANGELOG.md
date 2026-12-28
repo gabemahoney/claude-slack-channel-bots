@@ -6,6 +6,10 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ## Unreleased
 
+---
+
+## 0.20.1 (2026-12-28)
+
 - Fresh and reuse Codex launches now preapprove all six CSCB Slack tools: `reply`, `react`, `edit_message`, `fetch_messages`, `download_attachment` and `set_channel_delivery`. Server access checks remain in force. Claude's explicit launch grant remains reply-only; resumed conversations keep their saved permissions. See [Codex permissions](docs/bots.md#running-a-codex-persona).
 
 - The maintained [downgrade procedure](docs/migration.md#downgrading-to-an-earlier-release) now selects AD 0.22.0's rollback instructions, including its versioned-install and stopped-writer restore paths.
