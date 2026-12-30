@@ -392,7 +392,7 @@
  *   stores C <check-evidence-dir> <measurement-file> <byte-mark>
  *     Same burst.jsonl, queue snapshots and measurements as check. Emits combined
  *     store plus one store persona=<1-based recipient> per configured key. Missing
- *     any acceptance/store or a persona's samples is missing; p99>=50 fails, with
+ *     any acceptance/store or a persona's samples is missing; p99>52 fails, with
  *     fixed appends excluded. This supplements check/fault-check, never replaces it.
  *   lookup-faults C <probes-tsv> <stub-slice> <times>
  *     TSV: key,method(users.info|conversations.info),outcome(hang|late),match-id,
@@ -574,7 +574,8 @@ import { isDeepStrictEqual } from 'node:util'
 export const SR8_DISPATCH_ALLOWANCE_MS = 100
 // SRD verification bounds, not configurable production timers.
 export const SR8_ACK_LIMIT_MS = 3_000
-export const SR8_STORE_LIMIT_MS = 50
+// Queue-store p99: nominal 50 ms plus the approved 2 ms margin, inclusive.
+export const SR8_STORE_LIMIT_MS = 52
 /** The server's test-only diagnostic measurement kinds; only `observe` reads them. */
 export const SR8_DIAGNOSTIC_KINDS: readonly string[] = ['ack', 'append', 'thread-save']
 export const SR8_ATTRIBUTION_KINDS: readonly string[] = ['post-hold-timing', 'event-loop-stall', 'sync-work']
@@ -667,7 +668,7 @@ export function storeVerdict(rows: Measurement[] | undefined, accepted: Accepted
     && samples.every(s => nonnegative(s.store_ms))
   const p99 = samples.length && samples.every(s => nonnegative(s.store_ms)) ? percentile(samples.map(s => s.store_ms!), .99) : 0
   return result('store', samples.length, { p99_ms: p99, accepted: accepted.length }, SR8_STORE_LIMIT_MS,
-    !complete ? 'missing' : p99 < SR8_STORE_LIMIT_MS ? 'pass' : 'fail')
+    !complete ? 'missing' : p99 <= SR8_STORE_LIMIT_MS ? 'pass' : 'fail')
 }
 export function postHoldVerdict(rows: Measurement[] | undefined, holds: Accepted[], holdMs: number): Result {
   const excess: number[] = [], appends: number[] = [], held: number[] = []

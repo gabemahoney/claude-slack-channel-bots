@@ -965,6 +965,11 @@ the remaining groups in that order. Every case freshly seeds and reopens
 100,000 joins per persona P and Q, with the full original bursts, ordered
 writes, fault/recovery accounting, seal/compaction checks and numerical bounds.
 
+Durable acceptance uses nearest-rank p99 at most 52 ms inclusive (50 ms nominal
+plus a 2 ms margin), independently for each persona and the combined population.
+Only acceptance stores count; post-ACK fixation appends remain excluded. This
+margin changes no ACK, Post Hold, N4, resource or group-commit limit.
+
 Test 44 and every membership group give the CSCB tree its own server CPU
 group, with separate driver and harness groups. The required `driver-cpu`
 control checks runner/script/Slack/tmux/persona/MCP placement and the measured

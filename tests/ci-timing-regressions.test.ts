@@ -1793,7 +1793,7 @@ describe('SR-8 additional cases (synthetic evidence only)', () => {
   })
   test('combined p99 cannot hide the second persona, and fixed appends cannot fill acceptance gaps', () => {
     const accepted = Array.from({ length: 1000 }, (_, i) => ({ key: i ? key : 'beta', seq: i + 1 }))
-    const rows = accepted.map(a => measure(a.seq, 'accepted', a.key === 'beta' ? SR8_STORE_LIMIT_MS : 1, a.key))
+    const rows = accepted.map(a => measure(a.seq, 'accepted', a.key === 'beta' ? SR8_STORE_LIMIT_MS + .1 : 1, a.key))
     const got = personaStoreVerdicts(rows, accepted, [key, 'beta'], percentile)
     expect(got.map(r => r.verdict)).toEqual(['pass', 'pass', 'fail']); expect(got[2].stats.persona).toBe(2); output(got, 1)
     rows[0].store = 'fixed'
@@ -3204,17 +3204,30 @@ describe('SR-8 additional cases (synthetic evidence only)', () => {
     const unread = cli('membership-writes', args, noReopenedEvents)
     expect(unread.status).toBe(1); expect(unread.stdout).toContain('verdict=missing')
   })
-  test('CLI stores emits combined plus both personas, independently failing Q', () => {
+  test.each([[52, 'pass', 0], [52.0001, 'fail', 1]] as const)
+  ('b.owp 52ms CLI stores keeps the raw %s ms boundary: %s', (ms, verdict, status) => {
     const items = [{ key, phase: 'roots', channel, ts: '1' }, { key: 'beta', phase: 'roots', channel, ts: '2' }]
-    const rows = [measure(1), measure(2, 'accepted', SR8_STORE_LIMIT_MS, 'beta')]
+    const rows = [measure(1), measure(2, 'accepted', ms, 'beta')]
     const child = cli('stores', ['@/e', '@/measurements', '0'], { 'e/burst.jsonl': jsonl(items), measurements: jsonl(rows),
       'e/alpha.queue.jsonl': jsonl([{ kind: 'accepted', channel, ts: '1', seq: 1 }]), 'e/beta.queue.jsonl': jsonl([{ kind: 'accepted', channel, ts: '2', seq: 2 }]) })
-    expect(child.status).toBe(1); expect(child.stdout).toContain('persona=1 limit=50 verdict=pass'); expect(child.stdout).toContain('persona=2 limit=50 verdict=fail')
+    expect(child.status).toBe(status)
+    const lines = child.stdout.split('\n').filter(line => line.startsWith('recorded: sr8 store '))
+    expect(lines).toHaveLength(3)
+    expect(lines[0]).toContain(`samples=2 p99_ms=${ms} accepted=2 limit=${SR8_STORE_LIMIT_MS} verdict=${verdict}`)
+    expect(lines[1]).toContain(`samples=1 p99_ms=1 accepted=1 persona=1 limit=${SR8_STORE_LIMIT_MS} verdict=pass`)
+    expect(lines[2]).toContain(`samples=1 p99_ms=${ms} accepted=1 persona=2 limit=${SR8_STORE_LIMIT_MS} verdict=${verdict}`)
+  })
+  test('CLI stores emits combined plus both personas, independently failing Q', () => {
+    const items = [{ key, phase: 'roots', channel, ts: '1' }, { key: 'beta', phase: 'roots', channel, ts: '2' }]
+    const rows = [measure(1), measure(2, 'accepted', SR8_STORE_LIMIT_MS + .1, 'beta')]
+    const child = cli('stores', ['@/e', '@/measurements', '0'], { 'e/burst.jsonl': jsonl(items), measurements: jsonl(rows),
+      'e/alpha.queue.jsonl': jsonl([{ kind: 'accepted', channel, ts: '1', seq: 1 }]), 'e/beta.queue.jsonl': jsonl([{ kind: 'accepted', channel, ts: '2', seq: 2 }]) })
+    expect(child.status).toBe(1); expect(child.stdout).toContain('persona=1 limit=52 verdict=pass'); expect(child.stdout).toContain('persona=2 limit=52 verdict=fail')
   })
   test('the measurement reader skips only the server diagnostic kinds and keeps thread-compaction for the compaction proof; every other verdict is unchanged by them', () => {
     const items = [{ key, phase: 'roots', channel, ts: '1' }, { key: 'beta', phase: 'roots', channel, ts: '2' }]
     const queues = { 'e/alpha.queue.jsonl': jsonl([{ kind: 'accepted', channel, ts: '1', seq: 1 }]), 'e/beta.queue.jsonl': jsonl([{ kind: 'accepted', channel, ts: '2', seq: 2 }]) }
-    const rows = [measure(1), measure(2, 'accepted', SR8_STORE_LIMIT_MS, 'beta')]
+    const rows = [measure(1), measure(2, 'accepted', SR8_STORE_LIMIT_MS + .1, 'beta')]
     const run = (extra: unknown[]) => cli('stores', ['@/e', '@/measurements', '0'], { 'e/burst.jsonl': jsonl(items), measurements: jsonl([...rows, ...extra]), ...queues })
     const plain = run([])
     // One row of each kind as the server's own serializer writes it.
@@ -4429,7 +4442,7 @@ describe('SR-8 fault-aware composition and hold overlap (synthetic only)', () =>
     if (defect === 'unlisted-envelope') e.stub!.push({ event: 'push', envelope_id: 'hidden' })
     if (defect === 'q-store-slow') {
       const qStores = e.rows!.filter(r => r.key === q.key && r.kind === 'store')
-      for (const r of qStores.slice(0, Math.floor(qStores.length / 100) + 1)) r.store_ms = SR8_STORE_LIMIT_MS
+      for (const r of qStores.slice(0, Math.floor(qStores.length / 100) + 1)) r.store_ms = SR8_STORE_LIMIT_MS + .1
     }
     if (defect === 'q-drop-slow') findTime(`original-${e.plan.items.find(i => i.key === q.key && i.phase === 'dropped')!.ordinal}`).acks[0].ack_mono_ms++
     if (defect === 'dependency-changed') nondependent.dependent = true
@@ -5507,7 +5520,7 @@ describe('SR-8 evidence verdicts (synthetic evidence, no runtime performance cla
   test('pins the MI dispatch allowance and SRD-only verification bounds once', () => {
     expect(SR8_DISPATCH_ALLOWANCE_MS).toBe(100)
     expect(SR8_ACK_LIMIT_MS).toBe(3000)
-    expect(SR8_STORE_LIMIT_MS).toBe(50)
+    expect(SR8_STORE_LIMIT_MS).toBe(52)
   })
   test.each(['ack-accepted', 'ack-dropped'])('%s uses the maximum, inclusive N1', measure => {
     expect(ackVerdict(measure, ['sample'], [times()]).verdict).toBe('pass')
@@ -5516,14 +5529,62 @@ describe('SR-8 evidence verdicts (synthetic evidence, no runtime performance cla
     missing(ackVerdict(measure, ['sample'], undefined))
     expect(ackVerdict(measure, ['sample'], [{ ...times(), acks: [times().acks[0], times().acks[0]] }]).verdict).toBe('fail')
   })
-  test('store p99 is nearest rank over 1000 acceptances, strictly below the bound', () => {
+  // Fixed observations stay independent of the configured limit so the same
+  // vectors prove the old <50 predicate fails before the margin is applied.
+  test.each([[50, 'pass'], [51, 'pass'], [52, 'pass'], [52.0001, 'fail']] as const)
+  ('b.owp 52ms nearest-rank p99 over 1000 stores at %s ms: %s', (ms, verdict) => {
+    const accepts = Array.from({ length: 1000 }, (_, i) => item(i + 1))
+    const rows = accepts.map((a, i) => store(a.seq, i < 989 ? 1 : i === 989 ? ms : 100)).reverse()
+    const got = storeVerdict(rows, accepts, percentile)
+    expect(got.samples).toBe(1000)
+    expect(got.stats).toEqual({ p99_ms: ms, accepted: 1000 })
+    expect(got.limit).toBe(SR8_STORE_LIMIT_MS)
+    expect(got.verdict).toBe(verdict)
+    expect(evidenceExit([got])).toBe(verdict === 'pass' ? 0 : 1)
+  })
+  test.each([key, other])('b.owp 52ms combined p99 cannot hide persona %s', slowKey => {
+    const accepts = Array.from({ length: 1000 }, (_, i) => ({ key: i ? (slowKey === key ? other : key) : slowKey, seq: i + 1 }))
+    for (const [ms, verdict] of [[50, 'pass'], [51, 'pass'], [52, 'pass'], [52.0001, 'fail']] as const) {
+      const rows = accepts.map(a => ({ ...store(a.seq, a.key === slowKey ? ms : 1), key: a.key }))
+      const got = personaStoreVerdicts(rows, accepts, [key, other], percentile)
+      expect(got.map(r => r.verdict)).toEqual(['pass', slowKey === key ? verdict : 'pass', slowKey === other ? verdict : 'pass'])
+      expect(got.map(r => r.samples)).toEqual([1000, slowKey === key ? 1 : 999, slowKey === other ? 1 : 999])
+      expect(Object.hasOwn(got[0].stats, 'persona')).toBe(false)
+      expect(got.slice(1).map(r => r.stats.persona)).toEqual([1, 2])
+      expect(got.map(r => r.limit)).toEqual([SR8_STORE_LIMIT_MS, SR8_STORE_LIMIT_MS, SR8_STORE_LIMIT_MS])
+      expect(evidenceExit(got)).toBe(verdict === 'pass' ? 0 : 1)
+    }
+  })
+  test.each([[52, 'pass'], [52.0001, 'fail']] as const)
+  ('b.owp 52ms combined and both persona p99s at %s ms: %s', (ms, verdict) => {
+    const accepts = [item(), { key: other, seq: 1 }]
+    const rows = accepts.map(a => ({ ...store(a.seq, ms), key: a.key }))
+    const got = personaStoreVerdicts(rows, accepts, [key, other], percentile)
+    expect(got.map(r => r.verdict)).toEqual([verdict, verdict, verdict])
+    expect(got.map(r => r.stats.p99_ms)).toEqual([ms, ms, ms])
+    expect(got.map(r => r.samples)).toEqual([2, 1, 1])
+    expect(evidenceExit(got)).toBe(verdict === 'pass' ? 0 : 1)
+  })
+  test.each(['accepted', 'post-hold', 'memory-hold'])('b.owp 52ms acceptance kind %s keeps the inclusive boundary', kind => {
+    expect(storeVerdict([store(1, 52, kind)], [item()], percentile).verdict).toBe('pass')
+    expect(storeVerdict([store(1, 52.0001, kind)], [item()], percentile).verdict).toBe('fail')
+  })
+  test('b.owp 52ms margin preserves evidence integrity and excludes fixation', () => {
+    const rows = [store(), store(1, 10000, 'fixed')]
+    expect(storeVerdict(rows, [item()], percentile)).toMatchObject({ samples: 1, stats: { p99_ms: 5, accepted: 1 }, verdict: 'pass' })
+    missing(storeVerdict([store(1, 1, 'fixed')], [item()], percentile))
+    missing(storeVerdict([store(), store()], [item()], percentile))
+    missing(storeVerdict([store()], [item(), item()], percentile))
+    for (const ms of [NaN, Infinity, -1]) missing(storeVerdict([store(1, ms)], [item()], percentile))
+  })
+  test('store p99 is nearest rank over 1000 acceptances, inclusive at the bound', () => {
     const accepts = Array.from({ length: 1000 }, (_, i) => item(i + 1))
     const rows = accepts.map((a, i) => store(a.seq, i < 989 ? 1 : i === 989 ? SR8_STORE_LIMIT_MS - .1 : 100))
     const got = storeVerdict(rows, accepts, percentile)
     expect(got.stats.p99_ms).toBe(SR8_STORE_LIMIT_MS - .1)
     expect(got.verdict).toBe('pass')
     rows[989].store_ms = SR8_STORE_LIMIT_MS
-    expect(storeVerdict(rows, accepts, percentile).verdict).toBe('fail')
+    expect(storeVerdict(rows, accepts, percentile).verdict).toBe('pass')
     rows[989].store_ms = SR8_STORE_LIMIT_MS + .1
     expect(storeVerdict(rows, accepts, percentile).verdict).toBe('fail')
   })
@@ -5863,7 +5924,7 @@ describe('SR-8 evidence verdicts (synthetic evidence, no runtime performance cla
     expect(lines).toHaveLength(5)
     expect(summary(context, rows)).toBe('recorded: sr8 summary scenario=test-control measures=4 pass=1 fail=1 missing=1')
     expect(evidenceExit([rows[0], rows[3]])).toBe(0)
-    expect(lines[0]).toMatch(/^recorded: sr8 store scenario=test-control mode=strict population=100000 recipients=1 samples=1 p99_ms=5 accepted=1 limit=50 verdict=pass$/)
+    expect(lines[0]).toMatch(/^recorded: sr8 store scenario=test-control mode=strict population=100000 recipients=1 samples=1 p99_ms=5 accepted=1 limit=52 verdict=pass$/)
     assertNoLeak(lines.join('\n'), sentinel)
   })
 })

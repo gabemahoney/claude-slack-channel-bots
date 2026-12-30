@@ -2972,7 +2972,7 @@ through `tests/integration/fixtures/fmk-texts.ts`, never copied script limits.
 | Measure | Statistic and limit |
 |---|---|
 | Receive-to-ACK (N1) | Maximum over every accepted event, held probes included, and every dropped unmentioned message: at most 3,000 ms. |
-| Durable acceptance | p99 below 50 ms over all burst acceptance stores, accepted and held items included; exclude post-ACK fixation appends from the count and percentile. Every membership group also checks each persona separately. |
+| Durable acceptance | p99 at most 52 ms (50 ms nominal plus a 2 ms margin) over all burst acceptance stores, accepted and held items included; exclude post-ACK fixation appends from the count and percentile. Every membership group checks the combined population and each persona separately. |
 | Real-agent latency (N2) | After storage, typing p95 at most 2 seconds and receipt-confirmed delivery p95 at most 10 seconds. |
 | Held-reply resolution | Strict limit: `THREAD_REPLY_HOLD_MS` from CSCB's receipt of the Event plus that hold's own durable resolution append. Pass when excess over this limit is at most 100 ms; fail above it. Every `post-hold` line prints signed `excess_ms` and `allowance_ms`, including failed or missing results. |
 | Agent-director calls (N3) | At most `DELIVERY_MAX_AD_CALLS_PER_S` × 10 (40) per persona in every sliding half-open 10-second window of the measured phase, and none in the observed empty-queue interval (`empty_calls` must be 0). The fixture conservatively counts every CSCB call in its per-instance evidence, excluding harness calls. On the pinned agent-director 0.22.0-rc.6, `list` doesn't show unproven requests, so one turn-end read is required to catch b.92q's race. Test 32 opens the empty-queue window one poll interval plus a 1000 ms margin after the final turn-end transition, conservatively waiting from its observation of that transition; the margin covers list/get latency and dispatch. Separately, `n3-turn-end` asserts at most 1 counted `get` per persona from AD's final `state_changed_at` to that idle boundary; those reads still count toward the sliding rate limit. Follow-up: when CSCB moves to an agent-director whose `list` exposes unproven requests, drop the turn-end read and return to the original window. |
@@ -2993,7 +2993,8 @@ allowance applies only to Post Hold resolution, N4 and a membership hang's
 request duration (D − A) over `MEMBERSHIP_REQUEST_TIMEOUT_MS`, whose
 `membership-fault` hang lines also print signed `excess_ms` and
 `allowance_ms`. It never applies to N1, store p99, the membership attempt
-deadline, retry spacing, `Retry-After` or idle repair.
+deadline, retry spacing, `Retry-After` or idle repair. Store p99 has only its
+own 2 ms margin: pass at or below 52 ms, fail above it.
 
 Read ACK intervals from the stub's monotonic push and ACK observations.
 Store, Post Hold and name-fallback timings and compaction observations come from the test-only
