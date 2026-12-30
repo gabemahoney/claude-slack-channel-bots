@@ -3050,8 +3050,9 @@ Work markers cover runs over
 20 ms in Thread Memory judge, digest and save selection,
 queue compaction selection/stringify/rebuild, and measurement serialization.
 `queue-compact-selection` and `queue-compact-stringify` measure each
-uninterrupted preparation slice; `queue-compact-rebuild` remains one
-synchronous step after the durable rewrite. A full hold-list build is charged
+uninterrupted preparation slice; `queue-compact-rebuild` measures each
+uninterrupted private index-construction slice before the durable rewrite;
+publication after the rewrite is one constant-time step. A full hold-list build is charged
 to selection's work budget but stays indivisible, as does each native
 `JSON.stringify`; slice counts establish no hard duration bound.
 Fine markers cover Thread Memory activation replay (intents, joins, judge,
@@ -4626,7 +4627,7 @@ Import each numerical bound from `src/`; only its pin case types the number besi
 | Queue stores per group, effect-bearing stores included: one journal write and one file fsync, plus a directory fsync only while the journal entry may not be durable after creation, rename replacement or this run’s first opening, until a newer-started directory fsync succeeds | | `QUEUE_GROUP_COMMIT_MAX` (8, `src/delivery-queue.ts`) | tests/delivery-queue.test.ts, tests/persona-routing.test.ts, tests/server-startup-wiring.test.ts |
 | Thread Memory and queue temp-image bytes per async piece, completing short-write retries before yielding between pieces | | `THREAD_MEMORY_REWRITE_CHUNK_BYTES` (256 KiB, `src/delivery-constants.ts`) | tests/thread-memory.test.ts, tests/delivery-queue.test.ts, tests/durable-journal.test.ts |
 | Bounded rewrites: at most one assembly backing store per rewrite, reused only after each write and its short-write retries complete; contained pieces borrow views | | count rule; `THREAD_MEMORY_REWRITE_CHUNK_BYTES` caps backing bytes | tests/durable-journal.test.ts, warm cached-chunk allocation, held short writes, failure and independent-persona controls; legacy omitted/above-cap concat compatibility |
-| Queue compaction preparation work per cooperative slice: selection walks/ordering and serialization records; a full hold-list build consumes budget as one indivisible operation | | `QUEUE_COMPACTION_WORK_SLICE` (`src/delivery-constants.ts`) | tests/delivery-queue.test.ts, per-slice visit/key/record counts; tests/delivery-queue-retention-cost.test.ts, charged-build yield |
+| Queue compaction preparation work per cooperative slice: selection walks/ordering, serialization records and private index-construction records/items; a full hold-list build and one item's summary consume budget as indivisible operations | | `QUEUE_COMPACTION_WORK_SLICE` (`src/delivery-constants.ts`) | tests/delivery-queue.test.ts, per-slice visit/key/record counts; tests/delivery-queue-retention-cost.test.ts, charged-build yield; tests/delivery-queue.test.ts cooperative compaction index rebuild, per-slice item inserts and no insert after the rewrite starts |
 | Queue serialization encode-input UTF-16 units per fragment; encoded output chunks stay within the rewrite byte bound | | `QUEUE_COMPACTION_ENCODE_CHARS`, `THREAD_MEMORY_REWRITE_CHUNK_BYTES` (`src/delivery-constants.ts`) | tests/delivery-queue.test.ts, fragment counts, UTF-8/surrogate boundaries, frozen byte goldens and cancellation during encoding |
 | Queue compaction held-stamp lookup: one build while the queue identity, hold revision and Thread Memory identity proof holds; refresh after invalidation or every yield without a proof | | count rule | tests/delivery-queue-retention-cost.test.ts, unchanged-pass build count, retention changes, conservative adapters and live saved-join/authority reads |
 | Queue rewrites: one final temp-file fsync after all pieces, then rename and directory fsync; no periodic file fsync | | `rewritePeriodicFsync: false` (`src/delivery-queue.ts`) | tests/delivery-queue.test.ts, tests/durable-journal.test.ts |

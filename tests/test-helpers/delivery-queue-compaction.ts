@@ -53,7 +53,7 @@ export function largeCompactionRecords(): QueueRecord[] {
 const nativeImmediate = globalThis.setImmediate
 export const compactionTurn = () => new Promise<void>(resolve => nativeImmediate(resolve))
 /** Maximum probe-held preparation continuations released by one pump.
- * Current fixtures need at most 919 releases, unchanged by extra native turns;
+ * Current fixtures need at most 1000 releases, unchanged by extra native turns;
  * 4096 is the next power of two above four times that measured maximum.
  * Native I/O waits never consume this deterministic work budget. */
 export const COMPACTION_PUMP_LIMIT = 4096

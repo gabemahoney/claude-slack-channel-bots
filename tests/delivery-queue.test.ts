@@ -21,7 +21,7 @@ import { makeThreadMemoryHarness, THREAD_CHANNELS, THREAD_ROOTS, THREAD_STAMP, T
 import { recoverQueuedJoins } from '../src/thread-join-recovery.ts'
 import { createMemoryHoldResolver } from '../src/memory-holds.ts'
 import { createDeliveryQueue as createMainDeliveryQueue, isQueueRecord as isMainQueueRecord } from './fixtures/main-delivery-queue/delivery-queue.ts'
-import { createQueueItemReader, watchQueueItems } from '../src/delivery-queue.ts'
+import { createQueueItemReader, watchQueueItems, type QueueItem } from '../src/delivery-queue.ts'
 import { COMPACTION_JOIN, COMPACTION_TIME, compactionControlRecords, compactionProbe, compactionSlack, compactionWorkCounter, largeCompactionRecords, pumpCompactionPreparation } from './test-helpers/delivery-queue-compaction.ts'
 import * as compactionHelpers from './test-helpers/delivery-queue-compaction.ts'
 import compactionGolden from './fixtures/delivery-queue-compaction-golden.json'
@@ -5090,5 +5090,226 @@ describe('b.wp5 queue compaction preparation', () => {
       expect(io.paths.size).toBe(0)
       expect(fs.readdirSync(join(dir, 'queue')).some(name => name.endsWith('.tmp'))).toBe(false)
     } finally { unwatch?.(); gate.release(); probe.restore(); await work; await raced }
+  })
+
+  describe('cooperative compaction index rebuild', () => {
+    const compactionMarkers = new Set(['queue-compact-selection', 'queue-compact-stringify', 'queue-compact-rebuild'])
+    /** The compaction marker that ended the latest compaction slice; journal markers are ignored. */
+    function compactionPhase() {
+      const end = attribution.testSyncWorkEnd, trace = { phase: '' }
+      const spy = spyOn(attribution, 'testSyncWorkEnd').mockImplementation((...args) => {
+        if (compactionMarkers.has(args[1])) trace.phase = args[1]
+        return end(...args)
+      })
+      return { trace, restore: () => spy.mockRestore() }
+    }
+
+    test('a peer acceptance started at an index-rebuild yield is durable before alpha rewrites, while alpha readers keep the old indexes', async () => {
+      const probe = compactionProbe(), markers = compactionPhase()
+      // Real scratch-file sync, with deterministic microtask callback delivery:
+      // the discriminator is scheduling order, never kernel latency or elapsed ms.
+      const io = durableIo({ base: { ...fs, fsync(fd: number, cb: (error: NodeJS.ErrnoException | null) => void) {
+        try { fs.fsyncSync(fd); queueMicrotask(() => cb(null)) } catch (error) { queueMicrotask(() => cb(error as NodeJS.ErrnoException)) }
+      } } as typeof fs })
+      let peer: ReturnType<DeliveryQueue['accept']> | undefined, work: Promise<void> | undefined, peerDoneAtRewrite = false
+      const atPeerDone: Array<{ phase: string; writing: boolean; reset: boolean; changed: number; sameItem: boolean; count: number }> = []
+      try {
+        const q = await loadFixture(largeCompactionRecords(), { fs: io.fs })
+        const before = q.items('alpha'), reader = createQueueItemReader(q, 'alpha'); reader()
+        const state = { done: false }
+        markers.trace.phase = ''
+        probe.arm(() => { peerDoneAtRewrite = atPeerDone.length > 0 })
+        work = finish(probe.run(() => q.compact('alpha')), state)
+        await pumpPreparation(probe, work, () => state.done, async () => {
+          if (!peer && markers.trace.phase === 'queue-compact-rebuild') {
+            peer = probe.outside(() => q.accept('beta', injectedInput({ text: 'independent peer' })).then(result => {
+              const change = reader()
+              atPeerDone.push({ phase: markers.trace.phase, writing: probe.writing, reset: change.reset, changed: change.items.length,
+                sameItem: q.item('alpha', 1) === before[0], count: q.items('alpha').length })
+              return result
+            }))
+          }
+          // A fixed microtask allowance lets the independent append finish while
+          // alpha is paused at its own yield, without giving alpha extra work.
+          for (let i = 0; i < 64; i++) await Promise.resolve()
+        })
+        expect(state).not.toHaveProperty('error')
+        expect(peer).toBeDefined()
+        expect(await peer).toMatchObject({ status: 'accepted', seq: 1 })
+        expect(atPeerDone).toEqual([{ phase: 'queue-compact-rebuild', writing: false, reset: false, changed: 0, sameItem: true, count: before.length }])
+        expect(peerDoneAtRewrite).toBe(true)
+        expect(probe.images).toHaveLength(1)
+        expect(q.items('alpha')).toHaveLength(4096)
+        expect(reader().reset).toBe(true)
+      } finally { markers.restore(); probe.restore(); await work; await peer; await io.idle() }
+    })
+
+    test('index construction runs in bounded slices before the rewrite, and publication inserts no item after it', async () => {
+      const probe = compactionProbe()
+      const start = attribution.testSyncWorkStart, end = attribution.testSyncWorkEnd, set = Map.prototype.set
+      let inserts = 0, afterRewrite = 0, notifications = 0, work: Promise<void> | undefined, unwatch: (() => void) | undefined
+      const slices: Array<{ inserts: number; writing: boolean }> = [], published: number[][] = []
+      const spies: Array<{ mockRestore(): void }> = []
+      // An item index entry: a QueueItem keyed by its own sequence (snapshot clones are not).
+      const indexEntry = (key: unknown, value: unknown) => typeof key === 'number' && typeof value === 'object' && value !== null &&
+        'accepted' in value && 'records' in value && 'nextAttempt' in value && (value as QueueItem).accepted.seq === key
+      try {
+        const q = await loadFixture(largeCompactionRecords())
+        const reader = createQueueItemReader(q, 'alpha'); reader()
+        unwatch = watchQueueItems(q, 'alpha', () => { notifications++; published.push(q.items('alpha').map(item => item.accepted.seq)) })
+        spies.push(
+          spyOn(attribution, 'testSyncWorkStart').mockImplementation((...args) => { inserts = 0; return start(...args) }),
+          spyOn(attribution, 'testSyncWorkEnd').mockImplementation((...args) => {
+            if (args[1] === 'queue-compact-rebuild') slices.push({ inserts, writing: probe.writing })
+            return end(...args)
+          }),
+          spyOn(Map.prototype, 'set').mockImplementation(function<K, V>(this: Map<K, V>, key: K, value: V) {
+            if (indexEntry(key, value)) { inserts++; if (probe.writing) afterRewrite++ }
+            return set.call(this, key, value) as Map<K, V>
+          }),
+        )
+        const state = { done: false }
+        probe.arm(); work = finish(probe.run(() => q.compact('alpha')), state)
+        await pumpPreparation(probe, work, () => state.done)
+        for (const spy of spies.splice(0)) spy.mockRestore()
+        await Promise.resolve()
+        expect(state).not.toHaveProperty('error')
+        expect(probe.images).toHaveLength(1)
+        expect(slices.length).toBeGreaterThan(1)
+        expect(slices.filter(slice => slice.writing)).toEqual([])
+        expect(Math.max(...slices.map(slice => slice.inserts))).toBeLessThanOrEqual(QUEUE_COMPACTION_WORK_SLICE)
+        expect(afterRewrite).toBe(0)
+        const items = q.items('alpha')
+        expect(items).toHaveLength(4096)
+        expect(reader()).toEqual({ reset: true, items })
+        expect(notifications).toBe(1)
+        expect(published).toEqual([items.map(item => item.accepted.seq)])
+      } finally { for (const spy of spies) spy.mockRestore(); unwatch?.(); probe.restore(); await work }
+    })
+
+    test('a caller ending at an index-rebuild yield writes nothing and publishes nothing', async () => {
+      const probe = compactionProbe(), markers = compactionPhase()
+      let alive = true, cancelledDuringRebuild = false, notifications = 0
+      let work: Promise<void> | undefined, unwatch: (() => void) | undefined
+      try {
+        const q = await loadFixture(largeCompactionRecords())
+        const bytes = fs.readFileSync(queuePath(dir)), before = q.items('alpha')
+        const reader = createQueueItemReader(q, 'alpha'); reader()
+        unwatch = watchQueueItems(q, 'alpha', () => { notifications++ })
+        const state = { done: false }
+        markers.trace.phase = ''; probe.arm(); work = finish(probe.run(() => q.compact('alpha', () => alive)), state)
+        await pumpPreparation(probe, work, () => state.done, () => {
+          if (markers.trace.phase === 'queue-compact-rebuild') { alive = false; cancelledDuringRebuild = true }
+        })
+        await Promise.resolve()
+        expect(state).not.toHaveProperty('error')
+        expect(cancelledDuringRebuild).toBe(true)
+        expect(probe.images).toEqual([])
+        expect(fs.readFileSync(queuePath(dir))).toEqual(bytes)
+        expect(q.items('alpha')).toEqual(before)
+        expect(q.item('alpha', 1)).toBe(before[0])
+        expect(reader()).toEqual({ reset: false, items: [] })
+        expect(notifications).toBe(0)
+      } finally { markers.restore(); unwatch?.(); probe.restore(); await work }
+    })
+
+    test('a compaction that leaves no items resets the reader without notifying item watchers', async () => {
+      const q = await loadFixture([])
+      for (const text of ['first', 'second']) {
+        const { seq } = await q.accept('alpha', injectedInput({ text })) as { seq: number }
+        await q.append('alpha', fixedRecord(seq))
+        await q.append('alpha', deliveredRecord(seq))
+      }
+      expect(q.items('alpha').filter(isOpenItem)).toEqual([])
+      expect(q.items('alpha')).toHaveLength(2)
+      const reader = createQueueItemReader(q, 'alpha'); reader()
+      await compactionHelpers.compactionTurn() // Let the appends' own notification run before subscribing.
+      let notifications = 0
+      const unwatch = watchQueueItems(q, 'alpha', () => { notifications++ })
+      try {
+        await q.compact('alpha')
+        await Promise.resolve()
+        expect(q.items('alpha')).toEqual([])
+        expect(reader()).toEqual({ reset: true, items: [] })
+        expect(notifications).toBe(0)
+      } finally { unwatch?.() }
+    })
+
+    test('compacted Slack and reaction keys are indexed in bounded slices before the rewrite, then answer lookups and dedupe', async () => {
+      const probe = compactionProbe()
+      const end = attribution.testSyncWorkEnd, set = Map.prototype.set
+      // Index-only key records span several work slices; only two full items remain.
+      const perKind = 4 * QUEUE_COMPACTION_WORK_SLICE, slackSeq = 2 * perKind + 1, reactionSeq = slackSeq + 1
+      const reactionAt = (seq: number) => reactionInput({ ts: `1700000002.${String(seq).padStart(6, '0')}` })
+      const records: QueueRecord[] = []
+      for (let i = 1; i <= perKind; i++) records.push(
+        { v: 1, kind: 'accepted', seq: i, compact: 'key', key: compactionSlack(i).key!, received_at: COMPACTION_TIME, delivered_at: COMPACTION_TIME },
+        { v: 1, kind: 'accepted', seq: perKind + i, compact: 'reaction-key', reaction_key: reactionAt(perKind + i).reaction_key, received_at: COMPACTION_TIME, closed_at: COMPACTION_TIME },
+      )
+      records.push(acceptedRecord(slackSeq, compactionSlack(slackSeq), COMPACTION_TIME), acceptedRecord(reactionSeq, reactionAt(reactionSeq), COMPACTION_TIME))
+      const expected = {
+        slack: Array.from({ length: perKind }, (_, i) => i + 1).concat(slackSeq),
+        reaction: Array.from({ length: perKind }, (_, i) => perKind + i + 1).concat(reactionSeq),
+      }
+      const seqOf = (result: ReturnType<DeliveryQueue['lookupSlackKey']>) => result && 'seq' in result ? result.seq : undefined
+      const lookups = (queue: DeliveryQueue) => ({
+        slack: expected.slack.map(seq => seqOf(queue.lookupSlackKey('alpha', compactionSlack(seq).key!))),
+        reaction: expected.reaction.map(seq => seqOf(queue.lookupReactionKey('alpha', reactionAt(seq).reaction_key))),
+      })
+      let slack = 0, reaction = 0, counted = { slack: 0, reaction: 0 }, afterRewrite = 0, work: Promise<void> | undefined
+      const slices: Array<{ slack: number; reaction: number; writing: boolean }> = []
+      const spies: Array<{ mockRestore(): void }> = []
+      // A key-index entry: an accepted record keyed by its encoded Slack or reaction key.
+      const keyEntry = (key: unknown, value: unknown) => typeof key === 'string' && typeof value === 'object' && value !== null && (value as QueueRecord).kind === 'accepted'
+      try {
+        const q = await loadFixture(records)
+        expect(lookups(q)).toEqual(expected)
+        spies.push(
+          // Each slice is the key inserts since the previous marker ended; nothing inserts between slices.
+          spyOn(attribution, 'testSyncWorkEnd').mockImplementation((...args) => {
+            if (args[1] === 'queue-compact-rebuild') slices.push({ slack: slack - counted.slack, reaction: reaction - counted.reaction, writing: probe.writing })
+            counted = { slack, reaction }
+            return end(...args)
+          }),
+          spyOn(Map.prototype, 'set').mockImplementation(function<K, V>(this: Map<K, V>, key: K, value: V) {
+            if (keyEntry(key, value)) {
+              if ('reaction_key' in (value as object)) reaction++; else slack++
+              if (probe.writing) afterRewrite++
+            }
+            return set.call(this, key, value) as Map<K, V>
+          }),
+        )
+        const state = { done: false }
+        probe.arm(); work = finish(probe.run(() => q.compact('alpha')), state)
+        await pumpPreparation(probe, work, () => state.done)
+        for (const spy of spies.splice(0)) spy.mockRestore()
+        expect(state).not.toHaveProperty('error')
+        expect(probe.images).toHaveLength(1)
+        expect(slices.filter(slice => slice.writing)).toEqual([])
+        expect(afterRewrite).toBe(0)
+        expect(Math.max(...slices.map(slice => slice.slack + slice.reaction))).toBeLessThanOrEqual(QUEUE_COMPACTION_WORK_SLICE)
+        expect(slices.filter(slice => slice.slack).length).toBeGreaterThan(1)
+        expect(slices.filter(slice => slice.reaction).length).toBeGreaterThan(1)
+        // Every key insert of this compaction fell inside a measured rebuild slice.
+        const total = { slack: expected.slack.length, reaction: expected.reaction.length }
+        expect({ slack, reaction }).toEqual(total)
+        expect(slices.reduce((sum, slice) => ({ slack: sum.slack + slice.slack, reaction: sum.reaction + slice.reaction }), { slack: 0, reaction: 0 })).toEqual(total)
+        expect(readQueue(dir).filter(record => record.kind === 'accepted' && 'compact' in record && record.compact !== 'allocation')).toHaveLength(2 * perKind)
+        expect(q.items('alpha').map(item => item.accepted.seq)).toEqual([slackSeq, reactionSeq])
+        expect(lookups(q)).toEqual(expected)
+        expect(q.lookupSlackKey('alpha', compactionSlack(slackSeq).key!)).toEqual({ status: 'duplicate', seq: slackSeq, item: q.item('alpha', slackSeq) })
+        expect(q.lookupSlackKey('alpha', compactionSlack(reactionSeq + 1).key!)).toBeUndefined()
+        expect(q.lookupReactionKey('alpha', reactionAt(1).reaction_key)).toBeUndefined()
+        const freshDir = join(dir, 'fresh-reopen')
+        fs.mkdirSync(join(freshDir, 'queue'), { recursive: true })
+        fs.copyFileSync(queuePath(dir), queuePath(freshDir))
+        const fresh = await makeQueue(freshDir, { now: () => COMPACTION_TIME }); queues.push(fresh)
+        expect(lookups(fresh)).toEqual(expected)
+        expect(fresh.items('alpha')).toEqual(q.items('alpha'))
+        expect(await q.accept('alpha', compactionSlack(1))).toEqual({ status: 'duplicate', seq: 1 })
+        expect(await q.accept('alpha', reactionAt(2 * perKind))).toEqual({ status: 'duplicate', seq: 2 * perKind })
+        expect(await q.accept('alpha', compactionSlack(reactionSeq + 1))).toMatchObject({ status: 'accepted', seq: reactionSeq + 1 })
+      } finally { for (const spy of spies) spy.mockRestore(); probe.restore(); await work }
+    })
   })
 })

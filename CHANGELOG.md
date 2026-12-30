@@ -6,6 +6,8 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ## Unreleased
 
+- Queue compaction now builds the replacement delivery-queue indexes in bounded slices before its durable rewrite and publishes them in one step after it succeeds. Another persona's inbound message is no longer held behind one long index rebuild (b.tki).
+
 ---
 
 ## 0.20.1 (2026-12-28)

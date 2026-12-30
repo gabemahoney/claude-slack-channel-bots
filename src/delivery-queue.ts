@@ -735,23 +735,50 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
     ensureReminder(j, item)
     j.openCount += Number(isOpenItem(item)) - Number(isOpenItem(previous))
   }
-  function rebuild(j: Journal): void {
+  /** The indexes are half-built between steps, so only a journal no reader
+   * can reach may be given a yielding budget; installIndexes publishes it. */
+  function* rebuildIndexes(j: Journal, budget: CompactionBudget): Generator<void, Journal> {
     j.holdVersion = ++holdVersion
     j.items = new Map(); j.itemChanges = {}; j.slackKeys = new Map(); j.reactionKeys = new Map(); j.reminders = new Map(); j.holds = new Map(); j.openCount = 0
-    j.submitted = j.records.filter((r): r is SubmittedRecord => r.kind === 'submitted')
+    j.submitted = []
     // Replay groups records once, rather than repeatedly copying a long
     // history of retypes for the same item.
     // Acceptances may follow their records in a recovered journal. Build the
     // item index first without sorting the journal: submitted order is custody.
-    for (const record of j.records) if (record.kind === 'accepted' || record.kind === 'reply-reminder') indexRecord(j, record)
-    for (const record of j.records) if (record.kind !== 'accepted' && record.kind !== 'reply-reminder') j.items.get(record.seq)?.records.push(record)
-    for (const [seq, previous] of j.items) {
+    for (const record of j.records) {
+      if (record.kind === 'submitted') j.submitted.push(record)
+      else if (record.kind === 'accepted' || record.kind === 'reply-reminder') indexRecord(j, record)
+      if (budget.due()) yield
+    }
+    for (const record of j.records) {
+      if (record.kind !== 'accepted' && record.kind !== 'reply-reminder') j.items.get(record.seq)?.records.push(record)
+      if (budget.due()) yield
+    }
+    for (const previous of j.items.values()) {
       const item = summarize(previous.accepted, previous.records)
       indexItem(j, item)
       indexHold(j, item)
       ensureReminder(j, item)
       j.openCount += Number(isOpenItem(item)) - Number(isOpenItem(previous))
+      // One item's summary stays indivisible, like any record operation.
+      if (budget.due(previous.records.length)) yield
     }
+    return j
+  }
+  /** Replay and queued-reaction adoption rebuild their journal in one step. */
+  function rebuild(j: Journal): void {
+    const steps = rebuildIndexes(j, { due: () => false })
+    while (!steps.next().done) { /* an unbounded budget never yields */ }
+  }
+  /** Constant-time publication: readers see either every old index or every new one. */
+  function installIndexes(j: Journal, built: Journal): void {
+    j.records = built.records; j.submitted = built.submitted
+    j.items = built.items; j.itemChanges = built.itemChanges
+    j.slackKeys = built.slackKeys; j.reactionKeys = built.reactionKeys
+    j.reminders = built.reminders; j.holds = built.holds; j.openCount = built.openCount
+    j.holdVersion = ++holdVersion
+    // Listeners stay on the live journal's publication; the private build had none.
+    if (j.items.size) notifyItemWatchers(j)
   }
   function materialize(j: Journal): QueueItem[] {
     return [...j.items.values()].sort((a, b) => a.accepted.seq - b.accepted.seq)
@@ -1107,7 +1134,7 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
       scope?.phase('queue-phase-selection')
       let threadJoinSaved = options.threadJoinSaved?.(key)
       let retentionCurrent = options.threadJoinSavedCurrent?.(key)
-      async function prepare<T>(steps: Generator<void, T>, marker: string): Promise<T | undefined> {
+      async function prepare<T>(steps: Generator<void, T>, marker: string, refreshRetention = true): Promise<T | undefined> {
         try {
           for (;;) {
             const start = testSyncWorkStart()
@@ -1119,7 +1146,7 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
             if (!current()) return undefined
             // Only a proof covering every cached input permits pass reuse.
             // Legacy adapters without a proof retain per-yield refresh.
-            if (retentionCurrent?.() !== true) {
+            if (refreshRetention && retentionCurrent?.() !== true) {
               threadJoinSaved = options.threadJoinSaved?.(key)
               retentionCurrent = options.threadJoinSavedCurrent?.(key)
             }
@@ -1132,12 +1159,16 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
       scope?.phase('queue-phase-stringify')
       const chunks = await prepare(encodeCompaction(retained), 'queue-compact-stringify')
       if (!current() || !chunks) return
+      // Readers keep the complete pre-compaction indexes until the durable
+      // rewrite. Index building consults no retention lookup, so it skips refresh.
+      scope?.phase('queue-phase-rebuild')
+      const replacement = emptyJournal()
+      replacement.records = retained
+      const built = await prepare(rebuildIndexes(replacement, compactionBudget()), 'queue-compact-rebuild', false)
+      if (!current() || !built) return
       scope?.phase('queue-phase-write')
       await rewriteChunks(pathFor(key), chunks, scope)
-      scope?.phase('queue-phase-rebuild')
-      j.records = retained
-      const rebuildStart = testSyncWorkStart()
-      try { rebuild(j) } finally { testSyncWorkEnd(rebuildStart, 'queue-compact-rebuild', key) }
+      installIndexes(j, built)
     } finally { scope?.stop() }
   }
   function lookupSlackKey(key: string, slack: SlackKey): QueueAcceptResult | undefined {
