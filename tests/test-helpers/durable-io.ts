@@ -6,8 +6,10 @@
  * `fsyncSync`/`renameSync`. `durableIo` intercepts both forms, so one fault,
  * record or hold covers whichever form the production code uses, and each
  * recorded step names its form. Rewrite metadata (stat/mkdir/chmod/open/close/
- * unlink) is intercepted in both forms through separate metadata hooks. Append
- * metadata remains blocking. Other calls go to `base` unchanged.
+ * unlink) is intercepted in both forms through separate metadata hooks, and the
+ * rewrite temp's callback `fchmod` through the same hooks; `fchmodSync`, which
+ * only appends use, goes to `base`. Append metadata remains blocking. Other
+ * calls go to `base` unchanged.
  *
  * A callback step whose `before` hook returns a promise is held until that
  * promise settles; a rejection fails the step without its syscall. Steps in
@@ -33,7 +35,7 @@ export interface DurableStep {
 }
 export const JOURNAL_METADATA_OPS = ['stat', 'mkdir', 'chmod', 'open', 'close', 'unlink'] as const
 export interface MetadataStep {
-  op: typeof JOURNAL_METADATA_OPS[number]; form: DurableStepForm; path: string
+  op: typeof JOURNAL_METADATA_OPS[number] | 'fchmod'; form: DurableStepForm; path: string
   fd?: number; flags?: fs.OpenMode; mode?: fs.Mode
 }
 export interface ByteWrite {
@@ -110,7 +112,7 @@ export function durableIo(options: DurableIoOptions = {}) {
     return inner ? Promise.race([own, inner.next()]) : own
   }
   const state: SeamState = { busy, next, held: () => held + (inner?.held() ?? 0) }
-  function metadataStep(op: MetadataStep['op'], form: DurableStepForm, args: unknown[]): MetadataStep {
+  function metadataStep(op: typeof JOURNAL_METADATA_OPS[number], form: DurableStepForm, args: unknown[]): MetadataStep {
     return { op, form, path: op === 'close' ? pathOf(args[0] as number) : String(args[0]),
       ...(op === 'close' ? { fd: args[0] as number } : {}),
       ...(op === 'open' ? { flags: args[1] as fs.OpenMode, mode: args[2] as fs.Mode | undefined } : {}),
@@ -163,6 +165,10 @@ export function durableIo(options: DurableIoOptions = {}) {
         }
         done(error)
       }), error => cb(error, written, bytes))
+    },
+    fchmod(fd: number, mode: fs.Mode, cb: (error: NodeJS.ErrnoException | null) => void) {
+      const step: MetadataStep = { op: 'fchmod', form: 'callback', path: pathOf(fd), fd, mode }
+      callback(step, done => base.fchmod(fd, mode, done), cb, () => completedMetadata(step, undefined))
     },
     fsyncSync(fd: number) { blocking({ op: 'fsync', form: 'sync', path: pathOf(fd), fd }, () => base.fsyncSync(fd)) },
     renameSync(from: fs.PathLike, to: fs.PathLike) { blocking({ op: 'rename', form: 'sync', path: String(from), to: String(to) }, () => base.renameSync(from, to)) },

@@ -90,7 +90,7 @@ export function readThreads(dir: string, key: string = THREAD_PERSONAS.primary):
  * writes and metadata; read-time quarantine also uses blocking durability calls.
  * Metadata faults named with a legacy Sync suffix cover either metadata form;
  * byte-write faults distinguish `write` (rewrite) from `writeSync` (append). */
-export type ThreadFsOperation = 'stat' | 'mkdir' | 'chmod' | 'open' | 'close' | 'unlink' | 'statSync' | 'mkdirSync' | 'chmodSync' | 'openSync' | 'readFileSync' | 'readdirSync' | 'write' | 'writeSync' | 'fsyncSync' | 'renameSync' | 'fsync' | 'rename' | 'unlinkSync' | 'ftruncateSync' | 'readSync' | 'fstatSync' | 'closeSync'
+export type ThreadFsOperation = 'stat' | 'mkdir' | 'chmod' | 'fchmod' | 'open' | 'close' | 'unlink' | 'statSync' | 'mkdirSync' | 'chmodSync' | 'openSync' | 'readFileSync' | 'readdirSync' | 'write' | 'writeSync' | 'fsyncSync' | 'renameSync' | 'fsync' | 'rename' | 'unlinkSync' | 'ftruncateSync' | 'readSync' | 'fstatSync' | 'closeSync'
 export interface ThreadFsCall { op: string; path: string; flags?: string | number; length?: number }
 export function threadFsControls(dir: string) {
   const calls: ThreadFsCall[] = []
@@ -163,7 +163,7 @@ export function threadFsControls(dir: string) {
     heal() { faults.length = 0 },
     removeJournal(key: string = THREAD_PERSONAS.primary) { fs.unlinkSync(threadPath(dir, key)) },
     reset() { calls.length = 0 },
-    writes() { return calls.filter(c => ['write', 'writeSync', 'ftruncateSync', 'renameSync', 'rename', 'unlink', 'unlinkSync', 'mkdir', 'mkdirSync', 'chmod', 'chmodSync', 'fchmodSync'].includes(c.op) || (['open', 'openSync'].includes(c.op) && c.flags !== 'r')) },
+    writes() { return calls.filter(c => ['write', 'writeSync', 'ftruncateSync', 'renameSync', 'rename', 'unlink', 'unlinkSync', 'mkdir', 'mkdirSync', 'chmod', 'chmodSync', 'fchmod', 'fchmodSync'].includes(c.op) || (['open', 'openSync'].includes(c.op) && c.flags !== 'r')) },
   }
 }
 

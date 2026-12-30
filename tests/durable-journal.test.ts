@@ -9,6 +9,7 @@ import {
 } from '../src/durable-journal.ts'
 import { THREAD_MEMORY_REWRITE_CHUNK_BYTES, THREAD_MEMORY_REWRITE_FSYNC_BYTES } from '../src/delivery-constants.ts'
 import { durableIo, heldStep, type ByteWrite, type DurableStepForm } from './test-helpers/durable-io.ts'
+import { runInFakeHomeTestCase } from './test-helpers/fake-home-subprocess.ts'
 
 let root: string, dir: string, path: string
 beforeEach(() => {
@@ -119,20 +120,22 @@ test('compaction sync scope crosses no-op reconciliation and pauses only after r
   expect(events).toEqual([]) // an already-resolved promise is not a macrotask boundary
   const gate = Promise.withResolvers<void>()
   r.control.hold = op => op.step === 'sync' && op.path.endsWith('.tmp') ? gate.promise : undefined
-  r.control.before = op => { if (op.step === 'write') expect(events).toEqual(['pause', 'resume', 'pause', 'resume', 'pause']) }
+  r.control.before = op => { if (op.step === 'write') expect(events).toEqual(['pause', 'resume', 'pause', 'resume', 'pause', 'resume', 'pause']) }
   const pending = j.rewrite(path, Buffer.from('new-image\n'), scope)
   expect(events).toEqual(['pause'])
   await quiesce(r)
-  expect(events).toEqual(['pause', 'resume', 'pause', 'resume', 'pause', 'resume', 'pause'])
+  expect(events).toEqual(['pause', 'resume', 'pause', 'resume', 'pause', 'resume', 'pause', 'resume', 'pause'])
   expect(fs.existsSync(path)).toBe(false)
   gate.resolve(); await pending
-  expect(events).toEqual(Array.from({ length: 10 }, () => ['pause', 'resume']).flat())
+  expect(events).toEqual(Array.from({ length: 11 }, () => ['pause', 'resume']).flat())
   expect(read().toString()).toBe('new-image\n')
   expect(durableSteps(r.ops).map(op => op.step)).toEqual(['sync', 'rename', 'sync'])
 })
 
 describe('rewrite metadata stays off the event loop', () => {
   const metadata = new Set(['stat', 'mkdir', 'chmod', 'open', 'close', 'unlink'])
+  // Only a rewrite sets its temp's mode through the seam; an append's fchmodSync is recorded without a form.
+  const rewriteMetadata = new Set([...metadata, 'fchmod'])
   test.each((['queue rewrite', 'Thread Memory rewriteChunks'] as const).flatMap(form =>
     (['cold', 'warm'] as const).map(ensure => [form, ensure] as const)))(
     'b.x3e metadata: %s uses no Sync metadata on %s ensure', async (form, ensure) => {
@@ -140,16 +143,16 @@ describe('rewrite metadata stays off the event loop', () => {
       if (ensure === 'warm') await j.ensureDir()
       r.ops.length = 0
       r.control.before = op => {
-        if (metadata.has(op.step) && op.form === 'sync') throw new Error(`Sync rewrite metadata reached: ${op.step}`)
+        if (rewriteMetadata.has(op.step) && op.form === 'sync') throw new Error(`Sync rewrite metadata reached: ${op.step}`)
       }
       if (form === 'queue rewrite') await j.rewrite(path, image)
       else await j.rewriteChunks(path, [image.subarray(0, 3), image.subarray(3)])
-      const operations = r.ops.filter(op => metadata.has(op.step))
+      const operations = r.ops.filter(op => rewriteMetadata.has(op.step))
       expect(operations.length).toBeGreaterThan(0)
       expect(operations.filter(op => op.form !== 'callback')).toEqual([])
       expect(operations.map(op => op.step)).toEqual(ensure === 'cold'
-        ? ['mkdir', 'stat', 'chmod', 'open', 'close', 'open', 'close', 'open', 'close', 'unlink']
-        : ['stat', 'open', 'close', 'open', 'close', 'unlink'])
+        ? ['mkdir', 'stat', 'chmod', 'open', 'close', 'open', 'fchmod', 'close', 'open', 'close', 'unlink']
+        : ['stat', 'open', 'fchmod', 'close', 'open', 'close', 'unlink'])
       expect(read()).toEqual(image); expect(r.paths.size).toBe(0)
       expect(fs.readdirSync(dir)).toEqual(['alpha.jsonl'])
     },
@@ -190,7 +193,7 @@ describe('rewrite metadata stays off the event loop', () => {
     },
   )
 
-  test.each(['stat', 'open', 'close', 'unlink'] as const)(
+  test.each(['stat', 'open', 'fchmod', 'close', 'unlink'] as const)(
     'b.x3e metadata: a held callback %s leaves the loop and another journal free, and completion waits for it', async boundary => {
       const r = recordingFs(), j = journal(r.fs), old = Buffer.from('old\n'), image = Buffer.from('new\n')
       await j.durableAppend(path, old); r.ops.length = 0
@@ -356,6 +359,84 @@ describe('directory durability and modes', () => {
     expect(fs.statSync(path).mode & 0o7777).toBe(fileMode)
     expect(read()).toEqual(Buffer.from('rewritten\n'))
     expect(r.paths.size).toBe(0)
+  })
+
+  const REWRITE_FORMS = ['rewrite', 'rewriteChunks'] as const
+  const rewriteBy = (j: ReturnType<typeof journal>, form: typeof REWRITE_FORMS[number], target: string, image: Buffer) =>
+    form === 'rewrite' ? j.rewrite(target, image) : j.rewriteChunks(target, [image.subarray(0, 2), image.subarray(2)])
+
+  // b.fdg: the umask reduces a creating open's mode. The umask is process-wide,
+  // so each row sets it only in its own bounded child, never in this process.
+  test.each([0o077, 0o022].map(mask => ({ mask,
+    name: `b.fdg: rewrite and rewriteChunks give existing and rewrite-created journals exactly file mode 0640 under umask 0${mask.toString(8).padStart(3, '0')}` })))(
+    '$name', ({ mask, name }) => runInFakeHomeTestCase({ testPath: import.meta.path, name: `directory durability and modes ${name}`, timeoutMs: 5_000 }, async () => {
+      const previous = process.umask(mask)
+      try {
+        // Control: in this child a creating open loses the umask's bits.
+        const control = join(root, 'umask-control')
+        fs.closeSync(fs.openSync(control, 'wx', 0o640))
+        expect(fs.statSync(control).mode & 0o7777).toBe(0o640 & ~mask)
+        const j = journal(fs, 0o750, 0o640)
+        await j.durableAppend(path, Buffer.from('old\n'))
+        const results: Array<[string, string, number, string]> = []
+        for (const form of REWRITE_FORMS) {
+          for (const target of [path, join(dir, `${form}-created.jsonl`)]) {
+            const image = Buffer.from(`${form} image\n`)
+            await rewriteBy(j, form, target, image)
+            results.push([form, target, fs.statSync(target).mode & 0o7777, fs.readFileSync(target, 'utf8')])
+          }
+        }
+        expect(results).toEqual(REWRITE_FORMS.flatMap(form =>
+          [path, join(dir, `${form}-created.jsonl`)].map((target): [string, string, number, string] => [form, target, 0o640, `${form} image\n`])))
+        expect(fs.readdirSync(dir).sort()).toEqual(['alpha.jsonl', 'rewrite-created.jsonl', 'rewriteChunks-created.jsonl'])
+      } finally { process.umask(previous) }
+    }), 7_000)
+
+  /** In this process, model a restrictive umask: a creating temp open's file loses its group bits. */
+  const narrowTempOpens = (r: ReturnType<typeof recordingFs>) => {
+    r.control.holdAfter = op => {
+      if (op.step === 'open' && op.flags === 'wx') fs.chmodSync(op.path, 0o600)
+      return undefined
+    }
+  }
+
+  test.each([...REWRITE_FORMS])('b.fdg: %s sets the temp to exactly the file mode by descriptor before its first byte write, so the mode is durable and exact before rename', async form => {
+    const r = recordingFs(), j = journal(r.fs, 0o750, 0o640), image = Buffer.from('new image\n')
+    await j.durableAppend(path, Buffer.from('old\n')); r.ops.length = 0
+    narrowTempOpens(r)
+    const modes: Array<[string, number]> = []
+    r.control.before = op => {
+      if (op.path.endsWith('.tmp') && ['write', 'sync', 'rename'].includes(op.step)) modes.push([op.step, fs.statSync(op.path).mode & 0o7777])
+    }
+    await rewriteBy(j, form, path, image)
+    expect(modes).toEqual([['write', 0o640], ['sync', 0o640], ['rename', 0o640]])
+    const temp = r.ops.find(op => op.step === 'open' && op.flags === 'wx')!.path
+    expect(r.ops.filter(op => op.path === temp).map(op => op.step)).toEqual(['open', 'fchmod', 'write', 'sync', 'close', 'rename', 'unlink'])
+    expect(r.ops.find(op => op.step === 'fchmod')).toEqual({ step: 'fchmod', path: temp, form: 'callback', mode: 0o640 })
+    expect(fs.statSync(path).mode & 0o7777).toBe(0o640)
+    expect(read()).toEqual(image); expect(r.paths.size).toBe(0)
+    expect(fs.readdirSync(dir)).toEqual(['alpha.jsonl'])
+  })
+
+  test.each([...REWRITE_FORMS])('b.fdg: a failed temp mode set fails %s closed: original error, old bytes and mode, nothing written or published, temp removed, directory durability unchanged, and a retry succeeds', async form => {
+    const r = recordingFs(), j = journal(r.fs, 0o750, 0o640), old = Buffer.from('old\n'), image = Buffer.from('new image\n')
+    await j.durableAppend(path, old); r.ops.length = 0
+    narrowTempOpens(r)
+    r.control.fail = op => op.step === 'fchmod' && op.path.endsWith('.tmp')
+    let caught: unknown
+    try { await rewriteBy(j, form, path, image) } catch (error) { caught = error }
+    expect(caught).toBeDefined(); expect(caught).toBe(r.errors.get('fchmod'))
+    const temp = r.ops.find(op => op.step === 'open' && op.flags === 'wx')!.path
+    expect(r.ops.filter(op => op.path === temp).map(op => op.step)).toEqual(['open', 'fchmod', 'close', 'unlink'])
+    expect(r.ops.filter(op => ['write', 'sync', 'rename'].includes(op.step))).toEqual([])
+    expect(read()).toEqual(old); expect(fs.statSync(path).mode & 0o7777).toBe(0o640)
+    expect(fs.readdirSync(dir)).toEqual(['alpha.jsonl']); expect(r.paths.size).toBe(0); expect(r.io.busy()).toBe(false)
+    r.control.fail = () => false; r.ops.length = 0
+    await j.durableAppend(path, Buffer.from('kept\n'))
+    expect(syncs(r.ops)).toEqual([path])
+    await rewriteBy(j, form, path, image)
+    expect(read()).toEqual(image); expect(fs.statSync(path).mode & 0o7777).toBe(0o640)
+    expect(fs.readdirSync(dir)).toEqual(['alpha.jsonl']); expect(r.paths.size).toBe(0)
   })
 
   test.each(['mkdir', 'stat', 'chmod', 'open', 'sync'] as const)('a failed ensure at %s stays retryable before append', async step => {

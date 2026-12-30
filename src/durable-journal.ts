@@ -154,6 +154,7 @@ type DurableStep =
   | { op: 'stat'; path: string }
   | { op: 'mkdir'; path: string; mode: number }
   | { op: 'chmod'; path: string; mode: number }
+  | { op: 'fchmod'; fd: number; mode: number }
   | { op: 'open'; path: string; flags: string; mode?: number }
   | { op: 'close'; fd: number }
   | { op: 'unlink'; path: string }
@@ -211,6 +212,7 @@ export function createDurableJournal(options: DurableJournalOptions) {
         case 'stat': fs.stat(step.path, done); break
         case 'mkdir': fs.mkdir(step.path, { recursive: true, mode: step.mode }, done); break
         case 'chmod': fs.chmod(step.path, step.mode, done); break
+        case 'fchmod': fs.fchmod(step.fd, step.mode, done); break
         case 'open':
           if (step.mode === undefined) fs.open(step.path, step.flags, done)
           else fs.open(step.path, step.flags, step.mode, done)
@@ -396,6 +398,9 @@ export function createDurableJournal(options: DurableJournalOptions) {
     try {
       const fd = (yield { op: 'open', path: temp, flags: 'wx', mode: options.fileMode }) as number
       try {
+        // The umask reduces open's mode. Set the exact mode, as appends do,
+        // before any byte, so the final fsync makes it durable before rename.
+        yield { op: 'fchmod', fd, mode: options.fileMode }
         const length = chunks.reduce((sum, bytes) => sum + bytes.length, 0)
         let written = 0, unsynced = 0
         for (const piece of rewritePieces(chunks)) {
